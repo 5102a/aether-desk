@@ -546,12 +546,12 @@ pub fn execute_system_shortcut(
             #[cfg(target_os = "macos")]
             {
                 // Ctrl + Cmd + Q locks macOS immediately
-                return send_combo(injector, &[0xE0, 0xE3, 0x14]);
+                send_combo(injector, &[0xE0, 0xE3, 0x14])
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
                 let _ = execute_power_action(RemotePowerAction::LockScreen);
-                return Ok(());
+                Ok(())
             }
         }
         SystemShortcut::CtrlAltDel => {
@@ -568,11 +568,11 @@ pub fn execute_system_shortcut(
             #[cfg(target_os = "macos")]
             {
                 // Force Quit Applications dialog: Cmd + Option + Esc
-                return send_combo(injector, &[0xE3, 0xE2, 0x29]);
+                send_combo(injector, &[0xE3, 0xE2, 0x29])
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                return send_combo(injector, &[0xE0, 0xE2, 0x4C]);
+                send_combo(injector, &[0xE0, 0xE2, 0x4C])
             }
         }
         SystemShortcut::TaskManager => {
@@ -585,11 +585,11 @@ pub fn execute_system_shortcut(
                 let _ = std::process::Command::new("open")
                     .args(["-a", "Activity Monitor"])
                     .spawn();
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                return send_combo(injector, &[0xE0, 0xE1, 0x29]);
+                send_combo(injector, &[0xE0, 0xE1, 0x29])
             }
         }
         SystemShortcut::ShowDesktop => {
@@ -599,17 +599,17 @@ pub fn execute_system_shortcut(
             }
             #[cfg(target_os = "macos")]
             {
-                return send_combo(injector, &[0xE3, 0x44]); // Cmd+F11
+                send_combo(injector, &[0xE3, 0x44]) // Cmd+F11
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                return send_combo(injector, &[0xE0, 0xE2, 0x07]);
+                send_combo(injector, &[0xE0, 0xE2, 0x07])
             }
         }
         SystemShortcut::SwitchWindow => {
             #[cfg(target_os = "macos")]
             {
-                return send_combo(injector, &[0xE3, 0x2B]); // Cmd+Tab
+                send_combo(injector, &[0xE3, 0x2B]) // Cmd+Tab
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -619,7 +619,7 @@ pub fn execute_system_shortcut(
         SystemShortcut::SpotlightOrSearch => {
             #[cfg(target_os = "macos")]
             {
-                return send_combo(injector, &[0xE3, 0x2C]); // Cmd+Space
+                send_combo(injector, &[0xE3, 0x2C]) // Cmd+Space
             }
             #[cfg(not(target_os = "macos"))]
             {
