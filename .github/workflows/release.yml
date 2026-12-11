@@ -89,7 +89,7 @@ jobs:
           key: release-${{ matrix.artifact_target }}
 
       - name: Build release binaries (AetherDesk GUI + CLI tools)
-        run: cargo build --release --target ${{ matrix.rust_target }} -p aether-desk -p aether-host -p aether-viewer
+        run: cargo build --release --locked --target ${{ matrix.rust_target }} -p aether-desk -p aether-host -p aether-viewer
 
       - name: Install the Rust license reporter
         uses: taiki-e/install-action@v2
@@ -292,7 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a
-          cargo ndk -t arm64-v8a build --release -p aether-mobile-ffi
+          cargo ndk -t arm64-v8a build --release --locked -p aether-mobile-ffi
           rm -f apps/android/app/src/main/jniLibs/arm64-v8a/*.so
           cp target/aarch64-linux-android/release/libaether_mobile_ffi.so \
              apps/android/app/src/main/jniLibs/arm64-v8a/libaether_mobile_ffi.so
@@ -300,8 +300,8 @@ jobs:
       - name: Regenerate UniFFI Kotlin bindings
         run: |
           set -euo pipefail
-          cargo build -p aether-mobile-ffi
-          cargo run -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+          cargo build --locked -p aether-mobile-ffi
+          cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
             --library target/debug/libaether_mobile_ffi.so \
             --language kotlin \
             --config crates/aether-mobile-ffi/uniffi.toml \

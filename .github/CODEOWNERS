@@ -1,0 +1,39 @@
+# Protected State, Security, Protocol, Supply-Chain, and Engineering Control Paths
+# Changes to these paths require maintainer review (see docs/control-partition.md).
+
+# Protocol & wire compatibility kernel
+/crates/aether-protocol/ @5102a
+
+# Transport identity, ACL, P2P, and relay dialer kernel
+/crates/aether-transport/src/identity.rs @5102a
+/crates/aether-transport/src/session.rs @5102a
+/crates/aether-transport/src/iroh_backend.rs @5102a
+/crates/aether-transport/src/direct_p2p.rs @5102a
+/crates/aether-transport/src/relay_dialer.rs @5102a
+
+# Core state, audit, IPC, negotiation, service install, and self-updater kernel
+/crates/aether-core/src/app_config.rs @5102a
+/crates/aether-core/src/audit.rs @5102a
+/crates/aether-core/src/daemon_ipc.rs @5102a
+/crates/aether-core/src/negotiation.rs @5102a
+/crates/aether-core/src/service_install.rs @5102a
+/crates/aether-core/src/updater.rs @5102a
+
+# Privileged platform boundaries (Windows SYSTEM service/SDDL, privacy curtain, input mapping)
+/crates/aether-platform/src/windows_sddl.rs @5102a
+/crates/aether-platform/src/windows_service.rs @5102a
+/crates/aether-platform/src/privacy.rs @5102a
+/crates/aether-platform/src/input_map.rs @5102a
+
+# Mobile FFI boundary
+/crates/aether-mobile-ffi/ @5102a
+
+# Supply chain, licensing, CI workflows, and engineering control gates
+/Cargo.toml @5102a
+/Cargo.lock @5102a
+/.github/workflows/ @5102a
+/.github/CODEOWNERS @5102a
+/docs/control-partition.md @5102a
+/packaging/licenses/ @5102a
+/scripts/verify.py @5102a
+/scripts/meta_gate.py @5102a
