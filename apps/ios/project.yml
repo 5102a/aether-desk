@@ -1,0 +1,40 @@
+name: AetherDesk
+options:
+  bundleIdPrefix: com.aetherdesk
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "0.5.1"
+    CURRENT_PROJECT_VERSION: "51"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  AetherDesk:
+    type: application
+    platform: iOS
+    sources:
+      - path: AetherDesk
+      - path: Views
+      - path: Generated
+        excludes:
+          - "*.modulemap"
+      - path: ../../LICENSE-MIT
+        buildPhase: resources
+      - path: ../../LICENSE-APACHE
+        buildPhase: resources
+      - path: ../../THIRD_PARTY_NOTICES.txt
+        buildPhase: resources
+    dependencies:
+      - framework: Frameworks/AetherMobileFFI.xcframework
+        embed: false
+    settings:
+      base:
+        INFOPLIST_FILE: AetherDesk/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Generated"
+        OTHER_LDFLAGS: "$(inherited) -lc++ -framework SystemConfiguration -lresolv"
+        PRODUCT_BUNDLE_IDENTIFIER: com.aetherdesk.ios

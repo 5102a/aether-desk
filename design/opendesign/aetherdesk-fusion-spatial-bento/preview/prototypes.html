@@ -1,0 +1,782 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AetherDesk Fusion · Spatial Bento Glass (A+E 融合旗舰版)</title>
+<style>
+  /* design-systems/aetherdesk-fusion-spatial-bento/tokens.css — AetherDesk Fusion (A+E) */
+:root {
+  /* ─── Spatial Dark (Default) ───────────────────────────────────── */
+  --bg:           #0A0E17;
+  --surface:      rgba(22, 29, 44, 0.74);
+  --surface-warm: rgba(34, 44, 66, 0.68);
+  --fg:           #F4F7FC;
+  --fg-2:         #C7D2E3;
+  --muted:        #8494AD;
+  --meta:         #5D6D86;
+
+  --border:       rgba(255, 255, 255, 0.11);
+  --border-soft:  rgba(255, 255, 255, 0.06);
+  --accent:       #3B82F6;
+  --accent-on:    #FFFFFF;
+  --accent-hover: #60A5FA;
+  --accent-active:#2563EB;
+  --success:      #34D399;
+  --warn:         #FBBF24;
+  --danger:       #FB7185;
+
+  /* ─── Typography (Inter + CJK Humanist + JetBrains Mono) ───────── */
+  --font-display: "Inter", "SF Pro Display", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --font-body:    "Inter", "SF Pro Text", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono:    "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace;
+
+  --weight-regular:  400;
+  --weight-medium:   500;
+  --weight-semibold: 600;
+
+  --text-xs:   11px;
+  --text-sm:   12px;
+  --text-base: 13px;
+  --text-lg:   14px;
+  --text-xl:   16px;
+  --text-2xl:  20px;
+  --text-3xl:  26px;
+  --text-4xl:  34px;
+
+  --leading-body:     1.48;
+  --leading-tight:    1.25;
+  --tracking-display: -0.02em;
+
+  /* ─── Component-Scoped Spacing (4px Grid) ──────────────────────── */
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-12: 48px;
+  --gap-inline:  6px;
+  --gap-control: 8px;
+  --gap-grid:    12px;
+  --pad-card-sm: 14px;
+  --pad-card-lg: 18px;
+  --gap-section: 18px;
+
+  --section-y-desktop: 20px;
+  --section-y-tablet:  16px;
+  --section-y-phone:   12px;
+
+  /* ─── Control Height & Radius Scale ────────────────────────────── */
+  --ctrl-h-xs: 22px;
+  --ctrl-h-sm: 28px;
+  --ctrl-h-md: 34px;
+  --ctrl-h-lg: 40px;
+
+  --radius-sm:   8px;
+  --radius-md:   14px;
+  --radius-lg:   18px;
+  --radius-pill: 9999px;
+
+  --elev-flat:   none;
+  --elev-ring:   0 0 0 1px var(--border);
+  --elev-raised: 0 14px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --focus-ring:  0 0 0 2px rgba(56, 189, 248, 0.45);
+
+  --motion-fast:   150ms;
+  --motion-base:   220ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  --container-max:            1280px;
+  --container-gutter-desktop: 20px;
+  --container-gutter-tablet:  14px;
+  --container-gutter-phone:   12px;
+
+  /* ─── AetherDesk C-Extensions ──────────────────────────────────── */
+  --ad-chrome-bg:     rgba(14, 19, 31, 0.84);
+  --ad-tab-active:    rgba(255, 255, 255, 0.11);
+  --ad-accent-grad:   linear-gradient(135deg, #38BDF8 0%, #3B82F6 100%);
+  --ad-accent-soft:   rgba(56, 189, 248, 0.14);
+  --ad-accent-border: rgba(56, 189, 248, 0.36);
+  --ad-telemetry-bg:  rgba(10, 14, 22, 0.62);
+}
+
+[data-theme="light"] {
+  --bg:               #F3F6FB;
+  --surface:          rgba(255, 255, 255, 0.88);
+  --surface-warm:     rgba(235, 241, 250, 0.85);
+  --fg:               #0F172A;
+  --fg-2:             #334155;
+  --muted:            #64748B;
+  --meta:             #94A3B8;
+  --border:           rgba(15, 23, 42, 0.09);
+  --border-soft:      rgba(15, 23, 42, 0.05);
+  --accent:           #2563EB;
+  --success:          #16A34A;
+  --warn:             #D97706;
+  --danger:           #DC2626;
+  --elev-raised:      0 10px 30px rgba(15, 23, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --ad-chrome-bg:     rgba(232, 239, 248, 0.92);
+  --ad-tab-active:    #FFFFFF;
+  --ad-accent-grad:   linear-gradient(135deg, #2563EB 0%, #3B82F6 100%);
+  --ad-accent-soft:   rgba(37, 99, 235, 0.10);
+  --ad-accent-border: rgba(37, 99, 235, 0.28);
+}
+
+
+  *,*::before,*::after{box-sizing:border-box}
+  html{background:transparent;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+  body{
+    margin:0;
+    padding:20px 24px 40px;
+    background:#060910;
+    color:var(--fg);
+    font-family:var(--font-body);
+    font-size:var(--text-base);
+    font-weight:var(--weight-regular);
+    line-height:var(--leading-body);
+  }
+  .shell{max-width:1220px;margin:0 auto;display:flex;flex-direction:column;gap:10px}
+
+  /* Lucide uniform SVG styling */
+  svg.lc{
+    width:16px;height:16px;stroke:currentColor;stroke-width:1.75;
+    stroke-linecap:round;stroke-linejoin:round;fill:none;flex-shrink:0;display:block;
+  }
+  svg.lc.xs{width:12px;height:12px;stroke-width:1.9}
+  svg.lc.sm{width:14px;height:14px;stroke-width:1.75}
+  svg.lc.md{width:16px;height:16px;stroke-width:1.75}
+  svg.lc.lg{width:18px;height:18px;stroke-width:1.75}
+
+  .mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums;letter-spacing:-0.01em}
+
+  /* ─── Top Prototype Switcher Bar ───────────────────────────────── */
+  .ctrl-bar{
+    display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;
+    padding:8px 10px;border-radius:12px;
+    background:var(--ad-chrome-bg);backdrop-filter:blur(18px);
+    border:1px solid var(--border);
+  }
+  .seg{display:inline-flex;flex-wrap:wrap;gap:4px;align-items:center}
+  .btn-tab{
+    height:var(--ctrl-h-sm);padding:0 10px;border-radius:7px;
+    border:1px solid transparent;background:transparent;
+    color:var(--muted);font-family:var(--font-body);font-size:12px;font-weight:500;
+    display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;
+    transition:all 150ms cubic-bezier(0.2,0,0,1);
+  }
+  .btn-tab:hover{color:var(--fg);background:var(--border-soft)}
+  .btn-tab.active{background:var(--ad-accent-soft);border-color:var(--ad-accent-border);color:var(--fg);font-weight:500}
+
+  /* Reusable proportioned controls */
+  .badge-xs{
+    height:var(--ctrl-h-xs);padding:0 8px;border-radius:999px;
+    font-size:11px;font-weight:500;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;
+  }
+  .btn-sm{
+    height:var(--ctrl-h-sm);padding:0 10px;border-radius:7px;
+    font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:6px;
+    cursor:pointer;border:1px solid var(--border);background:var(--surface-warm);color:var(--fg-2);white-space:nowrap;
+  }
+  .btn-md{
+    height:var(--ctrl-h-md);padding:0 14px;border-radius:9px;
+    font-size:13px;font-weight:500;display:inline-flex;align-items:center;gap:6px;
+    cursor:pointer;border:1px solid var(--border);background:var(--surface-warm);color:var(--fg);white-space:nowrap;
+  }
+  .btn-md.primary{
+    background:var(--ad-accent-grad);border-color:transparent;color:#FFF;font-weight:600;
+  }
+  .btn-lg.primary{
+    height:var(--ctrl-h-lg);padding:0 16px;border-radius:11px;
+    font-size:14px;font-weight:600;display:inline-flex;align-items:center;gap:7px;
+    cursor:pointer;border:0;background:var(--ad-accent-grad);color:#FFF;white-space:nowrap;
+  }
+  .switch{
+    width:32px;height:18px;border-radius:999px;background:var(--border);position:relative;flex-shrink:0;cursor:pointer;
+    border:1px solid var(--border);transition:background 150ms ease;
+  }
+  .switch.on{background:var(--accent);border-color:transparent}
+  .switch::after{
+    content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
+    background:#FFF;transition:transform 150ms cubic-bezier(0.2,0,0,1);
+  }
+  .switch.on::after{transform:translateX(14px)}
+
+  /* ─── Unified Spatial Stage Wrapper ────────────────────────────── */
+  .stage-window{
+    border-radius:16px;overflow:hidden;
+    border:1px solid var(--border);
+    box-shadow:var(--elev-raised);
+    background:var(--bg);
+    position:relative;
+  }
+  [data-theme="dark"] .stage-ambient{
+    background:
+      radial-gradient(circle at 14% 16%, rgba(56,189,248,0.16), transparent 42%),
+      radial-gradient(circle at 86% 82%, rgba(99,102,241,0.17), transparent 44%),
+      var(--bg);
+  }
+  [data-theme="light"] .stage-ambient{
+    background:
+      radial-gradient(circle at 12% 14%, rgba(37,99,235,0.08), transparent 44%),
+      radial-gradient(circle at 88% 84%, rgba(14,165,233,0.08), transparent 44%),
+      var(--bg);
+  }
+
+  /* Frameless Custom Window Top Chrome (36px exact) */
+  .win-chrome{
+    height:36px;padding:0 4px 0 12px;
+    background:var(--ad-chrome-bg);backdrop-filter:blur(20px);
+    border-bottom:1px solid var(--border);
+    display:flex;align-items:center;justify-content:space-between;gap:8px;
+  }
+  .chrome-left,.chrome-right{display:flex;align-items:center;gap:8px;height:36px}
+  .mac-lights{display:inline-flex;gap:6px;align-items:center;margin-right:2px}
+  .mac-lights i{width:10px;height:10px;border-radius:50%;display:block}
+  .brand-badge{
+    width:20px;height:20px;border-radius:6px;background:var(--ad-accent-grad);
+    color:#FFF;display:inline-flex;align-items:center;justify-content:center;
+    font-size:11px;font-weight:600;
+  }
+  .win-ctrls{display:inline-flex;height:36px}
+  .win-ctrls span{
+    width:32px;height:36px;display:inline-flex;align-items:center;justify-content:center;
+    color:var(--muted);cursor:pointer;
+  }
+  .win-ctrls span:hover{background:var(--border-soft);color:var(--fg)}
+  .win-ctrls span.close:hover{background:#DC2626;color:#FFF}
+
+  /* ─── A+E FUSED DASHBOARD: Left Floating Pill Dock (E) + Asymmetric Bento Grid (A) ─── */
+  .ae-dash{
+    display:flex;gap:14px;padding:14px;min-height:426px;align-items:stretch;
+  }
+  .ae-dock{
+    width:52px;border-radius:999px;padding:10px 0;align-self:center;
+    background:var(--surface);backdrop-filter:blur(22px);
+    border:1px solid var(--border);
+    box-shadow:var(--elev-raised);
+    display:flex;flex-direction:column;align-items:center;gap:8px;flex-shrink:0;
+  }
+  .dock-item{
+    width:36px;height:36px;border-radius:50%;
+    display:flex;align-items:center;justify-content:center;
+    color:var(--muted);cursor:pointer;transition:all 150ms ease;position:relative;
+  }
+  .dock-item:hover{color:var(--fg);background:var(--border-soft)}
+  .dock-item.active{
+    background:var(--ad-accent-grad);color:#FFF;
+    box-shadow:0 4px 14px rgba(59,130,246,0.34);
+  }
+  .dock-div{width:20px;height:1px;background:var(--border);margin:2px 0}
+
+  .bento-main{flex:1;display:flex;flex-direction:column;gap:12px;min-width:0}
+  .bento-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .page-title{font-size:18px;font-weight:600;letter-spacing:-0.02em;line-height:1.25;margin:0}
+  .page-sub{font-size:11.5px;font-weight:400;color:var(--muted);margin-top:2px}
+
+  .bento-grid{
+    display:grid;grid-template-columns:1.32fr 1fr;gap:12px;flex:1;
+  }
+  .glass-card{
+    background:var(--surface);backdrop-filter:blur(20px);
+    border:1px solid var(--border);border-radius:var(--radius-lg);
+    box-shadow:var(--elev-raised);
+  }
+  .bento-hero{
+    grid-row:1 / span 2;padding:16px;display:flex;flex-direction:column;gap:12px;
+  }
+  .bento-preview{
+    flex:1;min-height:132px;border-radius:12px;position:relative;overflow:hidden;
+    background:linear-gradient(135deg,#0E1E36,#1A365D 55%,#132642);
+    border:1px solid rgba(255,255,255,0.12);
+    padding:12px;display:flex;flex-direction:column;justify-content:space-between;
+  }
+  .bento-tile{padding:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px}
+  .bento-bottom{
+    display:grid;grid-template-columns:repeat(3,1fr);gap:10px;
+  }
+  .mini-card{
+    padding:11px 12px;border-radius:13px;background:var(--surface);
+    border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;
+  }
+
+  /* ─── Remote Session (UU Topbar OR E Dynamic Glass Island + Control Center + Telemetry) ─── */
+  .disp-tabs{display:flex;align-items:flex-end;height:36px;gap:3px}
+  .disp-tab{
+    height:30px;padding:0 10px;border-radius:8px 8px 0 0;
+    display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;
+    color:var(--muted);cursor:pointer;border:1px solid transparent;border-bottom:0;white-space:nowrap;
+  }
+  .disp-tab.active{background:var(--ad-tab-active);color:var(--fg);border-color:var(--border)}
+
+  .remote-canvas{
+    position:relative;height:408px;overflow:hidden;
+    background:
+      radial-gradient(circle at 70% 24%, rgba(56,189,248,0.28), transparent 46%),
+      linear-gradient(145deg,#0B1629,#152A47 52%,#111F38);
+  }
+  .dyn-island{
+    position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:9;
+    height:34px;padding:0 10px;border-radius:999px;
+    background:rgba(13,18,30,0.78);backdrop-filter:blur(22px);
+    border:1px solid rgba(255,255,255,0.20);
+    box-shadow:0 10px 28px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.24);
+    display:flex;align-items:center;gap:8px;color:#F4F7FC;font-size:12px;font-weight:500;white-space:nowrap;
+  }
+  .cc-panel{
+    position:absolute;top:10px;right:12px;width:266px;z-index:8;
+    padding:14px;border-radius:16px;
+    background:var(--ad-chrome-bg);backdrop-filter:blur(24px);
+    border:1px solid var(--border);box-shadow:var(--elev-raised);color:var(--fg);
+  }
+  .tele-hud{
+    position:absolute;right:12px;bottom:12px;z-index:6;pointer-events:none;
+    padding:8px 11px;border-radius:10px;min-width:110px;
+    background:var(--ad-telemetry-bg);backdrop-filter:blur(12px);
+    border:1px solid rgba(255,255,255,0.14);
+    font-family:var(--font-mono);font-size:11px;font-weight:500;line-height:1.42;
+    color:rgba(244,248,255,0.92);font-variant-numeric:tabular-nums;
+  }
+  .mock-ide{
+    position:absolute;left:18px;top:36px;width:54%;max-width:348px;
+    background:rgba(10,14,22,0.86);border:1px solid rgba(255,255,255,0.14);
+    border-radius:10px;overflow:hidden;box-shadow:0 14px 34px rgba(0,0,0,0.42);
+  }
+
+  /* ─── Design Specs Showcase Tab ────────────────────────────────── */
+  .spec-wrap{padding:16px;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .spec-card{padding:14px;border-radius:14px;background:var(--surface);border:1px solid var(--border)}
+  .spec-h{font-size:13px;font-weight:600;margin:0 0 10px;display:flex;align-items:center;gap:6px;color:var(--fg)}
+  .icon-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:6px}
+  .ic-cell{
+    padding:7px 4px;border-radius:8px;background:var(--surface-warm);border:1px solid var(--border-soft);
+    display:flex;flex-direction:column;align-items:center;gap:4px;font-size:9.5px;color:var(--muted);
+  }
+  .ic-cell svg{color:var(--fg)}
+  .ratio-row{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;
+    padding:6px 0;border-bottom:1px solid var(--border-soft);font-size:11.5px;
+  }
+  .ratio-row:last-child{border-bottom:0}
+  .wt-row{display:flex;align-items:baseline;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border-soft)}
+  .wt-row:last-child{border-bottom:0}
+  .sp-bar{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:11px;color:var(--fg-2)}
+  .sp-chip{height:10px;border-radius:3px;background:var(--ad-accent-grad)}
+
+  /* ─── Mobile (iOS / Android) ───────────────────────────────────── */
+  .mob-grid{padding:14px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  .phone{
+    border-radius:28px;border:3.5px solid var(--border);overflow:hidden;
+    background:var(--bg);box-shadow:var(--elev-raised);display:flex;flex-direction:column;min-height:396px;
+  }
+  .p-status{height:26px;padding:0 16px;display:flex;align-items:center;justify-content:space-between;font-size:10px;font-weight:500;position:relative}
+  .p-body{padding:10px 12px;flex:1;display:flex;flex-direction:column;gap:10px}
+  .p-dock{
+    margin:0 12px 10px;height:44px;border-radius:999px;
+    background:var(--surface);backdrop-filter:blur(18px);border:1px solid var(--border);
+    display:grid;grid-template-columns:repeat(4,1fr);align-items:center;
+  }
+  .p-dock div{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:9.5px;font-weight:500;color:var(--muted)}
+  .p-dock div.on{color:var(--accent)}
+
+  @media (max-width:640px){
+    .ae-dash,.bento-grid,.bento-bottom,.spec-wrap,.mob-grid{grid-template-columns:1fr;flex-direction:column}
+    .ae-dock{flex-direction:row;width:auto;padding:6px 12px;align-self:center}
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="ctrl-bar">
+    <div class="seg" id="viewTabs"></div>
+    <div class="seg">
+      <button class="btn-tab" id="sceneBtn" onclick="toggleScene()"></button>
+      <button class="btn-tab" id="hudModeBtn" onclick="toggleHudStyle()"></button>
+      <button class="btn-tab" id="themeBtn" onclick="toggleTheme()"></button>
+    </div>
+  </div>
+  <div class="stage-window stage-ambient" id="stageHost"></div>
+</div>
+
+<script>
+// 100% Unified Lucide Icon SVG Paths (24x24, stroke-width 1.75, round caps/joins)
+const IC = {
+  monitor: '<path d="M2 5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5Z"/><path d="M8 21h8"/><path d="M12 17v4"/>',
+  laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+  terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+  sliders: '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+  volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  eyeOff: '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>',
+  radio: '<path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>',
+  settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  grid: '<rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/>',
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  network: '<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  signal: '<path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/>',
+  maximize: '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+  keyboard: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>',
+  minus: '<path d="M5 12h14"/>',
+  square: '<rect width="14" height="14" x="5" y="5" rx="2"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>',
+  power: '<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>'
+};
+
+const icon = (name, cls = "md") => `<svg class="lc ${cls}" viewBox="0 0 24 24">${IC[name] || ""}</svg>`;
+
+const VIEWS = [
+  { id: "windows", label: "Windows" },
+  { id: "macos", label: "macOS" },
+  { id: "ios", label: "iOS" },
+  { id: "android", label: "Android" },
+  { id: "web", label: "Web" },
+  { id: "specs", label: "设计规范 (5大细节)" }
+];
+
+let st = { view: "windows", scene: "dashboard", hudStyle: "topbar", theme: "dark", disp: 0, ccOpen: true, statsOn: true };
+
+function winControls(isMac, isWeb) {
+  if (isMac) return '<span class="mac-lights"><i style="background:#FF5F56"></i><i style="background:#FFBD2E"></i><i style="background:#27C93F"></i></span>';
+  if (isWeb) return '';
+  return `<span class="win-ctrls"><span>${icon("minus","xs")}</span><span>${icon("square","xs")}</span><span class="close">${icon("x","xs")}</span></span>`;
+}
+
+function renderDesktop(isMac, isWeb) {
+  if (st.scene === "remote") {
+    const isIsland = st.hudStyle === "island";
+    return `
+      ${!isIsland ? `
+        <div class="win-chrome">
+          <div class="chrome-left">
+            ${isMac ? winControls(true, false) : '<span class="brand-badge">A</span>'}
+            <span style="font-size:12.5px;font-weight:600;color:var(--fg)">MacBook Pro</span>
+            <span style="color:var(--success)">${icon("shield","sm")}</span>
+            <div class="disp-tabs">
+              <div class="disp-tab ${st.disp===0?"active":""}" onclick="setDisp(0)">${icon("monitor","sm")}<span>屏 1 · Retina</span></div>
+              <div class="disp-tab ${st.disp===1?"active":""}" onclick="setDisp(1)">${icon("monitor","sm")}<span>屏 2 · DELL</span></div>
+            </div>
+          </div>
+          <div class="chrome-right">
+            <span class="mono" style="font-size:11.5px;font-weight:500;color:var(--success);display:inline-flex;align-items:center;gap:5px;cursor:pointer" onclick="toggleStats()">${icon("signal","sm")}00:02:03</span>
+            <span style="color:var(--fg-2);display:inline-flex;padding:4px;cursor:pointer">${icon("volume","sm")}</span>
+            <button class="btn-sm" style="background:var(--ad-accent-soft);border-color:var(--ad-accent-border);color:var(--fg)" onclick="toggleCC()">${icon("sliders","sm")}<span>控制中心</span></button>
+            ${!isMac && !isWeb ? winControls(false, false) : ""}
+          </div>
+        </div>` : ""}
+      <div class="remote-canvas" style="height:${isIsland ? "444px" : "408px"}">
+        ${isIsland ? `
+          <div class="dyn-island">
+            ${icon("shield","sm")}
+            <span style="font-weight:600">MacBook Pro</span>
+            <span class="badge-xs" style="background:rgba(56,189,248,0.22);color:#BAE6FD;cursor:pointer" onclick="setDisp((st.disp+1)%2)">${icon("monitor","xs")}屏 ${st.disp+1}</span>
+            <span class="mono" style="color:#34D399;font-size:11px">00:02:03</span>
+            <span style="cursor:pointer;display:inline-flex" onclick="toggleCC()">${icon("sliders","sm")}</span>
+          </div>` : ""}
+        <div class="mock-ide">
+          <div style="height:24px;padding:0 10px;background:rgba(255,255,255,0.05);display:flex;align-items:center;gap:6px;font-size:10.5px;color:#94A3B8">
+            <span class="mac-lights"><i style="background:#FF5F56"></i><i style="background:#FFBD2E"></i><i style="background:#27C93F"></i></span>
+            <span class="mono">aether-desk / ui_panels.rs</span>
+          </div>
+          <div class="mono" style="padding:11px 12px;font-size:11px;line-height:1.58;color:#E2E8F0">
+            <div><span style="color:#C084FC">let</span> scale = ControlScale::MD; <span style="color:#64748B">// 34px / 13px</span></div>
+            <div><span style="color:#C084FC">let</span> icon = LucideIcon::Sliders(<span style="color:#38BDF8">16.0</span>);</div>
+            <div>renderer.<span style="color:#60A5FA">set_top_inset_px</span>(<span style="color:#FBBF24">36</span>);</div>
+            <div style="color:#34D399">// UDP P2P · 6.2ms · 4K 60fps</div>
+          </div>
+        </div>
+        ${st.ccOpen ? `
+          <div class="cc-panel" style="top:${isIsland ? "52px" : "10px"}">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+              <span style="font-size:13.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px">${icon("sliders","sm")}控制中心</span>
+              <span class="badge-xs mono" style="background:rgba(52,211,153,0.16);color:var(--success)">P2P · 6ms</span>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px">
+              <button class="btn-sm" style="justify-content:center;background:var(--ad-accent-soft);border-color:var(--ad-accent-border);color:var(--fg)">锐利代码</button>
+              <button class="btn-sm" style="justify-content:center">60 FPS</button>
+              <button class="btn-sm" style="justify-content:center">自适应</button>
+            </div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:6px">顶栏形态（A+E 双态切换）</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px">
+              <button class="btn-sm" onclick="setHud('topbar')" style="justify-content:center;${!isIsland ? "background:var(--ad-accent-soft);border-color:var(--ad-accent-border);color:var(--fg)" : ""}">UU 融合顶栏</button>
+              <button class="btn-sm" onclick="setHud('island')" style="justify-content:center;${isIsland ? "background:var(--ad-accent-soft);border-color:var(--ad-accent-border);color:var(--fg)" : ""}">灵动玻璃岛</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--border-soft);font-size:12.5px;font-weight:500">
+              <div style="display:flex;justify-content:space-between;align-items:center" onclick="toggleStats()"><span>半透明实时数据面板</span><span class="switch ${st.statsOn?"on":""}"></span></div>
+              <div style="display:flex;justify-content:space-between;align-items:center"><span>远端声音传输</span><span class="switch on"></span></div>
+              <div style="display:flex;justify-content:space-between;align-items:center"><span>远端防窥屏保护</span><span class="switch"></span></div>
+            </div>
+          </div>` : ""}
+        ${st.statsOn ? `
+          <div class="tele-hud">
+            <div>00:02:03</div>
+            <div style="color:#34D399">UDP P2P</div>
+            <div>60 fps</div>
+            <div>4.82 Mbps</div>
+            <div>6 ms</div>
+            <div style="opacity:.78">4 ms frm.</div>
+            <div style="opacity:.78">0.0% loss</div>
+            <div style="opacity:.78">${st.disp===0?"2160P":"1440P"} · HEVC</div>
+          </div>` : ""}
+      </div>`;
+  }
+
+  // A+E FUSED DASHBOARD: Left Floating Pill Dock (E) + Asymmetric Bento Grid (A)
+  return `
+    <div class="win-chrome">
+      <div class="chrome-left">
+        ${isMac ? winControls(true, false) : isWeb ? icon("globe","sm") : '<span class="brand-badge">A</span>'}
+        <span style="font-size:13px;font-weight:600;letter-spacing:-0.01em">AetherDesk</span>
+        <span class="badge-xs mono" style="background:var(--surface-warm);color:var(--muted);border:1px solid var(--border-soft)">v0.4.0</span>
+        ${isWeb ? '<span class="badge-xs mono" style="background:var(--ad-accent-soft);color:var(--accent)">desk.aether.app</span>' : ""}
+      </div>
+      <div class="chrome-right">
+        <span class="badge-xs" style="background:rgba(52,211,153,0.14);color:var(--success)">${icon("radio","xs")}本机被控在线</span>
+        ${!isMac && !isWeb ? winControls(false, false) : ""}
+      </div>
+    </div>
+    <div class="ae-dash">
+      <!-- E-Gene: Floating Glass Pill Dock with uniform 18px Lucide icons -->
+      <div class="ae-dock">
+        <div class="dock-item active" title="设备矩阵">${icon("grid","lg")}</div>
+        <div class="dock-item" title="本机被控">${icon("radio","lg")}</div>
+        <div class="dock-item" title="无画面工作区">${icon("terminal","lg")}</div>
+        <div class="dock-div"></div>
+        <div class="dock-item" title="设置（主控/被控分层）">${icon("settings","lg")}</div>
+      </div>
+
+      <!-- A-Gene: Asymmetric Bento Spatial Mosaic -->
+      <div class="bento-main">
+        <div class="bento-head">
+          <div>
+            <h2 class="page-title">设备空间矩阵</h2>
+            <div class="page-sub">A+E 融合架构 · Lucide 1.75px 统一图标 · 三阶克制字重 (400 / 500 / 600)</div>
+          </div>
+          <button class="btn-md" style="gap:6px">${icon("plus","sm")}<span>添加设备</span></button>
+        </div>
+
+        <div class="bento-grid">
+          <!-- Hero Bento Card (Left, spans 2 rows) -->
+          <div class="glass-card bento-hero">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+              <div>
+                <div style="font-size:15px;font-weight:600;letter-spacing:-0.01em;display:flex;align-items:center;gap:6px">
+                  ${icon("laptop","md")}<span>MacBook Pro</span>
+                  <span class="badge-xs mono" style="background:rgba(52,211,153,0.16);color:var(--success)">6.2 ms</span>
+                </div>
+                <div class="mono" style="font-size:11px;color:var(--muted);margin-top:3px;white-space:nowrap">2aa03c…a98a · 双屏 · HEVC 10bit</div>
+              </div>
+              <button class="btn-md primary" onclick="setScene('remote')">${icon("monitor","sm")}<span>连接画面</span></button>
+            </div>
+            <div class="bento-preview">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <span class="badge-xs" style="background:rgba(10,14,22,0.58);color:#E2E8F0;border:1px solid rgba(255,255,255,0.14)">${icon("shield","xs")}Ed25519 零信任直连</span>
+                <span class="mono" style="font-size:11px;color:#BAE6FD">3840 × 2160</span>
+              </div>
+              <div style="display:flex;gap:8px">
+                <span class="btn-sm" style="background:rgba(10,14,22,0.62);color:#F1F5F9;border-color:rgba(255,255,255,0.16)">${icon("terminal","sm")}终端</span>
+                <span class="btn-sm" style="background:rgba(10,14,22,0.62);color:#F1F5F9;border-color:rgba(255,255,255,0.16)">${icon("network","sm")}端口 (2)</span>
+                <span class="btn-sm" style="background:rgba(10,14,22,0.62);color:#F1F5F9;border-color:rgba(255,255,255,0.16)">${icon("folder","sm")}文件</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Top-Right Bento Tile: Local Host Status -->
+          <div class="glass-card bento-tile">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <div style="font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:6px">${icon("radio","md")}<span>本机被控 (Host)</span></div>
+              <span class="switch on"></span>
+            </div>
+            <div style="font-size:12px;color:var(--fg-2)">Workstation-01 · 白名单 2 台 · 中继在线</div>
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span class="badge-xs" style="background:rgba(251,191,36,0.15);color:var(--warn)">${icon("eyeOff","xs")}防窥待命</span>
+              <span class="mono" style="font-size:11px;color:var(--muted)">d7f70d…14b</span>
+            </div>
+          </div>
+
+          <!-- Bottom-Right Bento Tile: Role Separation Quick Entry -->
+          <div class="glass-card bento-tile">
+            <div style="font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:6px">${icon("sliders","md")}<span>主控 / 被控分层配置</span></div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <div style="padding:8px 9px;border-radius:10px;background:var(--ad-accent-soft);border:1px solid var(--ad-accent-border)">
+                <div style="font-size:12px;font-weight:500;color:var(--fg)">控制端偏好</div>
+                <div style="font-size:10px;color:var(--muted);margin-top:2px;white-space:nowrap">画质 · 顶栏 · 遥测</div>
+              </div>
+              <div style="padding:8px 9px;border-radius:10px;background:var(--surface-warm);border:1px solid var(--border-soft)">
+                <div style="font-size:12px;font-weight:500;color:var(--fg)">被控端服务</div>
+                <div style="font-size:10px;color:var(--muted);margin-top:2px;white-space:nowrap">白名单 · 防窥 · 服务</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Secondary Device Strip -->
+        <div class="bento-bottom">
+          <div class="mini-card">
+            <div style="min-width:0"><div style="font-size:12.5px;font-weight:500">Office RTX 4090</div><div class="mono" style="font-size:10.5px;color:var(--muted)">Windows · 12 ms</div></div>
+            <button class="btn-sm" onclick="setScene('remote')">连接</button>
+          </div>
+          <div class="mini-card">
+            <div style="min-width:0"><div style="font-size:12.5px;font-weight:500">SG Relay VPS</div><div class="mono" style="font-size:10.5px;color:var(--muted)">Linux · 无画面隧道</div></div>
+            <button class="btn-sm">${icon("terminal","sm")}</button>
+          </div>
+          <div class="mini-card">
+            <div style="min-width:0"><div style="font-size:12.5px;font-weight:500">快速配对邀请</div><div style="font-size:10.5px;color:var(--muted)">Ed25519 零信任</div></div>
+            <button class="btn-sm">${icon("plus","sm")}</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderMobile(isIos) {
+  const cut = isIos
+    ? '<span style="position:absolute;left:50%;top:6px;transform:translateX(-50%);width:64px;height:13px;border-radius:999px;background:#000"></span>'
+    : '<span style="position:absolute;left:50%;top:8px;transform:translateX(-50%);width:9px;height:9px;border-radius:50%;background:#000"></span>';
+  return `<div class="mob-grid">
+    <div class="phone">
+      <div class="p-status"><span>19:58</span>${cut}<span>${isIos ? "iOS · 5G" : "Android · 5G"}</span></div>
+      <div class="p-body">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <div><div style="font-size:16px;font-weight:600;letter-spacing:-0.02em">设备</div><div style="font-size:11px;color:var(--muted)">A+E Bento 磁贴 · ${isIos?"44pt":"48dp"} 触控</div></div>
+          <button class="btn-sm">${icon("plus","sm")}添加</button>
+        </div>
+        <div class="glass-card" style="padding:12px;border-radius:16px;display:flex;flex-direction:column;gap:9px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div style="font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:6px">${icon("laptop","sm")}MacBook Pro</div>
+            <span class="badge-xs mono" style="background:rgba(52,211,153,0.16);color:var(--success)">6ms</span>
+          </div>
+          <div style="height:64px;border-radius:10px;background:linear-gradient(135deg,#0E1E36,#1A365D);padding:9px;display:flex;align-items:flex-end;justify-content:space-between;color:#E2E8F0;font-size:10.5px" class="mono">
+            <span>4K · HEVC 10bit</span><span style="color:#34D399">UDP P2P</span>
+          </div>
+          <button class="btn-md primary" style="justify-content:center;width:100%">${icon("monitor","sm")}立即连接桌面</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="glass-card" style="padding:11px;border-radius:14px">
+            <div style="font-size:12px;font-weight:500;display:flex;align-items:center;gap:5px">${icon("radio","sm")}本机被控</div>
+            <div style="font-size:10.5px;color:var(--success);margin-top:4px">在线 · 2 白名单</div>
+          </div>
+          <div class="glass-card" style="padding:11px;border-radius:14px">
+            <div style="font-size:12px;font-weight:500;display:flex;align-items:center;gap:5px">${icon("terminal","sm")}隧道工作区</div>
+            <div style="font-size:10.5px;color:var(--muted);margin-top:4px">PTY · 2 端口</div>
+          </div>
+        </div>
+      </div>
+      <div class="p-dock">
+        <div class="on">${icon("grid","sm")}<span>设备</span></div>
+        <div>${icon("terminal","sm")}<span>隧道</span></div>
+        <div>${icon("radio","sm")}<span>被控</span></div>
+        <div>${icon("settings","sm")}<span>设置</span></div>
+      </div>
+    </div>
+
+    <div class="phone">
+      <div class="p-status"><span>19:58</span>${cut}<span>${isIos?"触控板模式":"直点 / 虚拟鼠"}</span></div>
+      <div class="p-body">
+        <div class="remote-canvas" style="height:242px;border-radius:14px;border:1px solid var(--border)">
+          <div class="dyn-island" style="height:28px;font-size:11px;padding:0 9px;gap:6px">
+            ${icon("monitor","xs")}<span>屏 1</span><span class="mono" style="color:#34D399">00:02:03</span>${icon("sliders","xs")}
+          </div>
+          <div class="tele-hud" style="font-size:9.5px;padding:5px 8px;min-width:86px;right:8px;bottom:8px">
+            <div style="color:#34D399">UDP P2P</div>
+            <div>60 fps · 6 ms</div>
+            <div style="opacity:.78">2.8 Mbps · 0%</div>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px">
+          <button class="btn-sm" style="justify-content:center;padding:0">Esc</button>
+          <button class="btn-sm" style="justify-content:center;padding:0">${isIos?"Cmd":"Ctrl"}</button>
+          <button class="btn-sm" style="justify-content:center;padding:0">Tab</button>
+          <button class="btn-sm" style="justify-content:center;padding:0">${icon("keyboard","sm")}</button>
+          <button class="btn-sm" style="justify-content:center;padding:0;background:var(--ad-accent-soft);border-color:var(--ad-accent-border);color:var(--accent)">${icon("sliders","sm")}</button>
+        </div>
+      </div>
+      <div class="p-dock">
+        <div>${icon("monitor","sm")}<span>切屏</span></div>
+        <div class="on">${icon("sliders","sm")}<span>控制中心</span></div>
+        <div>${icon("eyeOff","sm")}<span>防窥</span></div>
+        <div style="color:var(--danger)">${icon("power","sm")}<span>断开</span></div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderSpecs() {
+  const icList = [
+    ["grid","设备"],["radio","被控"],["terminal","终端"],["settings","设置"],["monitor","屏幕"],["sliders","控制"],
+    ["shield","加密"],["volume","音频"],["eyeOff","防窥"],["network","端口"],["folder","文件"],["signal","信号"]
+  ];
+  return `<div class="spec-wrap">
+    <div class="spec-card">
+      <h3 class="spec-h">${icon("sparkles","sm")}1. 统一 Lucide 图标库（1.75px 等粗圆角描边）</h3>
+      <div class="icon-grid">
+        ${icList.map(([k,l]) => `<div class="ic-cell">${icon(k,"md")}<span>${l}</span></div>`).join("")}
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:8px">彻底清除 Emoji 与杂乱符号；三阶光学尺寸：14px 徽章 · 16px 按钮/标签 · 18px 悬浮 Dock</div>
+    </div>
+
+    <div class="spec-card">
+      <h3 class="spec-h">${icon("sliders","sm")}3. 字体大小 ↔ 控件高度黄金比例标尺</h3>
+      <div class="ratio-row"><span class="badge-xs" style="background:var(--ad-accent-soft);color:var(--accent)">${icon("shield","xs")}XS 22px</span><span class="mono" style="color:var(--muted)">11px 字 · 12px 图标 · 50%</span></div>
+      <div class="ratio-row"><button class="btn-sm">${icon("monitor","sm")}SM 28px</button><span class="mono" style="color:var(--muted)">12px 字 · 14px 图标 · 43%</span></div>
+      <div class="ratio-row"><button class="btn-md primary">${icon("sliders","md")}MD 34px</button><span class="mono" style="color:var(--muted)">13px 字 · 16px 图标 · 38%</span></div>
+      <div class="ratio-row"><button class="btn-lg primary" style="height:38px">${icon("monitor","md")}LG 40/48px</button><span class="mono" style="color:var(--muted)">14px 字 · 17px 图标 · 35%</span></div>
+    </div>
+
+    <div class="spec-card">
+      <h3 class="spec-h">${icon("keyboard","sm")}2 / 4 / 5. 字体选型、样式与三阶克制字重</h3>
+      <div class="wt-row"><span style="font-size:17px;font-weight:600;letter-spacing:-0.02em">页面标题 SemiBold</span><span class="mono" style="font-size:11px;color:var(--muted)">600 · 18-20px · -0.02em</span></div>
+      <div class="wt-row"><span style="font-size:13px;font-weight:500">按钮 / 设置项 / 标签 Medium</span><span class="mono" style="font-size:11px;color:var(--muted)">500 · 12-13px · 0em</span></div>
+      <div class="wt-row"><span style="font-size:12.5px;font-weight:400;color:var(--fg-2)">正文描述与辅助说明 Regular</span><span class="mono" style="font-size:11px;color:var(--muted)">400 · 11.5-13px · lh 1.48</span></div>
+      <div class="wt-row"><span class="mono" style="font-size:12px;font-weight:500;color:var(--success)">00:02:03 · 6.2 ms · 4.82 Mbps</span><span class="mono" style="font-size:11px;color:var(--muted)">JetBrains Mono · tabular</span></div>
+    </div>
+
+    <div class="spec-card">
+      <h3 class="spec-h">${icon("grid","sm")}组件分级间距语法（内紧外松 · 4px 栅格）</h3>
+      <div class="sp-bar"><span class="mono" style="width:42px">6px</span><span class="sp-chip" style="width:24px"></span><span>图标 ↔ 文字（按钮/标签内紧耦合）</span></div>
+      <div class="sp-bar"><span class="mono" style="width:42px">8px</span><span class="sp-chip" style="width:36px"></span><span>同组相邻控件间隙（相邻按钮）</span></div>
+      <div class="sp-bar"><span class="mono" style="width:42px">12px</span><span class="sp-chip" style="width:54px"></span><span>Bento 卡片网格间隙（移动 10px）</span></div>
+      <div class="sp-bar"><span class="mono" style="width:42px">14-18px</span><span class="sp-chip" style="width:76px"></span><span>小卡 14px / Hero 大卡 &amp; 控制中心 18px</span></div>
+      <div class="sp-bar"><span class="mono" style="width:42px">18px</span><span class="sp-chip" style="width:94px"></span><span>跨功能区块呼吸留白</span></div>
+    </div>
+  </div>`;
+}
+
+function render() {
+  document.documentElement.setAttribute("data-theme", st.theme);
+  document.getElementById("viewTabs").innerHTML = VIEWS.map((v) => `
+    <button class="btn-tab ${v.id===st.view?"active":""}" onclick="setView('${v.id}')">${v.label}</button>`).join("");
+
+  const isDesk = st.view === "windows" || st.view === "macos" || st.view === "web";
+  const scBtn = document.getElementById("sceneBtn");
+  scBtn.style.display = isDesk ? "inline-flex" : "none";
+  scBtn.className = "btn-tab " + (st.scene === "remote" ? "active" : "");
+  scBtn.innerHTML = st.scene === "remote" ? icon("grid","sm") + "切回主界面" : icon("monitor","sm") + "看远控模式";
+
+  const hudBtn = document.getElementById("hudModeBtn");
+  hudBtn.style.display = isDesk && st.scene === "remote" ? "inline-flex" : "none";
+  hudBtn.innerHTML = st.hudStyle === "topbar" ? icon("sparkles","sm") + "切灵动顶岛" : icon("monitor","sm") + "切UU顶栏";
+
+  const thBtn = document.getElementById("themeBtn");
+  thBtn.innerHTML = st.theme === "dark" ? icon("sun","sm") + "浅色" : icon("moon","sm") + "深色";
+
+  let html = "";
+  if (st.view === "specs") html = renderSpecs();
+  else if (st.view === "ios") html = renderMobile(true);
+  else if (st.view === "android") html = renderMobile(false);
+  else html = renderDesktop(st.view === "macos", st.view === "web");
+  document.getElementById("stageHost").innerHTML = html;
+}
+
+window.setView = (v) => { st.view = v; render(); };
+window.setScene = (s) => { st.scene = s; render(); };
+window.toggleScene = () => { st.scene = st.scene === "dashboard" ? "remote" : "dashboard"; render(); };
+window.toggleHudStyle = () => { st.hudStyle = st.hudStyle === "topbar" ? "island" : "topbar"; render(); };
+window.setHud = (h) => { st.hudStyle = h; render(); };
+window.toggleTheme = () => { st.theme = st.theme === "dark" ? "light" : "dark"; render(); };
+window.setDisp = (d) => { st.disp = d; render(); };
+window.toggleCC = () => { st.ccOpen = !st.ccOpen; render(); };
+window.toggleStats = () => { st.statsOn = !st.statsOn; render(); };
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,2538 @@
+//! Mobile SDK bridge exposing `aether-core` (QUIC/Iroh dual-track transport, FEC, protocol,
+//! live remote desktop viewer stream, multi-PTY terminals, multi-port-forwarding, file transfer,
+//! pairing URI parser, mobile touch-to-pointer gesture mapper, and 4G/5G profile) to Android
+//! (Kotlin) and iOS/iPadOS (Swift) via UniFFI.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aether_core::audit::{
+    generate_qr_matrix as core_generate_qr_matrix, send_wol_magic_packet as core_send_wol,
+    PairInvite,
+};
+use aether_core::config::{HostConfig, ViewerConfig};
+use aether_core::desktop_session::{
+    spawn_pointer_coalescer, spawn_reliable_input_sender, spawn_viewer_direct_upgrade,
+    VideoFrameSequencer,
+};
+use aether_core::media::adaptive::AdaptiveRateController;
+use aether_core::media::traits::EncodedFrame;
+use aether_core::negotiation::HostMediaCapabilities;
+use aether_core::protocol::control::{
+    ClientCapabilities, ControlMessage, DisplayDescriptor, KeyframeReason, OsKind, PathMode,
+    PrivacyScreenConfig, PrivacyScreenMode, RemotePowerAction, SessionPreference, SystemShortcut,
+    TelemetrySnapshot,
+};
+use aether_core::protocol::input::{
+    KeyState, ModifierMapMode, MouseButton, NormalizedPoint, PointerMoveDatagram,
+    ReliableInputEvent,
+};
+use aether_core::protocol::media::{
+    BitDepth, ChromaSubsampling, QualityPreset, VideoCodec, VideoDeliveryMode,
+};
+use aether_core::protocol::tunnel::{
+    ExecEvent, ExecRequest, PtyOpenRequest, PtyServerMessage, TunnelCapabilities,
+};
+use aether_core::protocol::wire::{
+    decode_datagram_payload, DatagramHeader, DatagramKind, PingProbePayload,
+};
+use aether_core::protocol::PROTOCOL_VERSION;
+use aether_core::session::{host_perform_handshake, viewer_perform_handshake};
+use aether_core::transport::direct_p2p::DirectPunchPrepared;
+use aether_core::transport::fec::{FecFrameDescriptor, FecReassembler, ReassembleOutcome};
+use aether_core::transport::identity::{load_or_generate_secret_key, parse_endpoint_id};
+use aether_core::transport::iroh_backend::{
+    read_uni_channel, AetherConnection, AetherEndpoint, IncomingUniChannel,
+};
+use aether_core::transport::session::TransportConfig;
+use aether_core::transport::{EndpointAddr, RelayUrl, SecretKey};
+use aether_core::tunnel::{
+    contains_dsr_cursor_query, serve_tunnel_connection, strip_ansi_escapes, ActiveLocalForward,
+    ActiveReverseForward, PtyClientWriter, TunnelClient, TunnelHostContext,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, watch};
+use tracing::{info, warn};
+
+uniffi::setup_scaffolding!();
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+fn os_kind_label(os: OsKind) -> String {
+    match os {
+        OsKind::Windows => "Windows".to_string(),
+        OsKind::MacOs => "macOS".to_string(),
+        OsKind::Linux => "Linux".to_string(),
+        OsKind::Android => "Android".to_string(),
+        OsKind::Ios => "iOS".to_string(),
+    }
+}
+
+fn codec_label(codec: VideoCodec) -> String {
+    match codec {
+        VideoCodec::H264 => "h264".to_string(),
+        VideoCodec::Hevc => "hevc".to_string(),
+        VideoCodec::Av1 => "av1".to_string(),
+    }
+}
+
+fn path_mode_label(mode: PathMode) -> String {
+    match mode {
+        PathMode::DirectP2p => "p2p".to_string(),
+        PathMode::RelayFallback => "relay".to_string(),
+    }
+}
+
+fn delivery_mode_label(mode: VideoDeliveryMode) -> String {
+    match mode {
+        VideoDeliveryMode::P2pDatagramFec => "p2p_datagram_fec".to_string(),
+        VideoDeliveryMode::RelayCancellableStream => "relay_cancellable_stream".to_string(),
+    }
+}
+
+fn parse_quality_preset(preset: &str) -> QualityPreset {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "coding_sharp" | "sharp" | "clear" => QualityPreset::CodingSharp,
+        "bandwidth_saver" | "saver" | "low" => QualityPreset::BandwidthSaver,
+        _ => QualityPreset::Smooth,
+    }
+}
+
+fn mobile_os_kind() -> OsKind {
+    if cfg!(target_os = "android") {
+        OsKind::Android
+    } else if cfg!(target_os = "ios") {
+        OsKind::Ios
+    } else {
+        aether_core::platform::current_os()
+    }
+}
+
+fn build_transport_config(relay_url: &str, relay_token: &str) -> TransportConfig {
+    let mut cfg = TransportConfig::default();
+    let clean_relay = relay_url.trim();
+    if !clean_relay.is_empty() {
+        cfg.relay_urls = vec![clean_relay.to_string()];
+        cfg.use_default_public_relays = false;
+    }
+    let clean_token = relay_token.trim();
+    if !clean_token.is_empty() {
+        cfg.relay_auth_token = Some(clean_token.to_string());
+    }
+    cfg
+}
+
+fn build_target_addr(
+    host_id: &str,
+    direct_addr: &str,
+    relay_url: &str,
+) -> Result<EndpointAddr, MobileError> {
+    let clean_id = host_id.trim();
+    if clean_id.is_empty() {
+        return Err(MobileError::Message {
+            msg: "请输入目标设备的 ID".to_string(),
+        });
+    }
+    let endpoint_id = parse_endpoint_id(clean_id).map_err(|e| MobileError::Message {
+        msg: format!("设备 ID 格式无效：{e}"),
+    })?;
+    let mut addr = EndpointAddr::new(endpoint_id);
+    let clean_direct = direct_addr.trim();
+    if !clean_direct.is_empty() {
+        let sock: SocketAddr = clean_direct.parse().map_err(|e| MobileError::Message {
+            msg: format!("直连地址格式无效（示例 192.168.1.20:4433）：{e}"),
+        })?;
+        addr = addr.with_ip_addr(sock);
+    }
+    let clean_relay = relay_url.trim();
+    if !clean_relay.is_empty() {
+        let relay: RelayUrl = clean_relay.parse().map_err(|e| MobileError::Message {
+            msg: format!("中继地址格式无效：{e}"),
+        })?;
+        addr = addr.with_relay_url(relay);
+    }
+    Ok(addr)
+}
+
+fn to_mobile_display(d: &DisplayDescriptor) -> MobileDisplayInfo {
+    MobileDisplayInfo {
+        display_id: d.display_id,
+        name: d.name.clone(),
+        width: d.width,
+        height: d.height,
+        refresh_hz: d.refresh_hz,
+        is_primary: d.is_primary,
+        is_virtual: d.is_virtual,
+    }
+}
+
+// ============================================================================
+// UniFFI Error & Data Records
+// ============================================================================
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum MobileError {
+    #[error("{msg}")]
+    Message { msg: String },
+}
+
+/// Recommended mobile stream configuration tailored for Wi-Fi vs cellular (4G/5G) links.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileClientProfile {
+    pub codec: String,
+    pub target_fps: u16,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub initial_bitrate_kbps: u32,
+    pub enable_still_rgb: bool,
+}
+
+/// Decoded `aether://connect?...` or `aether://pair?...` invite for QR / deep-link pairing.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePairInvite {
+    pub endpoint_id: String,
+    pub device_name: String,
+    pub relay_url: String,
+    pub relay_token: String,
+    pub direct_addr: String,
+    pub mac_address: String,
+    pub assist_code: String,
+    pub os_hint: String,
+    pub auto_connect: bool,
+}
+
+/// Platform-agnostic QR code matrix (`size x size`, `1` = dark module, `0` = light module).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileQrMatrix {
+    pub size: u32,
+    pub modules: Vec<u8>,
+}
+
+/// Normalized pointer coordinate mapped from mobile touch/trackpad gestures.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct MobileNormalizedPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDisplayInfo {
+    pub display_id: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MobileProbeResult {
+    pub online: bool,
+    pub device_name: String,
+    pub os: String,
+    pub rtt_ms: f32,
+    pub path_mode: String,
+    pub privacy_active: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileViewerConnectInfo {
+    pub host_name: String,
+    pub host_id: String,
+    pub host_os: String,
+    pub codec: String,
+    pub bit_depth: u8,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub displays: Vec<MobileDisplayInfo>,
+}
+
+/// Annex-B encoded H.264 / HEVC video access unit ready for Android `MediaCodec` or iOS `VideoToolbox`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileEncodedFrame {
+    pub frame_id: u32,
+    pub display_id: u32,
+    pub codec: String,
+    pub is_keyframe: bool,
+    pub timestamp_us: u64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MobileTelemetry {
+    pub path_mode: String,
+    pub delivery_mode: String,
+    pub rtt_ms: f32,
+    pub fps: f32,
+    pub bitrate_kbps: f32,
+    pub packet_loss_pct: f32,
+    pub fec_recoveries: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MobileTunnelInfo {
+    pub device_name: String,
+    pub os: String,
+    pub arch: String,
+    pub home_dir: String,
+    pub path_mode: String,
+    pub rtt_ms: f32,
+    pub allow_port_forward: bool,
+    pub allow_remote_terminal: bool,
+    pub allow_file_transfer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileFsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileFsListResult {
+    pub resolved_path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<MobileFsEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileForwardStats {
+    pub rule_id: u64,
+    pub kind: String,
+    pub summary: String,
+    pub active_connections: u32,
+    pub total_connections: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+}
+
+// ============================================================================
+// UniFFI Callback Interfaces (implemented in Kotlin / Swift)
+// ============================================================================
+
+#[uniffi::export(callback_interface)]
+pub trait MobileViewerCallback: Send + Sync {
+    fn on_connected(&self, info: MobileViewerConnectInfo);
+    fn on_video_frame(&self, frame: MobileEncodedFrame);
+    fn on_displays_updated(&self, displays: Vec<MobileDisplayInfo>);
+    fn on_telemetry(&self, telemetry: MobileTelemetry);
+    fn on_clipboard_text(&self, text: String);
+    fn on_privacy_state(&self, active: bool);
+    fn on_host_notice(&self, level: u8, message: String);
+    fn on_disconnected(&self, reason: String);
+}
+
+#[uniffi::export(callback_interface)]
+pub trait MobilePtyCallback: Send + Sync {
+    fn on_output(&self, pty_id: u64, text: String);
+    fn on_exited(&self, pty_id: u64, code: i32, message: String);
+}
+
+#[uniffi::export(callback_interface)]
+pub trait MobileTransferCallback: Send + Sync {
+    fn on_progress(&self, done_bytes: u64, total_bytes: u64);
+}
+
+#[uniffi::export(callback_interface)]
+pub trait MobileHostCallback: Send + Sync {
+    fn on_status_changed(
+        &self,
+        running: bool,
+        relay_online: bool,
+        peer_name: Option<String>,
+        message: String,
+    );
+    fn on_peer_connected(&self, peer_id: String, peer_name: String, peer_os: String);
+    fn on_capture_start(&self, width: u32, height: u32, target_fps: u16, bitrate_kbps: u32);
+    fn on_capture_stop(&self);
+    fn on_request_keyframe(&self);
+    fn on_pointer_event(
+        &self,
+        kind: String,
+        norm_x: f32,
+        norm_y: f32,
+        button: String,
+        pressed: bool,
+        delta_y: f32,
+    );
+    fn on_key_event(&self, hid_usage: u16, pressed: bool);
+}
+
+// ============================================================================
+// Core Stateless Helpers (Preserved for compatibility)
+// ============================================================================
+
+/// Returns the shared protocol version compiled into the mobile SDK.
+#[uniffi::export]
+pub fn protocol_version() -> u16 {
+    aether_core::protocol::PROTOCOL_VERSION
+}
+
+/// Returns the mobile SDK semantic version string.
+#[uniffi::export]
+pub fn sdk_version() -> String {
+    aether_core::version::version_banner()
+}
+
+/// Returns the Route A2 video delivery track name (`p2p_datagram_fec` or `relay_cancellable_stream`).
+#[uniffi::export]
+pub fn recommended_delivery_mode(is_direct_p2p: bool) -> String {
+    let path = if is_direct_p2p {
+        PathMode::DirectP2p
+    } else {
+        PathMode::RelayFallback
+    };
+    delivery_mode_label(AdaptiveRateController::recommended_delivery_mode(path))
+}
+
+/// Select an adaptive mobile streaming profile (`on_cellular = true` enables low-bandwidth 4G/5G mode).
+#[uniffi::export]
+pub fn mobile_recommended_profile(on_cellular: bool) -> MobileClientProfile {
+    if on_cellular {
+        MobileClientProfile {
+            codec: "hevc".to_string(),
+            target_fps: 30,
+            max_width: 1920,
+            max_height: 1080,
+            initial_bitrate_kbps: 3_500,
+            enable_still_rgb: false,
+        }
+    } else {
+        MobileClientProfile {
+            codec: "hevc".to_string(),
+            target_fps: 60,
+            max_width: 2560,
+            max_height: 1600,
+            initial_bitrate_kbps: 10_000,
+            enable_still_rgb: true,
+        }
+    }
+}
+
+/// Parse an `aether://connect?...`, `aether://pair?...`, or web share URL payload.
+#[uniffi::export]
+pub fn parse_pair_uri(uri: String) -> Option<MobilePairInvite> {
+    PairInvite::parse_uri(&uri)
+        .ok()
+        .map(|inv| MobilePairInvite {
+            endpoint_id: inv.endpoint_id,
+            device_name: inv.device_name,
+            relay_url: inv.relay_url,
+            relay_token: inv.relay_token,
+            direct_addr: inv.direct_addr,
+            mac_address: inv.mac_address,
+            assist_code: inv.assist_code,
+            os_hint: inv.os_hint,
+            auto_connect: inv.auto_connect,
+        })
+}
+
+/// Broadcast an IEEE 802.3 Wake-on-LAN magic packet over local Wi-Fi/LAN to power on a target PC.
+#[uniffi::export]
+pub fn send_wol_magic_packet(mac_address: String) -> Result<(), MobileError> {
+    core_send_wol(&mac_address).map_err(|e| MobileError::Message {
+        msg: format!("发送唤醒魔术包失败：{e}"),
+    })
+}
+
+/// Encode any share URI / text into a scannable QR matrix (`EcLevel::M`) for mobile vector Canvas.
+#[uniffi::export]
+pub fn generate_qr_matrix(content: String) -> Result<MobileQrMatrix, MobileError> {
+    let qr = core_generate_qr_matrix(&content)
+        .map_err(|e| MobileError::Message { msg: e.to_string() })?;
+    Ok(MobileQrMatrix {
+        size: qr.size,
+        modules: qr.modules,
+    })
+}
+
+/// Map a touch point inside a letterboxed mobile viewport to clamped `[0.0, 1.0]` remote coordinates.
+#[uniffi::export]
+pub fn map_touch_to_remote_point(
+    touch_x: f32,
+    touch_y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    video_w: f32,
+    video_h: f32,
+) -> MobileNormalizedPoint {
+    let pt = aether_core::platform::input_map::normalize_cursor_point_in_letterbox(
+        touch_x as f64,
+        touch_y as f64,
+        viewport_w.max(1.0) as f64,
+        viewport_h.max(1.0) as f64,
+        video_w.max(1.0) as f64,
+        video_h.max(1.0) as f64,
+        0,
+    );
+    MobileNormalizedPoint { x: pt.x, y: pt.y }
+}
+
+/// Return the USB HID key sequence for a mobile virtual toolbar shortcut (`esc`, `tab`, `ctrl_c`,
+/// `cmd_c`, `alt_tab`, `win_d`, `task_mgr`).
+#[uniffi::export]
+pub fn virtual_shortcut_hid_sequence(shortcut_name: String) -> Vec<u16> {
+    match shortcut_name.trim().to_ascii_lowercase().as_str() {
+        "esc" => vec![0x29],
+        "tab" => vec![0x2B],
+        "ctrl_c" => vec![0xE0, 0x06],
+        "ctrl_v" => vec![0xE0, 0x19],
+        "cmd_c" => vec![0xE3, 0x06],
+        "cmd_v" => vec![0xE3, 0x19],
+        "alt_tab" => vec![0xE2, 0x2B],
+        "cmd_tab" => vec![0xE3, 0x2B],
+        "win_d" => vec![0xE3, 0x07],
+        "task_mgr" => vec![0xE0, 0xE1, 0x29],
+        _ => Vec::new(),
+    }
+}
+
+// ============================================================================
+// Live Mobile Core Runtime (`AetherMobileCore`)
+// ============================================================================
+
+#[derive(uniffi::Object)]
+pub struct AetherMobileCore {
+    rt: Arc<Runtime>,
+    secret_key: SecretKey,
+    device_name: Mutex<String>,
+}
+
+#[uniffi::export]
+impl AetherMobileCore {
+    /// Initialize the mobile Rust core with persistent Ed25519 identity stored inside `data_dir`.
+    #[uniffi::constructor]
+    pub fn new(data_dir: String, device_name: String) -> Result<Arc<Self>, MobileError> {
+        let dir = PathBuf::from(data_dir.trim());
+        let key_path = dir.join("device.key");
+        let secret_key =
+            load_or_generate_secret_key(&key_path).map_err(|e| MobileError::Message {
+                msg: format!("初始化设备密钥失败：{e}"),
+            })?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("aether-mobile-rt")
+            .build()
+            .map_err(|e| MobileError::Message {
+                msg: format!("创建异步运行时失败：{e}"),
+            })?;
+        let name = if device_name.trim().is_empty() {
+            "AetherDesk Mobile".to_string()
+        } else {
+            device_name.trim().to_string()
+        };
+        Ok(Arc::new(Self {
+            rt: Arc::new(rt),
+            secret_key,
+            device_name: Mutex::new(name),
+        }))
+    }
+
+    pub fn local_endpoint_id(&self) -> String {
+        self.secret_key.public().to_string()
+    }
+
+    pub fn short_local_id(&self) -> String {
+        let full = self.local_endpoint_id();
+        if full.len() > 12 {
+            format!("{}…{}", &full[..6], &full[full.len() - 4..])
+        } else {
+            full
+        }
+    }
+
+    pub fn set_device_name(&self, name: String) {
+        if let Ok(mut guard) = self.device_name.lock() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                *guard = trimmed.to_string();
+            }
+        }
+    }
+
+    pub fn build_pair_uri(&self, relay_url: String) -> String {
+        let name = self
+            .device_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        PairInvite {
+            endpoint_id: self.local_endpoint_id(),
+            device_name: name,
+            relay_url: relay_url.trim().to_string(),
+            os_hint: os_kind_label(mobile_os_kind()),
+            ..Default::default()
+        }
+        .to_uri()
+    }
+
+    pub fn build_share_uri(
+        &self,
+        relay_url: String,
+        relay_token: String,
+        include_token: bool,
+    ) -> String {
+        let name = self
+            .device_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        PairInvite {
+            endpoint_id: self.local_endpoint_id(),
+            device_name: name,
+            relay_url: relay_url.trim().to_string(),
+            relay_token: if include_token {
+                relay_token.trim().to_string()
+            } else {
+                String::new()
+            },
+            os_hint: os_kind_label(mobile_os_kind()),
+            auto_connect: true,
+            ..Default::default()
+        }
+        .to_share_uri()
+    }
+
+    /// Send a one-shot remote power command (`restart` / `shutdown` / `sleep` / `lock`) to an
+    /// online Host over lightweight `ALPN_AETHER_TUNNEL_V1` without opening the remote desktop.
+    pub fn send_power_action(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+        action: String,
+    ) -> Result<String, MobileError> {
+        let act = match action.trim().to_ascii_lowercase().as_str() {
+            "lock" => RemotePowerAction::LockScreen,
+            "sleep" => RemotePowerAction::Sleep,
+            "restart" | "reboot" => RemotePowerAction::Restart,
+            "shutdown" | "poweroff" => RemotePowerAction::Shutdown,
+            other => {
+                return Err(MobileError::Message {
+                    msg: format!("不支持的电源操作：{other}"),
+                })
+            }
+        };
+        let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
+        let transport = build_transport_config(&relay_url, &relay_token);
+        let secret = self.secret_key.clone();
+        self.rt.block_on(async move {
+            let endpoint = AetherEndpoint::bind(transport, Some(secret))
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("初始化本地连接失败：{e}"),
+                })?;
+            let conn = tokio::time::timeout(
+                Duration::from_secs(15),
+                endpoint.connect_tunnel(target_addr),
+            )
+            .await
+            .map_err(|_| MobileError::Message {
+                msg: "连接目标设备超时".to_string(),
+            })?
+            .map_err(|e| MobileError::Message {
+                msg: format!("连接目标设备失败：{e}"),
+            })?;
+            let client = TunnelClient::new(conn);
+            let res = tokio::time::timeout(Duration::from_secs(10), client.power_action(act))
+                .await
+                .map_err(|_| MobileError::Message {
+                    msg: "电源指令响应超时".to_string(),
+                })?
+                .map_err(|e| MobileError::Message {
+                    msg: format!("执行远端电源操作失败：{e}"),
+                });
+            client.close();
+            endpoint.close().await;
+            res
+        })
+    }
+
+    /// Lightweight live probe over `ALPN_AETHER_TUNNEL_V1` (`Ping`) to check whether a saved Host
+    /// is online, measure RTT, and detect LAN P2P vs Relay path.
+    pub fn probe_host(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+    ) -> MobileProbeResult {
+        let target_addr = match build_target_addr(&host_id, &direct_addr, &relay_url) {
+            Ok(addr) => addr,
+            Err(e) => {
+                return MobileProbeResult {
+                    online: false,
+                    device_name: String::new(),
+                    os: String::new(),
+                    rtt_ms: 0.0,
+                    path_mode: String::new(),
+                    privacy_active: false,
+                    error: Some(e.to_string()),
+                };
+            }
+        };
+        let transport = build_transport_config(&relay_url, &relay_token);
+        let secret = self.secret_key.clone();
+
+        self.rt.block_on(async move {
+            let endpoint = match AetherEndpoint::bind(transport, Some(secret)).await {
+                Ok(ep) => ep,
+                Err(e) => {
+                    return MobileProbeResult {
+                        online: false,
+                        device_name: String::new(),
+                        os: String::new(),
+                        rtt_ms: 0.0,
+                        path_mode: String::new(),
+                        privacy_active: false,
+                        error: Some(format!("本地网络端点初始化失败：{e}")),
+                    };
+                }
+            };
+
+            let res = match tokio::time::timeout(
+                Duration::from_secs(15),
+                endpoint.connect_tunnel(target_addr),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => {
+                    let client = TunnelClient::new(conn);
+                    let ping_res =
+                        tokio::time::timeout(Duration::from_secs(6), client.ping()).await;
+                    let metrics = client.link_metrics();
+                    client.close();
+                    match ping_res {
+                        Ok(Ok((resp, rtt_ms))) => MobileProbeResult {
+                            online: true,
+                            device_name: resp.device_name,
+                            os: os_kind_label(resp.os),
+                            rtt_ms,
+                            path_mode: path_mode_label(metrics.path_mode),
+                            privacy_active: resp.privacy_active,
+                            error: None,
+                        },
+                        Ok(Err(e)) => MobileProbeResult {
+                            online: false,
+                            device_name: String::new(),
+                            os: String::new(),
+                            rtt_ms: 0.0,
+                            path_mode: String::new(),
+                            privacy_active: false,
+                            error: Some(e.to_string()),
+                        },
+                        Err(_) => MobileProbeResult {
+                            online: false,
+                            device_name: String::new(),
+                            os: String::new(),
+                            rtt_ms: 0.0,
+                            path_mode: String::new(),
+                            privacy_active: false,
+                            error: Some("探测超时".to_string()),
+                        },
+                    }
+                }
+                Ok(Err(e)) => MobileProbeResult {
+                    online: false,
+                    device_name: String::new(),
+                    os: String::new(),
+                    rtt_ms: 0.0,
+                    path_mode: String::new(),
+                    privacy_active: false,
+                    error: Some(e.to_string()),
+                },
+                Err(_) => MobileProbeResult {
+                    online: false,
+                    device_name: String::new(),
+                    os: String::new(),
+                    rtt_ms: 0.0,
+                    path_mode: String::new(),
+                    privacy_active: false,
+                    error: Some("连接探测超时".to_string()),
+                },
+            };
+
+            endpoint.close().await;
+            res
+        })
+    }
+
+    /// Start a live remote desktop Viewer session streaming Annex-B H.264/HEVC frames directly to
+    /// `callback` (for Android `MediaCodec` or iOS `VideoToolbox` hardware decoding).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_viewer(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+        quality_preset: String,
+        target_fps: u16,
+        view_only: bool,
+        callback: Box<dyn MobileViewerCallback>,
+    ) -> Result<Arc<MobileViewerSession>, MobileError> {
+        let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
+        if target_addr.id == self.secret_key.public() {
+            return Err(MobileError::Message {
+                msg: "不能连接本机自身的设备 ID".to_string(),
+            });
+        }
+
+        let transport = build_transport_config(&relay_url, &relay_token);
+        let device_name = self
+            .device_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        let viewer_cfg = ViewerConfig {
+            device_name,
+            transport,
+            default_preference: SessionPreference {
+                quality_preset: parse_quality_preset(&quality_preset),
+                target_fps: target_fps.clamp(15, 60),
+                prefer_444: false,
+                match_viewer_resolution: false,
+                modifier_map: ModifierMapMode::Native,
+                invert_scroll: false,
+                enable_clipboard_sync: true,
+                enable_audio: false,
+            },
+        };
+
+        let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
+        let (pointer_tx, pointer_rx) = mpsc::unbounded_channel();
+        let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let view_only_flag = Arc::new(AtomicBool::new(view_only));
+        let view_only_task = Arc::clone(&view_only_flag);
+        let secret_key = self.secret_key.clone();
+        let cb: Arc<dyn MobileViewerCallback> = Arc::from(callback);
+
+        self.rt.spawn(async move {
+            let reason = match run_mobile_viewer_pipeline(
+                secret_key,
+                viewer_cfg,
+                target_addr,
+                reliable_rx,
+                pointer_rx,
+                ctrl_cmd_rx,
+                view_only_task,
+                stop_rx,
+                Arc::clone(&cb),
+            )
+            .await
+            {
+                Ok(msg) => msg,
+                Err(e) => format!("连接中断：{e}"),
+            };
+            cb.on_disconnected(reason);
+        });
+
+        Ok(Arc::new(MobileViewerSession {
+            rt: Arc::clone(&self.rt),
+            reliable_tx,
+            pointer_tx,
+            ctrl_cmd_tx,
+            view_only: view_only_flag,
+            stop_tx,
+        }))
+    }
+
+    /// Connect a multiplexed headless Tunnel session (`ALPN_AETHER_TUNNEL_V1`) for multi-PTY remote
+    /// terminals, multi-port-forwarding, and remote file management.
+    pub fn connect_tunnel(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+    ) -> Result<Arc<MobileTunnelSession>, MobileError> {
+        let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
+        if target_addr.id == self.secret_key.public() {
+            return Err(MobileError::Message {
+                msg: "不能连接本机自身的设备 ID".to_string(),
+            });
+        }
+        let transport = build_transport_config(&relay_url, &relay_token);
+        let secret_key = self.secret_key.clone();
+        let rt = Arc::clone(&self.rt);
+
+        self.rt.block_on(async move {
+            let endpoint = AetherEndpoint::bind(transport, Some(secret_key))
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("初始化本地端点失败：{e}"),
+                })?;
+
+            let conn = match tokio::time::timeout(
+                Duration::from_secs(18),
+                endpoint.connect_tunnel(target_addr),
+            )
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    endpoint.close().await;
+                    return Err(MobileError::Message {
+                        msg: format!("隧道连接失败：{e}"),
+                    });
+                }
+                Err(_) => {
+                    endpoint.close().await;
+                    return Err(MobileError::Message {
+                        msg: "隧道连接超时（请确认对方已开启被控并将本机 ID 加入信任列表）"
+                            .to_string(),
+                    });
+                }
+            };
+
+            let client = TunnelClient::new(conn);
+            let info_resp = tokio::time::timeout(Duration::from_secs(8), client.info())
+                .await
+                .map_err(|_| MobileError::Message {
+                    msg: "获取远端设备信息超时".to_string(),
+                })?
+                .map_err(|e| MobileError::Message {
+                    msg: format!("获取远端设备信息失败：{e}"),
+                })?;
+            let metrics = client.link_metrics();
+            let info = MobileTunnelInfo {
+                device_name: info_resp.device_name,
+                os: os_kind_label(info_resp.os),
+                arch: info_resp.arch,
+                home_dir: info_resp.home_dir,
+                path_mode: path_mode_label(metrics.path_mode),
+                rtt_ms: metrics.rtt_ms,
+                allow_port_forward: info_resp.capabilities.allow_port_forward,
+                allow_remote_terminal: info_resp.capabilities.allow_remote_terminal,
+                allow_file_transfer: info_resp.capabilities.allow_file_transfer,
+            };
+
+            Ok(Arc::new(MobileTunnelSession {
+                rt,
+                endpoint,
+                client,
+                info,
+                ptys: Mutex::new(HashMap::new()),
+                forwards: Mutex::new(HashMap::new()),
+            }))
+        })
+    }
+
+    /// Start Mobile Host service so authorized Windows / macOS / Linux desktops can control this
+    /// Android/iOS device (screen share + touch injection + remote files/tunnel).
+    pub fn start_host(
+        &self,
+        screen_width: u32,
+        screen_height: u32,
+        relay_url: String,
+        relay_token: String,
+        allowed_peer_ids: Vec<String>,
+        callback: Box<dyn MobileHostCallback>,
+    ) -> Result<Arc<MobileHostSession>, MobileError> {
+        let mut transport = build_transport_config(&relay_url, &relay_token);
+        transport.allowed_peer_ids = allowed_peer_ids;
+        let device_name = self
+            .device_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        let host_cfg = HostConfig {
+            device_name,
+            transport,
+            prevent_sleep: false,
+            enable_virtual_display: false,
+            tunnel_capabilities: TunnelCapabilities::default(),
+        };
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>> = Arc::new(Mutex::new(None));
+        let active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>> =
+            Arc::new(Mutex::new(None));
+        let active_peer_stop: Arc<Mutex<Option<watch::Sender<bool>>>> = Arc::new(Mutex::new(None));
+        let input_enabled = Arc::new(AtomicBool::new(true));
+        let frame_seq = Arc::new(AtomicU32::new(1));
+
+        let ep_slot = Arc::clone(&shared_endpoint);
+        let video_slot = Arc::clone(&active_video_tx);
+        let peer_stop_slot = Arc::clone(&active_peer_stop);
+        let input_flag = Arc::clone(&input_enabled);
+        let secret_key = self.secret_key.clone();
+        let cb: Arc<dyn MobileHostCallback> = Arc::from(callback);
+        let w = screen_width.max(360);
+        let h = screen_height.max(640);
+
+        self.rt.spawn(async move {
+            if let Err(e) = run_mobile_host_loop(
+                secret_key,
+                host_cfg,
+                w,
+                h,
+                stop_rx,
+                ep_slot,
+                video_slot,
+                peer_stop_slot,
+                input_flag,
+                Arc::clone(&cb),
+            )
+            .await
+            {
+                cb.on_status_changed(false, false, None, format!("被控服务异常：{e}"));
+            } else {
+                cb.on_status_changed(false, false, None, "被控服务已停止".to_string());
+            }
+        });
+
+        Ok(Arc::new(MobileHostSession {
+            stop_tx,
+            shared_endpoint,
+            active_video_tx,
+            active_peer_stop,
+            input_enabled,
+            frame_seq,
+        }))
+    }
+}
+
+struct MobileHostOutboundFrame {
+    frame_id: u32,
+    codec: VideoCodec,
+    is_keyframe: bool,
+    timestamp_us: u64,
+    payload: Vec<u8>,
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileHostSession {
+    stop_tx: watch::Sender<bool>,
+    shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
+    active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
+    active_peer_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    input_enabled: Arc<AtomicBool>,
+    frame_seq: Arc<AtomicU32>,
+}
+
+#[uniffi::export]
+impl MobileHostSession {
+    /// Feed a hardware-encoded Annex-B H.264 / HEVC frame from Android `MediaCodec` (or iOS
+    /// `ReplayKit`) directly to the currently connected Windows/macOS Viewer.
+    pub fn push_encoded_video_frame(
+        &self,
+        codec: String,
+        is_keyframe: bool,
+        timestamp_us: u64,
+        annex_b: Vec<u8>,
+    ) {
+        if annex_b.is_empty() {
+            return;
+        }
+        let tx = self.active_video_tx.lock().ok().and_then(|g| g.clone());
+        let Some(tx) = tx else { return };
+        let codec_enum = if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265")
+        {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        };
+        let frame_id = self.frame_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = tx.try_send(MobileHostOutboundFrame {
+            frame_id,
+            codec: codec_enum,
+            is_keyframe,
+            timestamp_us,
+            payload: annex_b,
+        });
+    }
+
+    pub fn set_allowed_peers(&self, peer_ids: Vec<String>) {
+        if let Ok(guard) = self.shared_endpoint.lock() {
+            if let Some(ep) = guard.as_ref() {
+                ep.set_allowed_peer_ids(peer_ids);
+            }
+        }
+    }
+
+    /// Live-toggle whether the connected PC controller is permitted to inject touch/key events.
+    pub fn set_input_enabled(&self, enabled: bool) {
+        self.input_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Immediately kick/disconnect the currently connected PC controller while keeping Host listening.
+    pub fn disconnect_peer(&self) {
+        if let Ok(mut guard) = self.active_peer_stop.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mobile_host_loop(
+    secret_key: SecretKey,
+    host_cfg: HostConfig,
+    screen_w: u32,
+    screen_h: u32,
+    mut stop_rx: watch::Receiver<bool>,
+    shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
+    active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
+    active_peer_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    input_enabled: Arc<AtomicBool>,
+    cb: Arc<dyn MobileHostCallback>,
+) -> anyhow::Result<()> {
+    cb.on_status_changed(true, false, None, "正在启动移动被控服务…".to_string());
+    let endpoint = AetherEndpoint::bind(host_cfg.transport.clone(), Some(secret_key)).await?;
+    if let Ok(mut g) = shared_endpoint.lock() {
+        *g = Some(endpoint.clone());
+    }
+
+    let relay_online = endpoint.wait_online(Duration::from_secs(6)).await;
+    cb.on_status_changed(
+        true,
+        relay_online,
+        None,
+        if relay_online {
+            "等待电脑端连接（中继与局域网已就绪）".to_string()
+        } else {
+            "等待电脑端连接（局域网已就绪）".to_string()
+        },
+    );
+
+    let tunnel_ctx = TunnelHostContext::new(
+        host_cfg.device_name.clone(),
+        Arc::new(RwLock::new(host_cfg.tunnel_capabilities)),
+        None,
+    );
+    let desktop_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let mut active_desktop_stop: Option<watch::Sender<bool>> = None;
+
+    loop {
+        let conn = tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            accepted = endpoint.accept_authorized() => {
+                match accepted {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!(error = %e, "mobile host accept loop ended");
+                        break;
+                    }
+                }
+            }
+        };
+
+        if conn.is_tunnel() {
+            let peer_id = conn.remote_id().to_string();
+            cb.on_peer_connected(peer_id, "桌面工作台".to_string(), "Desktop".to_string());
+            let ctx_c = tunnel_ctx.clone();
+            tokio::spawn(async move {
+                serve_tunnel_connection(conn, ctx_c).await;
+            });
+            continue;
+        }
+
+        if let Some(prev) = active_desktop_stop.take() {
+            let _ = prev.send(true);
+        }
+        let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+        if let Ok(mut g) = active_peer_stop.lock() {
+            *g = Some(sess_stop_tx.clone());
+        }
+        active_desktop_stop = Some(sess_stop_tx);
+
+        let gate_c = Arc::clone(&desktop_gate);
+        let cfg_c = host_cfg.clone();
+        let video_slot = Arc::clone(&active_video_tx);
+        let input_flag = Arc::clone(&input_enabled);
+        let cb_c = Arc::clone(&cb);
+        tokio::spawn(async move {
+            let _guard = gate_c.lock().await;
+            run_mobile_desktop_host_session(
+                conn,
+                cfg_c,
+                screen_w,
+                screen_h,
+                sess_stop_rx,
+                video_slot,
+                input_flag,
+                relay_online,
+                cb_c,
+            )
+            .await;
+        });
+    }
+
+    if let Some(prev) = active_desktop_stop.take() {
+        let _ = prev.send(true);
+    }
+    if let Ok(mut g) = shared_endpoint.lock() {
+        *g = None;
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mobile_desktop_host_session(
+    conn: AetherConnection,
+    host_cfg: HostConfig,
+    screen_w: u32,
+    screen_h: u32,
+    mut stop_rx: watch::Receiver<bool>,
+    active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
+    input_enabled: Arc<AtomicBool>,
+    relay_online: bool,
+    cb: Arc<dyn MobileHostCallback>,
+) {
+    let host_caps = HostMediaCapabilities {
+        supported_codecs: vec![VideoCodec::H264],
+        supported_chroma: vec![ChromaSubsampling::Yuv420],
+        supported_bit_depths: vec![BitDepth::Bit8],
+        supports_still_rgb_refinement: false,
+    };
+    let display = DisplayDescriptor {
+        display_id: 0,
+        name: format!("{} 屏幕", host_cfg.device_name),
+        width: screen_w,
+        height: screen_h,
+        scale_factor_milli: 1000,
+        refresh_hz: 60,
+        is_virtual: false,
+        is_primary: true,
+    };
+    let session =
+        match host_perform_handshake(&conn, &host_cfg, &host_caps, vec![display], None).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "mobile host handshake failed");
+                conn.close(1, b"handshake failed");
+                return;
+            }
+        };
+
+    let peer_id = conn.remote_id().to_string();
+    let client_name = session.client_device_name.clone();
+    let client_os = os_kind_label(session.client_os);
+    cb.on_peer_connected(peer_id, client_name.clone(), client_os);
+    cb.on_status_changed(
+        true,
+        relay_online,
+        Some(client_name.clone()),
+        format!("正在被 {client_name} 控制"),
+    );
+
+    let target_fps = session.preference.target_fps.clamp(15, 60);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<MobileHostOutboundFrame>(4);
+    if let Ok(mut g) = active_video_tx.lock() {
+        *g = Some(frame_tx);
+    }
+    cb.on_capture_start(screen_w, screen_h, target_fps, 4_000);
+
+    // 1. Video frame transmitter using DualTrackVideoSender (P2P FEC + Relay MoQ).
+    let conn_vid = conn.clone();
+    let video_task = tokio::spawn(async move {
+        let mut sender = conn_vid.video_sender();
+        while let Some(frame) = frame_rx.recv().await {
+            let metrics = conn_vid.link_metrics(0.0);
+            let desc = FecFrameDescriptor {
+                frame_id: frame.frame_id,
+                display_id: 0,
+                codec: frame.codec,
+                chroma: ChromaSubsampling::Yuv420,
+                bit_depth: BitDepth::Bit8,
+                is_keyframe: frame.is_keyframe,
+                timestamp_us: frame.timestamp_us,
+            };
+            if let Err(e) = sender
+                .send_frame(metrics.delivery_mode, desc, 0, &frame.payload, 0.0)
+                .await
+            {
+                warn!(error = %e, "mobile host video frame send failed");
+                break;
+            }
+        }
+    });
+
+    // 2. Datagram handler (PingProbe reply + PointerMove).
+    let conn_dg = conn.clone();
+    let cb_dg = Arc::clone(&cb);
+    let input_dg = Arc::clone(&input_enabled);
+    let dg_task = tokio::spawn(async move {
+        let mut reply_seq = 0u32;
+        while let Ok(raw) = conn_dg.read_datagram().await {
+            let Ok((hdr, _)) = DatagramHeader::decode(raw.clone()) else {
+                continue;
+            };
+            match hdr.kind {
+                DatagramKind::PingProbe => {
+                    if let Ok((_, probe)) = decode_datagram_payload::<PingProbePayload>(raw) {
+                        if !probe.is_reply {
+                            reply_seq = reply_seq.wrapping_add(1);
+                            let _ = conn_dg.send_ping_probe(
+                                reply_seq,
+                                now_us(),
+                                &PingProbePayload {
+                                    probe_id: probe.probe_id,
+                                    is_reply: true,
+                                    sender_timestamp_us: now_us(),
+                                    echoed_timestamp_us: probe.sender_timestamp_us,
+                                },
+                            );
+                        }
+                    }
+                }
+                DatagramKind::PointerMove if input_dg.load(Ordering::Relaxed) => {
+                    if let Ok((_, ptr)) = decode_datagram_payload::<PointerMoveDatagram>(raw) {
+                        cb_dg.on_pointer_event(
+                            "move".to_string(),
+                            ptr.point.x,
+                            ptr.point.y,
+                            String::new(),
+                            false,
+                            0.0,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // 3. Reliable input stream handler (mouse buttons, wheel, keyboard).
+    let conn_uni = conn.clone();
+    let cb_uni = Arc::clone(&cb);
+    let input_uni = Arc::clone(&input_enabled);
+    let uni_task = tokio::spawn(async move {
+        while let Ok(ch) = conn_uni.accept_uni_channel().await {
+            if let IncomingUniChannel::ReliableInput(mut rx) = ch {
+                let cb_in = Arc::clone(&cb_uni);
+                let input_in = Arc::clone(&input_uni);
+                tokio::spawn(async move {
+                    while let Ok(Some(ev)) = rx.recv().await {
+                        if !input_in.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        match ev {
+                            ReliableInputEvent::MouseButton {
+                                point,
+                                button,
+                                state,
+                            } => {
+                                let btn = match button {
+                                    MouseButton::Right => "right",
+                                    MouseButton::Middle => "middle",
+                                    _ => "left",
+                                };
+                                cb_in.on_pointer_event(
+                                    "button".to_string(),
+                                    point.x,
+                                    point.y,
+                                    btn.to_string(),
+                                    state == KeyState::Pressed,
+                                    0.0,
+                                );
+                            }
+                            ReliableInputEvent::MouseWheel { point, delta_y, .. } => {
+                                cb_in.on_pointer_event(
+                                    "wheel".to_string(),
+                                    point.x,
+                                    point.y,
+                                    String::new(),
+                                    false,
+                                    delta_y,
+                                );
+                            }
+                            ReliableInputEvent::Key { hid_usage, state } => {
+                                cb_in.on_key_event(hid_usage, state == KeyState::Pressed);
+                            }
+                            ReliableInputEvent::ReleaseAllKeys => {}
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    // 4. Control stream handler (DirectUpgradeOffer, RequestKeyframe, SystemShortcut).
+    let (mut ctrl_tx, mut ctrl_rx) = session.control.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(16);
+    let ctrl_send_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ctrl_tx.send(&msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let conn_ctrl = conn.clone();
+    let cb_ctrl = Arc::clone(&cb);
+    let ctrl_recv_task = tokio::spawn(async move {
+        while let Ok(Some(msg)) = ctrl_rx.recv().await {
+            match msg {
+                ControlMessage::RequestKeyframe { .. } => {
+                    cb_ctrl.on_request_keyframe();
+                }
+                ControlMessage::DirectUpgradeOffer(viewer_offer) => {
+                    let conn_p = conn_ctrl.clone();
+                    let tx_p = out_tx.clone();
+                    let cb_p = Arc::clone(&cb_ctrl);
+                    tokio::spawn(async move {
+                        if let Ok(prep) = DirectPunchPrepared::prepare(&[], false).await {
+                            let _ = tx_p
+                                .send(ControlMessage::DirectUpgradeOffer(prep.offer.clone()))
+                                .await;
+                            let local_secret = conn_p.local_secret_key().clone();
+                            let remote_id = conn_p.remote_id();
+                            if let Ok(link) = prep
+                                .punch_and_establish(true, &local_secret, remote_id, viewer_offer)
+                                .await
+                            {
+                                conn_p.attach_direct_link(link);
+                                cb_p.on_request_keyframe();
+                            }
+                        }
+                    });
+                }
+                ControlMessage::SendSystemShortcut(sc) => {
+                    let code = match sc {
+                        SystemShortcut::ShowDesktop => 0xE3,  // Home
+                        SystemShortcut::SwitchWindow => 0x2B, // Recents
+                        _ => 0x29,                            // Back
+                    };
+                    cb_ctrl.on_key_event(code, true);
+                    cb_ctrl.on_key_event(code, false);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = conn.closed() => {}
+        _ = stop_rx.changed() => {
+            if *stop_rx.borrow() {
+                conn.close(0, b"mobile host stopped");
+            }
+        }
+    }
+
+    if let Ok(mut g) = active_video_tx.lock() {
+        *g = None;
+    }
+    cb.on_capture_stop();
+    video_task.abort();
+    dg_task.abort();
+    uni_task.abort();
+    ctrl_send_task.abort();
+    ctrl_recv_task.abort();
+    cb.on_status_changed(
+        true,
+        relay_online,
+        None,
+        "等待电脑端连接（已恢复就绪）".to_string(),
+    );
+}
+
+// ============================================================================
+// Live Remote Desktop Viewer Session (`MobileViewerSession`)
+// ============================================================================
+
+#[derive(uniffi::Object)]
+pub struct MobileViewerSession {
+    rt: Arc<Runtime>,
+    reliable_tx: mpsc::UnboundedSender<ReliableInputEvent>,
+    pointer_tx: mpsc::UnboundedSender<PointerMoveDatagram>,
+    ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
+    view_only: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
+}
+
+#[uniffi::export]
+impl MobileViewerSession {
+    pub fn send_pointer_move(&self, display_id: u32, x: f32, y: f32, dx: i16, dy: i16) {
+        if self.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = self.pointer_tx.send(PointerMoveDatagram {
+            point: NormalizedPoint {
+                display_id,
+                x: x.clamp(0.0, 1.0),
+                y: y.clamp(0.0, 1.0),
+            },
+            relative_dx: dx,
+            relative_dy: dy,
+        });
+    }
+
+    pub fn send_mouse_button(
+        &self,
+        display_id: u32,
+        x: f32,
+        y: f32,
+        button: String,
+        pressed: bool,
+    ) {
+        if self.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let btn = match button.trim().to_ascii_lowercase().as_str() {
+            "right" => MouseButton::Right,
+            "middle" => MouseButton::Middle,
+            "back" => MouseButton::Back,
+            "forward" => MouseButton::Forward,
+            _ => MouseButton::Left,
+        };
+        let _ = self.reliable_tx.send(ReliableInputEvent::MouseButton {
+            point: NormalizedPoint {
+                display_id,
+                x: x.clamp(0.0, 1.0),
+                y: y.clamp(0.0, 1.0),
+            },
+            button: btn,
+            state: if pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            },
+        });
+    }
+
+    pub fn send_mouse_wheel(&self, display_id: u32, x: f32, y: f32, delta_x: f32, delta_y: f32) {
+        if self.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = self.reliable_tx.send(ReliableInputEvent::MouseWheel {
+            point: NormalizedPoint {
+                display_id,
+                x: x.clamp(0.0, 1.0),
+                y: y.clamp(0.0, 1.0),
+            },
+            delta_x,
+            delta_y,
+            pixel_precise: true,
+        });
+    }
+
+    pub fn send_key(&self, hid_usage: u16, pressed: bool) {
+        if self.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = self.reliable_tx.send(ReliableInputEvent::Key {
+            hid_usage,
+            state: if pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            },
+        });
+    }
+
+    /// Press a multi-key HID chord in order and release in reverse order (for mobile toolbar buttons).
+    pub fn send_shortcut_sequence(&self, hid_usages: Vec<u16>) {
+        if self.view_only.load(Ordering::Relaxed) || hid_usages.is_empty() {
+            return;
+        }
+        let tx = self.reliable_tx.clone();
+        self.rt.spawn(async move {
+            for &code in &hid_usages {
+                let _ = tx.send(ReliableInputEvent::Key {
+                    hid_usage: code,
+                    state: KeyState::Pressed,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+            for &code in hid_usages.iter().rev() {
+                let _ = tx.send(ReliableInputEvent::Key {
+                    hid_usage: code,
+                    state: KeyState::Released,
+                });
+            }
+        });
+    }
+
+    pub fn send_system_shortcut(&self, name: String) {
+        if self.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let sc = match name.trim().to_ascii_lowercase().as_str() {
+            "ctrl_alt_del" => SystemShortcut::CtrlAltDel,
+            "lock" => SystemShortcut::LockScreen,
+            "task_mgr" => SystemShortcut::TaskManager,
+            "show_desktop" => SystemShortcut::ShowDesktop,
+            "switch_window" => SystemShortcut::SwitchWindow,
+            "search" => SystemShortcut::SpotlightOrSearch,
+            _ => return,
+        };
+        let _ = self
+            .ctrl_cmd_tx
+            .send(ControlMessage::SendSystemShortcut(sc));
+    }
+
+    pub fn send_clipboard_text(&self, text: String) {
+        let _ = self.ctrl_cmd_tx.send(ControlMessage::ClipboardText(text));
+    }
+
+    pub fn select_display(&self, display_id: u32) {
+        let _ = self
+            .ctrl_cmd_tx
+            .send(ControlMessage::SelectDisplay { display_id });
+    }
+
+    pub fn request_keyframe(&self, display_id: u32) {
+        let _ = self.ctrl_cmd_tx.send(ControlMessage::RequestKeyframe {
+            display_id,
+            reason: KeyframeReason::PacketLoss,
+        });
+    }
+
+    pub fn update_quality(&self, quality_preset: String, target_fps: u16) {
+        let _ = self
+            .ctrl_cmd_tx
+            .send(ControlMessage::UpdatePreference(SessionPreference {
+                quality_preset: parse_quality_preset(&quality_preset),
+                target_fps: target_fps.clamp(15, 60),
+                prefer_444: false,
+                match_viewer_resolution: false,
+                modifier_map: ModifierMapMode::Native,
+                invert_scroll: false,
+                enable_clipboard_sync: true,
+                enable_audio: false,
+            }));
+    }
+
+    pub fn set_view_only(&self, view_only: bool) {
+        self.view_only.store(view_only, Ordering::Relaxed);
+        let _ = self.ctrl_cmd_tx.send(ControlMessage::SetInputMode {
+            relative_mouse: false,
+            view_only,
+        });
+    }
+
+    pub fn set_privacy_screen(&self, enabled: bool) {
+        let _ = self
+            .ctrl_cmd_tx
+            .send(ControlMessage::SetPrivacyScreen(PrivacyScreenConfig {
+                enabled,
+                mode: PrivacyScreenMode::SolidBlack,
+                block_local_input: false,
+            }));
+    }
+
+    pub fn send_power_action(&self, action: String) {
+        let act = match action.trim().to_ascii_lowercase().as_str() {
+            "lock" => RemotePowerAction::LockScreen,
+            "sleep" => RemotePowerAction::Sleep,
+            "restart" => RemotePowerAction::Restart,
+            "shutdown" => RemotePowerAction::Shutdown,
+            _ => return,
+        };
+        let _ = self.ctrl_cmd_tx.send(ControlMessage::PowerAction(act));
+    }
+
+    pub fn disconnect(&self) {
+        let _ = self.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mobile_viewer_pipeline(
+    secret_key: SecretKey,
+    viewer_cfg: ViewerConfig,
+    target_addr: EndpointAddr,
+    reliable_rx: mpsc::UnboundedReceiver<ReliableInputEvent>,
+    pointer_rx: mpsc::UnboundedReceiver<PointerMoveDatagram>,
+    mut ctrl_cmd_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    view_only_flag: Arc<AtomicBool>,
+    mut stop_rx: watch::Receiver<bool>,
+    callback: Arc<dyn MobileViewerCallback>,
+) -> anyhow::Result<String> {
+    let endpoint = AetherEndpoint::bind(viewer_cfg.transport.clone(), Some(secret_key)).await?;
+    let target_id_text = target_addr.id.to_string();
+
+    let connect_fut = endpoint.connect(target_addr);
+    let conn = tokio::select! {
+        _ = stop_rx.changed() => {
+            endpoint.close().await;
+            return Ok("已取消连接".to_string());
+        }
+        res = tokio::time::timeout(Duration::from_secs(22), connect_fut) => {
+            match res {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    endpoint.close().await;
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    endpoint.close().await;
+                    anyhow::bail!("连接超时（请确认电脑端已开启被控、中继配置一致且已信任本机 ID）");
+                }
+            }
+        }
+    };
+
+    // Prefer 8-bit H.264 / HEVC so every Android MediaCodec & Apple VideoToolbox Surface decodes
+    // smoothly with zero 10-bit format mismatch.
+    let caps = ClientCapabilities {
+        protocol_version: PROTOCOL_VERSION,
+        os: mobile_os_kind(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+        supported_chroma: vec![ChromaSubsampling::Yuv420],
+        supported_bit_depths: vec![BitDepth::Bit8],
+        supports_still_rgb_refinement: false,
+        max_width: 2560,
+        max_height: 1600,
+        max_fps: 60,
+    };
+
+    let session = match viewer_perform_handshake(&conn, &viewer_cfg, caps, None).await {
+        Ok(s) => s,
+        Err(e) => {
+            conn.close(1, b"handshake error");
+            endpoint.close().await;
+            return Err(e.into());
+        }
+    };
+
+    let negotiated = session.negotiated;
+    let disp_w = session.displays.first().map(|d| d.width).unwrap_or(1920);
+    let disp_h = session.displays.first().map(|d| d.height).unwrap_or(1080);
+
+    callback.on_connected(MobileViewerConnectInfo {
+        host_name: session.host_name.clone(),
+        host_id: target_id_text,
+        host_os: os_kind_label(session.host_os),
+        codec: codec_label(negotiated.codec),
+        bit_depth: match negotiated.bit_depth {
+            BitDepth::Bit10 => 10,
+            BitDepth::Bit8 => 8,
+        },
+        display_width: disp_w,
+        display_height: disp_h,
+        displays: session.displays.iter().map(to_mobile_display).collect(),
+    });
+
+    let input_tx = conn.open_reliable_input_stream().await?;
+    let input_task = spawn_reliable_input_sender(conn.clone(), input_tx, reliable_rx);
+    let ptr_task = spawn_pointer_coalescer(conn.clone(), pointer_rx);
+
+    let (mut ctrl_sender, mut ctrl_receiver) = session.control.split();
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(32);
+    let direct_offer_tx = spawn_viewer_direct_upgrade(conn.clone(), ctrl_out_tx.clone());
+    if view_only_flag.load(Ordering::Relaxed) {
+        let _ = ctrl_out_tx.try_send(ControlMessage::SetInputMode {
+            relative_mouse: false,
+            view_only: true,
+        });
+    }
+
+    let ctrl_tx_task = tokio::spawn(async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            if ctrl_sender.send(&msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (uni_tx, mut uni_rx) = mpsc::channel::<IncomingUniChannel>(32);
+    let conn_uni = conn.clone();
+    let uni_rx_task = tokio::spawn(async move {
+        let sem = Arc::new(tokio::sync::Semaphore::new(16));
+        loop {
+            match conn_uni.accept_raw_uni().await {
+                Ok(recv) => {
+                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let tx = uni_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Ok(ch) = read_uni_channel(recv).await {
+                            let _ = tx.send(ch).await;
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!(error = %e, "mobile viewer uni-stream acceptor ended");
+                    break;
+                }
+            }
+        }
+    });
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Option<ControlMessage>>(16);
+    let ctrl_rx_task = tokio::spawn(async move {
+        loop {
+            match ctrl_receiver.recv().await {
+                Ok(Some(msg)) => {
+                    if ctrl_tx.send(Some(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    let _ = ctrl_tx.send(None).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut sequencer = VideoFrameSequencer::default();
+    let mut reassembler = FecReassembler::default();
+    let mut ping_interval = tokio::time::interval(Duration::from_millis(500));
+    let mut ping_seq = 0u32;
+    let mut frame_count = 0u32;
+    let mut window_bytes = 0u64;
+    let mut fec_recoveries = 0u32;
+    let mut fps_window_start = Instant::now();
+    let mut last_peer_activity = Instant::now();
+    let mut last_rtt_ms = 0.0f32;
+    let mut last_pli_sent = Instant::now() - Duration::from_secs(1);
+    let mut end_reason = "远端已关闭会话".to_string();
+
+    let emit_frame = |raw_enc: EncodedFrame,
+                      sequencer: &mut VideoFrameSequencer,
+                      last_pli_sent: &mut Instant,
+                      ctrl_out_tx: &mpsc::Sender<ControlMessage>,
+                      cb: &Arc<dyn MobileViewerCallback>| {
+        let now = Instant::now();
+        let outcome = sequencer.push(raw_enc, now);
+        if let Some(disp) = outcome.request_pli_display {
+            if last_pli_sent.elapsed() >= Duration::from_millis(350) {
+                *last_pli_sent = now;
+                let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+                    display_id: disp,
+                    reason: KeyframeReason::PacketLoss,
+                });
+            }
+        }
+        for enc in outcome.ready {
+            cb.on_video_frame(MobileEncodedFrame {
+                frame_id: enc.frame_id,
+                display_id: enc.display_id,
+                codec: codec_label(enc.codec),
+                is_keyframe: enc.is_keyframe,
+                timestamp_us: enc.timestamp_us,
+                payload: enc.payload.to_vec(),
+            });
+        }
+    };
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    end_reason = "已主动断开连接".to_string();
+                    conn.close(0, b"mobile user disconnect");
+                    break;
+                }
+            }
+            _ = ping_interval.tick() => {
+                ping_seq = ping_seq.wrapping_add(1);
+                let now = now_us();
+                let _ = conn.send_ping_probe(ping_seq, now, &PingProbePayload {
+                    probe_id: ping_seq,
+                    is_reply: false,
+                    sender_timestamp_us: now,
+                    echoed_timestamp_us: 0,
+                });
+                if ping_seq.is_multiple_of(4) {
+                    let _ = ctrl_out_tx.try_send(ControlMessage::Heartbeat { unix_ms: now / 1000 });
+                }
+                if let Some(disp) = sequencer.poll_gap_timeout(Instant::now()) {
+                    if last_pli_sent.elapsed() >= Duration::from_millis(350) {
+                        last_pli_sent = Instant::now();
+                        let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+                            display_id: disp,
+                            reason: KeyframeReason::PacketLoss,
+                        });
+                    }
+                }
+                if last_peer_activity.elapsed() >= Duration::from_secs(10) {
+                    end_reason = "远端连接超时无响应".to_string();
+                    break;
+                }
+
+                let elapsed = fps_window_start.elapsed().as_secs_f32();
+                if elapsed >= 0.9 {
+                    let fps = (frame_count as f32) / elapsed;
+                    let bitrate_kbps = ((window_bytes as f32) * 8.0) / (elapsed * 1000.0);
+                    let loss_pct = reassembler.take_window_loss_pct();
+                    let metrics = conn.link_metrics(loss_pct);
+                    let rtt_ms = if last_rtt_ms > 0.0 { last_rtt_ms } else { metrics.rtt_ms };
+                    let _ = ctrl_out_tx.try_send(ControlMessage::Telemetry(TelemetrySnapshot {
+                        path_mode: metrics.path_mode,
+                        delivery_mode: metrics.delivery_mode,
+                        rtt_ms,
+                        queuing_delay_ms: 0.0,
+                        packet_loss_pct: loss_pct,
+                        encode_ms: 0.0,
+                        decode_ms: 0.0,
+                        fps,
+                        bitrate_kbps: bitrate_kbps.round() as u32,
+                    }));
+                    callback.on_telemetry(MobileTelemetry {
+                        path_mode: path_mode_label(metrics.path_mode),
+                        delivery_mode: delivery_mode_label(metrics.delivery_mode),
+                        rtt_ms,
+                        fps,
+                        bitrate_kbps,
+                        packet_loss_pct: loss_pct,
+                        fec_recoveries,
+                    });
+                    frame_count = 0;
+                    window_bytes = 0;
+                    fps_window_start = Instant::now();
+                }
+            }
+            dg = conn.read_datagram() => {
+                let raw = dg?;
+                last_peer_activity = Instant::now();
+                let Ok((hdr, _)) = DatagramHeader::decode(raw.clone()) else { continue };
+                match hdr.kind {
+                    DatagramKind::VideoShard => {
+                        window_bytes = window_bytes.saturating_add(raw.len() as u64);
+                        match reassembler.push_datagram(raw, Instant::now()) {
+                            Ok(ReassembleOutcome::Completed { frame, lost_frames }) => {
+                                if !lost_frames.is_empty() && last_pli_sent.elapsed() >= Duration::from_millis(250) {
+                                    last_pli_sent = Instant::now();
+                                    let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: frame.display_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                                frame_count += 1;
+                                if frame.recovered_with_fec {
+                                    fec_recoveries += 1;
+                                }
+                                emit_frame(
+                                    EncodedFrame {
+                                        frame_id: frame.frame_id,
+                                        display_id: frame.display_id,
+                                        codec: frame.codec,
+                                        chroma: frame.chroma,
+                                        bit_depth: frame.bit_depth,
+                                        is_keyframe: frame.is_keyframe,
+                                        timestamp_us: frame.timestamp_us,
+                                        encode_us: 0,
+                                        payload: frame.payload,
+                                    },
+                                    &mut sequencer,
+                                    &mut last_pli_sent,
+                                    &ctrl_out_tx,
+                                    &callback,
+                                );
+                            }
+                            Ok(ReassembleOutcome::Incomplete { lost_frames }) => {
+                                if !lost_frames.is_empty() && last_pli_sent.elapsed() >= Duration::from_millis(250) {
+                                    last_pli_sent = Instant::now();
+                                    let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: lost_frames[0].display_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    DatagramKind::PingProbe => {
+                        if let Ok((_, probe)) = decode_datagram_payload::<PingProbePayload>(raw) {
+                            if probe.is_reply {
+                                last_rtt_ms = now_us().saturating_sub(probe.echoed_timestamp_us) as f32 / 1000.0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            maybe_uni = uni_rx.recv() => {
+                let Some(uni) = maybe_uni else { break };
+                last_peer_activity = Instant::now();
+                if let IncomingUniChannel::VideoFrame { header, payload } = uni {
+                    window_bytes = window_bytes.saturating_add(payload.len() as u64);
+                    frame_count += 1;
+                    emit_frame(
+                        EncodedFrame {
+                            frame_id: header.frame_id,
+                            display_id: header.display_id,
+                            codec: header.codec,
+                            chroma: header.chroma,
+                            bit_depth: header.bit_depth,
+                            is_keyframe: header.is_keyframe,
+                            timestamp_us: header.timestamp_us,
+                            encode_us: header.encode_us,
+                            payload,
+                        },
+                        &mut sequencer,
+                        &mut last_pli_sent,
+                        &ctrl_out_tx,
+                        &callback,
+                    );
+                }
+            }
+            maybe_cmd = ctrl_cmd_rx.recv() => {
+                if let Some(cmd) = maybe_cmd {
+                    let _ = ctrl_out_tx.try_send(cmd);
+                }
+            }
+            maybe_ctrl = ctrl_rx.recv() => {
+                last_peer_activity = Instant::now();
+                match maybe_ctrl {
+                    Some(Some(ControlMessage::DirectUpgradeOffer(host_offer))) => {
+                        let _ = direct_offer_tx.try_send(host_offer);
+                    }
+                    Some(Some(ControlMessage::DisplaysUpdated(displays))) => {
+                        callback.on_displays_updated(displays.iter().map(to_mobile_display).collect());
+                    }
+                    Some(Some(ControlMessage::PrivacyScreenState(st))) => {
+                        callback.on_privacy_state(st.active);
+                    }
+                    Some(Some(ControlMessage::ClipboardText(text))) => {
+                        callback.on_clipboard_text(text);
+                    }
+                    Some(Some(ControlMessage::HostNotice { level, message })) => {
+                        callback.on_host_notice(level, message);
+                    }
+                    Some(Some(_)) => {}
+                    Some(None) | None => {
+                        end_reason = "远端控制流已关闭".to_string();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    input_task.abort();
+    ptr_task.abort();
+    ctrl_tx_task.abort();
+    uni_rx_task.abort();
+    ctrl_rx_task.abort();
+    endpoint.close().await;
+    info!(reason = %end_reason, "mobile viewer pipeline stopped");
+    Ok(end_reason)
+}
+
+// ============================================================================
+// Live Headless Tunnel Session (`MobileTunnelSession`: Multi-PTY, Multi-Port, Files)
+// ============================================================================
+
+enum MobileForwardEntry {
+    Local {
+        summary: String,
+        handle: ActiveLocalForward,
+    },
+    Reverse {
+        summary: String,
+        handle: ActiveReverseForward,
+    },
+}
+
+impl MobileForwardEntry {
+    fn stats(&self, rule_id: u64) -> MobileForwardStats {
+        match self {
+            Self::Local { summary, handle } => {
+                let s = handle.stats();
+                MobileForwardStats {
+                    rule_id,
+                    kind: "local".to_string(),
+                    summary: summary.clone(),
+                    active_connections: s.active_connections,
+                    total_connections: s.total_connections,
+                    bytes_tx: s.bytes_tx,
+                    bytes_rx: s.bytes_rx,
+                }
+            }
+            Self::Reverse { summary, handle } => {
+                let s = handle.stats();
+                MobileForwardStats {
+                    rule_id,
+                    kind: "reverse".to_string(),
+                    summary: summary.clone(),
+                    active_connections: s.active_connections,
+                    total_connections: s.total_connections,
+                    bytes_tx: s.bytes_tx,
+                    bytes_rx: s.bytes_rx,
+                }
+            }
+        }
+    }
+
+    fn stop(self) {
+        match self {
+            Self::Local { handle, .. } => handle.stop(),
+            Self::Reverse { handle, .. } => handle.stop(),
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileTunnelSession {
+    rt: Arc<Runtime>,
+    endpoint: AetherEndpoint,
+    client: TunnelClient,
+    info: MobileTunnelInfo,
+    ptys: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<PtyClientWriter>>>>,
+    forwards: Mutex<HashMap<u64, MobileForwardEntry>>,
+}
+
+#[uniffi::export]
+impl MobileTunnelSession {
+    pub fn info(&self) -> MobileTunnelInfo {
+        let metrics = self.client.link_metrics();
+        let mut out = self.info.clone();
+        out.path_mode = path_mode_label(metrics.path_mode);
+        out.rtt_ms = metrics.rtt_ms;
+        out
+    }
+
+    /// Open a concurrent interactive remote PTY terminal identified by `pty_id`.
+    pub fn open_pty(
+        &self,
+        pty_id: u64,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        callback: Box<dyn MobilePtyCallback>,
+    ) -> Result<(), MobileError> {
+        let client = self.client.clone();
+        let cb: Arc<dyn MobilePtyCallback> = Arc::from(callback);
+        let session = self.rt.block_on(async move {
+            client
+                .open_pty(PtyOpenRequest {
+                    cols: cols.max(40),
+                    rows: rows.max(12),
+                    shell: None,
+                    cwd,
+                })
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("打开远端终端失败：{e}"),
+                })
+        })?;
+
+        let (writer, mut reader) = session.split();
+        let writer_arc = Arc::new(tokio::sync::Mutex::new(writer));
+        if let Ok(mut guard) = self.ptys.lock() {
+            guard.insert(pty_id, Arc::clone(&writer_arc));
+        }
+
+        let writer_reply = Arc::clone(&writer_arc);
+        self.rt.spawn(async move {
+            loop {
+                match reader.recv().await {
+                    Ok(Some(PtyServerMessage::Output(bytes))) => {
+                        if contains_dsr_cursor_query(&bytes) {
+                            let mut w = writer_reply.lock().await;
+                            let _ = w.send_input(b"\x1b[1;1R".to_vec()).await;
+                        }
+                        let clean = strip_ansi_escapes(&String::from_utf8_lossy(&bytes));
+                        if !clean.is_empty() {
+                            cb.on_output(pty_id, clean);
+                        }
+                    }
+                    Ok(Some(PtyServerMessage::Exit { code, error })) => {
+                        let msg = error.unwrap_or_else(|| format!("终端已退出 (code={code})"));
+                        cb.on_exited(pty_id, code, msg);
+                        break;
+                    }
+                    Ok(None) => {
+                        cb.on_exited(pty_id, 0, "终端会话已结束".to_string());
+                        break;
+                    }
+                    Err(e) => {
+                        cb.on_exited(pty_id, -1, format!("终端读取中断：{e}"));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn pty_write(&self, pty_id: u64, text: String) -> Result<(), MobileError> {
+        self.pty_write_bytes(pty_id, text.into_bytes())
+    }
+
+    pub fn pty_write_bytes(&self, pty_id: u64, data: Vec<u8>) -> Result<(), MobileError> {
+        let writer = self
+            .ptys
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&pty_id).cloned())
+            .ok_or_else(|| MobileError::Message {
+                msg: "该终端会话未连接或已关闭".to_string(),
+            })?;
+        self.rt.block_on(async move {
+            let mut w = writer.lock().await;
+            w.send_input(data).await.map_err(|e| MobileError::Message {
+                msg: format!("终端写入失败：{e}"),
+            })
+        })
+    }
+
+    pub fn pty_resize(&self, pty_id: u64, cols: u16, rows: u16) -> Result<(), MobileError> {
+        let writer = self
+            .ptys
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&pty_id).cloned())
+            .ok_or_else(|| MobileError::Message {
+                msg: "该终端会话未连接".to_string(),
+            })?;
+        self.rt.block_on(async move {
+            let mut w = writer.lock().await;
+            w.resize(cols.max(40), rows.max(12))
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("调整终端尺寸失败：{e}"),
+                })
+        })
+    }
+
+    pub fn pty_close(&self, pty_id: u64) {
+        let writer = self.ptys.lock().ok().and_then(|mut g| g.remove(&pty_id));
+        if let Some(w) = writer {
+            self.rt.spawn(async move {
+                w.lock().await.close().await;
+            });
+        }
+    }
+
+    pub fn run_exec(&self, command: String, cwd: Option<String>) -> Result<String, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            let mut output = String::new();
+            let code = client
+                .exec_streaming(
+                    ExecRequest {
+                        command,
+                        args: Vec::new(),
+                        cwd,
+                    },
+                    |ev| match ev {
+                        ExecEvent::Stdout(b) | ExecEvent::Stderr(b) => {
+                            output.push_str(&strip_ansi_escapes(&String::from_utf8_lossy(&b)));
+                        }
+                        ExecEvent::Exit { .. } => {}
+                    },
+                )
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("命令执行失败：{e}"),
+                })?;
+            if output.is_empty() {
+                output = format!("[exit {code}]");
+            }
+            Ok(output)
+        })
+    }
+
+    /// Add a local TCP port forward: phone `127.0.0.1:listen_port` -> remote `target_host:target_port`.
+    pub fn add_local_forward(
+        &self,
+        rule_id: u64,
+        listen_port: u16,
+        target_host: String,
+        target_port: u16,
+    ) -> Result<MobileForwardStats, MobileError> {
+        let listen_addr: SocketAddr =
+            format!("127.0.0.1:{listen_port}")
+                .parse()
+                .map_err(|e| MobileError::Message {
+                    msg: format!("本地端口无效：{e}"),
+                })?;
+        let client = self.client.clone();
+        let target_h = if target_host.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            target_host.trim().to_string()
+        };
+        let handle = self.rt.block_on(async move {
+            client
+                .start_local_forward(listen_addr, target_h.clone(), target_port)
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("启动本地端口映射失败：{e}"),
+                })
+        })?;
+        let summary = format!(
+            "本机 :{} -> 远端 {}:{}",
+            handle.bound_addr.port(),
+            handle.target_host,
+            handle.target_port
+        );
+        let entry = MobileForwardEntry::Local { summary, handle };
+        let stats = entry.stats(rule_id);
+        if let Ok(mut guard) = self.forwards.lock() {
+            if let Some(old) = guard.insert(rule_id, entry) {
+                old.stop();
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Add a reverse TCP port forward: remote `127.0.0.1:remote_port` -> phone `local_host:local_port`.
+    pub fn add_reverse_forward(
+        &self,
+        rule_id: u64,
+        remote_port: u16,
+        local_host: String,
+        local_port: u16,
+    ) -> Result<MobileForwardStats, MobileError> {
+        let host = if local_host.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            local_host.trim().to_string()
+        };
+        let local_target: SocketAddr =
+            format!("{host}:{local_port}")
+                .parse()
+                .map_err(|e| MobileError::Message {
+                    msg: format!("本机目标地址无效：{e}"),
+                })?;
+        let client = self.client.clone();
+        let handle = self.rt.block_on(async move {
+            client
+                .start_reverse_forward(remote_port, local_target)
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("启动反向端口映射失败：{e}"),
+                })
+        })?;
+        let summary = format!(
+            "远端 :{} -> 本机 {}",
+            handle.bound_remote_port, handle.local_target
+        );
+        let entry = MobileForwardEntry::Reverse { summary, handle };
+        let stats = entry.stats(rule_id);
+        if let Ok(mut guard) = self.forwards.lock() {
+            if let Some(old) = guard.insert(rule_id, entry) {
+                old.stop();
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn list_forwards(&self) -> Vec<MobileForwardStats> {
+        let mut out = Vec::new();
+        if let Ok(guard) = self.forwards.lock() {
+            for (&id, entry) in guard.iter() {
+                out.push(entry.stats(id));
+            }
+        }
+        out.sort_by_key(|s| s.rule_id);
+        out
+    }
+
+    pub fn remove_forward(&self, rule_id: u64) {
+        if let Ok(mut guard) = self.forwards.lock() {
+            if let Some(entry) = guard.remove(&rule_id) {
+                entry.stop();
+            }
+        }
+    }
+
+    pub fn fs_list(&self, path: String) -> Result<MobileFsListResult, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            let resp = client
+                .fs_list(path)
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("读取远端目录失败：{e}"),
+                })?;
+            Ok(MobileFsListResult {
+                resolved_path: resp.resolved_path,
+                parent_path: resp.parent_path,
+                entries: resp
+                    .entries
+                    .into_iter()
+                    .map(|e| MobileFsEntry {
+                        name: e.name,
+                        path: e.path,
+                        is_dir: e.is_dir,
+                        size_bytes: e.size_bytes,
+                        modified_unix_secs: e.modified_unix_secs,
+                    })
+                    .collect(),
+            })
+        })
+    }
+
+    pub fn fs_mkdir(&self, path: String) -> Result<(), MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            client
+                .fs_mkdir(path)
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("新建目录失败：{e}"),
+                })
+        })
+    }
+
+    pub fn fs_remove(&self, path: String, recursive: bool) -> Result<(), MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            client
+                .fs_remove(path, recursive)
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("删除失败：{e}"),
+                })
+        })
+    }
+
+    pub fn fs_rename(&self, from: String, to: String) -> Result<(), MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            client
+                .fs_rename(from, to)
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("重命名失败：{e}"),
+                })
+        })
+    }
+
+    pub fn push_file(
+        &self,
+        local_path: String,
+        remote_path: String,
+        overwrite: bool,
+        callback: Option<Box<dyn MobileTransferCallback>>,
+    ) -> Result<String, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            client
+                .push_file(
+                    Path::new(&local_path),
+                    remote_path,
+                    overwrite,
+                    |done, total| {
+                        if let Some(cb) = &callback {
+                            cb.on_progress(done, total);
+                        }
+                    },
+                )
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("上传文件失败：{e}"),
+                })
+        })
+    }
+
+    pub fn pull_file(
+        &self,
+        remote_path: String,
+        local_path: String,
+        callback: Option<Box<dyn MobileTransferCallback>>,
+    ) -> Result<String, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            client
+                .pull_file(remote_path, Path::new(&local_path), |done, total| {
+                    if let Some(cb) = &callback {
+                        cb.on_progress(done, total);
+                    }
+                })
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("下载文件失败：{e}"),
+                })
+        })
+    }
+
+    pub fn disconnect(&self) {
+        if let Ok(mut guard) = self.forwards.lock() {
+            for (_, entry) in guard.drain() {
+                entry.stop();
+            }
+        }
+        if let Ok(mut guard) = self.ptys.lock() {
+            for (_, writer) in guard.drain() {
+                self.rt.spawn(async move {
+                    writer.lock().await.close().await;
+                });
+            }
+        }
+        self.client.close();
+        let ep = self.endpoint.clone();
+        self.rt.spawn(async move {
+            ep.close().await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_ffi_exports_protocol_profiles_pairing_and_touch_mapping() {
+        assert_eq!(protocol_version(), aether_core::protocol::PROTOCOL_VERSION);
+        assert_eq!(recommended_delivery_mode(true), "p2p_datagram_fec");
+        assert_eq!(recommended_delivery_mode(false), "relay_cancellable_stream");
+
+        let cell = mobile_recommended_profile(true);
+        let wifi = mobile_recommended_profile(false);
+        assert!(cell.initial_bitrate_kbps < wifi.initial_bitrate_kbps);
+        assert!(!cell.enable_still_rgb && wifi.enable_still_rgb);
+
+        let inv = parse_pair_uri(
+            "aether://pair?id=2aa03c1148292f7d871a7e962138e24ffe91de450293f4a31d3258437608a98a&name=MacBook&relay=https%3A%2F%2Frelay.example.com".into(),
+        )
+        .expect("parse mobile pair uri");
+        assert_eq!(inv.device_name, "MacBook");
+        assert_eq!(inv.relay_url, "https://relay.example.com");
+
+        let pt = map_touch_to_remote_point(500.0, 500.0, 1000.0, 1000.0, 1920.0, 1080.0);
+        assert!((pt.x - 0.5).abs() < 0.01 && (pt.y - 0.5).abs() < 0.01);
+        assert_eq!(
+            virtual_shortcut_hid_sequence("ctrl_c".into()),
+            vec![0xE0, 0x06]
+        );
+    }
+
+    #[test]
+    fn mobile_core_persists_ed25519_identity_and_builds_pair_uri() {
+        let tmp =
+            std::env::temp_dir().join(format!("aether-mobile-ffi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let core1 = AetherMobileCore::new(tmp.to_string_lossy().to_string(), "Pixel 9".into())
+            .expect("init mobile core 1");
+        let core2 = AetherMobileCore::new(tmp.to_string_lossy().to_string(), "Pixel 9".into())
+            .expect("init mobile core 2");
+        assert_eq!(core1.local_endpoint_id(), core2.local_endpoint_id());
+        let uri = core1.build_pair_uri("https://relay.example.com".into());
+        let parsed = parse_pair_uri(uri).expect("parse generated pair uri");
+        assert_eq!(parsed.endpoint_id, core1.local_endpoint_id());
+        assert_eq!(parsed.device_name, "Pixel 9");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

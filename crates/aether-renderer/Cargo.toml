@@ -1,0 +1,25 @@
+[package]
+name = "aether-renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+
+[dependencies]
+aether-media.workspace = true
+aether-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef"] }
+objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLTexture", "MTLPixelFormat", "MTLResource", "objc2-io-surface"] }
+
+[dev-dependencies]
+aether-platform.workspace = true
+bytes.workspace = true
+tokio.workspace = true

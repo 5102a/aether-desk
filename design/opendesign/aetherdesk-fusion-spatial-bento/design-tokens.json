@@ -1,0 +1,67 @@
+{
+  "meta": {
+    "id": "aetherdesk-fusion-spatial-bento",
+    "name": "AetherDesk Fusion · Spatial Bento Glass (A+E)",
+    "iconLibrary": {
+      "name": "Lucide",
+      "viewBox": "0 0 24 24",
+      "strokeWidth": 1.75,
+      "sizesPx": [
+        14,
+        16,
+        20
+      ]
+    },
+    "weights": {
+      "regular": 400,
+      "medium": 500,
+      "semibold": 600
+    },
+    "controlScale": {
+      "xs": {
+        "height": 22,
+        "fontSize": 11,
+        "icon": 12,
+        "padX": 8,
+        "radius": 999
+      },
+      "sm": {
+        "height": 28,
+        "fontSize": 12,
+        "icon": 14,
+        "padX": 10,
+        "radius": 7
+      },
+      "md": {
+        "height": 34,
+        "fontSize": 13,
+        "icon": 16,
+        "padX": 14,
+        "radius": 9
+      },
+      "lg": {
+        "height": 40,
+        "mobileHeight": 48,
+        "fontSize": 14,
+        "icon": 17,
+        "padX": 16,
+        "radius": 11
+      }
+    },
+    "spacing": {
+      "inlineIconText": 6,
+      "siblingControls": 8,
+      "bentoGridGap": 12,
+      "cardPadSm": 14,
+      "cardPadLg": 18,
+      "sectionGap": 18
+    },
+    "platforms": [
+      "windows",
+      "macos",
+      "ios",
+      "android",
+      "web"
+    ]
+  }
+}

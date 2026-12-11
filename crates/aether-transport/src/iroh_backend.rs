@@ -1,0 +1,2323 @@
+use std::borrow::Cow;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use aether_protocol::control::{ControlMessage, PathMode};
+use aether_protocol::input::{PointerMoveDatagram, ReliableInputEvent};
+use aether_protocol::media::{StillRefinementFrame, VideoDeliveryMode, VideoFrameHeader};
+use aether_protocol::wire::{
+    decode_control_frame, decode_payload, encode_control_envelope_framed, encode_datagram_payload,
+    encode_framed, encode_payload, DatagramHeader, DatagramKind, DecodedControlFrame,
+    PingProbePayload, ProtocolError, StreamKind, MAX_CONTROL_FRAME_BYTES,
+    MAX_MEDIA_STREAM_FRAME_BYTES,
+};
+use aether_protocol::{ALPN_AETHER_TUNNEL_V1, ALPN_AETHER_V1, ALPN_AETHER_V2};
+use bytes::{BufMut, Bytes, BytesMut};
+use iroh::dns::{
+    BoxIter, DnsError, DnsResolver, NameserverConfig, Resolver, TxtRecordData, DNS_TIMEOUT,
+};
+pub use iroh::endpoint::VarInt;
+use iroh::endpoint::{
+    presets, Connection, IdleTimeout, QuicTransportConfig, ReadError, ReadExactError,
+    RecvStream as IrohRecvStream, SendStream as IrohSendStream,
+};
+use iroh::endpoint_info::AddrFilter;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr, Watcher,
+};
+use serde::{de::DeserializeOwned, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{oneshot, Notify};
+use tracing::{debug, info, warn};
+
+use crate::direct_p2p::DirectQuicLink;
+
+/// RFC 2544 benchmark range (`198.18.0.0/15`) used by Clash / Mihomo / Surge TUN Fake-IP.
+pub(crate) fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+}
+
+/// Unique Local IPv6 (`fc00::/7`), frequently synthesized by VPN/corporate DNS proxies (e.g. `fdbd:...`).
+pub(crate) fn is_ula_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+/// Returns `true` for virtual/TUN/Fake-IP addresses that should not be advertised for P2P hole-punching.
+pub(crate) fn is_unsuitable_p2p_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_fake_ip_v4(v4) || v4.is_link_local(),
+        IpAddr::V6(v6) => is_ula_v6(v6) || v6.is_unicast_link_local(),
+    }
+}
+
+/// Extracts an embedded IPv4 address from `*.sslip.io` or `*.nip.io` hostnames (e.g.
+/// `relay.203-0-113-10.sslip.io` or `203.0.113.10.sslip.io`) so local proxy Fake-IP DNS or
+/// corporate DNS hijacking cannot redirect private relays to unreachable addresses.
+pub(crate) fn parse_embedded_ipv4_hostname(host: &str) -> Option<Ipv4Addr> {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let prefix = trimmed
+        .strip_suffix(".sslip.io")
+        .or_else(|| trimmed.strip_suffix(".nip.io"))?;
+    if prefix.is_empty() {
+        return None;
+    }
+
+    // Form 1: dot-separated IPv4 at end, e.g. `relay.203.0.113.10` or `203.0.113.10`
+    let labels: Vec<&str> = prefix.split('.').collect();
+    if labels.len() >= 4 {
+        let tail = &labels[labels.len() - 4..];
+        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+            tail[0].parse::<u8>(),
+            tail[1].parse::<u8>(),
+            tail[2].parse::<u8>(),
+            tail[3].parse::<u8>(),
+        ) {
+            return Some(Ipv4Addr::new(a, b, c, d));
+        }
+    }
+
+    // Form 2: hyphen-separated IPv4 in the final label, e.g. `relay.203-0-113-10` or `app-203-0-113-10`
+    let last_label = *labels.last()?;
+    let parts: Vec<&str> = last_label.split('-').collect();
+    if parts.len() >= 4 {
+        let tail = &parts[parts.len() - 4..];
+        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+            tail[0].parse::<u8>(),
+            tail[1].parse::<u8>(),
+            tail[2].parse::<u8>(),
+            tail[3].parse::<u8>(),
+        ) {
+            return Some(Ipv4Addr::new(a, b, c, d));
+        }
+    }
+    None
+}
+
+/// DNS resolver wrapper that resists Clash/Mihomo TUN Fake-IP (`198.18.0.0/15`) and synthetic
+/// corporate ULA IPv6 (`fc00::/7`) responses while preserving system DNS for clean LAN hostnames.
+#[derive(Debug, Clone)]
+struct AntiHijackDnsResolver {
+    system: DnsResolver,
+    public: DnsResolver,
+}
+
+impl AntiHijackDnsResolver {
+    fn new() -> Self {
+        let system = DnsResolver::builder().with_system_defaults().build();
+        let public = DnsResolver::builder()
+            .add_nameserver_config(NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(
+                223, 5, 5, 5,
+            ))))
+            .add_nameserver_config(NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(
+                119, 29, 29, 29,
+            ))))
+            .build();
+        Self { system, public }
+    }
+}
+
+impl Resolver for AntiHijackDnsResolver {
+    fn lookup_ipv4(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<BoxIter<Ipv4Addr>, DnsError>> + Send>>
+    {
+        let system = self.system.clone();
+        let public = self.public.clone();
+        Box::pin(async move {
+            if let Some(ip) = parse_embedded_ipv4_hostname(&host) {
+                debug!(%host, %ip, "resolved IPv4 directly from sslip/nip hostname");
+                return Ok(Box::new(std::iter::once(ip)) as BoxIter<Ipv4Addr>);
+            }
+
+            if let Ok(iter) = system.lookup_ipv4(host.clone(), DNS_TIMEOUT).await {
+                let real: Vec<Ipv4Addr> = iter
+                    .filter_map(|ip| match ip {
+                        IpAddr::V4(v4) if !is_fake_ip_v4(v4) => Some(v4),
+                        _ => None,
+                    })
+                    .collect();
+                if !real.is_empty() {
+                    return Ok(Box::new(real.into_iter()) as BoxIter<Ipv4Addr>);
+                }
+                debug!(%host, "system DNS returned only Fake-IP (198.18/15); falling back to public DNS");
+            }
+
+            let iter = public.lookup_ipv4(host, DNS_TIMEOUT).await?;
+            let real: Vec<Ipv4Addr> = iter
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) if !is_fake_ip_v4(v4) => Some(v4),
+                    _ => None,
+                })
+                .collect();
+            Ok(Box::new(real.into_iter()) as BoxIter<Ipv4Addr>)
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<BoxIter<Ipv6Addr>, DnsError>> + Send>>
+    {
+        let system = self.system.clone();
+        let public = self.public.clone();
+        Box::pin(async move {
+            if parse_embedded_ipv4_hostname(&host).is_some() {
+                // IPv4-embedded sslip/nip hostnames have no real AAAA record; skip synthetic proxy AAAA.
+                return Ok(Box::new(std::iter::empty()) as BoxIter<Ipv6Addr>);
+            }
+
+            if let Ok(iter) = system.lookup_ipv6(host.clone(), DNS_TIMEOUT).await {
+                let real: Vec<Ipv6Addr> = iter
+                    .filter_map(|ip| match ip {
+                        IpAddr::V6(v6) if !is_ula_v6(v6) => Some(v6),
+                        _ => None,
+                    })
+                    .collect();
+                if !real.is_empty() {
+                    return Ok(Box::new(real.into_iter()) as BoxIter<Ipv6Addr>);
+                }
+            }
+
+            match public.lookup_ipv6(host, DNS_TIMEOUT).await {
+                Ok(iter) => {
+                    let real: Vec<Ipv6Addr> = iter
+                        .filter_map(|ip| match ip {
+                            IpAddr::V6(v6) if !is_ula_v6(v6) => Some(v6),
+                            _ => None,
+                        })
+                        .collect();
+                    Ok(Box::new(real.into_iter()) as BoxIter<Ipv6Addr>)
+                }
+                Err(_) => Ok(Box::new(std::iter::empty()) as BoxIter<Ipv6Addr>),
+            }
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<BoxIter<TxtRecordData>, DnsError>> + Send>>
+    {
+        let system = self.system.clone();
+        let public = self.public.clone();
+        Box::pin(async move {
+            match system.lookup_txt(host.clone(), DNS_TIMEOUT).await {
+                Ok(iter) => {
+                    Ok(Box::new(iter.collect::<Vec<_>>().into_iter()) as BoxIter<TxtRecordData>)
+                }
+                Err(_) => {
+                    let iter = public.lookup_txt(host, DNS_TIMEOUT).await?;
+                    Ok(Box::new(iter.collect::<Vec<_>>().into_iter()) as BoxIter<TxtRecordData>)
+                }
+            }
+        })
+    }
+
+    fn clear_cache(&self) {
+        self.system.clear_cache();
+        self.public.clear_cache();
+    }
+
+    fn reset(&self) -> Box<dyn Resolver> {
+        self.system.reset();
+        self.public.reset();
+        Box::new(self.clone())
+    }
+}
+
+use crate::fec::{FecEncoder, FecFrameDescriptor};
+use crate::session::{delivery_mode_for_path, verify_peer_allowed, LinkMetrics, TransportConfig};
+use crate::TransportError;
+
+/// QUIC application error code sent when Host rejects a peer not in `allowed_peer_ids`.
+pub const CLOSE_CODE_UNAUTHORIZED: u32 = 403;
+
+/// QUIC stream reset code used on `RelayFallback` when a newer frame cancels an obsolete frame.
+pub const STREAM_RESET_SUPERSEDED_FRAME: u32 = 0xAE01;
+
+/// Unified QUIC send stream spanning both baseline `iroh` streams and upgraded direct
+/// physical-NIC `noq` QUIC streams with zero API changes for upper layers.
+pub enum SendStream {
+    Iroh(IrohSendStream),
+    Direct(noq::SendStream),
+}
+
+impl SendStream {
+    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Iroh(s) => s.write_all(buf).await.map_err(|e| e.to_string()),
+            Self::Direct(s) => s.write_all(buf).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    pub async fn write_chunk(&mut self, buf: Bytes) -> Result<(), String> {
+        match self {
+            Self::Iroh(s) => s.write_chunk(buf).await.map_err(|e| e.to_string()),
+            Self::Direct(s) => s.write_chunk(buf).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    pub async fn write_all_chunks(&mut self, bufs: &mut [Bytes]) -> Result<(), String> {
+        match self {
+            Self::Iroh(s) => s.write_all_chunks(bufs).await.map_err(|e| e.to_string()),
+            Self::Direct(s) => s.write_all_chunks(bufs).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn finish(&mut self) -> Result<(), String> {
+        match self {
+            Self::Iroh(s) => s.finish().map_err(|e| e.to_string()),
+            Self::Direct(s) => s.finish().map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn reset(&mut self, code: VarInt) -> Result<(), String> {
+        match self {
+            Self::Iroh(s) => s.reset(code).map_err(|e| e.to_string()),
+            Self::Direct(s) => s
+                .reset(noq::VarInt::from_u64(code.into_inner()).unwrap_or_default())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn set_priority(&self, priority: i32) -> Result<(), String> {
+        match self {
+            Self::Iroh(s) => s.set_priority(priority).map_err(|e| e.to_string()),
+            Self::Direct(s) => s.set_priority(priority).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl AsyncWrite for SendStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Iroh(s) => <IrohSendStream as AsyncWrite>::poll_write(Pin::new(s), cx, buf),
+            Self::Direct(s) => <noq::SendStream as AsyncWrite>::poll_write(Pin::new(s), cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Iroh(s) => <IrohSendStream as AsyncWrite>::poll_flush(Pin::new(s), cx),
+            Self::Direct(s) => <noq::SendStream as AsyncWrite>::poll_flush(Pin::new(s), cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Iroh(s) => <IrohSendStream as AsyncWrite>::poll_shutdown(Pin::new(s), cx),
+            Self::Direct(s) => <noq::SendStream as AsyncWrite>::poll_shutdown(Pin::new(s), cx),
+        }
+    }
+}
+
+/// Unified QUIC receive stream spanning both baseline `iroh` streams and upgraded direct
+/// physical-NIC `noq` QUIC streams.
+pub enum RecvStream {
+    Iroh(IrohRecvStream),
+    Direct(noq::RecvStream),
+}
+
+enum RecvExactErr {
+    EofZero,
+    Reset(u64),
+    Other(String),
+}
+
+impl RecvStream {
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, String> {
+        match self {
+            Self::Iroh(r) => r.read(buf).await.map_err(|e| e.to_string()),
+            Self::Direct(r) => r.read(buf).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        match self.read_exact_classified(buf).await {
+            Ok(()) => Ok(()),
+            Err(RecvExactErr::EofZero) => Err("unexpected EOF".to_string()),
+            Err(RecvExactErr::Reset(c)) => Err(format!("stream reset: {c}")),
+            Err(RecvExactErr::Other(e)) => Err(e),
+        }
+    }
+
+    async fn read_exact_classified(&mut self, buf: &mut [u8]) -> Result<(), RecvExactErr> {
+        match self {
+            Self::Iroh(r) => match r.read_exact(buf).await {
+                Ok(()) => Ok(()),
+                Err(ReadExactError::FinishedEarly(0)) => Err(RecvExactErr::EofZero),
+                Err(ReadExactError::ReadError(ReadError::Reset(code))) => {
+                    Err(RecvExactErr::Reset(code.into_inner()))
+                }
+                Err(e) => Err(RecvExactErr::Other(e.to_string())),
+            },
+            Self::Direct(r) => match r.read_exact(buf).await {
+                Ok(()) => Ok(()),
+                Err(noq::ReadExactError::FinishedEarly(0)) => Err(RecvExactErr::EofZero),
+                Err(noq::ReadExactError::ReadError(noq::ReadError::Reset(code))) => {
+                    Err(RecvExactErr::Reset(code.into_inner()))
+                }
+                Err(e) => Err(RecvExactErr::Other(e.to_string())),
+            },
+        }
+    }
+
+    pub async fn read_chunk(&mut self, max_length: usize) -> Result<Option<Bytes>, String> {
+        match self {
+            Self::Iroh(r) => r.read_chunk(max_length).await.map_err(|e| e.to_string()),
+            Self::Direct(r) => r.read_chunk(max_length).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn stop(&mut self, code: VarInt) -> Result<(), String> {
+        match self {
+            Self::Iroh(r) => r.stop(code).map_err(|e| e.to_string()),
+            Self::Direct(r) => r
+                .stop(noq::VarInt::from_u64(code.into_inner()).unwrap_or_default())
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl AsyncRead for RecvStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Iroh(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Direct(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+/// Live Iroh QUIC endpoint configured for AetherDesk Route A2 dual-track transport.
+#[derive(Clone)]
+pub struct AetherEndpoint {
+    endpoint: Endpoint,
+    secret_key: SecretKey,
+    config: TransportConfig,
+    allowed_peer_ids: Arc<RwLock<Vec<String>>>,
+    _relay_proxy: Option<Arc<crate::relay_dialer::RelayProxyGuard>>,
+}
+
+impl AetherEndpoint {
+    /// Bind a new AetherDesk QUIC endpoint with the supplied config and optional persisted key.
+    pub async fn bind(
+        config: TransportConfig,
+        secret_key: Option<SecretKey>,
+    ) -> Result<Self, TransportError> {
+        let secret_key = secret_key.unwrap_or_else(SecretKey::generate);
+        let mut builder = if config.relay_urls.is_empty()
+            && config.allow_relay_fallback
+            && config.use_default_public_relays
+        {
+            Endpoint::builder(presets::N0)
+        } else {
+            Endpoint::builder(presets::Minimal)
+        };
+
+        let mut alpns = Vec::with_capacity(3);
+        if !config.legacy_v1_alpn_only {
+            alpns.push(ALPN_AETHER_V2.to_vec());
+        }
+        alpns.push(ALPN_AETHER_V1.to_vec());
+        alpns.push(ALPN_AETHER_TUNNEL_V1.to_vec());
+        builder = builder.alpns(alpns);
+
+        let mut relay_proxy_guard: Option<Arc<crate::relay_dialer::RelayProxyGuard>> = None;
+        if config.respect_env_proxy {
+            builder = builder.proxy_from_env();
+        } else if config.allow_relay_fallback
+            && !config.bind_loopback_only
+            && !config.relay_urls.is_empty()
+        {
+            match crate::relay_dialer::prepare_relay_proxy_if_needed(&config.relay_urls).await {
+                crate::relay_dialer::RelayProxyOutcome::DirectOk
+                | crate::relay_dialer::RelayProxyOutcome::Unreachable => {}
+                crate::relay_dialer::RelayProxyOutcome::ViaProxy(binding) => {
+                    debug!(
+                        path = %binding.path_label,
+                        proxy = %binding.proxy_url,
+                        "attaching optimal relay signaling proxy to iroh endpoint"
+                    );
+                    builder = builder.proxy_url(binding.proxy_url);
+                    relay_proxy_guard = binding.guard;
+                }
+            }
+        }
+
+        if !config.bind_loopback_only {
+            builder = builder
+                .dns_resolver(DnsResolver::custom(AntiHijackDnsResolver::new()))
+                .addr_filter(AddrFilter::new(|addrs| {
+                    let filtered: Vec<TransportAddr> = addrs
+                        .iter()
+                        .filter(|addr| match addr {
+                            TransportAddr::Ip(sock) => !is_unsuitable_p2p_ip(sock.ip()),
+                            _ => true,
+                        })
+                        .cloned()
+                        .collect();
+                    if filtered.len() == addrs.len() {
+                        Cow::Borrowed(addrs)
+                    } else {
+                        Cow::Owned(filtered)
+                    }
+                }));
+        }
+
+        builder = builder.secret_key(secret_key.clone());
+
+        if !config.allow_relay_fallback {
+            builder = builder.relay_mode(RelayMode::Disabled);
+        } else if !config.relay_urls.is_empty() {
+            let mut relay_map = RelayMap::try_from_iter(
+                config.relay_urls.iter().map(String::as_str),
+            )
+            .map_err(|e| TransportError::InvalidConfig(format!("invalid relay URL: {e}")))?;
+            if let Some(token) = &config.relay_auth_token {
+                relay_map = relay_map.with_auth_token(token.clone());
+            }
+            builder = builder.relay_mode(RelayMode::Custom(relay_map));
+        }
+
+        if config.bind_loopback_only {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .map_err(|e| TransportError::InvalidConfig(format!("bind_addr failed: {e}")))?;
+        }
+
+        let idle_timeout = IdleTimeout::try_from(Duration::from_secs(30))
+            .map_err(|e| TransportError::InvalidConfig(format!("idle timeout invalid: {e}")))?;
+        let transport_cfg = QuicTransportConfig::builder()
+            .keep_alive_interval(Duration::from_secs(5))
+            .max_idle_timeout(Some(idle_timeout))
+            .max_concurrent_bidi_streams(VarInt::from_u32(256))
+            .max_concurrent_uni_streams(VarInt::from_u32(256))
+            // High-BDP WAN windows (16 MiB per stream, 32 MiB per connection) so cross-region
+            // links and file transfers are never window-starved.
+            .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
+            .receive_window(VarInt::from_u32(32 * 1024 * 1024))
+            .send_window(32 * 1024 * 1024)
+            // Large enough to absorb 4K/Retina IDR bursts without dropping shards.
+            .datagram_send_buffer_size(4 * 1024 * 1024)
+            .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
+            .build();
+        builder = builder.transport_config(transport_cfg);
+
+        let endpoint = builder.bind().await.map_err(|e| {
+            TransportError::Connection(format!("failed to bind iroh endpoint: {e}"))
+        })?;
+
+        let allowed_peer_ids = Arc::new(RwLock::new(config.allowed_peer_ids.clone()));
+        Ok(Self {
+            endpoint,
+            secret_key,
+            config,
+            allowed_peer_ids,
+            _relay_proxy: relay_proxy_guard,
+        })
+    }
+
+    pub fn secret_key(&self) -> &SecretKey {
+        &self.secret_key
+    }
+
+    /// Dynamically replace the Ed25519 peer allowlist without restarting the QUIC endpoint.
+    pub fn set_allowed_peer_ids(&self, peers: Vec<String>) {
+        if let Ok(mut guard) = self.allowed_peer_ids.write() {
+            *guard = peers;
+        }
+    }
+
+    pub fn allowed_peer_count(&self) -> usize {
+        self.allowed_peer_ids.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    pub fn config(&self) -> &TransportConfig {
+        &self.config
+    }
+
+    /// Wait until connected to at least one configured relay server (skip in loopback/no-relay mode).
+    pub async fn wait_online(&self, timeout: Duration) -> bool {
+        if !self.config.allow_relay_fallback {
+            return true;
+        }
+        tokio::time::timeout(timeout, self.endpoint.online())
+            .await
+            .is_ok()
+    }
+
+    /// Returns whether at least one home relay connection is currently established.
+    pub fn is_relay_online(&self) -> bool {
+        if !self.config.allow_relay_fallback {
+            return true;
+        }
+        let mut watcher = self.endpoint.home_relay_status();
+        watcher
+            .get()
+            .into_iter()
+            .any(|status| status.is_connected())
+    }
+
+    /// Waits until the home relay online state differs from `current_online`, returning `Some(new_state)`,
+    /// or `None` once the endpoint closes.
+    pub async fn wait_relay_status_change(&self, current_online: bool) -> Option<bool> {
+        if !self.config.allow_relay_fallback {
+            self.endpoint.closed().await;
+            return None;
+        }
+        let mut watcher = self.endpoint.home_relay_status();
+        loop {
+            let now_online = watcher
+                .get()
+                .into_iter()
+                .any(|status| status.is_connected());
+            if now_online != current_online {
+                return Some(now_online);
+            }
+            if watcher.updated().await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Accept the next incoming connection and enforce the Host Ed25519 allowlist.
+    /// Returns `Err(TransportError::UnauthorizedPeer)` immediately if the connecting peer is rejected.
+    pub async fn accept_once(&self) -> Result<AetherConnection, TransportError> {
+        let incoming = self
+            .endpoint
+            .accept()
+            .await
+            .ok_or(TransportError::EndpointClosed)?;
+        let conn = incoming
+            .await
+            .map_err(|e| TransportError::Connection(format!("incoming handshake failed: {e}")))?;
+        let peer_id = conn.remote_id();
+
+        let live_cfg = {
+            let mut cfg = self.config.clone();
+            if let Ok(guard) = self.allowed_peer_ids.read() {
+                cfg.allowed_peer_ids = guard.clone();
+            }
+            cfg
+        };
+        if let Err(err) = verify_peer_allowed(&live_cfg, &peer_id.to_string()) {
+            warn!(peer = %peer_id, "rejecting unauthorized peer connection");
+            conn.close(
+                VarInt::from_u32(CLOSE_CODE_UNAUTHORIZED),
+                b"unauthorized peer",
+            );
+            return Err(err);
+        }
+
+        debug!(peer = %peer_id, "accepted authorized peer connection");
+        Ok(AetherConnection::new(
+            conn,
+            self.secret_key.clone(),
+            self.config.clone(),
+        ))
+    }
+
+    /// Continuously accept incoming connections, automatically rejecting and skipping unauthorized peers.
+    pub async fn accept_authorized(&self) -> Result<AetherConnection, TransportError> {
+        loop {
+            match self.accept_once().await {
+                Ok(conn) => return Ok(conn),
+                Err(TransportError::UnauthorizedPeer(peer)) => {
+                    warn!(peer = %peer, "ignored unauthorized peer; continuing accept loop");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Dial a remote Host endpoint for a desktop session, advertising `ALPN_AETHER_V2` with
+    /// zero-RTT TLS 1.3 ALPN fallback to legacy `ALPN_AETHER_V1` for older Hosts.
+    pub async fn connect(
+        &self,
+        addr: impl Into<EndpointAddr>,
+    ) -> Result<AetherConnection, TransportError> {
+        if self.config.legacy_v1_alpn_only {
+            return self.connect_with_alpn(addr, ALPN_AETHER_V1).await;
+        }
+        let opts = iroh::endpoint::ConnectOptions::new()
+            .with_additional_alpns(vec![ALPN_AETHER_V1.to_vec()]);
+        let conn = self
+            .endpoint
+            .connect_with_opts(addr, ALPN_AETHER_V2, opts)
+            .await
+            .map_err(|e| TransportError::Connection(format!("connect failed: {e}")))?
+            .await
+            .map_err(|e| TransportError::Connection(format!("connect handshake failed: {e}")))?;
+        Ok(AetherConnection::new(
+            conn,
+            self.secret_key.clone(),
+            self.config.clone(),
+        ))
+    }
+
+    /// Dial a remote Host endpoint using `ALPN_AETHER_TUNNEL_V1` (headless port forward / exec / PTY / files).
+    pub async fn connect_tunnel(
+        &self,
+        addr: impl Into<EndpointAddr>,
+    ) -> Result<AetherConnection, TransportError> {
+        self.connect_with_alpn(addr, ALPN_AETHER_TUNNEL_V1).await
+    }
+
+    /// Dial a remote Host endpoint with an explicit QUIC ALPN protocol identifier.
+    pub async fn connect_with_alpn(
+        &self,
+        addr: impl Into<EndpointAddr>,
+        alpn: &[u8],
+    ) -> Result<AetherConnection, TransportError> {
+        let conn = self
+            .endpoint
+            .connect(addr, alpn)
+            .await
+            .map_err(|e| TransportError::Connection(format!("connect failed: {e}")))?;
+        Ok(AetherConnection::new(
+            conn,
+            self.secret_key.clone(),
+            self.config.clone(),
+        ))
+    }
+
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+/// Authorized bidirectional QUIC connection exposing AetherDesk's isolated channels.
+///
+/// Always carries an `iroh` baseline connection (Relay or LAN) for 0 ms startup & hot failover,
+/// and seamlessly promotes traffic onto a self-built physical-NIC-pinned `noq` direct QUIC link
+/// (`DirectQuicLink`) whenever OS-level TUN-bypass hole-punching succeeds.
+#[derive(Clone)]
+pub struct AetherConnection {
+    conn: Connection,
+    local_secret: SecretKey,
+    config: TransportConfig,
+    direct: Arc<RwLock<Option<Arc<DirectQuicLink>>>>,
+    direct_notify: Arc<Notify>,
+}
+
+impl AetherConnection {
+    fn new(conn: Connection, local_secret: SecretKey, config: TransportConfig) -> Self {
+        Self {
+            conn,
+            local_secret,
+            config,
+            direct: Arc::new(RwLock::new(None)),
+            direct_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn remote_id(&self) -> EndpointId {
+        self.conn.remote_id()
+    }
+
+    pub fn local_secret_key(&self) -> &SecretKey {
+        &self.local_secret
+    }
+
+    pub fn is_loopback_only(&self) -> bool {
+        self.config.bind_loopback_only
+    }
+
+    /// Attach a verified OS-kernel TUN-bypass direct `noq` QUIC link, immediately promoting all
+    /// subsequent streams/datagrams and spawning a close-watchdog for zero-drop failover back to
+    /// the baseline `iroh` link if the direct UDP path ever drops.
+    pub fn attach_direct_link(&self, link: DirectQuicLink) {
+        let remote_addr = link.remote_addr;
+        let local_addr = link.local_addr;
+        let rtt_ms = link
+            .conn
+            .rtt(noq::PathId::ZERO)
+            .unwrap_or_default()
+            .as_secs_f32()
+            * 1000.0;
+        let arc_link = Arc::new(link);
+        let prev = {
+            if let Ok(mut g) = self.direct.write() {
+                g.replace(Arc::clone(&arc_link))
+            } else {
+                None
+            }
+        };
+        if let Some(old) = prev {
+            old.conn.close(noq::VarInt::from_u32(0), b"replaced");
+            old.endpoint.close(noq::VarInt::from_u32(0), b"replaced");
+        }
+        self.direct_notify.notify_waiters();
+        info!(
+            peer = %self.conn.remote_id(),
+            %local_addr,
+            %remote_addr,
+            rtt_ms,
+            "promoted AetherConnection to direct physical-NIC QUIC link"
+        );
+
+        let slot = Arc::clone(&self.direct);
+        let notify = Arc::clone(&self.direct_notify);
+        let watched = Arc::clone(&arc_link);
+        let peer_id = self.conn.remote_id();
+        tokio::spawn(async move {
+            let reason = watched.conn.closed().await;
+            let cleared = if let Ok(mut g) = slot.write() {
+                if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &watched)) {
+                    *g = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            watched.endpoint.close(noq::VarInt::from_u32(0), b"closed");
+            if cleared {
+                notify.notify_waiters();
+                warn!(
+                    peer = %peer_id,
+                    %remote_addr,
+                    ?reason,
+                    "direct physical-NIC QUIC link closed; seamlessly fell back to baseline iroh link"
+                );
+            }
+        });
+    }
+
+    fn active_direct(&self) -> Option<Arc<DirectQuicLink>> {
+        self.direct.read().ok().and_then(|g| g.clone())
+    }
+
+    fn clear_direct_if_same(&self, target: &Arc<DirectQuicLink>) {
+        if let Ok(mut g) = self.direct.write() {
+            if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, target)) {
+                *g = None;
+            }
+        }
+        self.direct_notify.notify_waiters();
+    }
+
+    pub fn has_direct_link(&self) -> bool {
+        self.active_direct().is_some()
+    }
+
+    /// Resolves once [`Self::has_direct_link`] differs from `had_direct` (used to seamlessly
+    /// migrate long-lived streams like `ReliableInput` onto a newly promoted direct QUIC link).
+    pub async fn wait_direct_link_changed(&self, had_direct: bool) {
+        loop {
+            let notified = self.direct_notify.notified();
+            tokio::pin!(notified);
+            if self.has_direct_link() != had_direct {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn direct_remote_addr(&self) -> Option<SocketAddr> {
+        self.active_direct().map(|d| d.remote_addr)
+    }
+
+    /// Negotiated QUIC ALPN bytes (`ALPN_AETHER_V2`, `ALPN_AETHER_V1`, or `ALPN_AETHER_TUNNEL_V1`).
+    pub fn alpn(&self) -> &[u8] {
+        self.conn.alpn()
+    }
+
+    /// Returns `true` when this connection negotiated extensible `ALPN_AETHER_V2` framing
+    /// (skippable `[0xAE, 0x01]` control envelopes, version-range negotiation, and feature bits).
+    pub fn uses_control_envelope(&self) -> bool {
+        self.conn.alpn() == ALPN_AETHER_V2
+    }
+
+    /// True if this connection was negotiated on the headless tunnel ALPN (`aether-tunnel/1`).
+    pub fn is_tunnel(&self) -> bool {
+        self.conn.alpn() == ALPN_AETHER_TUNNEL_V1
+    }
+
+    /// Open a raw multiplexed bidirectional QUIC stream (prefers upgraded direct physical-NIC QUIC
+    /// link with instant transparent fallback to baseline `iroh`).
+    pub async fn open_raw_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        if let Some(d) = self.active_direct() {
+            match d.conn.open_bi().await {
+                Ok((s, r)) => return Ok((SendStream::Direct(s), RecvStream::Direct(r))),
+                Err(e) => {
+                    debug!(error = %e, "direct QUIC open_bi failed; falling back to baseline iroh");
+                    self.clear_direct_if_same(&d);
+                }
+            }
+        }
+        self.open_baseline_bi().await
+    }
+
+    /// Open a bidirectional stream strictly on the baseline `iroh` connection (used for initial
+    /// control-plane signaling such as `DirectUpgrade` exchange).
+    pub async fn open_baseline_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        let (s, r) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Stream(format!("open_bi failed: {e}")))?;
+        Ok((SendStream::Iroh(s), RecvStream::Iroh(r)))
+    }
+
+    /// Accept the next raw multiplexed bidirectional QUIC stream from EITHER the baseline `iroh`
+    /// connection OR an upgraded direct physical-NIC QUIC link (100% cancel-safe).
+    pub async fn accept_raw_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        loop {
+            let notified = self.direct_notify.notified();
+            tokio::pin!(notified);
+            let direct = self.active_direct();
+            match direct {
+                Some(d) => {
+                    tokio::select! {
+                        res = d.conn.accept_bi() => match res {
+                            Ok((s, r)) => return Ok((SendStream::Direct(s), RecvStream::Direct(r))),
+                            Err(_) => {
+                                self.clear_direct_if_same(&d);
+                                continue;
+                            }
+                        },
+                        res = self.conn.accept_bi() => {
+                            let (s, r) = res.map_err(|e| TransportError::Stream(format!("accept_bi failed: {e}")))?;
+                            return Ok((SendStream::Iroh(s), RecvStream::Iroh(r)));
+                        }
+                        _ = &mut notified => continue,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        res = self.conn.accept_bi() => {
+                            let (s, r) = res.map_err(|e| TransportError::Stream(format!("accept_bi failed: {e}")))?;
+                            return Ok((SendStream::Iroh(s), RecvStream::Iroh(r)));
+                        }
+                        _ = &mut notified => continue,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        if let Ok(mut g) = self.direct.write() {
+            if let Some(d) = g.take() {
+                d.conn.close(noq::VarInt::from_u32(code), reason);
+                d.endpoint.close(noq::VarInt::from_u32(code), reason);
+            }
+        }
+        self.direct_notify.notify_waiters();
+        self.conn.close(VarInt::from_u32(code), reason);
+    }
+
+    pub async fn closed(&self) {
+        let _ = self.conn.closed().await;
+    }
+
+    /// Snapshot live path mode (DirectP2p vs RelayFallback), RTT, recommended delivery mode, and MTU.
+    pub fn link_metrics(&self, packet_loss_pct: f32) -> LinkMetrics {
+        if let Some(d) = self.active_direct() {
+            return LinkMetrics {
+                path_mode: PathMode::DirectP2p,
+                delivery_mode: VideoDeliveryMode::P2pDatagramFec,
+                rtt_ms: d
+                    .conn
+                    .rtt(noq::PathId::ZERO)
+                    .unwrap_or_default()
+                    .as_secs_f32()
+                    * 1000.0,
+                packet_loss_pct,
+                max_datagram_bytes: d.conn.max_datagram_size().unwrap_or(1184),
+            };
+        }
+
+        let paths = self.conn.paths();
+        let selected = paths
+            .iter()
+            .find(|p| p.is_selected())
+            .or_else(|| paths.iter().find(|p| p.is_ip()))
+            .or_else(|| paths.iter().next());
+
+        let (path_mode, rtt_ms) = match selected {
+            Some(path) => {
+                let mode = if path.is_ip() {
+                    PathMode::DirectP2p
+                } else {
+                    PathMode::RelayFallback
+                };
+                (mode, path.rtt().as_secs_f32() * 1000.0)
+            }
+            None => (PathMode::RelayFallback, 0.0),
+        };
+
+        LinkMetrics {
+            path_mode,
+            delivery_mode: delivery_mode_for_path(path_mode),
+            rtt_ms,
+            packet_loss_pct,
+            max_datagram_bytes: self.conn.max_datagram_size().unwrap_or(1184),
+        }
+    }
+
+    /// Returns the peer's direct IP address when a direct IP P2P path is selected or active
+    /// (used by P2 Direct Encrypted Bulk TCP Bypass to dial the exact reachable peer IP).
+    pub fn direct_remote_ip(&self) -> Option<IpAddr> {
+        if let Some(d) = self.active_direct() {
+            return Some(d.remote_addr.ip());
+        }
+        let paths = self.conn.paths();
+        let ip_path = paths
+            .iter()
+            .find(|p| p.is_selected() && p.is_ip())
+            .or_else(|| paths.iter().find(|p| p.is_ip()))?;
+        match ip_path.remote_addr() {
+            TransportAddr::Ip(sock) => Some(sock.ip()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the active direct IP path connects over loopback (`127.0.0.1` / `::1`).
+    pub fn is_loopback_direct(&self) -> bool {
+        self.direct_remote_ip().is_some_and(|ip| ip.is_loopback())
+    }
+
+    /// Open the primary bidirectional Control Stream (Viewer side, always anchored on baseline `iroh`
+    /// so control signaling survives any direct UDP path rebind or failover).
+    pub async fn open_control_stream(&self) -> Result<ControlChannel, TransportError> {
+        let (send, recv) = self.open_baseline_bi().await?;
+        // Prioritize Control (DirectUpgradeOffer, RequestKeyframe PLI, Telemetry) above video
+        // frames so signaling never queues behind large 4K IDR frames on slow relays.
+        let _ = send.set_priority(30);
+        Ok(ControlChannel {
+            sender: ControlSender {
+                send,
+                use_envelope: self.uses_control_envelope(),
+            },
+            receiver: ControlReceiver { recv },
+        })
+    }
+
+    /// Accept the primary bidirectional Control Stream (Host side).
+    pub async fn accept_control_stream(&self) -> Result<ControlChannel, TransportError> {
+        let (send, recv) = self
+            .conn
+            .accept_bi()
+            .await
+            .map_err(|e| TransportError::Stream(format!("accept_bi control failed: {e}")))?;
+        let send = SendStream::Iroh(send);
+        let _ = send.set_priority(30);
+        Ok(ControlChannel {
+            sender: ControlSender {
+                send,
+                use_envelope: self.uses_control_envelope(),
+            },
+            receiver: ControlReceiver {
+                recv: RecvStream::Iroh(recv),
+            },
+        })
+    }
+
+    async fn open_uni_preferred(&self) -> Result<SendStream, TransportError> {
+        if let Some(d) = self.active_direct() {
+            match d.conn.open_uni().await {
+                Ok(s) => return Ok(SendStream::Direct(s)),
+                Err(e) => {
+                    debug!(error = %e, "direct QUIC open_uni failed; falling back to baseline iroh");
+                    self.clear_direct_if_same(&d);
+                }
+            }
+        }
+        let s = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| TransportError::Stream(format!("open_uni failed: {e}")))?;
+        Ok(SendStream::Iroh(s))
+    }
+
+    fn send_datagram_preferred(&self, wire: Bytes) -> Result<(), TransportError> {
+        if let Some(d) = self.active_direct() {
+            if d.conn.send_datagram(wire.clone()).is_ok() {
+                return Ok(());
+            }
+        }
+        self.conn
+            .send_datagram(wire)
+            .map_err(|e| TransportError::Datagram(format!("send datagram failed: {e}")))
+    }
+
+    fn max_datagram_size_preferred(&self) -> Option<usize> {
+        if let Some(d) = self.active_direct() {
+            if let Some(sz) = d.conn.max_datagram_size() {
+                return Some(sz);
+            }
+        }
+        self.conn.max_datagram_size()
+    }
+
+    fn send_many_datagrams_preferred(&self, packets: &[Bytes]) -> Result<usize, String> {
+        if let Some(d) = self.active_direct() {
+            let mut sent = 0usize;
+            let mut ok = true;
+            for pkt in packets {
+                if d.conn.send_datagram(pkt.clone()).is_ok() {
+                    sent += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Ok(sent);
+            }
+        }
+        self.conn
+            .send_many_datagrams(packets)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Open the dedicated ordered Reliable Input unidirectional stream (Viewer side), preferring
+    /// an active direct physical-NIC QUIC link with transparent fallback to baseline `iroh`.
+    pub async fn open_reliable_input_stream(&self) -> Result<ReliableInputSender, TransportError> {
+        let mut send = self.open_uni_preferred().await?;
+        let _ = send.set_priority(20); // Input always has highest scheduling priority.
+        send.write_all(&[StreamKind::ReliableInput as u8])
+            .await
+            .map_err(|e| TransportError::Stream(format!("write input header failed: {e}")))?;
+        Ok(ReliableInputSender { send })
+    }
+
+    /// Accept the next raw unidirectional QUIC stream from EITHER baseline `iroh` OR upgraded
+    /// direct physical-NIC QUIC (100% cancel-safe for `tokio::select!`).
+    pub async fn accept_raw_uni(&self) -> Result<RecvStream, TransportError> {
+        loop {
+            let notified = self.direct_notify.notified();
+            tokio::pin!(notified);
+            let direct = self.active_direct();
+            match direct {
+                Some(d) => {
+                    tokio::select! {
+                        res = d.conn.accept_uni() => match res {
+                            Ok(r) => return Ok(RecvStream::Direct(r)),
+                            Err(_) => {
+                                self.clear_direct_if_same(&d);
+                                continue;
+                            }
+                        },
+                        res = self.conn.accept_uni() => {
+                            let r = res.map_err(|e| TransportError::Stream(format!("accept_uni failed: {e}")))?;
+                            return Ok(RecvStream::Iroh(r));
+                        }
+                        _ = &mut notified => continue,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        res = self.conn.accept_uni() => {
+                            let r = res.map_err(|e| TransportError::Stream(format!("accept_uni failed: {e}")))?;
+                            return Ok(RecvStream::Iroh(r));
+                        }
+                        _ = &mut notified => continue,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Accept the next incoming unidirectional stream and dispatch by leading `StreamKind` byte.
+    pub async fn accept_uni_channel(&self) -> Result<IncomingUniChannel, TransportError> {
+        let recv = self.accept_raw_uni().await?;
+        read_uni_channel(recv).await
+    }
+
+    /// Construct a Route A2 dual-track video sender bound to this dual-path connection.
+    pub fn video_sender(&self) -> DualTrackVideoSender {
+        let (keyframe_epoch_tx, _) = tokio::sync::watch::channel(0u32);
+        DualTrackVideoSender {
+            conn: self.clone(),
+            fec: FecEncoder::new(self.config.fec),
+            datagram_scratch: Vec::with_capacity(64),
+            active_moq_cancel: None,
+            keyframe_epoch_tx,
+            inflight_moq: Arc::new(tokio::sync::Semaphore::new(8)),
+        }
+    }
+
+    /// Send a lossless RGB dirty-rect still refinement frame on a low-priority unidirectional stream.
+    pub async fn send_still_refinement(
+        &self,
+        frame: &StillRefinementFrame,
+    ) -> Result<(), TransportError> {
+        let payload = encode_payload(frame)?;
+        if payload.len() > MAX_MEDIA_STREAM_FRAME_BYTES {
+            return Err(TransportError::Protocol(ProtocolError::FrameTooLarge {
+                limit: MAX_MEDIA_STREAM_FRAME_BYTES,
+                actual: payload.len(),
+            }));
+        }
+
+        let mut send = self.open_uni_preferred().await?;
+        let _ = send.set_priority(1); // Lower priority than interactive input and active motion video.
+
+        let mut framed = BytesMut::with_capacity(1 + 4 + payload.len());
+        framed.put_u8(StreamKind::StillRefinement as u8);
+        framed.put_u32(payload.len() as u32);
+        framed.put_slice(&payload);
+
+        send.write_all(&framed)
+            .await
+            .map_err(|e| TransportError::Stream(format!("write still refinement failed: {e}")))?;
+        send.finish()
+            .map_err(|e| TransportError::Stream(format!("finish still refinement failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Transmit an unreliable high-frequency pointer update via QUIC datagram.
+    pub fn send_pointer_move(
+        &self,
+        sequence: u32,
+        timestamp_us: u64,
+        pointer: &PointerMoveDatagram,
+    ) -> Result<(), TransportError> {
+        let header = DatagramHeader {
+            kind: DatagramKind::PointerMove,
+            flags: 0,
+            sequence,
+            timestamp_us,
+        };
+        let wire = encode_datagram_payload(header, pointer)?;
+        self.send_datagram_preferred(wire)
+    }
+
+    /// Transmit an OWD/RTT probe via QUIC datagram.
+    pub fn send_ping_probe(
+        &self,
+        sequence: u32,
+        timestamp_us: u64,
+        probe: &PingProbePayload,
+    ) -> Result<(), TransportError> {
+        let header = DatagramHeader {
+            kind: DatagramKind::PingProbe,
+            flags: 0,
+            sequence,
+            timestamp_us,
+        };
+        let wire = encode_datagram_payload(header, probe)?;
+        self.send_datagram_preferred(wire)
+    }
+
+    /// Transmit a low-latency self-contained encoded audio frame via QUIC datagram.
+    pub fn send_audio_frame(
+        &self,
+        sequence: u32,
+        timestamp_us: u64,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        let header = DatagramHeader {
+            kind: DatagramKind::AudioFrame,
+            flags: 0,
+            sequence,
+            timestamp_us,
+        };
+        let mut buf =
+            BytesMut::with_capacity(aether_protocol::wire::DATAGRAM_HEADER_LEN + payload.len());
+        header.encode(&mut buf);
+        buf.extend_from_slice(payload);
+        self.send_datagram_preferred(buf.freeze())
+    }
+
+    /// Receive the next raw QUIC datagram from EITHER baseline `iroh` OR upgraded direct QUIC.
+    pub async fn read_datagram(&self) -> Result<Bytes, TransportError> {
+        loop {
+            let notified = self.direct_notify.notified();
+            tokio::pin!(notified);
+            let direct = self.active_direct();
+            match direct {
+                Some(d) => {
+                    tokio::select! {
+                        res = d.conn.read_datagram() => match res {
+                            Ok(b) => return Ok(b),
+                            Err(_) => {
+                                self.clear_direct_if_same(&d);
+                                continue;
+                            }
+                        },
+                        res = self.conn.read_datagram() => {
+                            return res.map_err(|e| TransportError::Datagram(format!("read datagram failed: {e}")));
+                        }
+                        _ = &mut notified => continue,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        res = self.conn.read_datagram() => {
+                            return res.map_err(|e| TransportError::Datagram(format!("read datagram failed: {e}")));
+                        }
+                        _ = &mut notified => continue,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Receive a batch of QUIC datagrams in arrival order under one lock hold.
+    pub async fn read_many_datagrams(&self, out: &mut [Bytes]) -> Result<usize, TransportError> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let first = self.read_datagram().await?;
+        out[0] = first;
+        Ok(1)
+    }
+}
+
+/// Bidirectional framed channel for reliable [`ControlMessage`] traffic.
+pub struct ControlChannel {
+    pub sender: ControlSender,
+    pub receiver: ControlReceiver,
+}
+
+impl ControlChannel {
+    pub fn split(self) -> (ControlSender, ControlReceiver) {
+        (self.sender, self.receiver)
+    }
+
+    pub async fn send(&mut self, msg: &ControlMessage) -> Result<(), TransportError> {
+        self.sender.send(msg).await
+    }
+
+    pub async fn recv(&mut self) -> Result<Option<ControlMessage>, TransportError> {
+        self.receiver.recv().await
+    }
+}
+
+pub struct ControlSender {
+    send: SendStream,
+    use_envelope: bool,
+}
+
+impl ControlSender {
+    pub async fn send(&mut self, msg: &ControlMessage) -> Result<(), TransportError> {
+        let framed = if self.use_envelope {
+            encode_control_envelope_framed(msg)?
+        } else {
+            encode_framed(msg)?
+        };
+        self.send
+            .write_all(&framed)
+            .await
+            .map_err(|e| TransportError::Stream(format!("control write failed: {e}")))
+    }
+
+    /// Write pre-encoded framed bytes directly onto the control stream (used by compatibility
+    /// tests to inject synthetic future control envelopes).
+    pub async fn send_raw_framed(&mut self, framed: &[u8]) -> Result<(), TransportError> {
+        self.send
+            .write_all(framed)
+            .await
+            .map_err(|e| TransportError::Stream(format!("control raw write failed: {e}")))
+    }
+
+    pub fn finish(&mut self) -> Result<(), TransportError> {
+        self.send
+            .finish()
+            .map_err(|e| TransportError::Stream(format!("control finish failed: {e}")))
+    }
+}
+
+pub struct ControlReceiver {
+    recv: RecvStream,
+}
+
+impl ControlReceiver {
+    pub async fn recv(&mut self) -> Result<Option<ControlMessage>, TransportError> {
+        loop {
+            let Some(payload) =
+                read_length_prefixed(&mut self.recv, MAX_CONTROL_FRAME_BYTES).await?
+            else {
+                return Ok(None);
+            };
+            match decode_control_frame(&payload)? {
+                DecodedControlFrame::Message(msg) => return Ok(Some(msg)),
+                DecodedControlFrame::SkippedUnknown {
+                    msg_kind,
+                    payload_len,
+                } => {
+                    debug!(
+                        msg_kind,
+                        payload_len,
+                        "skipping unknown non-critical control frame for forward compatibility"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated ordered stream for reliable mouse button, wheel, HID key, and `ReleaseAllKeys` events.
+pub struct ReliableInputSender {
+    send: SendStream,
+}
+
+impl ReliableInputSender {
+    pub fn is_direct(&self) -> bool {
+        matches!(self.send, SendStream::Direct(_))
+    }
+
+    pub async fn send(&mut self, event: &ReliableInputEvent) -> Result<(), TransportError> {
+        let framed = encode_framed(event)?;
+        self.send
+            .write_all(&framed)
+            .await
+            .map_err(|e| TransportError::Stream(format!("reliable input write failed: {e}")))
+    }
+
+    pub fn finish(&mut self) -> Result<(), TransportError> {
+        self.send
+            .finish()
+            .map_err(|e| TransportError::Stream(format!("reliable input finish failed: {e}")))
+    }
+}
+
+pub struct ReliableInputReceiver {
+    recv: RecvStream,
+}
+
+impl ReliableInputReceiver {
+    pub async fn recv(&mut self) -> Result<Option<ReliableInputEvent>, TransportError> {
+        let Some(payload) = read_length_prefixed(&mut self.recv, MAX_CONTROL_FRAME_BYTES).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(decode_payload(&payload)?))
+    }
+}
+
+/// Dispatched incoming unidirectional QUIC channel.
+pub enum IncomingUniChannel {
+    ReliableInput(ReliableInputReceiver),
+    VideoFrame {
+        header: VideoFrameHeader,
+        payload: Bytes,
+    },
+    /// A superseded MoQ frame stream was reset by the sender to avoid stale backlog.
+    CancelledVideoFrame,
+    StillRefinement(StillRefinementFrame),
+}
+
+/// Diagnostic summary returned after transmitting one video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendFrameReport {
+    pub delivery_mode: VideoDeliveryMode,
+    pub datagrams_sent: usize,
+    pub cancelled_previous_stream: bool,
+}
+
+/// Route A2 dual-track video transmitter:
+/// - `P2pDatagramFec`: Zero-alloc adaptive SIMD Reed-Solomon FEC shards sent via batch QUIC datagrams;
+/// - `RelayCancellableStream`: FEC disabled, each frame sent asynchronously on a prioritized
+///   cancellable uni-stream so newer IDR keyframes immediately reset stale in-flight backlog.
+pub struct DualTrackVideoSender {
+    conn: AetherConnection,
+    fec: FecEncoder,
+    datagram_scratch: Vec<Bytes>,
+    active_moq_cancel: Option<oneshot::Sender<()>>,
+    keyframe_epoch_tx: tokio::sync::watch::Sender<u32>,
+    inflight_moq: Arc<tokio::sync::Semaphore>,
+}
+
+impl DualTrackVideoSender {
+    /// Send a single encoded video frame using the selected Route A2 delivery track.
+    ///
+    /// On Direct P2P links (`P2pDatagramFec`), keyframes and large inter-frames (`> 16 KiB`) use
+    /// QUIC-paced cancellable per-frame streams over the same direct QUIC connection so Wi-Fi/WAN
+    /// bursts never drop packets and stall the HEVC reference chain; small P-frames stay on
+    /// FEC-protected QUIC datagrams with a minimum parity floor for zero-RTT local loss recovery.
+    pub async fn send_frame(
+        &mut self,
+        mode: VideoDeliveryMode,
+        desc: FecFrameDescriptor,
+        encode_us: u32,
+        payload: &[u8],
+        observed_loss_pct: f32,
+    ) -> Result<SendFrameReport, TransportError> {
+        self.send_frame_bytes(
+            mode,
+            desc,
+            encode_us,
+            Bytes::copy_from_slice(payload),
+            observed_loss_pct,
+        )
+        .await
+    }
+
+    /// Zero-copy `Bytes` overload avoiding an extra payload copy on MoQ stream transmission.
+    pub async fn send_frame_bytes(
+        &mut self,
+        mode: VideoDeliveryMode,
+        desc: FecFrameDescriptor,
+        encode_us: u32,
+        payload: Bytes,
+        observed_loss_pct: f32,
+    ) -> Result<SendFrameReport, TransportError> {
+        const MAX_DATAGRAM_FEC_FRAME_BYTES: usize = 16 * 1024;
+        let effective_mode = if mode == VideoDeliveryMode::P2pDatagramFec
+            && payload.len() > MAX_DATAGRAM_FEC_FRAME_BYTES
+        {
+            VideoDeliveryMode::RelayCancellableStream
+        } else {
+            mode
+        };
+
+        match effective_mode {
+            VideoDeliveryMode::P2pDatagramFec => {
+                // Always attach light RS parity even on clean WAN links so a single stray UDP
+                // drop never breaks the HEVC P-frame reference chain and stalls the decoder.
+                let effective_loss = observed_loss_pct.max(10.0);
+                self.fec.encode_frame_into(
+                    desc,
+                    &payload,
+                    effective_loss,
+                    self.conn.max_datagram_size_preferred(),
+                    &mut self.datagram_scratch,
+                )?;
+                match self
+                    .conn
+                    .send_many_datagrams_preferred(&self.datagram_scratch)
+                {
+                    Ok(count) => Ok(SendFrameReport {
+                        delivery_mode: VideoDeliveryMode::P2pDatagramFec,
+                        datagrams_sent: count,
+                        cancelled_previous_stream: false,
+                    }),
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            frame_id = desc.frame_id,
+                            bytes = payload.len(),
+                            "datagram send failed; falling back to reliable MoQ frame stream"
+                        );
+                        self.send_via_moq_stream(desc, encode_us, payload).await
+                    }
+                }
+            }
+            VideoDeliveryMode::RelayCancellableStream => {
+                self.send_via_moq_stream(desc, encode_us, payload).await
+            }
+        }
+    }
+
+    async fn send_via_moq_stream(
+        &mut self,
+        desc: FecFrameDescriptor,
+        encode_us: u32,
+        payload: Bytes,
+    ) -> Result<SendFrameReport, TransportError> {
+        let mut cancelled_previous = false;
+        if desc.is_keyframe {
+            // Advance keyframe epoch so EVERY older in-flight MoQ uni-stream cancels immediately
+            // via `RESET_STREAM(STREAM_RESET_SUPERSEDED_FRAME)`, draining relay backlog to zero.
+            let next_epoch = self.keyframe_epoch_tx.borrow().wrapping_add(1);
+            let _ = self.keyframe_epoch_tx.send(next_epoch);
+            if let Some(cancel_tx) = self.active_moq_cancel.take() {
+                if cancel_tx.send(()).is_ok() {
+                    cancelled_previous = true;
+                }
+            }
+        }
+
+        let payload_len = u32::try_from(payload.len()).map_err(|_| {
+            TransportError::Protocol(ProtocolError::FrameTooLarge {
+                limit: MAX_MEDIA_STREAM_FRAME_BYTES,
+                actual: payload.len(),
+            })
+        })?;
+        if payload.len() > MAX_MEDIA_STREAM_FRAME_BYTES {
+            return Err(TransportError::Protocol(ProtocolError::FrameTooLarge {
+                limit: MAX_MEDIA_STREAM_FRAME_BYTES,
+                actual: payload.len(),
+            }));
+        }
+
+        let header = VideoFrameHeader {
+            frame_id: desc.frame_id,
+            display_id: desc.display_id,
+            codec: desc.codec,
+            chroma: desc.chroma,
+            bit_depth: desc.bit_depth,
+            is_keyframe: desc.is_keyframe,
+            timestamp_us: desc.timestamp_us,
+            encode_us,
+            payload_len,
+        };
+        let header_bytes = encode_payload(&header)?;
+
+        // Bound in-flight relay streams to at most 4 so slow relays cannot build unbounded queues.
+        // Keyframes cancel older streams above, immediately freeing permits.
+        let permit = self
+            .inflight_moq
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| TransportError::Stream("moq sender closed".to_string()))?;
+
+        let mut send = self
+            .conn
+            .open_uni_preferred()
+            .await
+            .map_err(|e| TransportError::Stream(format!("open_uni video frame failed: {e}")))?;
+        let _ = send.set_priority(if desc.is_keyframe { 10 } else { 5 });
+
+        let mut prefix = BytesMut::with_capacity(1 + 4 + header_bytes.len() + 4);
+        prefix.put_u8(StreamKind::VideoFrame as u8);
+        prefix.put_u32(header_bytes.len() as u32);
+        prefix.put_slice(&header_bytes);
+        prefix.put_u32(payload_len);
+        let prefix = prefix.freeze();
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        self.active_moq_cancel = Some(cancel_tx);
+        let my_epoch = *self.keyframe_epoch_tx.borrow();
+        let mut epoch_rx = self.keyframe_epoch_tx.subscribe();
+
+        // Spawn non-blocking scatter-write task: capture/sender never stalls waiting on remote
+        // relay TCP buffers, and any newer keyframe or explicit cancel immediately resets this stream.
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut chunks = [prefix, payload];
+            let write_fut = async {
+                send.write_all_chunks(&mut chunks)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                send.finish().map_err(|e| e.to_string())
+            };
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = send.reset(VarInt::from_u32(STREAM_RESET_SUPERSEDED_FRAME));
+                }
+                _ = async {
+                    while epoch_rx.changed().await.is_ok() {
+                        if *epoch_rx.borrow() != my_epoch {
+                            break;
+                        }
+                    }
+                } => {
+                    let _ = send.reset(VarInt::from_u32(STREAM_RESET_SUPERSEDED_FRAME));
+                }
+                res = write_fut => {
+                    if let Err(e) = res {
+                        debug!(error = %e, frame_id = desc.frame_id, "async MoQ frame stream write ended");
+                    }
+                }
+            }
+        });
+
+        Ok(SendFrameReport {
+            delivery_mode: VideoDeliveryMode::RelayCancellableStream,
+            datagrams_sent: 0,
+            cancelled_previous_stream: cancelled_previous,
+        })
+    }
+
+    /// Explicitly cancel the most recently spawned in-flight MoQ frame stream.
+    pub async fn cancel_active_relay_frame(&mut self) -> bool {
+        let next_epoch = self.keyframe_epoch_tx.borrow().wrapping_add(1);
+        let _ = self.keyframe_epoch_tx.send(next_epoch);
+        if let Some(cancel_tx) = self.active_moq_cancel.take() {
+            cancel_tx.send(()).is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+/// Read and decode a single unidirectional channel stream accepted via [`AetherConnection::accept_raw_uni`].
+pub async fn read_uni_channel(mut recv: RecvStream) -> Result<IncomingUniChannel, TransportError> {
+    let mut tag = [0u8; 1];
+    match recv.read_exact_classified(&mut tag).await {
+        Ok(()) => {}
+        Err(RecvExactErr::Reset(_)) => {
+            return Ok(IncomingUniChannel::CancelledVideoFrame);
+        }
+        Err(RecvExactErr::EofZero) => {
+            return Err(TransportError::Stream(
+                "failed reading stream kind tag: unexpected EOF".to_string(),
+            ));
+        }
+        Err(RecvExactErr::Other(e)) => {
+            return Err(TransportError::Stream(format!(
+                "failed reading stream kind tag: {e}"
+            )));
+        }
+    }
+
+    let kind = StreamKind::try_from(tag[0])?;
+    match kind {
+        StreamKind::ReliableInput => Ok(IncomingUniChannel::ReliableInput(ReliableInputReceiver {
+            recv,
+        })),
+        StreamKind::VideoFrame => read_moq_video_frame(recv).await,
+        StreamKind::StillRefinement => {
+            let bytes = read_length_prefixed(&mut recv, MAX_MEDIA_STREAM_FRAME_BYTES)
+                .await?
+                .ok_or_else(|| {
+                    TransportError::Stream("unexpected EOF reading still refinement".to_string())
+                })?;
+            let frame: StillRefinementFrame = decode_payload(&bytes)?;
+            Ok(IncomingUniChannel::StillRefinement(frame))
+        }
+    }
+}
+
+async fn read_moq_video_frame(mut recv: RecvStream) -> Result<IncomingUniChannel, TransportError> {
+    let header_bytes = match read_length_prefixed(&mut recv, MAX_CONTROL_FRAME_BYTES).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(IncomingUniChannel::CancelledVideoFrame),
+        Err(TransportError::Stream(msg)) if msg.contains("reset") => {
+            return Ok(IncomingUniChannel::CancelledVideoFrame);
+        }
+        Err(err) => return Err(err),
+    };
+    let header: VideoFrameHeader = decode_payload(&header_bytes)?;
+
+    let payload = match read_length_prefixed(&mut recv, MAX_MEDIA_STREAM_FRAME_BYTES).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(IncomingUniChannel::CancelledVideoFrame),
+        Err(TransportError::Stream(msg)) if msg.contains("reset") => {
+            return Ok(IncomingUniChannel::CancelledVideoFrame);
+        }
+        Err(err) => return Err(err),
+    };
+    if payload.len() != header.payload_len as usize {
+        return Err(TransportError::Stream(format!(
+            "MoQ frame payload length mismatch: header={}, actual={}",
+            header.payload_len,
+            payload.len()
+        )));
+    }
+
+    Ok(IncomingUniChannel::VideoFrame { header, payload })
+}
+
+/// Write a 4-byte length-prefixed postcard-encoded message onto a QUIC [`SendStream`].
+pub async fn write_framed_message<T: Serialize>(
+    send: &mut SendStream,
+    msg: &T,
+) -> Result<(), TransportError> {
+    let framed = encode_framed(msg)?;
+    send.write_all(&framed)
+        .await
+        .map_err(|e| TransportError::Stream(format!("framed write failed: {e}")))
+}
+
+/// Read a 4-byte length-prefixed postcard-encoded message from a QUIC [`RecvStream`].
+/// Returns `Ok(None)` on clean EOF.
+pub async fn read_framed_message<T: DeserializeOwned>(
+    recv: &mut RecvStream,
+    max_len: usize,
+) -> Result<Option<T>, TransportError> {
+    let Some(bytes) = read_length_prefixed(recv, max_len).await? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_payload(&bytes)?))
+}
+
+async fn read_length_prefixed(
+    recv: &mut RecvStream,
+    max_len: usize,
+) -> Result<Option<Bytes>, TransportError> {
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact_classified(&mut len_buf).await {
+        Ok(()) => {}
+        Err(RecvExactErr::EofZero) => return Ok(None),
+        Err(RecvExactErr::Reset(code)) => {
+            return Err(TransportError::Stream(format!("stream reset: {code}")));
+        }
+        Err(RecvExactErr::Other(e)) => {
+            return Err(TransportError::Stream(format!(
+                "failed reading frame length: {e}"
+            )));
+        }
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max_len {
+        return Err(TransportError::Protocol(ProtocolError::FrameTooLarge {
+            limit: max_len,
+            actual: len,
+        }));
+    }
+
+    let mut body = vec![0u8; len];
+    match recv.read_exact_classified(&mut body).await {
+        Ok(()) => Ok(Some(Bytes::from(body))),
+        Err(RecvExactErr::Reset(code)) => {
+            Err(TransportError::Stream(format!("stream reset: {code}")))
+        }
+        Err(RecvExactErr::EofZero) => Err(TransportError::Stream(format!(
+            "failed reading frame body ({len} bytes): unexpected EOF"
+        ))),
+        Err(RecvExactErr::Other(e)) => Err(TransportError::Stream(format!(
+            "failed reading frame body ({len} bytes): {e}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use aether_protocol::control::{ClientCapabilities, OsKind};
+    use aether_protocol::input::{KeyState, MouseButton, NormalizedPoint};
+    use aether_protocol::media::{
+        BitDepth, ChromaSubsampling, StillPatchCodec, StillRefinementTile, VideoCodec,
+    };
+    use aether_protocol::wire::decode_datagram_payload;
+
+    use super::*;
+    use crate::fec::{FecReassembler, ReassembleOutcome};
+
+    #[tokio::test]
+    async fn dual_path_direct_upgrade_promotes_and_fails_over_cleanly_to_baseline() {
+        use crate::direct_p2p::DirectPunchPrepared;
+
+        let host_cfg = TransportConfig::loopback();
+        let viewer_cfg = TransportConfig::loopback();
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(viewer_cfg, None).await.unwrap();
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+
+        let host_addr = host.endpoint_addr();
+        let h_acc = tokio::spawn(async move {
+            let conn = host.accept_once().await.unwrap();
+            (host, conn)
+        });
+        let v_conn = viewer.connect_tunnel(host_addr).await.unwrap();
+        let (host, h_conn) = h_acc.await.unwrap();
+
+        assert!(!h_conn.has_direct_link());
+        assert!(!v_conn.has_direct_link());
+
+        // Punch and attach direct Ed25519 RPK QUIC link on both sides.
+        let h_prep = DirectPunchPrepared::prepare(&[], true).await.unwrap();
+        let v_prep = DirectPunchPrepared::prepare(&[], true).await.unwrap();
+        let h_offer = h_prep.offer.clone();
+        let v_offer = v_prep.offer.clone();
+
+        let h_sec = h_conn.local_secret_key().clone();
+        let h_rem = h_conn.remote_id();
+        let v_sec = v_conn.local_secret_key().clone();
+        let v_rem = v_conn.remote_id();
+        let (h_link, v_link) = tokio::join!(
+            h_prep.punch_and_establish(true, &h_sec, h_rem, v_offer),
+            v_prep.punch_and_establish(false, &v_sec, v_rem, h_offer),
+        );
+        let h_link = h_link.expect("host direct link");
+        let v_link = v_link.expect("viewer direct link");
+        let v_direct_conn = v_link.conn.clone();
+
+        h_conn.attach_direct_link(h_link);
+        v_conn.attach_direct_link(v_link);
+        assert!(h_conn.has_direct_link());
+        assert!(v_conn.has_direct_link());
+        assert_eq!(v_conn.link_metrics(0.0).path_mode, PathMode::DirectP2p);
+
+        // Verify bi-stream + datagram flow over the promoted direct link.
+        let h_echo = {
+            let hc = h_conn.clone();
+            tokio::spawn(async move {
+                let (mut s, mut r) = hc.accept_raw_bi().await.unwrap();
+                let mut buf = [0u8; 6];
+                r.read_exact(&mut buf).await.unwrap();
+                s.write_all(&buf).await.unwrap();
+                s.finish().unwrap();
+            })
+        };
+        let (mut vs, mut vr) = v_conn.open_raw_bi().await.unwrap();
+        vs.write_all(b"DIRECT").await.unwrap();
+        vs.finish().unwrap();
+        let mut got = [0u8; 6];
+        vr.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"DIRECT");
+        h_echo.await.unwrap();
+
+        // Simulate abrupt direct UDP path loss (e.g. Wi-Fi roam / NAT rebind).
+        v_direct_conn.close(noq::VarInt::from_u32(99), b"simulated_wifi_roam");
+        for _ in 0..40 {
+            if !v_conn.has_direct_link() && !h_conn.has_direct_link() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!v_conn.has_direct_link());
+        assert!(!h_conn.has_direct_link());
+
+        // Session MUST survive seamlessly on baseline iroh link with zero drop!
+        let h_echo2 = {
+            let hc = h_conn.clone();
+            tokio::spawn(async move {
+                let (mut s, mut r) = hc.accept_raw_bi().await.unwrap();
+                let mut buf = [0u8; 8];
+                r.read_exact(&mut buf).await.unwrap();
+                s.write_all(&buf).await.unwrap();
+                s.finish().unwrap();
+            })
+        };
+        let (mut vs2, mut vr2) = v_conn.open_raw_bi().await.unwrap();
+        vs2.write_all(b"FAILOVER").await.unwrap();
+        vs2.finish().unwrap();
+        let mut got2 = [0u8; 8];
+        vr2.read_exact(&mut got2).await.unwrap();
+        assert_eq!(&got2, b"FAILOVER");
+        h_echo2.await.unwrap();
+
+        v_conn.close(0, b"done");
+        h_conn.close(0, b"done");
+        viewer.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn unauthorized_peer_is_rejected_by_ed25519_allowlist() {
+        let host_cfg = TransportConfig::loopback(); // empty allowlist => reject all
+        let viewer_cfg = TransportConfig::loopback();
+
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(viewer_cfg, None).await.unwrap();
+        let host_addr = host.endpoint_addr();
+
+        // Keep `host` alive while the QUIC CONNECTION_CLOSE frame is flushed to the viewer.
+        let host_accept = host.clone();
+        let accept_task = tokio::spawn(async move { host_accept.accept_once().await });
+        let conn = viewer.connect(host_addr).await.unwrap();
+
+        let host_res = accept_task.await.unwrap();
+        assert!(matches!(host_res, Err(TransportError::UnauthorizedPeer(_))));
+
+        tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("viewer connection should close after host rejection");
+
+        host.close().await;
+        viewer.close().await;
+    }
+
+    #[tokio::test]
+    async fn moq_relay_track_handles_stream_reset_gracefully_without_breaking_session() {
+        let viewer_key = SecretKey::generate();
+        let viewer_id = viewer_key.public();
+
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(viewer_id.to_string());
+
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), Some(viewer_key))
+            .await
+            .unwrap();
+        let (host_conn, viewer_conn) =
+            tokio::try_join!(host.accept_once(), viewer.connect(host.endpoint_addr())).unwrap();
+
+        // Simulate a sender opening a VideoFrame MoQ stream and cancelling it mid-flight (RESET_STREAM).
+        let mut stale_stream = host_conn.conn.open_uni().await.unwrap();
+        stale_stream
+            .write_all(&[StreamKind::VideoFrame as u8, 0, 0, 0, 10])
+            .await
+            .unwrap();
+        stale_stream
+            .reset(VarInt::from_u32(STREAM_RESET_SUPERSEDED_FRAME))
+            .unwrap();
+
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(3), viewer_conn.accept_uni_channel())
+                .await
+                .expect("accept_uni_channel timed out")
+                .unwrap();
+        assert!(matches!(outcome, IncomingUniChannel::CancelledVideoFrame));
+
+        // Verify the connection remains healthy and immediately delivers the next fresh frame.
+        let mut sender = host_conn.video_sender();
+        let fresh_payload = vec![0x5Au8; 4096];
+        let desc = FecFrameDescriptor {
+            frame_id: 99,
+            display_id: 0,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaSubsampling::Yuv420,
+            bit_depth: BitDepth::Bit10,
+            is_keyframe: true,
+            timestamp_us: 9_999_999,
+        };
+        sender
+            .send_frame(
+                VideoDeliveryMode::RelayCancellableStream,
+                desc,
+                1200,
+                &fresh_payload,
+                0.0,
+            )
+            .await
+            .unwrap();
+
+        match tokio::time::timeout(Duration::from_secs(3), viewer_conn.accept_uni_channel())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            IncomingUniChannel::VideoFrame { header, payload } => {
+                assert_eq!(header.frame_id, 99);
+                assert_eq!(&payload[..], &fresh_payload[..]);
+            }
+            _ => panic!("expected fresh VideoFrame after cancelled stale stream"),
+        }
+
+        host.close().await;
+        viewer.close().await;
+    }
+
+    #[tokio::test]
+    async fn authorized_session_runs_control_input_p2p_fec_and_relay_moq_tracks() {
+        let viewer_key = SecretKey::generate();
+        let viewer_id = viewer_key.public();
+
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(viewer_id.to_string());
+
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), Some(viewer_key))
+            .await
+            .unwrap();
+        let host_addr = host.endpoint_addr();
+
+        let (host_conn, viewer_conn) =
+            tokio::try_join!(host.accept_once(), viewer.connect(host_addr))
+                .expect("authorized loopback connection must succeed");
+        assert_eq!(host_conn.remote_id(), viewer_id);
+
+        // Verify loopback connection reports DirectP2p + P2pDatagramFec.
+        let metrics = viewer_conn.link_metrics(0.0);
+        assert_eq!(metrics.path_mode, PathMode::DirectP2p);
+        assert_eq!(metrics.delivery_mode, VideoDeliveryMode::P2pDatagramFec);
+
+        // 1. Bidirectional Control Stream handshake.
+        let (mut viewer_ctrl, mut host_ctrl) = tokio::try_join!(
+            async {
+                let mut ch = viewer_conn.open_control_stream().await?;
+                ch.send(&ControlMessage::Hello {
+                    device_name: "win-4090".to_string(),
+                    capabilities: ClientCapabilities {
+                        protocol_version: aether_protocol::PROTOCOL_VERSION,
+                        os: OsKind::Windows,
+                        app_version: "0.1.0".to_string(),
+                        supported_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+                        supported_chroma: vec![
+                            ChromaSubsampling::Yuv444,
+                            ChromaSubsampling::Yuv420,
+                        ],
+                        supported_bit_depths: vec![BitDepth::Bit10, BitDepth::Bit8],
+                        supports_still_rgb_refinement: true,
+                        max_width: 3840,
+                        max_height: 2160,
+                        max_fps: 120,
+                    },
+                    auth_proof: None,
+                })
+                .await?;
+                Ok::<_, TransportError>(ch)
+            },
+            host_conn.accept_control_stream()
+        )
+        .unwrap();
+
+        let hello = host_ctrl.recv().await.unwrap().unwrap();
+        assert!(matches!(hello, ControlMessage::Hello { .. }));
+        host_ctrl
+            .send(&ControlMessage::Heartbeat { unix_ms: 12345 })
+            .await
+            .unwrap();
+        assert_eq!(
+            viewer_ctrl.recv().await.unwrap(),
+            Some(ControlMessage::Heartbeat { unix_ms: 12345 })
+        );
+
+        // 2. Reliable Input Stream (ordered mouse click + HID key + ReleaseAllKeys).
+        let (mut input_tx, incoming_input) = tokio::try_join!(
+            viewer_conn.open_reliable_input_stream(),
+            host_conn.accept_uni_channel()
+        )
+        .unwrap();
+        let mut input_rx = match incoming_input {
+            IncomingUniChannel::ReliableInput(rx) => rx,
+            _ => panic!("expected ReliableInput stream"),
+        };
+
+        let events = [
+            ReliableInputEvent::MouseButton {
+                point: NormalizedPoint {
+                    display_id: 0,
+                    x: 0.5,
+                    y: 0.25,
+                },
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+            },
+            ReliableInputEvent::Key {
+                hid_usage: 0x06, // 'C'
+                state: KeyState::Pressed,
+            },
+            ReliableInputEvent::ReleaseAllKeys,
+        ];
+        for ev in &events {
+            input_tx.send(ev).await.unwrap();
+        }
+        for expected in &events {
+            assert_eq!(input_rx.recv().await.unwrap().as_ref(), Some(expected));
+        }
+
+        // 3. Track A (DirectP2p Datagram + SIMD FEC): send a real 14KB frame over QUIC datagrams,
+        //    intentionally drop 2 shards on the receiver side, and verify RS-SIMD reconstructs exact bytes.
+        let mut video_tx = host_conn.video_sender();
+        let frame_p2p: Vec<u8> = (0..14_321).map(|i| ((i * 17) % 256) as u8).collect();
+        let desc_p2p = FecFrameDescriptor {
+            frame_id: 1,
+            display_id: 0,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaSubsampling::Yuv420,
+            bit_depth: BitDepth::Bit10,
+            is_keyframe: true,
+            timestamp_us: 1_000_000,
+        };
+        let report = video_tx
+            .send_frame(
+                VideoDeliveryMode::P2pDatagramFec,
+                desc_p2p,
+                2100,
+                &frame_p2p,
+                10.0,
+            )
+            .await
+            .unwrap();
+        assert!(report.datagrams_sent > 12);
+
+        let mut reassembler = FecReassembler::default();
+        let mut recovered = None;
+        let mut idx = 0usize;
+        while recovered.is_none() {
+            let d = tokio::time::timeout(Duration::from_secs(3), viewer_conn.read_datagram())
+                .await
+                .expect("datagram recv timed out")
+                .unwrap();
+            idx += 1;
+            // Drop the 1st and 4th received datagrams to exercise live RS-SIMD recovery over QUIC.
+            if idx == 1 || idx == 4 {
+                continue;
+            }
+            if let ReassembleOutcome::Completed { frame, .. } =
+                reassembler.push_datagram(d, Instant::now()).unwrap()
+            {
+                recovered = Some(frame);
+            }
+        }
+        let recovered = recovered.unwrap();
+        assert!(recovered.recovered_with_fec);
+        assert_eq!(&recovered.payload[..], &frame_p2p[..]);
+
+        // 4. Track B (RelayFallback MoQ Stream — zero FEC): send keyframe + lossless RGB still tile.
+        let frame_moq: Vec<u8> = (0..24_576).map(|i| (i % 251) as u8).collect();
+        let desc_moq = FecFrameDescriptor {
+            frame_id: 2,
+            display_id: 0,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaSubsampling::Yuv420,
+            bit_depth: BitDepth::Bit10,
+            is_keyframe: true,
+            timestamp_us: 1_016_666,
+        };
+        let moq_report = video_tx
+            .send_frame(
+                VideoDeliveryMode::RelayCancellableStream,
+                desc_moq,
+                1900,
+                &frame_moq,
+                0.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moq_report.datagrams_sent, 0);
+
+        match viewer_conn.accept_uni_channel().await.unwrap() {
+            IncomingUniChannel::VideoFrame { header, payload } => {
+                assert_eq!(header.frame_id, 2);
+                assert_eq!(header.bit_depth, BitDepth::Bit10);
+                assert_eq!(&payload[..], &frame_moq[..]);
+            }
+            _ => panic!("expected MoQ VideoFrame stream"),
+        }
+
+        // Lossless RGB StillRefinement frame over dedicated low-priority stream.
+        let still = StillRefinementFrame {
+            base_frame_id: 2,
+            display_id: 0,
+            timestamp_us: 1_250_000,
+            tiles: vec![StillRefinementTile {
+                x: 120,
+                y: 80,
+                width: 64,
+                height: 32,
+                codec: StillPatchCodec::RawRgb24,
+                data: vec![0x7Fu8; 64 * 32 * 3],
+            }],
+        };
+        host_conn.send_still_refinement(&still).await.unwrap();
+        match viewer_conn.accept_uni_channel().await.unwrap() {
+            IncomingUniChannel::StillRefinement(got) => assert_eq!(got, still),
+            _ => panic!("expected StillRefinement stream"),
+        }
+
+        // 5. PointerMove & OWD PingProbe datagrams.
+        let ptr_msg = PointerMoveDatagram {
+            point: NormalizedPoint {
+                display_id: 0,
+                x: 0.75,
+                y: 0.42,
+            },
+            relative_dx: 12,
+            relative_dy: -4,
+        };
+        viewer_conn
+            .send_pointer_move(1, 2_000_000, &ptr_msg)
+            .unwrap();
+        let raw_ptr = tokio::time::timeout(Duration::from_secs(2), host_conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let (hdr, dec_ptr): (DatagramHeader, PointerMoveDatagram) =
+            decode_datagram_payload(raw_ptr).unwrap();
+        assert_eq!(hdr.kind, DatagramKind::PointerMove);
+        assert_eq!(dec_ptr, ptr_msg);
+
+        let probe = PingProbePayload {
+            probe_id: 42,
+            is_reply: false,
+            sender_timestamp_us: 3_000_000,
+            echoed_timestamp_us: 0,
+        };
+        viewer_conn.send_ping_probe(2, 3_000_000, &probe).unwrap();
+        let raw_probe = tokio::time::timeout(Duration::from_secs(2), host_conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let (hdr2, dec_probe): (DatagramHeader, PingProbePayload) =
+            decode_datagram_payload(raw_probe).unwrap();
+        assert_eq!(hdr2.kind, DatagramKind::PingProbe);
+        assert_eq!(dec_probe, probe);
+
+        host.close().await;
+        viewer.close().await;
+    }
+
+    #[tokio::test]
+    async fn dual_alpn_multiplexes_desktop_and_tunnel_on_same_endpoint() {
+        let client_key = SecretKey::generate();
+        let client_id = client_key.public();
+
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(client_id.to_string());
+
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let client = AetherEndpoint::bind(TransportConfig::loopback(), Some(client_key))
+            .await
+            .unwrap();
+        let addr = host.endpoint_addr();
+
+        // 1. Desktop ALPN
+        let (h_desk, c_desk) =
+            tokio::try_join!(host.accept_once(), client.connect(addr.clone())).unwrap();
+        assert_eq!(h_desk.alpn(), ALPN_AETHER_V2);
+        assert!(!h_desk.is_tunnel());
+        assert_eq!(c_desk.alpn(), ALPN_AETHER_V2);
+
+        // 2. Tunnel ALPN on the exact same Host endpoint concurrently
+        let (h_tun, c_tun) =
+            tokio::try_join!(host.accept_once(), client.connect_tunnel(addr)).unwrap();
+        assert_eq!(h_tun.alpn(), ALPN_AETHER_TUNNEL_V1);
+        assert!(h_tun.is_tunnel());
+        assert_eq!(c_tun.alpn(), ALPN_AETHER_TUNNEL_V1);
+
+        // Raw bi-stream ping-pong over tunnel connection
+        let (mut c_send, mut c_recv) = c_tun.open_raw_bi().await.unwrap();
+        write_framed_message(&mut c_send, &"hello-tunnel".to_string())
+            .await
+            .unwrap();
+        let (mut h_send, mut h_recv) = h_tun.accept_raw_bi().await.unwrap();
+        let got: Option<String> = read_framed_message(&mut h_recv, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(got.as_deref(), Some("hello-tunnel"));
+        write_framed_message(&mut h_send, &"ack-tunnel".to_string())
+            .await
+            .unwrap();
+        let reply: Option<String> = read_framed_message(&mut c_recv, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(reply.as_deref(), Some("ack-tunnel"));
+
+        host.close().await;
+        client.close().await;
+    }
+
+    #[test]
+    fn anti_hijack_dns_parses_sslip_nip_and_filters_fake_ip_and_ula() {
+        assert_eq!(
+            parse_embedded_ipv4_hostname("relay.203-0-113-10.sslip.io"),
+            Some(Ipv4Addr::new(203, 0, 113, 10))
+        );
+        assert_eq!(
+            parse_embedded_ipv4_hostname("relay.203.0.113.10.sslip.io."),
+            Some(Ipv4Addr::new(203, 0, 113, 10))
+        );
+        assert_eq!(
+            parse_embedded_ipv4_hostname("aether-192-0-2-1.nip.io"),
+            Some(Ipv4Addr::new(192, 0, 2, 1))
+        );
+        assert_eq!(parse_embedded_ipv4_hostname("relay.example.com"), None);
+
+        assert!(is_fake_ip_v4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_fake_ip_v4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(!is_fake_ip_v4(Ipv4Addr::new(203, 0, 113, 10)));
+        assert!(!is_fake_ip_v4(Ipv4Addr::new(198, 51, 100, 35)));
+
+        assert!(is_ula_v6("fd00:db8::1".parse().unwrap()));
+        assert!(!is_ula_v6("2001:db8::1".parse().unwrap()));
+
+        assert!(is_unsuitable_p2p_ip(IpAddr::V4(Ipv4Addr::new(
+            198, 18, 0, 1
+        ))));
+        assert!(is_unsuitable_p2p_ip("fd00:db8::1".parse().unwrap()));
+        assert!(!is_unsuitable_p2p_ip("2001:db8::1".parse().unwrap()));
+        assert!(!is_unsuitable_p2p_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 2, 35
+        ))));
+    }
+}

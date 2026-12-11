@@ -1,0 +1,8 @@
+[bindings.kotlin]
+package_name = "com.aetherdesk.ffi"
+cdylib_name = "aether_mobile_ffi"
+
+[bindings.swift]
+module_name = "AetherMobileFFI"
+ffi_module_name = "AetherMobileFFIInternal"
+cdylib_name = "aether_mobile_ffi"

@@ -1,0 +1,21 @@
+# Verified Caddy reverse-proxy config when port 443 on the VPS is shared with other sites.
+#
+# Coexistence topology (verified live with iroh-relay v1.6.0):
+#   1) Caddy terminates public HTTPS/443 and auto-renews the Let's Encrypt cert for `relay.example.com`.
+#   2) `iroh-relay` mounts Caddy's cert directory read-only with `cert_mode = "Reloading"`,
+#      binds HTTPS on `127.0.0.1:3341`, and binds QAD QUIC directly on `0.0.0.0:7842/udp`.
+#   3) `versions 1.1` ensures HTTP/1.1 Upgrade / WebSocket handshakes pass cleanly to `iroh-relay`.
+#   4) `keepalive off` prevents Caddy's idle upstream pool from holding non-upgraded `/ping` connections
+#      open until `iroh-relay` aborts them after 30s with `EstablishTimeout` (WebSockets are unaffected).
+
+relay.example.com {
+    header -Server
+    reverse_proxy https://127.0.0.1:3341 {
+        flush_interval -1
+        transport http {
+            versions 1.1
+            keepalive off
+            tls_server_name relay.example.com
+        }
+    }
+}

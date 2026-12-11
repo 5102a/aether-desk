@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x86_64
+            os: windows-latest
+          - name: macOS Apple Silicon (ARM64)
+            os: macos-15
+          - name: Linux x86_64 (Ubuntu 24.04)
+            os: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Speed up Windows builds (exclude workspace from Defender)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo"
+
+      - name: Free disk space on Ubuntu runner
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android || true
+          df -h
+
+      - name: Install Linux desktop/audio build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libwayland-dev libvulkan-dev mesa-vulkan-drivers
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Build Windows and macOS desktop products
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        run: cargo build -p aether-desk -p aether-host -p aether-viewer
+
+  build-ios:
+    name: iOS device build
+    uses: ./.github/workflows/ios-device.yml
+
+  build-android-apk:
+    name: Build & Verify Android APK (arm64-v8a · 16 KB)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Install Linux host dependencies for uniffi-bindgen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+
+      - name: Set up Android SDK & NDK r27
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+          "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-android-arm64
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cross-compile aether-mobile-ffi (arm64-v8a, 16 KB page-aligned)
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+        run: |
+          set -euo pipefail
+          mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a
+          cargo ndk -t arm64-v8a build --release -p aether-mobile-ffi
+          rm -f apps/android/app/src/main/jniLibs/arm64-v8a/*.so
+          cp target/aarch64-linux-android/release/libaether_mobile_ffi.so \
+             apps/android/app/src/main/jniLibs/arm64-v8a/libaether_mobile_ffi.so
+
+      - name: Regenerate UniFFI Kotlin bindings
+        run: |
+          set -euo pipefail
+          cargo build -p aether-mobile-ffi
+          cargo run -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libaether_mobile_ffi.so \
+            --language kotlin \
+            --config crates/aether-mobile-ffi/uniffi.toml \
+            --out-dir apps/android/app/src/main/java \
+            --no-format
+
+      - name: Build Android APK (Debug)
+        working-directory: apps/android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Verify 16 KB ELF alignment for all packaged .so libraries
+        run: |
+          set -euo pipefail
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          TMP_UNZIP="$(mktemp -d)"
+          unzip -q apps/android/app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/*.so" -d "${TMP_UNZIP}"
+          for so in "${TMP_UNZIP}"/lib/arm64-v8a/*.so; do
+            echo "==> Checking ELF LOAD alignment: $(basename "${so}")"
+            "${READELF}" -l "${so}" | grep -E "LOAD"
+            if "${READELF}" -l "${so}" | awk '$1=="LOAD" { align=$NF; if (align != "0x4000" && align != "0x10000") exit 1 }'; then
+              echo "    OK (16 KB aligned)"
+            else
+              echo "    ERROR: $(basename "${so}") is NOT 16 KB page-aligned!" >&2
+              exit 1
+            fi
+          done
+          rm -rf "${TMP_UNZIP}"
+
+      - name: Upload CI Android Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-desk-android-arm64-debug-apk
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -1,0 +1,40 @@
+# Rust / Cargo & local build outputs
+/target/
+/dist/
+**/*.rs.bk
+
+# Native / C++ / Swift / Apple
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+.build/
+*.dSYM/
+*.ipa
+*.app
+
+# Android / Gradle
+apps/android/.gradle/
+apps/android/build/
+apps/android/**/build/
+apps/android/local.properties
+apps/android/app/src/main/jniLibs/
+apps/ios/Frameworks/
+*.apk
+*.aab
+
+# IDE & OS
+.vscode/
+.idea/
+.codex/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Secrets & local runtime configs
+*.key
+*.pem
+*.p12
+.env
+.env.*
+config.local.toml

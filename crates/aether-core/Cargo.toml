@@ -1,0 +1,38 @@
+[package]
+name = "aether-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+
+[dependencies]
+aether-media.workspace = true
+aether-platform.workspace = true
+aether-protocol.workspace = true
+aether-transport.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+image.workspace = true
+postcard.workspace = true
+qrcode.workspace = true
+reqwest.workspace = true
+rqrr.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+arboard.workspace = true
+cpal.workspace = true
+portable-pty.workspace = true

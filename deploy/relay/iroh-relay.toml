@@ -1,0 +1,46 @@
+# Private `iroh-relay` (v1.6+) configuration for AetherDesk (Route A2)
+#
+# Verified against `iroh-relay 1.6.0` schema (`iroh-relay/src/main.rs`).
+# NEVER commit real tokens, private keys, or production EndpointId secrets if repo becomes shared.
+
+# Enable encrypted relay forwarding (fallback when direct UDP hole-punching is blocked).
+enable_relay = true
+
+# Enable QUIC Address Discovery (QAD) over UDP/7842 so endpoints discover their external
+# NAT IP:port and upgrade from RelayFallback to DirectP2p in milliseconds.
+enable_quic_addr_discovery = true
+
+# Require relay protocol v3 to bind client handshake signatures to the dialed relay URL.
+min_protocol_version = "iroh-relay-v3"
+
+# Canonical HTTPS URL(s) that Host and Viewer clients dial (required for v3).
+relay_urls = ["https://relay.example.com/"]
+
+# Plain HTTP bind address (serves ACME HTTP-01 challenge / captive portal check).
+http_bind_addr = "[::]:80"
+
+# Prometheus metrics: keep disabled or bind strictly to loopback in production.
+enable_metrics = false
+metrics_bind_addr = "127.0.0.1:9090"
+
+# TLS termination directly in iroh-relay (recommended: enables both HTTPS/443 and QAD UDP/7842).
+[tls]
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+hostname = ["relay.example.com"]
+cert_mode = "LetsEncrypt"
+cert_dir = "/var/lib/iroh-relay/certs"
+prod_tls = true
+contact = "admin@example.com"
+
+# Private access control: prevent public abuse of your VPS bandwidth.
+# Option A (recommended for personal devices): allow only your own Host & Viewer EndpointIds:
+# [access]
+# allowlist = [
+#   "REPLACE_WITH_MAC_HOST_ENDPOINT_ID",
+#   "REPLACE_WITH_WIN_VIEWER_ENDPOINT_ID",
+# ]
+#
+# Option B: shared bearer token (can also be overridden via env `IROH_RELAY_ACCESS_TOKEN`):
+[access]
+shared_token = ["CHANGE_ME_VIA_ENV_IROH_RELAY_ACCESS_TOKEN"]

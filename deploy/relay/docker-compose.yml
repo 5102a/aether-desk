@@ -1,0 +1,20 @@
+services:
+  iroh-relay:
+    image: n0computer/iroh-relay:v1.6.0
+    container_name: aether-iroh-relay
+    restart: unless-stopped
+    command: ["--config-path", "/etc/iroh-relay/iroh-relay.toml"]
+    environment:
+      RUST_LOG: info
+      # Overrides `access.shared_token` in iroh-relay.toml without storing secrets in Git.
+      IROH_RELAY_ACCESS_TOKEN: ${IROH_RELAY_ACCESS_TOKEN:?set IROH_RELAY_ACCESS_TOKEN in .env}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "7842:7842/udp"
+    volumes:
+      - ./iroh-relay.toml:/etc/iroh-relay/iroh-relay.toml:ro
+      - iroh_relay_certs:/var/lib/iroh-relay/certs
+
+volumes:
+  iroh_relay_certs:

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">AetherDesk 远程触控服务：允许已信任的电脑端在远程控制本手机时模拟点击、滑动与返回手势。</string>
+</resources>

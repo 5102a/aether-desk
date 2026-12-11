@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a reproducible bug or regression in AetherDesk
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/5102a/aether-desk/security/advisories/new) instead of a public issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop GUI (AetherDesk)
+        - Host Daemon (aether-host)
+        - CLI Viewer / Tunnel (aether-viewer)
+        - Android App
+        - iOS App
+        - Transport / Relay / Networking
+        - Build / Packaging / CI
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & Environment
+      placeholder: "e.g. v0.5.1, Windows 11 x64 Viewer -> macOS 15 ARM64 Host"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Reproduction Steps
+      description: Clear steps to reproduce the issue and expected vs. actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Logs / Diagnostic Excerpt
+      description: Please remove any private relay URLs, tokens, or personal IPs before pasting.

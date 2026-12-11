@@ -1,0 +1,34 @@
+[package]
+name = "aether-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+
+[dependencies]
+aether-protocol.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+igd-next.workspace = true
+iroh.workspace = true
+netdev.workspace = true
+netwatch.workspace = true
+noq.workspace = true
+reed-solomon-simd.workspace = true
+ring.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }

@@ -1,0 +1,4543 @@
+//! Headless non-GUI tunnel engine over `ALPN_AETHER_TUNNEL_V1`.
+//!
+//! Provides multiplexed TCP port forwarding (local & reverse), streaming remote command execution
+//! (`exec`), interactive native PTY terminals (`portable-pty`), and SHA-256 verified bidirectional
+//! file transfers over the exact same Ed25519-authenticated `iroh` QUIC connection.
+
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aether_platform::current_os;
+use aether_platform::privacy::{execute_power_action, PrivacyCurtainController};
+use aether_protocol::control::{
+    DirectPunchOffer, PathMode, PrivacyScreenConfig, PrivacyScreenStatus, RemotePowerAction,
+};
+use aether_protocol::tunnel::{
+    AssistPairRequest, AssistPairResponse, AuditLogEntry, AuditQueryRequest, AuditQueryResponse,
+    BulkChannelOffer, BulkChannelPurpose, BulkChannelRequest, ExecEvent, ExecRequest, FileHashAlg,
+    FilePullHeader, FilePullRequest, FilePushRequest, FileRawPullHeader, FileRawPullRequest,
+    FileRawPushRequest, FileStreamFrame, FsEntry, FsListRequest, FsListResponse, FsMkdirRequest,
+    FsRemoveRequest, FsRenameRequest, PeerPermissions, PtyClientMessage, PtyOpenRequest,
+    PtyServerMessage, ReverseForwardAcceptHeader, ReverseForwardBindRequest,
+    ReverseForwardBindResponse, TcpForwardRequest, TunnelCapabilities, TunnelInfoResponse,
+    TunnelPingRequest, TunnelPingResponse, TunnelStatusResponse, TunnelStreamKind,
+    TunnelVersionResponse, FILE_TRANSFER_CHUNK_BYTES, MAX_TUNNEL_FRAME_BYTES,
+};
+use aether_transport::direct_p2p::DirectPunchPrepared;
+use aether_transport::iroh_backend::{
+    read_framed_message, write_framed_message, AetherConnection, RecvStream, SendStream, VarInt,
+};
+use aether_transport::p2p_boost::discover_physical_ips;
+use aether_transport::session::LinkMetrics;
+use aether_transport::EndpointId;
+use bytes::Bytes;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch, OnceCell};
+use tracing::{debug, info, warn};
+
+use crate::audit::{AssistCodeManager, AuditLogger};
+use crate::bulk_tcp::{
+    build_bulk_tcp_candidates, dial_bulk_tcp, generate_bulk_crypto, pipe_tcp_and_bulk_tcp,
+    recv_file_from_bulk_tcp, split_aead_tcp, stream_file_to_bulk_tcp, BulkTcpHub,
+};
+use crate::CoreError;
+
+/// Raw zero-copy file streaming chunk size (512 KiB) pipelined over a dedicated disk I/O thread.
+const RAW_FILE_CHUNK_BYTES: usize = 512 * 1024;
+/// QUIC stream reset error code emitted when a raw file transfer aborts mid-stream.
+const STREAM_RESET_FILE_ABORT: u32 = 0xF11E;
+/// TCP <-> QUIC port forwarding copy buffer size (256 KiB).
+const TCP_FORWARD_BUF_BYTES: usize = 256 * 1024;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Host-side runtime context shared across all concurrent tunnel connections.
+#[derive(Clone)]
+pub struct TunnelHostContext {
+    pub device_name: String,
+    pub capabilities: Arc<RwLock<TunnelCapabilities>>,
+    pub audit_tx: Option<mpsc::UnboundedSender<String>>,
+    pub privacy: PrivacyCurtainController,
+    pub audit_logger: Option<AuditLogger>,
+    pub allow_power_control: Arc<AtomicBool>,
+    pub peer_permissions: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    pub assist_codes: AssistCodeManager,
+    bulk_hub: Arc<OnceCell<Arc<BulkTcpHub>>>,
+}
+
+impl TunnelHostContext {
+    pub fn new(
+        device_name: impl Into<String>,
+        capabilities: Arc<RwLock<TunnelCapabilities>>,
+        audit_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Self {
+        Self {
+            device_name: device_name.into(),
+            capabilities,
+            audit_tx,
+            privacy: PrivacyCurtainController::new(),
+            audit_logger: None,
+            allow_power_control: Arc::new(AtomicBool::new(false)),
+            peer_permissions: Arc::new(RwLock::new(HashMap::new())),
+            assist_codes: AssistCodeManager::default(),
+            bulk_hub: Arc::new(OnceCell::new()),
+        }
+    }
+
+    pub fn with_privacy(mut self, privacy: PrivacyCurtainController) -> Self {
+        self.privacy = privacy;
+        self
+    }
+
+    pub fn with_audit_logger(mut self, logger: AuditLogger) -> Self {
+        self.audit_logger = Some(logger);
+        self
+    }
+
+    pub fn with_allow_power_control(mut self, allow: Arc<AtomicBool>) -> Self {
+        self.allow_power_control = allow;
+        self
+    }
+
+    pub fn with_peer_permissions(
+        mut self,
+        perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    ) -> Self {
+        self.peer_permissions = perms;
+        self
+    }
+
+    pub fn with_assist_codes(mut self, assist_codes: AssistCodeManager) -> Self {
+        self.assist_codes = assist_codes;
+        self
+    }
+
+    async fn ensure_bulk_hub(&self) -> Result<Arc<BulkTcpHub>, CoreError> {
+        self.bulk_hub
+            .get_or_try_init(BulkTcpHub::bind)
+            .await
+            .cloned()
+    }
+
+    pub fn current_capabilities(&self) -> TunnelCapabilities {
+        self.capabilities.read().map(|g| *g).unwrap_or_default()
+    }
+
+    pub fn peer_permissions_for(&self, peer_id: &str) -> PeerPermissions {
+        self.peer_permissions
+            .read()
+            .ok()
+            .and_then(|g| g.get(&peer_id.to_ascii_lowercase()).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn record_structured_audit(
+        &self,
+        peer_id: &str,
+        action: &str,
+        detail: impl Into<String>,
+        allowed: bool,
+    ) {
+        let d = detail.into();
+        if let Some(logger) = &self.audit_logger {
+            logger.record(peer_id, action, d.clone(), allowed);
+        }
+        self.log_audit(format!(
+            "[{}] {} ({}): {}",
+            if allowed { "OK" } else { "DENY" },
+            action,
+            peer_id,
+            d
+        ));
+    }
+
+    fn log_audit(&self, msg: impl Into<String>) {
+        let text = msg.into();
+        info!(audit = %text, "tunnel host event");
+        if let Some(tx) = &self.audit_tx {
+            let _ = tx.send(text);
+        }
+    }
+}
+
+/// Serve an authorized incoming `ALPN_AETHER_TUNNEL_V1` connection until it closes.
+///
+/// Each bidirectional QUIC stream carries an independent request (info, TCP forward, reverse bind,
+/// command exec, interactive PTY shell, file push, or file pull) and runs concurrently.
+pub async fn serve_tunnel_connection(conn: AetherConnection, ctx: TunnelHostContext) {
+    let peer_short = short_peer(&conn.remote_id());
+    ctx.log_audit(format!("已接入无画面隧道客户端 {peer_short}"));
+
+    loop {
+        let (send, recv) = match conn.accept_raw_bi().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                debug!(peer = %peer_short, error = %e, "tunnel accept_raw_bi ended");
+                break;
+            }
+        };
+
+        let conn_clone = conn.clone();
+        let ctx_clone = ctx.clone();
+        let peer_tag = peer_short.clone();
+        tokio::spawn(async move {
+            if let Err(err) =
+                dispatch_host_stream(conn_clone, send, recv, ctx_clone, &peer_tag).await
+            {
+                debug!(peer = %peer_tag, error = %err, "tunnel stream ended with error");
+            }
+        });
+    }
+
+    ctx.log_audit(format!("无画面隧道客户端 {peer_short} 已断开"));
+}
+
+async fn dispatch_host_stream(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let mut tag = [0u8; 1];
+    recv.read_exact(&mut tag)
+        .await
+        .map_err(|e| CoreError::Tunnel(format!("failed reading tunnel stream tag: {e}")))?;
+
+    let kind = match TunnelStreamKind::try_from(tag[0]) {
+        Ok(k) => k,
+        Err(err) => {
+            // Forward-compatibility: close only this single unsupported feature stream so a newer
+            // client probing an unimplemented tunnel feature never breaks the rest of the session.
+            debug!(
+                peer = %peer_short,
+                tag = tag[0],
+                "closing unsupported tunnel stream kind cleanly for cross-version compatibility"
+            );
+            let _ = send.finish();
+            return Err(err.into());
+        }
+    };
+    match kind {
+        TunnelStreamKind::Info => handle_host_info(&mut send, &ctx).await,
+        TunnelStreamKind::TcpForward => handle_host_tcp_forward(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::ReverseForwardBind => {
+            handle_host_reverse_bind(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::ReverseForwardAccept => Err(CoreError::Tunnel(
+            "unexpected client-initiated ReverseForwardAccept".into(),
+        )),
+        TunnelStreamKind::Exec => handle_host_exec(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::PtyShell => handle_host_pty(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::FilePush => handle_host_file_push(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::FilePull => handle_host_file_pull(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::FilePushRaw => {
+            handle_host_file_push_raw(send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::FilePullRaw => {
+            handle_host_file_pull_raw(send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::BulkChannelNegotiate => {
+            handle_host_bulk_negotiate(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::DirectUpgrade => {
+            handle_host_direct_upgrade(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::Version => handle_host_version(&mut send).await,
+        TunnelStreamKind::FsList => handle_host_fs_list(conn, send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::FsMkdir => handle_host_fs_mkdir(conn, send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::FsRemove => {
+            handle_host_fs_remove(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::FsRename => {
+            handle_host_fs_rename(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::Ping => handle_host_ping(send, recv, &ctx).await,
+        TunnelStreamKind::PrivacyScreen => {
+            handle_host_privacy_screen(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::PowerAction => {
+            handle_host_power_action(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::AuditQuery => handle_host_audit_query(send, recv, &ctx).await,
+        TunnelStreamKind::AssistPair => {
+            handle_host_assist_pair(conn, send, recv, &ctx, peer_short).await
+        }
+    }
+}
+
+fn now_unix_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+async fn handle_host_ping(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+) -> Result<(), CoreError> {
+    let req: TunnelPingRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before TunnelPingRequest".into()))?;
+    let resp = TunnelPingResponse {
+        echoed_client_unix_us: req.client_unix_us,
+        host_unix_us: now_unix_us(),
+        device_name: ctx.device_name.clone(),
+        os: current_os(),
+        privacy_active: ctx.privacy.is_active(),
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_fs_list(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: FsListRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before FsListRequest".into()))?;
+    let caps = ctx.current_capabilities();
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        ctx.record_structured_audit(peer_short, "fs_list", &req.path, false);
+        write_framed_message(
+            &mut send,
+            &FsListResponse {
+                ok: false,
+                resolved_path: String::new(),
+                parent_path: None,
+                entries: Vec::new(),
+                error: Some("被控端未开启文件浏览/传输权限".into()),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let raw = req.path.trim();
+    let dir = if raw.is_empty() || raw == "~" {
+        PathBuf::from(host_home_dir())
+    } else {
+        expand_tilde(raw)
+    };
+    let resolved = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let parent_path = resolved.parent().map(|p| p.to_string_lossy().to_string());
+
+    let mut entries = Vec::new();
+    match std::fs::read_dir(&resolved) {
+        Ok(rd) => {
+            for item in rd.flatten().take(2000) {
+                let name = item.file_name().to_string_lossy().to_string();
+                let path = item.path().to_string_lossy().to_string();
+                let meta = item.metadata().ok();
+                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let modified_unix_secs = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                entries.push(FsEntry {
+                    name,
+                    path,
+                    is_dir,
+                    size_bytes,
+                    modified_unix_secs,
+                });
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            write_framed_message(
+                &mut send,
+                &FsListResponse {
+                    ok: true,
+                    resolved_path: resolved.to_string_lossy().to_string(),
+                    parent_path,
+                    entries,
+                    error: None,
+                },
+            )
+            .await?;
+        }
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &FsListResponse {
+                    ok: false,
+                    resolved_path: resolved.to_string_lossy().to_string(),
+                    parent_path,
+                    entries: Vec::new(),
+                    error: Some(format!("读取目录失败: {e}")),
+                },
+            )
+            .await?;
+        }
+    }
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_fs_mkdir(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: FsMkdirRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before FsMkdirRequest".into()))?;
+    let caps = ctx.current_capabilities();
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        ctx.record_structured_audit(peer_short, "fs_mkdir", &req.path, false);
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err("被控端未开启文件权限"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let target = expand_tilde(req.path.trim());
+    let resp = match tokio::fs::create_dir_all(&target).await {
+        Ok(()) => {
+            ctx.record_structured_audit(peer_short, "fs_mkdir", target.display().to_string(), true);
+            TunnelStatusResponse::ok()
+        }
+        Err(e) => TunnelStatusResponse::err(format!("创建目录失败: {e}")),
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_fs_remove(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: FsRemoveRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before FsRemoveRequest".into()))?;
+    let caps = ctx.current_capabilities();
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        ctx.record_structured_audit(peer_short, "fs_remove", &req.path, false);
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err("被控端未开启文件权限"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let target = expand_tilde(req.path.trim());
+    // Safety guard: never allow deleting filesystem root.
+    if target.parent().is_none() || target.as_os_str().is_empty() {
+        write_framed_message(&mut send, &TunnelStatusResponse::err("禁止删除根目录")).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let res = match tokio::fs::metadata(&target).await {
+        Ok(m) if m.is_dir() => {
+            if req.recursive {
+                tokio::fs::remove_dir_all(&target).await
+            } else {
+                tokio::fs::remove_dir(&target).await
+            }
+        }
+        Ok(_) => tokio::fs::remove_file(&target).await,
+        Err(e) => Err(e),
+    };
+    let resp = match res {
+        Ok(()) => {
+            ctx.record_structured_audit(
+                peer_short,
+                "fs_remove",
+                target.display().to_string(),
+                true,
+            );
+            TunnelStatusResponse::ok()
+        }
+        Err(e) => TunnelStatusResponse::err(format!("删除失败: {e}")),
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_fs_rename(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: FsRenameRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before FsRenameRequest".into()))?;
+    let caps = ctx.current_capabilities();
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        ctx.record_structured_audit(peer_short, "fs_rename", &req.from, false);
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err("被控端未开启文件权限"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let from = expand_tilde(req.from.trim());
+    let to = expand_tilde(req.to.trim());
+    let resp = match tokio::fs::rename(&from, &to).await {
+        Ok(()) => {
+            ctx.record_structured_audit(
+                peer_short,
+                "fs_rename",
+                format!("{} -> {}", from.display(), to.display()),
+                true,
+            );
+            TunnelStatusResponse::ok()
+        }
+        Err(e) => TunnelStatusResponse::err(format!("重命名/移动失败: {e}")),
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_privacy_screen(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let cfg: PrivacyScreenConfig = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before PrivacyScreenConfig".into()))?;
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !peer_perms.privacy_screen {
+        ctx.record_structured_audit(peer_short, "privacy_screen", "denied by peer ACL", false);
+        write_framed_message(
+            &mut send,
+            &PrivacyScreenStatus {
+                active: ctx.privacy.is_active(),
+                blocking_local_input: false,
+                mode_summary: "无权限".into(),
+                error: Some("当前对端无权控制防窥屏".into()),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let status = ctx.privacy.apply(cfg);
+    ctx.record_structured_audit(
+        peer_short,
+        "privacy_screen",
+        format!("active={} mode={}", status.active, status.mode_summary),
+        status.error.is_none(),
+    );
+    write_framed_message(&mut send, &status).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_power_action(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let action: RemotePowerAction = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before RemotePowerAction".into()))?;
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !ctx.allow_power_control.load(Ordering::Relaxed) || !peer_perms.power_control {
+        ctx.record_structured_audit(peer_short, "power_action", format!("{action:?}"), false);
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err("被控端未开启「允许远端电源操作」权限（默认出于安全关闭）"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let resp = match execute_power_action(action) {
+        Ok(msg) => {
+            ctx.record_structured_audit(
+                peer_short,
+                "power_action",
+                format!("{action:?}: {msg}"),
+                true,
+            );
+            TunnelStatusResponse {
+                ok: true,
+                error: Some(msg),
+            }
+        }
+        Err(e) => {
+            ctx.record_structured_audit(
+                peer_short,
+                "power_action",
+                format!("{action:?} err: {e}"),
+                false,
+            );
+            TunnelStatusResponse::err(e.to_string())
+        }
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_audit_query(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+) -> Result<(), CoreError> {
+    let req: AuditQueryRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before AuditQueryRequest".into()))?;
+    let entries = ctx
+        .audit_logger
+        .as_ref()
+        .map(|l| l.read_recent(req.limit.clamp(1, 500) as usize))
+        .unwrap_or_default();
+    write_framed_message(&mut send, &AuditQueryResponse { entries }).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_assist_pair(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: AssistPairRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before AssistPairRequest".into()))?;
+    let peer_id = conn.remote_id().to_string();
+    let resp = match ctx
+        .assist_codes
+        .redeem(&req.code, &peer_id, Duration::from_secs(3600))
+    {
+        Ok(view_only) => {
+            if let Ok(mut g) = ctx.peer_permissions.write() {
+                g.insert(
+                    peer_id.to_ascii_lowercase(),
+                    if view_only {
+                        PeerPermissions::view_only()
+                    } else {
+                        PeerPermissions::default()
+                    },
+                );
+            }
+            ctx.record_structured_audit(
+                peer_short,
+                "assist_pair",
+                format!("client={} view_only={view_only}", req.client_device_name),
+                true,
+            );
+            AssistPairResponse {
+                ok: true,
+                host_name: ctx.device_name.clone(),
+                expires_in_secs: 3600,
+                error: None,
+            }
+        }
+        Err(err) => {
+            ctx.record_structured_audit(peer_short, "assist_pair", &err, false);
+            AssistPairResponse {
+                ok: false,
+                host_name: ctx.device_name.clone(),
+                expires_in_secs: 0,
+                error: Some(err),
+            }
+        }
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_version(send: &mut SendStream) -> Result<(), CoreError> {
+    let resp = TunnelVersionResponse {
+        app_version: crate::version::APP_VERSION.to_string(),
+        git_sha: crate::version::GIT_SHA.to_string(),
+        build_target: crate::version::BUILD_TARGET.to_string(),
+        release_target: crate::version::current_release_target().to_string(),
+        os: current_os(),
+        arch: std::env::consts::ARCH.to_string(),
+    };
+    write_framed_message(send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_direct_upgrade(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let client_offer: DirectPunchOffer = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF reading DirectUpgrade client offer".into()))?;
+    let prep = DirectPunchPrepared::prepare(&[], conn.is_loopback_only())
+        .await
+        .map_err(|e| CoreError::Tunnel(format!("prepare direct P2P failed: {e}")))?;
+    write_framed_message(&mut send, &prep.offer).await?;
+    let _ = send.finish();
+
+    let base_rtt = Duration::from_secs_f32((conn.link_metrics(0.0).rtt_ms / 1000.0).max(0.0));
+    let local_secret = conn.local_secret_key().clone();
+    let remote_id = conn.remote_id();
+    let ctx_log = ctx.clone();
+    let peer_label = peer_short.to_string();
+    tokio::spawn(async move {
+        match prep
+            .punch_and_establish_with_rtt(
+                true,
+                &local_secret,
+                remote_id,
+                client_offer,
+                Some(base_rtt),
+            )
+            .await
+        {
+            Ok(link) => {
+                let remote_addr = link.remote_addr;
+                conn.attach_direct_link(link);
+                ctx_log.log_audit(format!(
+                    "隧道已升级直连 P2P QUIC [{peer_label}] ({remote_addr})"
+                ));
+            }
+            Err(e) => {
+                debug!(peer = %peer_label, error = %e, "host tunnel direct P2P upgrade skipped/unreached");
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn handle_host_info(send: &mut SendStream, ctx: &TunnelHostContext) -> Result<(), CoreError> {
+    let info = TunnelInfoResponse {
+        device_name: ctx.device_name.clone(),
+        os: current_os(),
+        arch: std::env::consts::ARCH.to_string(),
+        home_dir: host_home_dir(),
+        capabilities: ctx.current_capabilities(),
+    };
+    write_framed_message(send, &info).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_tcp_forward(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: TcpForwardRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before TcpForwardRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    if !caps.allow_port_forward {
+        let resp = TunnelStatusResponse::err("被控端未开启「允许端口共享/转发」权限");
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let target_host = req.target_host.trim();
+    if target_host.is_empty() || req.target_port == 0 {
+        let resp = TunnelStatusResponse::err("无效的转发目标地址或端口");
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    if !caps.allow_lan_forward_targets && !is_loopback_host(target_host) {
+        let resp = TunnelStatusResponse::err(format!(
+            "被控端仅允许转发至本机 127.0.0.1/localhost（拒绝 {target_host}:{}）；如需访问局域网请在被控端开启局域网转发开关",
+            req.target_port
+        ));
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((target_host, req.target_port)),
+    )
+    .await
+    {
+        Ok(Ok(iter)) => iter.collect(),
+        Ok(Err(e)) => {
+            let resp = TunnelStatusResponse::err(format!(
+                "解析转发目标 {target_host}:{} 失败: {e}",
+                req.target_port
+            ));
+            write_framed_message(&mut send, &resp).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+        Err(_) => {
+            let resp = TunnelStatusResponse::err(format!(
+                "解析转发目标 {target_host}:{} 超时",
+                req.target_port
+            ));
+            write_framed_message(&mut send, &resp).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+
+    let chosen = if caps.allow_lan_forward_targets {
+        resolved.into_iter().next()
+    } else {
+        resolved.into_iter().find(|a| a.ip().is_loopback())
+    };
+
+    let Some(target_sock) = chosen else {
+        let resp = TunnelStatusResponse::err(format!(
+            "转发目标 {target_host}:{} 未解析到被允许的地址",
+            req.target_port
+        ));
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    };
+
+    let tcp = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target_sock))
+        .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            let resp = TunnelStatusResponse::err(format!("连接远端端口 {target_sock} 失败: {e}"));
+            write_framed_message(&mut send, &resp).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+        Err(_) => {
+            let resp = TunnelStatusResponse::err(format!("连接远端端口 {target_sock} 超时"));
+            write_framed_message(&mut send, &resp).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    write_framed_message(&mut send, &TunnelStatusResponse::ok()).await?;
+    debug!(peer = %peer_short, target = %target_sock, "tunnel TCP forward established");
+
+    let tx = Arc::new(AtomicU64::new(0));
+    let rx = Arc::new(AtomicU64::new(0));
+    pipe_tcp_and_quic(tcp, send, recv, tx, rx).await;
+    Ok(())
+}
+
+async fn handle_host_reverse_bind(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: ReverseForwardBindRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before ReverseForwardBindRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    if !caps.allow_port_forward {
+        let resp = ReverseForwardBindResponse {
+            ok: false,
+            bound_port: 0,
+            error: Some("被控端未开启「允许端口共享/转发」权限".into()),
+        };
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let listener = match TcpListener::bind(("127.0.0.1", req.remote_port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            let resp = ReverseForwardBindResponse {
+                ok: false,
+                bound_port: 0,
+                error: Some(format!(
+                    "绑定本机反向端口 127.0.0.1:{} 失败: {e}",
+                    req.remote_port
+                )),
+            };
+            write_framed_message(&mut send, &resp).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    let bound_port = listener.local_addr()?.port();
+    write_framed_message(
+        &mut send,
+        &ReverseForwardBindResponse {
+            ok: true,
+            bound_port,
+            error: None,
+        },
+    )
+    .await?;
+
+    ctx.log_audit(format!(
+        "反向端口共享已绑定 127.0.0.1:{bound_port} ← 客户端 {peer_short} (id={})",
+        req.forward_id
+    ));
+
+    let mut ctrl_buf = [0u8; 16];
+    loop {
+        tokio::select! {
+            _ = conn.closed() => break,
+            ctrl_read = recv.read(&mut ctrl_buf) => {
+                match ctrl_read {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(_)) => {}
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((tcp, peer_addr)) = accepted else { break };
+                let _ = tcp.set_nodelay(true);
+                let conn_c = conn.clone();
+                let forward_id = req.forward_id;
+                tokio::spawn(async move {
+                    let Ok((mut bi_send, bi_recv)) = conn_c.open_raw_bi().await else { return };
+                    if bi_send.write_all(&[TunnelStreamKind::ReverseForwardAccept as u8]).await.is_err() {
+                        return;
+                    }
+                    let hdr = ReverseForwardAcceptHeader {
+                        forward_id,
+                        peer_addr: peer_addr.to_string(),
+                    };
+                    if write_framed_message(&mut bi_send, &hdr).await.is_err() {
+                        return;
+                    }
+                    let tx = Arc::new(AtomicU64::new(0));
+                    let rx = Arc::new(AtomicU64::new(0));
+                    pipe_tcp_and_quic(tcp, bi_send, bi_recv, tx, rx).await;
+                });
+            }
+        }
+    }
+
+    let _ = send.finish();
+    ctx.log_audit(format!(
+        "反向端口共享已释放 127.0.0.1:{bound_port} (id={})",
+        req.forward_id
+    ));
+    Ok(())
+}
+
+async fn handle_host_exec(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: ExecRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before ExecRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    if !caps.allow_remote_terminal {
+        write_framed_message(
+            &mut send,
+            &ExecEvent::Exit {
+                code: -1,
+                error: Some("被控端未开启「允许远程终端与命令执行」权限".into()),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let summary = if req.args.is_empty() {
+        req.command.clone()
+    } else {
+        format!("{} {}", req.command, req.args.join(" "))
+    };
+    ctx.log_audit(format!("远端命令 [{peer_short}]: {summary}"));
+
+    let mut cmd = build_exec_command(&req);
+    if let Some(cwd) = &req.cwd {
+        let trimmed = cwd.trim();
+        if !trimmed.is_empty() {
+            cmd.current_dir(expand_tilde(trimmed));
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &ExecEvent::Exit {
+                    code: -1,
+                    error: Some(format!("启动命令失败: {e}")),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+
+    let (ev_tx, mut ev_rx) = mpsc::channel::<ExecEvent>(64);
+
+    if let Some(mut stdout) = child.stdout.take() {
+        let tx = ev_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(ExecEvent::Stdout(buf[..n].to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(mut stderr) = child.stderr.take() {
+        let tx = ev_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(ExecEvent::Stderr(buf[..n].to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(ev_tx);
+
+    while let Some(ev) = ev_rx.recv().await {
+        if write_framed_message(&mut send, &ev).await.is_err() {
+            let _ = child.kill().await;
+            return Ok(());
+        }
+    }
+
+    let exit_ev = match child.wait().await {
+        Ok(status) => ExecEvent::Exit {
+            code: status.code().unwrap_or(-1),
+            error: None,
+        },
+        Err(e) => ExecEvent::Exit {
+            code: -1,
+            error: Some(format!("等待进程退出失败: {e}")),
+        },
+    };
+    let _ = write_framed_message(&mut send, &exit_ev).await;
+    let _ = send.finish();
+    Ok(())
+}
+
+fn build_exec_command(req: &ExecRequest) -> tokio::process::Command {
+    let mut cmd = if req.args.is_empty() {
+        #[cfg(target_os = "windows")]
+        {
+            let mut c = tokio::process::Command::new("powershell.exe");
+            let script = format!(
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+                 $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+                 $LASTEXITCODE = 0;\n{}\n\
+                 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} elseif (-not $?) {{ exit 1 }}",
+                req.command
+            );
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ]);
+            c
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let shell = default_unix_shell();
+            let mut c = tokio::process::Command::new(&shell);
+            // Avoid `-l` (login shell) which re-sources `~/.zprofile` / conda / nvm on every single
+            // exec (measured 447-974ms on macOS!). Use `-f -c` on zsh (`NO_RCS`) with a cached login
+            // PATH snapshot so full zsh syntax & user tools work in ~2-5ms instead of ~600ms.
+            #[cfg(target_os = "macos")]
+            {
+                if shell.ends_with("/zsh") || shell == "zsh" {
+                    c.args(["-f", "-c", &req.command]);
+                } else {
+                    c.args(["-c", &req.command]);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            c.args(["-c", &req.command]);
+            c
+        }
+    } else {
+        let mut c = tokio::process::Command::new(&req.command);
+        c.args(&req.args);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env("PATH", enriched_macos_path());
+    }
+
+    cmd
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn handle_host_pty(
+    mut send: SendStream,
+    _recv: RecvStream,
+    _ctx: &TunnelHostContext,
+    _peer_short: &str,
+) -> Result<(), CoreError> {
+    write_framed_message(
+        &mut send,
+        &TunnelStatusResponse::err("移动端暂不支持作为 PTY 服务端"),
+    )
+    .await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn handle_host_pty(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: PtyOpenRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before PtyOpenRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    if !caps.allow_remote_terminal {
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err("被控端未开启「允许远程终端与命令执行」权限"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let pty_system = native_pty_system();
+    let pty_size = PtySize {
+        rows: req.rows.max(4),
+        cols: req.cols.max(20),
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let pair = match pty_system.openpty(pty_size) {
+        Ok(p) => p,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &TunnelStatusResponse::err(format!("创建本机 PTY 失败: {e}")),
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+
+    let cmd = build_pty_command(&req);
+    let mut child = match pair.slave.spawn_command(cmd) {
+        Ok(c) => c,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &TunnelStatusResponse::err(format!("启动 PTY Shell 失败: {e}")),
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    drop(pair.slave);
+
+    let mut killer = child.clone_killer();
+    let mut reader = match pair.master.try_clone_reader() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = killer.kill();
+            write_framed_message(
+                &mut send,
+                &TunnelStatusResponse::err(format!("打开 PTY 读取端失败: {e}")),
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    let mut writer = match pair.master.take_writer() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = killer.kill();
+            write_framed_message(
+                &mut send,
+                &TunnelStatusResponse::err(format!("打开 PTY 写入端失败: {e}")),
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    let master = Arc::new(Mutex::new(pair.master));
+
+    write_framed_message(&mut send, &TunnelStatusResponse::ok()).await?;
+    ctx.log_audit(format!(
+        "交互式 PTY 终端已启动 [{peer_short}] ({}x{})",
+        pty_size.cols, pty_size.rows
+    ));
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel::<i32>();
+
+    // Blocking PTY stdout/stderr reader thread
+    std::thread::Builder::new()
+        .name("aether-pty-reader".into())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+
+    // Blocking PTY stdin writer thread
+    std::thread::Builder::new()
+        .name("aether-pty-writer".into())
+        .spawn(move || {
+            while let Some(chunk) = in_rx.blocking_recv() {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+        })
+        .ok();
+
+    // Blocking child exit waiter thread
+    std::thread::Builder::new()
+        .name("aether-pty-waiter".into())
+        .spawn(move || {
+            let code = match child.wait() {
+                Ok(status) => status.exit_code() as i32,
+                Err(_) => -1,
+            };
+            let _ = exit_tx.send(code);
+        })
+        .ok();
+
+    // Forward PTY output -> QUIC SendStream
+    let out_task = tokio::spawn(async move {
+        let mut exit_code: Option<i32> = None;
+        loop {
+            tokio::select! {
+                maybe_chunk = out_rx.recv() => {
+                    match maybe_chunk {
+                        Some(chunk) => {
+                            if write_framed_message(&mut send, &PtyServerMessage::Output(chunk)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                res = &mut exit_rx, if exit_code.is_none() => {
+                    exit_code = Some(res.unwrap_or(0));
+                    // Drain any remaining buffered PTY output briefly before sending Exit
+                    while let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(80), out_rx.recv()).await {
+                        if write_framed_message(&mut send, &PtyServerMessage::Output(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        let final_code = match exit_code {
+            Some(c) => c,
+            None => tokio::time::timeout(Duration::from_millis(300), exit_rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0),
+        };
+        let _ = write_framed_message(
+            &mut send,
+            &PtyServerMessage::Exit {
+                code: final_code,
+                error: None,
+            },
+        )
+        .await;
+        let _ = send.finish();
+    });
+
+    // Forward QUIC RecvStream -> PTY stdin / resize / close
+    while let Ok(Some(msg)) =
+        read_framed_message::<PtyClientMessage>(&mut recv, MAX_TUNNEL_FRAME_BYTES).await
+    {
+        match msg {
+            PtyClientMessage::Input(bytes) => {
+                if in_tx.send(bytes).await.is_err() {
+                    break;
+                }
+            }
+            PtyClientMessage::Resize { cols, rows } => {
+                if let Ok(guard) = master.lock() {
+                    let _ = guard.resize(PtySize {
+                        rows: rows.max(4),
+                        cols: cols.max(20),
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+            }
+            PtyClientMessage::Close => break,
+        }
+    }
+
+    drop(in_tx);
+    let _ = killer.kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), out_task).await;
+    ctx.log_audit(format!("交互式 PTY 终端已关闭 [{peer_short}]"));
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn build_pty_command(req: &PtyOpenRequest) -> CommandBuilder {
+    let mut cmd = if let Some(shell) = req
+        .shell
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        CommandBuilder::new(shell)
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            let mut c = CommandBuilder::new("powershell.exe");
+            c.arg("-NoLogo");
+            c
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut c = CommandBuilder::new(default_unix_shell());
+            #[cfg(target_os = "macos")]
+            c.arg("-l");
+            c
+        }
+    };
+
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env("PATH", enriched_macos_path());
+    }
+    if let Some(cwd) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.cwd(expand_tilde(cwd));
+    } else {
+        cmd.cwd(host_home_dir());
+    }
+    cmd
+}
+
+async fn handle_host_file_push(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: FilePushRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before FilePushRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    if !caps.allow_file_transfer {
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err("被控端未开启「允许双向文件传输」权限"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let dest_path = expand_tilde(req.remote_path.trim());
+    if dest_path.exists() && !req.overwrite {
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err(format!(
+                "目标文件已存在且未允许覆盖：{}",
+                dest_path.display()
+            )),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                write_framed_message(
+                    &mut send,
+                    &TunnelStatusResponse::err(format!("创建目标目录失败: {e}")),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+        }
+    }
+
+    let part_path = temp_part_path(&dest_path);
+    let mut file = match tokio::fs::File::create(&part_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &TunnelStatusResponse::err(format!("创建临时文件失败: {e}")),
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+
+    write_framed_message(&mut send, &TunnelStatusResponse::ok()).await?;
+
+    let mut hasher = Sha256::new();
+    let mut received_bytes = 0u64;
+    let final_resp = loop {
+        match read_framed_message::<FileStreamFrame>(&mut recv, MAX_TUNNEL_FRAME_BYTES).await? {
+            Some(FileStreamFrame::Chunk(data)) => {
+                if let Err(e) = file.write_all(&data).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    break TunnelStatusResponse::err(format!("写入文件失败: {e}"));
+                }
+                hasher.update(&data);
+                received_bytes += data.len() as u64;
+            }
+            Some(FileStreamFrame::Finish { sha256_hex }) => {
+                if let Err(e) = file.flush().await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    break TunnelStatusResponse::err(format!("刷新文件缓冲失败: {e}"));
+                }
+                drop(file);
+                let actual_hex = hex_lower(&hasher.finalize());
+                if !actual_hex.eq_ignore_ascii_case(sha256_hex.trim()) {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    break TunnelStatusResponse::err(format!(
+                        "SHA-256 校验不一致：期望 {sha256_hex}，实际 {actual_hex}"
+                    ));
+                }
+                if dest_path.exists() && req.overwrite {
+                    let _ = tokio::fs::remove_file(&dest_path).await;
+                }
+                if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    break TunnelStatusResponse::err(format!("落盘重命名失败: {e}"));
+                }
+                ctx.log_audit(format!(
+                    "已接收文件 [{peer_short}] → {} ({received_bytes} bytes, sha256={})",
+                    dest_path.display(),
+                    &actual_hex[..12]
+                ));
+                break TunnelStatusResponse::ok();
+            }
+            Some(FileStreamFrame::Abort { error }) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                break TunnelStatusResponse::err(format!("客户端中止传输: {error}"));
+            }
+            None => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                break TunnelStatusResponse::err("传输提前断开（未收到 Finish 校验帧）");
+            }
+        }
+    };
+
+    let _ = write_framed_message(&mut send, &final_resp).await;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_file_pull(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: FilePullRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before FilePullRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    if !caps.allow_file_transfer {
+        write_framed_message(
+            &mut send,
+            &FilePullHeader {
+                ok: false,
+                size_bytes: 0,
+                error: Some("被控端未开启「允许双向文件传输」权限".into()),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let src_path = expand_tilde(req.remote_path.trim());
+    let mut file = match tokio::fs::File::open(&src_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &FilePullHeader {
+                    ok: false,
+                    size_bytes: 0,
+                    error: Some(format!("打开远端文件 {} 失败: {e}", src_path.display())),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        write_framed_message(
+            &mut send,
+            &FilePullHeader {
+                ok: false,
+                size_bytes: 0,
+                error: Some(format!("路径不是普通文件：{}", src_path.display())),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let size_bytes = meta.len();
+    write_framed_message(
+        &mut send,
+        &FilePullHeader {
+            ok: true,
+            size_bytes,
+            error: None,
+        },
+    )
+    .await?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FILE_TRANSFER_CHUNK_BYTES];
+    loop {
+        match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                write_framed_message(&mut send, &FileStreamFrame::Chunk(buf[..n].to_vec())).await?;
+            }
+            Err(e) => {
+                let _ = write_framed_message(
+                    &mut send,
+                    &FileStreamFrame::Abort {
+                        error: format!("读取远端文件失败: {e}"),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                return Ok(());
+            }
+        }
+    }
+
+    let sha256_hex = hex_lower(&hasher.finalize());
+    write_framed_message(
+        &mut send,
+        &FileStreamFrame::Finish {
+            sha256_hex: sha256_hex.clone(),
+        },
+    )
+    .await?;
+    let _ = send.finish();
+    ctx.log_audit(format!(
+        "已发送文件 [{peer_short}] ← {} ({size_bytes} bytes, sha256={})",
+        src_path.display(),
+        &sha256_hex[..12]
+    ));
+    Ok(())
+}
+
+enum StreamingHasher {
+    Blake3(Box<blake3::Hasher>),
+    Sha256(Sha256),
+}
+
+impl StreamingHasher {
+    fn new(alg: FileHashAlg) -> Self {
+        match alg {
+            FileHashAlg::Blake3 => Self::Blake3(Box::new(blake3::Hasher::new())),
+            FileHashAlg::Sha256 => Self::Sha256(Sha256::new()),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Blake3(h) => {
+                h.update(data);
+            }
+            Self::Sha256(h) => {
+                h.update(data);
+            }
+        }
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        match self {
+            Self::Blake3(h) => *h.finalize().as_bytes(),
+            Self::Sha256(h) => {
+                let d = h.finalize();
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&d);
+                out
+            }
+        }
+    }
+}
+
+/// Pipelined raw byte-stream sender: reads `size_bytes` from `file` on a blocking thread in
+/// 512 KiB chunks, computes `hash_alg` in parallel, streams raw `Bytes` directly via
+/// `SendStream::write_chunk` (0 postcard framing / 0 per-chunk realloc), and appends the 32-byte
+/// digest trailer.
+async fn stream_file_to_quic_raw(
+    file: std::fs::File,
+    size_bytes: u64,
+    hash_alg: FileHashAlg,
+    send: &mut SendStream,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<[u8; 32], CoreError> {
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let reader_task = tokio::task::spawn_blocking(move || -> Result<[u8; 32], CoreError> {
+        let mut reader = file;
+        let mut hasher = StreamingHasher::new(hash_alg);
+        let mut remaining = size_bytes;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(RAW_FILE_CHUNK_BYTES);
+            let mut buf = vec![0u8; to_read];
+            let mut filled = 0usize;
+            while filled < to_read {
+                match reader.read(&mut buf[filled..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = chunk_tx.blocking_send(Err(e));
+                        return Err(CoreError::Tunnel(
+                            "disk read error during raw file stream".into(),
+                        ));
+                    }
+                }
+            }
+            if filled == 0 {
+                return Err(CoreError::Tunnel(format!(
+                    "source file truncated mid-transfer ({remaining} bytes short)"
+                )));
+            }
+            buf.truncate(filled);
+            hasher.update(&buf);
+            remaining -= filled as u64;
+            if chunk_tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+                return Err(CoreError::Tunnel(
+                    "peer closed raw file receive stream early".into(),
+                ));
+            }
+        }
+        Ok(hasher.finalize())
+    });
+
+    let mut sent = 0u64;
+    on_progress(0, size_bytes);
+    while let Some(item) = chunk_rx.recv().await {
+        match item {
+            Ok(bytes) => {
+                let len = bytes.len() as u64;
+                if let Err(e) = send.write_chunk(bytes).await {
+                    let _ = send.reset(VarInt::from_u32(STREAM_RESET_FILE_ABORT));
+                    return Err(CoreError::Tunnel(format!(
+                        "raw file QUIC write_chunk failed: {e}"
+                    )));
+                }
+                sent += len;
+                on_progress(sent, size_bytes);
+            }
+            Err(io_err) => {
+                let _ = send.reset(VarInt::from_u32(STREAM_RESET_FILE_ABORT));
+                return Err(CoreError::Io(io_err));
+            }
+        }
+    }
+
+    let digest = match reader_task.await {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => {
+            let _ = send.reset(VarInt::from_u32(STREAM_RESET_FILE_ABORT));
+            return Err(e);
+        }
+        Err(join_err) => {
+            let _ = send.reset(VarInt::from_u32(STREAM_RESET_FILE_ABORT));
+            return Err(CoreError::Tunnel(format!(
+                "file reader thread panicked: {join_err}"
+            )));
+        }
+    };
+
+    if sent != size_bytes {
+        let _ = send.reset(VarInt::from_u32(STREAM_RESET_FILE_ABORT));
+        return Err(CoreError::Tunnel(format!(
+            "raw file byte count mismatch: sent {sent}, expected {size_bytes}"
+        )));
+    }
+
+    send.write_all(&digest)
+        .await
+        .map_err(|e| CoreError::Tunnel(format!("write raw file digest trailer failed: {e}")))?;
+    Ok(digest)
+}
+
+/// Pipelined raw byte-stream receiver: reads `size_bytes` zero-copy `Bytes` chunks from QUIC
+/// (`RecvStream::read_chunk`), pipes them to a dedicated blocking writer + hasher thread, then
+/// reads and verifies the trailing 32-byte digest.
+async fn recv_file_from_quic_raw(
+    recv: &mut RecvStream,
+    file: std::fs::File,
+    size_bytes: u64,
+    hash_alg: FileHashAlg,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<[u8; 32], CoreError> {
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Bytes>(4);
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<[u8; 32], CoreError> {
+        let mut writer = file;
+        let mut hasher = StreamingHasher::new(hash_alg);
+        while let Some(chunk) = chunk_rx.blocking_recv() {
+            hasher.update(&chunk);
+            writer.write_all(&chunk)?;
+        }
+        writer.flush()?;
+        Ok(hasher.finalize())
+    });
+
+    let mut remaining = size_bytes;
+    let mut received = 0u64;
+    on_progress(0, size_bytes);
+    while remaining > 0 {
+        let max_len = (remaining as usize).min(RAW_FILE_CHUNK_BYTES);
+        match recv.read_chunk(max_len).await {
+            Ok(Some(chunk)) => {
+                let len = chunk.len() as u64;
+                if chunk_tx.send(chunk).await.is_err() {
+                    break;
+                }
+                remaining -= len;
+                received += len;
+                on_progress(received, size_bytes);
+            }
+            Ok(None) => {
+                drop(chunk_tx);
+                let _ = writer_task.await;
+                return Err(CoreError::Tunnel(format!(
+                    "raw file stream closed early ({remaining} bytes remaining)"
+                )));
+            }
+            Err(e) => {
+                drop(chunk_tx);
+                let _ = writer_task.await;
+                return Err(CoreError::Tunnel(format!(
+                    "raw file QUIC read_chunk failed: {e}"
+                )));
+            }
+        }
+    }
+    drop(chunk_tx);
+
+    let mut expected_digest = [0u8; 32];
+    recv.read_exact(&mut expected_digest)
+        .await
+        .map_err(|e| CoreError::Tunnel(format!("missing 32-byte raw file digest trailer: {e}")))?;
+
+    let actual_digest = writer_task
+        .await
+        .map_err(|e| CoreError::Tunnel(format!("file writer thread panicked: {e}")))??;
+
+    if actual_digest != expected_digest {
+        return Err(CoreError::Tunnel(format!(
+            "{hash_alg:?} 校验不一致：期望 {}，实际 {}",
+            hex_lower(&expected_digest),
+            hex_lower(&actual_digest)
+        )));
+    }
+    Ok(actual_digest)
+}
+
+async fn handle_host_file_push_raw(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: FileRawPushRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before FileRawPushRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    if !caps.allow_file_transfer {
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err("被控端未开启「允许双向文件传输」权限"),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let dest_path = expand_tilde(req.remote_path.trim());
+    if dest_path.exists() && !req.overwrite {
+        write_framed_message(
+            &mut send,
+            &TunnelStatusResponse::err(format!(
+                "目标文件已存在且未允许覆盖：{}",
+                dest_path.display()
+            )),
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                write_framed_message(
+                    &mut send,
+                    &TunnelStatusResponse::err(format!("创建目标目录失败: {e}")),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+        }
+    }
+
+    let part_path = temp_part_path(&dest_path);
+    let file = match std::fs::File::create(&part_path) {
+        Ok(f) => f,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &TunnelStatusResponse::err(format!("创建临时文件失败: {e}")),
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+
+    write_framed_message(&mut send, &TunnelStatusResponse::ok()).await?;
+
+    let final_resp =
+        match recv_file_from_quic_raw(&mut recv, file, req.size_bytes, req.hash_alg, |_, _| {})
+            .await
+        {
+            Ok(digest) => {
+                if dest_path.exists() && req.overwrite {
+                    let _ = tokio::fs::remove_file(&dest_path).await;
+                }
+                match tokio::fs::rename(&part_path, &dest_path).await {
+                    Ok(()) => {
+                        let digest_hex = hex_lower(&digest);
+                        ctx.log_audit(format!(
+                            "已接收文件(raw) [{peer_short}] → {} ({} bytes, {:?}={})",
+                            dest_path.display(),
+                            req.size_bytes,
+                            req.hash_alg,
+                            &digest_hex[..12]
+                        ));
+                        TunnelStatusResponse::ok()
+                    }
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        TunnelStatusResponse::err(format!("落盘重命名失败: {e}"))
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                TunnelStatusResponse::err(e.to_string())
+            }
+        };
+
+    let _ = write_framed_message(&mut send, &final_resp).await;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_file_pull_raw(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: FileRawPullRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before FileRawPullRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    if !caps.allow_file_transfer {
+        write_framed_message(
+            &mut send,
+            &FileRawPullHeader {
+                ok: false,
+                size_bytes: 0,
+                hash_alg: req.preferred_hash,
+                error: Some("被控端未开启「允许双向文件传输」权限".into()),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let src_path = expand_tilde(req.remote_path.trim());
+    let file = match std::fs::File::open(&src_path) {
+        Ok(f) => f,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &FileRawPullHeader {
+                    ok: false,
+                    size_bytes: 0,
+                    hash_alg: req.preferred_hash,
+                    error: Some(format!("打开远端文件 {} 失败: {e}", src_path.display())),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        write_framed_message(
+            &mut send,
+            &FileRawPullHeader {
+                ok: false,
+                size_bytes: 0,
+                hash_alg: req.preferred_hash,
+                error: Some(format!("路径不是普通文件：{}", src_path.display())),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let size_bytes = meta.len();
+    write_framed_message(
+        &mut send,
+        &FileRawPullHeader {
+            ok: true,
+            size_bytes,
+            hash_alg: req.preferred_hash,
+            error: None,
+        },
+    )
+    .await?;
+
+    let digest =
+        stream_file_to_quic_raw(file, size_bytes, req.preferred_hash, &mut send, |_, _| {}).await?;
+    let _ = send.finish();
+    let digest_hex = hex_lower(&digest);
+    ctx.log_audit(format!(
+        "已发送文件(raw) [{peer_short}] ← {} ({size_bytes} bytes, {:?}={})",
+        src_path.display(),
+        req.preferred_hash,
+        &digest_hex[..12]
+    ));
+    Ok(())
+}
+
+fn bulk_offer_error(msg: impl Into<String>) -> BulkChannelOffer {
+    BulkChannelOffer {
+        ok: false,
+        error: Some(msg.into()),
+        port: 0,
+        candidate_addrs: Vec::new(),
+        session_token: [0u8; 16],
+        session_key: [0u8; 32],
+        nonce_c2s: [0u8; 12],
+        nonce_s2c: [0u8; 12],
+        file_size: 0,
+        hash_alg: FileHashAlg::Blake3,
+    }
+}
+
+async fn host_bulk_candidates(conn: &AetherConnection, port: u16) -> Vec<String> {
+    if conn.is_loopback_direct() {
+        return vec![format!("127.0.0.1:{port}")];
+    }
+    discover_physical_ips()
+        .await
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port).to_string())
+        .collect()
+}
+
+async fn handle_host_bulk_negotiate(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: BulkChannelRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before BulkChannelRequest".into()))?;
+
+    let caps = ctx.current_capabilities();
+    let hub = match ctx.ensure_bulk_hub().await {
+        Ok(h) => h,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &bulk_offer_error(format!("bulk TCP hub init failed: {e}")),
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+
+    match req.purpose {
+        BulkChannelPurpose::FilePush {
+            remote_path,
+            size_bytes,
+            overwrite,
+            hash_alg,
+        } => {
+            if !caps.allow_file_transfer {
+                write_framed_message(
+                    &mut send,
+                    &bulk_offer_error("被控端未开启「允许双向文件传输」权限"),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+            let dest_path = expand_tilde(remote_path.trim());
+            if dest_path.exists() && !overwrite {
+                write_framed_message(
+                    &mut send,
+                    &bulk_offer_error(format!(
+                        "目标文件已存在且未允许覆盖：{}",
+                        dest_path.display()
+                    )),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+            if let Some(parent) = dest_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                        write_framed_message(
+                            &mut send,
+                            &bulk_offer_error(format!("创建目标目录失败: {e}")),
+                        )
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                }
+            }
+            let part_path = temp_part_path(&dest_path);
+            let file = match std::fs::File::create(&part_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    write_framed_message(
+                        &mut send,
+                        &bulk_offer_error(format!("创建临时文件失败: {e}")),
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+            };
+
+            let crypto = generate_bulk_crypto()?;
+            let tcp_rx = hub.register_token(crypto.session_token);
+            let candidates = host_bulk_candidates(&conn, hub.port()).await;
+            write_framed_message(
+                &mut send,
+                &BulkChannelOffer {
+                    ok: true,
+                    error: None,
+                    port: hub.port(),
+                    candidate_addrs: candidates,
+                    session_token: crypto.session_token,
+                    session_key: crypto.session_key,
+                    nonce_c2s: crypto.nonce_c2s,
+                    nonce_s2c: crypto.nonce_s2c,
+                    file_size: size_bytes,
+                    hash_alg,
+                },
+            )
+            .await?;
+
+            let mut ctrl_eof = [0u8; 8];
+            let tcp_opt = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(3), tcp_rx) => {
+                    res.ok().and_then(Result::ok)
+                }
+                _ = recv.read(&mut ctrl_eof) => None,
+            };
+            let Some(tcp_stream) = tcp_opt else {
+                hub.cancel_token(&crypto.session_token);
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Ok(());
+            };
+
+            let (_bw, mut br) = split_aead_tcp(
+                tcp_stream,
+                &crypto.session_key,
+                crypto.nonce_c2s,
+                crypto.nonce_s2c,
+                false,
+            )?;
+            let final_resp = match recv_file_from_bulk_tcp(
+                &mut br,
+                file,
+                size_bytes,
+                hash_alg,
+                |_, _| {},
+            )
+            .await
+            {
+                Ok(digest) => {
+                    if dest_path.exists() && overwrite {
+                        let _ = tokio::fs::remove_file(&dest_path).await;
+                    }
+                    match tokio::fs::rename(&part_path, &dest_path).await {
+                        Ok(()) => {
+                            let digest_hex = hex_lower(&digest);
+                            ctx.log_audit(format!(
+                                    "已接收文件(direct-tcp) [{peer_short}] → {} ({size_bytes} bytes, {:?}={})",
+                                    dest_path.display(),
+                                    hash_alg,
+                                    &digest_hex[..12]
+                                ));
+                            TunnelStatusResponse::ok()
+                        }
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            TunnelStatusResponse::err(format!("落盘重命名失败: {e}"))
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    TunnelStatusResponse::err(e.to_string())
+                }
+            };
+
+            let _ = write_framed_message(&mut send, &final_resp).await;
+            let _ = send.finish();
+            Ok(())
+        }
+        BulkChannelPurpose::FilePull {
+            remote_path,
+            preferred_hash,
+        } => {
+            if !caps.allow_file_transfer {
+                write_framed_message(
+                    &mut send,
+                    &bulk_offer_error("被控端未开启「允许双向文件传输」权限"),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+            let src_path = expand_tilde(remote_path.trim());
+            let file = match std::fs::File::open(&src_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    write_framed_message(
+                        &mut send,
+                        &bulk_offer_error(format!("打开远端文件 {} 失败: {e}", src_path.display())),
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+            };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                write_framed_message(
+                    &mut send,
+                    &bulk_offer_error(format!("路径不是普通文件：{}", src_path.display())),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+            let size_bytes = meta.len();
+
+            let crypto = generate_bulk_crypto()?;
+            let tcp_rx = hub.register_token(crypto.session_token);
+            let candidates = host_bulk_candidates(&conn, hub.port()).await;
+            write_framed_message(
+                &mut send,
+                &BulkChannelOffer {
+                    ok: true,
+                    error: None,
+                    port: hub.port(),
+                    candidate_addrs: candidates,
+                    session_token: crypto.session_token,
+                    session_key: crypto.session_key,
+                    nonce_c2s: crypto.nonce_c2s,
+                    nonce_s2c: crypto.nonce_s2c,
+                    file_size: size_bytes,
+                    hash_alg: preferred_hash,
+                },
+            )
+            .await?;
+
+            let mut ctrl_eof = [0u8; 8];
+            let tcp_opt = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(3), tcp_rx) => {
+                    res.ok().and_then(Result::ok)
+                }
+                _ = recv.read(&mut ctrl_eof) => None,
+            };
+            let Some(tcp_stream) = tcp_opt else {
+                hub.cancel_token(&crypto.session_token);
+                return Ok(());
+            };
+
+            let (mut bw, _br) = split_aead_tcp(
+                tcp_stream,
+                &crypto.session_key,
+                crypto.nonce_c2s,
+                crypto.nonce_s2c,
+                false,
+            )?;
+            let digest =
+                stream_file_to_bulk_tcp(file, size_bytes, preferred_hash, &mut bw, |_, _| {})
+                    .await?;
+            let digest_hex = hex_lower(&digest);
+            ctx.log_audit(format!(
+                "已发送文件(direct-tcp) [{peer_short}] ← {} ({size_bytes} bytes, {:?}={})",
+                src_path.display(),
+                preferred_hash,
+                &digest_hex[..12]
+            ));
+            let _ = send.finish();
+            Ok(())
+        }
+        BulkChannelPurpose::TcpForward {
+            target_host,
+            target_port,
+        } => {
+            if !caps.allow_port_forward {
+                write_framed_message(
+                    &mut send,
+                    &bulk_offer_error("被控端未开启「允许端口共享/转发」权限"),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+            let target_host = target_host.trim();
+            if target_host.is_empty() || target_port == 0 {
+                write_framed_message(&mut send, &bulk_offer_error("无效的转发目标地址或端口"))
+                    .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+            if !caps.allow_lan_forward_targets && !is_loopback_host(target_host) {
+                write_framed_message(
+                    &mut send,
+                    &bulk_offer_error(format!(
+                        "被控端仅允许转发至本机 127.0.0.1/localhost（拒绝 {target_host}:{target_port}）"
+                    )),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+
+            let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((target_host, target_port)),
+            )
+            .await
+            {
+                Ok(Ok(iter)) => iter.collect(),
+                _ => {
+                    write_framed_message(
+                        &mut send,
+                        &bulk_offer_error(format!("解析转发目标 {target_host}:{target_port} 失败")),
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+            };
+            let chosen = if caps.allow_lan_forward_targets {
+                resolved.into_iter().next()
+            } else {
+                resolved.into_iter().find(|a| a.ip().is_loopback())
+            };
+            let Some(target_sock) = chosen else {
+                write_framed_message(&mut send, &bulk_offer_error("转发目标未解析到被允许的地址"))
+                    .await?;
+                let _ = send.finish();
+                return Ok(());
+            };
+            let target_tcp = match tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpStream::connect(target_sock),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    write_framed_message(
+                        &mut send,
+                        &bulk_offer_error(format!("连接远端端口 {target_sock} 失败")),
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+            };
+            let _ = target_tcp.set_nodelay(true);
+
+            let crypto = generate_bulk_crypto()?;
+            let tcp_rx = hub.register_token(crypto.session_token);
+            let candidates = host_bulk_candidates(&conn, hub.port()).await;
+            write_framed_message(
+                &mut send,
+                &BulkChannelOffer {
+                    ok: true,
+                    error: None,
+                    port: hub.port(),
+                    candidate_addrs: candidates,
+                    session_token: crypto.session_token,
+                    session_key: crypto.session_key,
+                    nonce_c2s: crypto.nonce_c2s,
+                    nonce_s2c: crypto.nonce_s2c,
+                    file_size: 0,
+                    hash_alg: FileHashAlg::Blake3,
+                },
+            )
+            .await?;
+
+            let mut ctrl_eof = [0u8; 8];
+            let tcp_opt = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(3), tcp_rx) => {
+                    res.ok().and_then(Result::ok)
+                }
+                _ = recv.read(&mut ctrl_eof) => None,
+            };
+            let Some(bulk_stream) = tcp_opt else {
+                hub.cancel_token(&crypto.session_token);
+                return Ok(());
+            };
+
+            let (bw, br) = split_aead_tcp(
+                bulk_stream,
+                &crypto.session_key,
+                crypto.nonce_c2s,
+                crypto.nonce_s2c,
+                false,
+            )?;
+            let tx = Arc::new(AtomicU64::new(0));
+            let rx = Arc::new(AtomicU64::new(0));
+            pipe_tcp_and_bulk_tcp(target_tcp, bw, br, tx, rx).await;
+            let _ = send.finish();
+            Ok(())
+        }
+    }
+}
+
+// ============================================================================
+// Client-side Tunnel API
+// ============================================================================
+
+/// Captured result of a non-interactive remote command execution (`exec`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+}
+
+/// Live stats for an active local or reverse port-forwarding rule.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForwardStats {
+    pub active_connections: u32,
+    pub total_connections: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+}
+
+/// Handle controlling a running local TCP port-forwarding listener (`local -> remote`).
+pub struct ActiveLocalForward {
+    pub bound_addr: SocketAddr,
+    pub target_host: String,
+    pub target_port: u16,
+    stop_tx: watch::Sender<bool>,
+    active_conns: Arc<AtomicU32>,
+    total_conns: Arc<AtomicU64>,
+    bytes_tx: Arc<AtomicU64>,
+    bytes_rx: Arc<AtomicU64>,
+}
+
+impl ActiveLocalForward {
+    pub fn stats(&self) -> ForwardStats {
+        ForwardStats {
+            active_connections: self.active_conns.load(Ordering::Relaxed),
+            total_connections: self.total_conns.load(Ordering::Relaxed),
+            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
+            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+impl Drop for ActiveLocalForward {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Handle controlling a running reverse TCP port-forwarding rule (`remote -> local`).
+pub struct ActiveReverseForward {
+    pub forward_id: u32,
+    pub bound_remote_port: u16,
+    pub local_target: SocketAddr,
+    stop_tx: watch::Sender<bool>,
+    reverse_table: Arc<Mutex<HashMap<u32, ReverseTargetEntry>>>,
+    active_conns: Arc<AtomicU32>,
+    total_conns: Arc<AtomicU64>,
+    bytes_tx: Arc<AtomicU64>,
+    bytes_rx: Arc<AtomicU64>,
+}
+
+impl ActiveReverseForward {
+    pub fn stats(&self) -> ForwardStats {
+        ForwardStats {
+            active_connections: self.active_conns.load(Ordering::Relaxed),
+            total_connections: self.total_conns.load(Ordering::Relaxed),
+            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
+            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+        if let Ok(mut guard) = self.reverse_table.lock() {
+            guard.remove(&self.forward_id);
+        }
+    }
+}
+
+impl Drop for ActiveReverseForward {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Clone)]
+struct ReverseTargetEntry {
+    local_target: SocketAddr,
+    active_conns: Arc<AtomicU32>,
+    total_conns: Arc<AtomicU64>,
+    bytes_tx: Arc<AtomicU64>,
+    bytes_rx: Arc<AtomicU64>,
+}
+
+/// Client-side handle to a live interactive remote PTY shell.
+pub struct PtyClientSession {
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl PtyClientSession {
+    pub fn split(self) -> (PtyClientWriter, PtyClientReader) {
+        (
+            PtyClientWriter { send: self.send },
+            PtyClientReader { recv: self.recv },
+        )
+    }
+
+    pub async fn send_input(&mut self, bytes: Vec<u8>) -> Result<(), CoreError> {
+        write_framed_message(&mut self.send, &PtyClientMessage::Input(bytes)).await?;
+        Ok(())
+    }
+
+    pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<(), CoreError> {
+        write_framed_message(&mut self.send, &PtyClientMessage::Resize { cols, rows }).await?;
+        Ok(())
+    }
+
+    pub async fn close(&mut self) -> Result<(), CoreError> {
+        let _ = write_framed_message(&mut self.send, &PtyClientMessage::Close).await;
+        let _ = self.send.finish();
+        Ok(())
+    }
+
+    pub async fn recv(&mut self) -> Result<Option<PtyServerMessage>, CoreError> {
+        Ok(read_framed_message(&mut self.recv, MAX_TUNNEL_FRAME_BYTES).await?)
+    }
+}
+
+pub struct PtyClientWriter {
+    send: SendStream,
+}
+
+impl PtyClientWriter {
+    pub async fn send_input(&mut self, bytes: Vec<u8>) -> Result<(), CoreError> {
+        write_framed_message(&mut self.send, &PtyClientMessage::Input(bytes)).await?;
+        Ok(())
+    }
+
+    pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<(), CoreError> {
+        write_framed_message(&mut self.send, &PtyClientMessage::Resize { cols, rows }).await?;
+        Ok(())
+    }
+
+    pub async fn close(&mut self) {
+        let _ = write_framed_message(&mut self.send, &PtyClientMessage::Close).await;
+        let _ = self.send.finish();
+    }
+}
+
+pub struct PtyClientReader {
+    recv: RecvStream,
+}
+
+impl PtyClientReader {
+    pub async fn recv(&mut self) -> Result<Option<PtyServerMessage>, CoreError> {
+        Ok(read_framed_message(&mut self.recv, MAX_TUNNEL_FRAME_BYTES).await?)
+    }
+}
+
+struct TunnelClientInner {
+    conn: AetherConnection,
+    reverse_table: Arc<Mutex<HashMap<u32, ReverseTargetEntry>>>,
+    next_forward_id: AtomicU32,
+    /// If Direct Bulk TCP dial fails (e.g. NAT/firewall blocks TCP while UDP P2P works), suppress
+    /// repeated 350ms probes for 60s and route immediately over QUIC raw streams.
+    bulk_tcp_cooldown_until: Mutex<Option<std::time::Instant>>,
+}
+
+/// High-level multiplexed headless tunnel client over a single `ALPN_AETHER_TUNNEL_V1` connection.
+#[derive(Clone)]
+pub struct TunnelClient {
+    inner: Arc<TunnelClientInner>,
+}
+
+impl TunnelClient {
+    /// Wrap an already-connected `ALPN_AETHER_TUNNEL_V1` connection and start listening for
+    /// host-initiated reverse-forward streams.
+    pub fn new(conn: AetherConnection) -> Self {
+        let reverse_table: Arc<Mutex<HashMap<u32, ReverseTargetEntry>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let conn_bg = conn.clone();
+        let table_bg = Arc::clone(&reverse_table);
+        tokio::spawn(async move {
+            loop {
+                let Ok((send, mut recv)) = conn_bg.accept_raw_bi().await else {
+                    break;
+                };
+                let table_stream = Arc::clone(&table_bg);
+                tokio::spawn(async move {
+                    let mut tag = [0u8; 1];
+                    if recv.read_exact(&mut tag).await.is_err() {
+                        return;
+                    }
+                    if tag[0] != TunnelStreamKind::ReverseForwardAccept as u8 {
+                        return;
+                    }
+                    let Ok(Some(hdr)) = read_framed_message::<ReverseForwardAcceptHeader>(
+                        &mut recv,
+                        MAX_TUNNEL_FRAME_BYTES,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let entry = table_stream
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(&hdr.forward_id).cloned());
+                    let Some(entry) = entry else {
+                        warn!(forward_id = hdr.forward_id, "unknown reverse forward_id");
+                        return;
+                    };
+                    let Ok(tcp) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        TcpStream::connect(entry.local_target),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let Ok(tcp) = tcp else { return };
+                    let _ = tcp.set_nodelay(true);
+                    entry.active_conns.fetch_add(1, Ordering::Relaxed);
+                    entry.total_conns.fetch_add(1, Ordering::Relaxed);
+                    pipe_tcp_and_quic(
+                        tcp,
+                        send,
+                        recv,
+                        Arc::clone(&entry.bytes_tx),
+                        Arc::clone(&entry.bytes_rx),
+                    )
+                    .await;
+                    entry.active_conns.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        });
+
+        let client = Self {
+            inner: Arc::new(TunnelClientInner {
+                conn: conn.clone(),
+                reverse_table,
+                next_forward_id: AtomicU32::new(1),
+                bulk_tcp_cooldown_until: Mutex::new(None),
+            }),
+        };
+
+        // Background non-blocking physical-NIC TUN-bypass P2P upgrade: never delays the first
+        // command, and promotes persistent tunnels (`mux-daemon`, `forward`, `shell`) from Relay
+        // onto a direct physical-NIC QUIC link within ~0.5–1.5s whenever UDP traversal succeeds.
+        if !conn.is_loopback_only() && conn.link_metrics(0.0).path_mode != PathMode::DirectP2p {
+            let client_bg = client.clone();
+            tokio::spawn(async move {
+                match client_bg.try_upgrade_direct().await {
+                    Ok(addr) => {
+                        info!(%addr, "tunnel background direct physical-NIC QUIC upgrade succeeded");
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "tunnel background direct P2P upgrade did not connect; staying on baseline link");
+                    }
+                }
+            });
+        }
+
+        client
+    }
+
+    /// Actively negotiate and establish an OS-kernel TUN-bypass direct physical-NIC QUIC link
+    /// over `TunnelStreamKind::DirectUpgrade` (0x0C) and promote this `TunnelClient` onto it.
+    pub async fn try_upgrade_direct(&self) -> Result<SocketAddr, CoreError> {
+        if let Some(addr) = self.inner.conn.direct_remote_addr() {
+            return Ok(addr);
+        }
+        let prep = DirectPunchPrepared::prepare(&[], self.inner.conn.is_loopback_only())
+            .await
+            .map_err(|e| CoreError::Tunnel(format!("prepare direct P2P failed: {e}")))?;
+
+        let (mut send, mut recv) = self.inner.conn.open_baseline_bi().await?;
+        send.write_all(&[TunnelStreamKind::DirectUpgrade as u8])
+            .await
+            .map_err(|e| CoreError::Tunnel(format!("write DirectUpgrade tag failed: {e}")))?;
+        write_framed_message(&mut send, &prep.offer).await?;
+        let _ = send.finish();
+
+        let host_offer: DirectPunchOffer = tokio::time::timeout(
+            Duration::from_secs(12),
+            read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| CoreError::Tunnel("timed out waiting for Host DirectUpgrade offer".into()))??
+        .ok_or_else(|| {
+            CoreError::Tunnel(
+                "remote host closed DirectUpgrade stream (likely older version)".into(),
+            )
+        })?;
+
+        let base_rtt =
+            Duration::from_secs_f32((self.inner.conn.link_metrics(0.0).rtt_ms / 1000.0).max(0.0));
+        let local_secret = self.inner.conn.local_secret_key().clone();
+        let remote_id = self.inner.conn.remote_id();
+        let link = prep
+            .punch_and_establish_with_rtt(
+                false,
+                &local_secret,
+                remote_id,
+                host_offer,
+                Some(base_rtt),
+            )
+            .await
+            .map_err(CoreError::Tunnel)?;
+        let remote_addr = link.remote_addr;
+        self.inner.conn.attach_direct_link(link);
+        Ok(remote_addr)
+    }
+
+    fn should_try_bulk_tcp(&self) -> bool {
+        if self.inner.conn.direct_remote_ip().is_none() {
+            return false;
+        }
+        if let Ok(guard) = self.inner.bulk_tcp_cooldown_until.lock() {
+            if let Some(until) = *guard {
+                if std::time::Instant::now() < until {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn record_bulk_tcp_cooldown(&self) {
+        if let Ok(mut guard) = self.inner.bulk_tcp_cooldown_until.lock() {
+            *guard = Some(std::time::Instant::now() + Duration::from_secs(60));
+        }
+    }
+
+    pub fn remote_id(&self) -> EndpointId {
+        self.inner.conn.remote_id()
+    }
+
+    pub fn link_metrics(&self) -> LinkMetrics {
+        self.inner.conn.link_metrics(0.0)
+    }
+
+    pub async fn closed(&self) {
+        self.inner.conn.closed().await;
+    }
+
+    pub fn close(&self) {
+        self.inner.conn.close(0, b"tunnel client closed");
+    }
+
+    async fn open_tagged_stream(
+        &self,
+        kind: TunnelStreamKind,
+    ) -> Result<(SendStream, RecvStream), CoreError> {
+        let (mut send, recv) = self.inner.conn.open_raw_bi().await?;
+        send.write_all(&[kind as u8])
+            .await
+            .map_err(|e| CoreError::Tunnel(format!("write stream kind failed: {e}")))?;
+        Ok((send, recv))
+    }
+
+    /// Query remote Host metadata (device name, OS, arch, home directory, enabled capabilities).
+    pub async fn info(&self) -> Result<TunnelInfoResponse, CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::Info).await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed stream before TunnelInfoResponse".into()))
+    }
+
+    /// Query remote Host build version, commit SHA, and canonical release target.
+    pub async fn version(&self) -> Result<TunnelVersionResponse, CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::Version).await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| {
+                CoreError::Tunnel("host closed stream before TunnelVersionResponse".into())
+            })
+    }
+
+    /// Lightweight zero-disk ping returning Host state and measured round-trip latency in ms.
+    pub async fn ping(&self) -> Result<(TunnelPingResponse, f32), CoreError> {
+        let started = std::time::Instant::now();
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::Ping).await?;
+        write_framed_message(
+            &mut send,
+            &TunnelPingRequest {
+                client_unix_us: now_unix_us(),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        let resp: TunnelPingResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| {
+                CoreError::Tunnel("host closed stream before TunnelPingResponse".into())
+            })?;
+        Ok((resp, started.elapsed().as_secs_f32() * 1000.0))
+    }
+
+    /// Open a raw forwarded TCP byte stream to `(target_host, target_port)` on remote Host.
+    /// Used by local SOCKS5 dynamic proxy and `ssh-proxy` (`ProxyCommand`).
+    pub async fn open_tcp_forward_stream(
+        &self,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<(SendStream, RecvStream), CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::TcpForward)
+            .await?;
+        let req = TcpForwardRequest {
+            target_host: target_host.to_string(),
+            target_port,
+        };
+        write_framed_message(&mut send, &req).await?;
+        let resp: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed TcpForward stream".into()))?;
+        if !resp.ok {
+            let msg = resp
+                .error
+                .unwrap_or_else(|| "remote host rejected TCP forward".into());
+            if msg.contains("权限") || msg.contains("拒绝") {
+                return Err(CoreError::PermissionDenied(msg));
+            }
+            return Err(CoreError::Tunnel(msg));
+        }
+        Ok((send, recv))
+    }
+
+    /// List entries inside a remote directory (empty or `"~"` resolves to Host home dir).
+    pub async fn fs_list(&self, path: String) -> Result<FsListResponse, CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::FsList).await?;
+        write_framed_message(&mut send, &FsListRequest { path }).await?;
+        let _ = send.finish();
+        let resp: FsListResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed FsList stream".into()))?;
+        if !resp.ok {
+            let msg = resp.error.unwrap_or_else(|| "fs_list failed".into());
+            if msg.contains("权限") {
+                return Err(CoreError::PermissionDenied(msg));
+            }
+            return Err(CoreError::Tunnel(msg));
+        }
+        Ok(resp)
+    }
+
+    /// Create a remote directory recursively (`mkdir -p`).
+    pub async fn fs_mkdir(&self, path: String) -> Result<(), CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::FsMkdir).await?;
+        write_framed_message(&mut send, &FsMkdirRequest { path }).await?;
+        let _ = send.finish();
+        let resp: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed FsMkdir stream".into()))?;
+        if !resp.ok {
+            return Err(CoreError::Tunnel(
+                resp.error.unwrap_or_else(|| "fs_mkdir failed".into()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Remove a remote file or directory (`recursive = true` for `rm -rf`).
+    pub async fn fs_remove(&self, path: String, recursive: bool) -> Result<(), CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::FsRemove).await?;
+        write_framed_message(&mut send, &FsRemoveRequest { path, recursive }).await?;
+        let _ = send.finish();
+        let resp: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed FsRemove stream".into()))?;
+        if !resp.ok {
+            return Err(CoreError::Tunnel(
+                resp.error.unwrap_or_else(|| "fs_remove failed".into()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Rename or move a remote file/directory.
+    pub async fn fs_rename(&self, from: String, to: String) -> Result<(), CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::FsRename).await?;
+        write_framed_message(&mut send, &FsRenameRequest { from, to }).await?;
+        let _ = send.finish();
+        let resp: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed FsRename stream".into()))?;
+        if !resp.ok {
+            return Err(CoreError::Tunnel(
+                resp.error.unwrap_or_else(|| "fs_rename failed".into()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Toggle or configure Host Privacy Screen / custom screensaver over headless tunnel.
+    pub async fn set_privacy_screen(
+        &self,
+        cfg: PrivacyScreenConfig,
+    ) -> Result<PrivacyScreenStatus, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::PrivacyScreen)
+            .await?;
+        write_framed_message(&mut send, &cfg).await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed PrivacyScreen stream".into()))
+    }
+
+    /// Trigger a gated remote system power action (lock/sleep/restart/shutdown).
+    pub async fn power_action(&self, action: RemotePowerAction) -> Result<String, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::PowerAction)
+            .await?;
+        write_framed_message(&mut send, &action).await?;
+        let _ = send.finish();
+        let resp: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed PowerAction stream".into()))?;
+        if !resp.ok {
+            let msg = resp.error.unwrap_or_else(|| "power action rejected".into());
+            if msg.contains("权限") {
+                return Err(CoreError::PermissionDenied(msg));
+            }
+            return Err(CoreError::Tunnel(msg));
+        }
+        Ok(resp.error.unwrap_or_else(|| "ok".into()))
+    }
+
+    /// Query recent structured security audit log entries from Host.
+    pub async fn query_audit(&self, limit: u32) -> Result<Vec<AuditLogEntry>, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::AuditQuery)
+            .await?;
+        write_framed_message(&mut send, &AuditQueryRequest { limit }).await?;
+        let _ = send.finish();
+        let resp: AuditQueryResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed AuditQuery stream".into()))?;
+        Ok(resp.entries)
+    }
+
+    /// Redeem a one-time temporary assist code on Host.
+    pub async fn redeem_assist_code(
+        &self,
+        code: String,
+        client_device_name: String,
+    ) -> Result<AssistPairResponse, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::AssistPair)
+            .await?;
+        write_framed_message(
+            &mut send,
+            &AssistPairRequest {
+                code,
+                client_device_name,
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed AssistPair stream".into()))
+    }
+
+    /// Execute a command on the remote Host with real-time streaming callbacks for stdout/stderr.
+    pub async fn exec_streaming(
+        &self,
+        req: ExecRequest,
+        mut on_event: impl FnMut(ExecEvent),
+    ) -> Result<i32, CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::Exec).await?;
+        write_framed_message(&mut send, &req).await?;
+        let _ = send.finish();
+
+        while let Some(ev) =
+            read_framed_message::<ExecEvent>(&mut recv, MAX_TUNNEL_FRAME_BYTES).await?
+        {
+            match ev {
+                ExecEvent::Exit { code, error } => {
+                    if let Some(err_msg) = error {
+                        if err_msg.contains("权限") {
+                            return Err(CoreError::PermissionDenied(err_msg));
+                        }
+                        return Err(CoreError::Tunnel(err_msg));
+                    }
+                    on_event(ExecEvent::Exit { code, error: None });
+                    return Ok(code);
+                }
+                other => on_event(other),
+            }
+        }
+        Err(CoreError::Tunnel(
+            "remote exec stream ended without Exit event".into(),
+        ))
+    }
+
+    /// Execute a command on the remote Host and collect all stdout/stderr + exit code.
+    pub async fn exec_capture(&self, req: ExecRequest) -> Result<ExecOutput, CoreError> {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit_code = self
+            .exec_streaming(req, |ev| match ev {
+                ExecEvent::Stdout(chunk) => stdout.extend_from_slice(&chunk),
+                ExecEvent::Stderr(chunk) => stderr.extend_from_slice(&chunk),
+                ExecEvent::Exit { .. } => {}
+            })
+            .await?;
+        Ok(ExecOutput {
+            stdout,
+            stderr,
+            exit_code,
+        })
+    }
+
+    /// Start a local TCP listener forwarding every connection to `target_host:target_port` on Host.
+    pub async fn start_local_forward(
+        &self,
+        listen_addr: SocketAddr,
+        target_host: String,
+        target_port: u16,
+    ) -> Result<ActiveLocalForward, CoreError> {
+        let listener = TcpListener::bind(listen_addr).await?;
+        let bound_addr = listener.local_addr()?;
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let active_conns = Arc::new(AtomicU32::new(0));
+        let total_conns = Arc::new(AtomicU64::new(0));
+        let bytes_tx = Arc::new(AtomicU64::new(0));
+        let bytes_rx = Arc::new(AtomicU64::new(0));
+
+        let client = self.clone();
+        let host_c = target_host.clone();
+        let active_c = Arc::clone(&active_conns);
+        let total_c = Arc::clone(&total_conns);
+        let tx_c = Arc::clone(&bytes_tx);
+        let rx_c = Arc::clone(&bytes_rx);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = client.closed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((tcp, _)) = accepted else { break };
+                        let _ = tcp.set_nodelay(true);
+                        let client_s = client.clone();
+                        let t_host = host_c.clone();
+                        let active_s = Arc::clone(&active_c);
+                        let total_s = Arc::clone(&total_c);
+                        let tx_s = Arc::clone(&tx_c);
+                        let rx_s = Arc::clone(&rx_c);
+                        tokio::spawn(async move {
+                            // Fast path: when DirectP2p is active, try Direct Encrypted TCP Bulk
+                            // Bypass first (10-25x higher throughput on LAN/loopback/IPv6),
+                            // transparently falling back to QUIC stream when NAT/firewall blocks TCP.
+                            if client_s.should_try_bulk_tcp() {
+                                if let Ok((mut ctrl_send, mut ctrl_recv)) = client_s
+                                    .open_tagged_stream(TunnelStreamKind::BulkChannelNegotiate)
+                                    .await
+                                {
+                                    let req = BulkChannelRequest {
+                                        purpose: BulkChannelPurpose::TcpForward {
+                                            target_host: t_host.clone(),
+                                            target_port,
+                                        },
+                                    };
+                                    if write_framed_message(&mut ctrl_send, &req).await.is_ok() {
+                                        if let Ok(Some(offer)) = read_framed_message::<BulkChannelOffer>(
+                                            &mut ctrl_recv,
+                                            MAX_TUNNEL_FRAME_BYTES,
+                                        )
+                                        .await
+                                        {
+                                            if !offer.ok {
+                                                warn!(error = ?offer.error, "remote host rejected bulk TCP forward");
+                                                return;
+                                            }
+                                            let candidates = build_bulk_tcp_candidates(
+                                                client_s.inner.conn.direct_remote_ip(),
+                                                offer.port,
+                                                &offer.candidate_addrs,
+                                            );
+                                            if let Some(bulk_stream) = dial_bulk_tcp(
+                                                &candidates,
+                                                offer.session_token,
+                                                Duration::from_millis(350),
+                                            )
+                                            .await
+                                            {
+                                                if let Ok((bw, br)) = split_aead_tcp(
+                                                    bulk_stream,
+                                                    &offer.session_key,
+                                                    offer.nonce_c2s,
+                                                    offer.nonce_s2c,
+                                                    true,
+                                                ) {
+                                                    active_s.fetch_add(1, Ordering::Relaxed);
+                                                    total_s.fetch_add(1, Ordering::Relaxed);
+                                                    pipe_tcp_and_bulk_tcp(tcp, bw, br, tx_s, rx_s).await;
+                                                    active_s.fetch_sub(1, Ordering::Relaxed);
+                                                    let _ = ctrl_send.finish();
+                                                    return;
+                                                }
+                                            } else {
+                                                client_s.record_bulk_tcp_cooldown();
+                                                let _ = ctrl_send.finish();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let Ok((mut send, mut recv)) = client_s.open_tagged_stream(TunnelStreamKind::TcpForward).await else {
+                                return;
+                            };
+                            let req = TcpForwardRequest {
+                                target_host: t_host,
+                                target_port,
+                            };
+                            if write_framed_message(&mut send, &req).await.is_err() {
+                                return;
+                            }
+                            let Ok(Some(status)) = read_framed_message::<TunnelStatusResponse>(&mut recv, MAX_TUNNEL_FRAME_BYTES).await else {
+                                return;
+                            };
+                            if !status.ok {
+                                warn!(error = ?status.error, "remote host rejected TCP forward connection");
+                                return;
+                            }
+                            active_s.fetch_add(1, Ordering::Relaxed);
+                            total_s.fetch_add(1, Ordering::Relaxed);
+                            pipe_tcp_and_quic(tcp, send, recv, tx_s, rx_s).await;
+                            active_s.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(ActiveLocalForward {
+            bound_addr,
+            target_host,
+            target_port,
+            stop_tx,
+            active_conns,
+            total_conns,
+            bytes_tx,
+            bytes_rx,
+        })
+    }
+
+    /// Ask the remote Host to bind `127.0.0.1:remote_port` and forward connections back to `local_target`.
+    pub async fn start_reverse_forward(
+        &self,
+        remote_port: u16,
+        local_target: SocketAddr,
+    ) -> Result<ActiveReverseForward, CoreError> {
+        let forward_id = self.inner.next_forward_id.fetch_add(1, Ordering::Relaxed);
+        let active_conns = Arc::new(AtomicU32::new(0));
+        let total_conns = Arc::new(AtomicU64::new(0));
+        let bytes_tx = Arc::new(AtomicU64::new(0));
+        let bytes_rx = Arc::new(AtomicU64::new(0));
+
+        if let Ok(mut guard) = self.inner.reverse_table.lock() {
+            guard.insert(
+                forward_id,
+                ReverseTargetEntry {
+                    local_target,
+                    active_conns: Arc::clone(&active_conns),
+                    total_conns: Arc::clone(&total_conns),
+                    bytes_tx: Arc::clone(&bytes_tx),
+                    bytes_rx: Arc::clone(&bytes_rx),
+                },
+            );
+        }
+
+        let (mut send, mut recv) = match self
+            .open_tagged_stream(TunnelStreamKind::ReverseForwardBind)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Ok(mut guard) = self.inner.reverse_table.lock() {
+                    guard.remove(&forward_id);
+                }
+                return Err(e);
+            }
+        };
+
+        write_framed_message(
+            &mut send,
+            &ReverseForwardBindRequest {
+                forward_id,
+                remote_port,
+            },
+        )
+        .await?;
+
+        let resp: ReverseForwardBindResponse =
+            read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+                .await?
+                .ok_or_else(|| {
+                    CoreError::Tunnel("host closed stream before ReverseForwardBindResponse".into())
+                })?;
+
+        if !resp.ok {
+            if let Ok(mut guard) = self.inner.reverse_table.lock() {
+                guard.remove(&forward_id);
+            }
+            let err = resp
+                .error
+                .unwrap_or_else(|| "remote reverse forward bind failed".into());
+            if err.contains("权限") {
+                return Err(CoreError::PermissionDenied(err));
+            }
+            return Err(CoreError::Tunnel(err));
+        }
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let table_cleanup = Arc::clone(&self.inner.reverse_table);
+        tokio::spawn(async move {
+            let mut sink = [0u8; 8];
+            tokio::select! {
+                _ = stop_rx.changed() => {}
+                _ = recv.read(&mut sink) => {}
+            }
+            let _ = send.finish();
+            if let Ok(mut guard) = table_cleanup.lock() {
+                guard.remove(&forward_id);
+            }
+        });
+
+        Ok(ActiveReverseForward {
+            forward_id,
+            bound_remote_port: resp.bound_port,
+            local_target,
+            stop_tx,
+            reverse_table: Arc::clone(&self.inner.reverse_table),
+            active_conns,
+            total_conns,
+            bytes_tx,
+            bytes_rx,
+        })
+    }
+
+    /// Open an interactive native PTY shell on the remote Host.
+    pub async fn open_pty(&self, req: PtyOpenRequest) -> Result<PtyClientSession, CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::PtyShell).await?;
+        write_framed_message(&mut send, &req).await?;
+        let status: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed stream before PTY status".into()))?;
+        if !status.ok {
+            let err = status.error.unwrap_or_else(|| "PTY open rejected".into());
+            if err.contains("权限") {
+                return Err(CoreError::PermissionDenied(err));
+            }
+            return Err(CoreError::Tunnel(err));
+        }
+        Ok(PtyClientSession { send, recv })
+    }
+
+    /// Upload a local file to `remote_path` on the remote Host.
+    ///
+    /// Automatically uses the fastest available authenticated transport:
+    /// 1. Direct Encrypted Bulk TCP (`0x0B`, AES-256-GCM + BLAKE3) when `DirectP2p` TCP is reachable
+    /// 2. Zero-copy raw QUIC stream (`0x09`, BLAKE3) over NAT/Relay
+    /// 3. Legacy chunk-framed SHA-256 (`0x07`) when connected to an older Host.
+    pub async fn push_file(
+        &self,
+        local_path: &Path,
+        remote_path: String,
+        overwrite: bool,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<String, CoreError> {
+        let meta = std::fs::metadata(local_path)?;
+        if !meta.is_file() {
+            return Err(CoreError::Tunnel(format!(
+                "本地路径不是普通文件：{}",
+                local_path.display()
+            )));
+        }
+        let total = meta.len();
+
+        if self.should_try_bulk_tcp() {
+            if let Some(res) = self
+                .try_push_file_bulk_tcp(
+                    local_path,
+                    &remote_path,
+                    total,
+                    overwrite,
+                    &mut on_progress,
+                )
+                .await
+            {
+                return res;
+            }
+        }
+
+        let file = std::fs::File::open(local_path)?;
+
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::FilePushRaw)
+            .await?;
+        write_framed_message(
+            &mut send,
+            &FileRawPushRequest {
+                remote_path: remote_path.clone(),
+                size_bytes: total,
+                overwrite,
+                hash_alg: FileHashAlg::Blake3,
+            },
+        )
+        .await?;
+
+        let status_opt: Option<TunnelStatusResponse> =
+            read_framed_message::<TunnelStatusResponse>(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+                .await
+                .unwrap_or_default();
+        let Some(status) = status_opt else {
+            // Legacy Host rejected stream kind `0x09` by closing the stream immediately.
+            debug!("remote host does not support FilePushRaw (0x09); falling back to legacy FilePush (0x07)");
+            return self
+                .push_file_legacy(local_path, remote_path, overwrite, on_progress)
+                .await;
+        };
+        if !status.ok {
+            let err = status.error.unwrap_or_else(|| "file push rejected".into());
+            if err.contains("权限") {
+                return Err(CoreError::PermissionDenied(err));
+            }
+            return Err(CoreError::Tunnel(err));
+        }
+
+        let digest = stream_file_to_quic_raw(
+            file,
+            total,
+            FileHashAlg::Blake3,
+            &mut send,
+            &mut on_progress,
+        )
+        .await?;
+        let _ = send.finish();
+
+        let done: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| {
+                CoreError::Tunnel("host closed stream before FilePushRaw completion ack".into())
+            })?;
+        if !done.ok {
+            return Err(CoreError::Tunnel(
+                done.error
+                    .unwrap_or_else(|| "host failed finalizing pushed file".into()),
+            ));
+        }
+
+        Ok(hex_lower(&digest))
+    }
+
+    async fn try_push_file_bulk_tcp(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        total: u64,
+        overwrite: bool,
+        on_progress: &mut impl FnMut(u64, u64),
+    ) -> Option<Result<String, CoreError>> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::BulkChannelNegotiate)
+            .await
+            .ok()?;
+        write_framed_message(
+            &mut send,
+            &BulkChannelRequest {
+                purpose: BulkChannelPurpose::FilePush {
+                    remote_path: remote_path.to_string(),
+                    size_bytes: total,
+                    overwrite,
+                    hash_alg: FileHashAlg::Blake3,
+                },
+            },
+        )
+        .await
+        .ok()?;
+
+        let offer = read_framed_message::<BulkChannelOffer>(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await
+            .ok()??;
+        if !offer.ok {
+            let err = offer.error.unwrap_or_else(|| "file push rejected".into());
+            if err.contains("权限") {
+                return Some(Err(CoreError::PermissionDenied(err)));
+            }
+            return Some(Err(CoreError::Tunnel(err)));
+        }
+
+        let candidates = build_bulk_tcp_candidates(
+            self.inner.conn.direct_remote_ip(),
+            offer.port,
+            &offer.candidate_addrs,
+        );
+        let Some(tcp_stream) =
+            dial_bulk_tcp(&candidates, offer.session_token, Duration::from_millis(350)).await
+        else {
+            self.record_bulk_tcp_cooldown();
+            let _ = send.finish();
+            return None;
+        };
+
+        let file = match std::fs::File::open(local_path) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(CoreError::Io(e))),
+        };
+        let (mut bw, _br) = match split_aead_tcp(
+            tcp_stream,
+            &offer.session_key,
+            offer.nonce_c2s,
+            offer.nonce_s2c,
+            true,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => return Some(Err(e)),
+        };
+
+        let digest =
+            match stream_file_to_bulk_tcp(file, total, FileHashAlg::Blake3, &mut bw, on_progress)
+                .await
+            {
+                Ok(d) => d,
+                Err(e) => return Some(Err(e)),
+            };
+        let _ = send.finish();
+
+        let done: TunnelStatusResponse =
+            match read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES).await {
+                Ok(Some(d)) => d,
+                Ok(None) => {
+                    return Some(Err(CoreError::Tunnel(
+                        "host closed stream before direct-tcp FilePush completion ack".into(),
+                    )))
+                }
+                Err(e) => return Some(Err(e.into())),
+            };
+        if !done.ok {
+            return Some(Err(CoreError::Tunnel(
+                done.error
+                    .unwrap_or_else(|| "host failed finalizing pushed file".into()),
+            )));
+        }
+        Some(Ok(hex_lower(&digest)))
+    }
+
+    /// Legacy chunk-framed SHA-256 file push (`0x07`) retained for backwards compatibility.
+    pub async fn push_file_legacy(
+        &self,
+        local_path: &Path,
+        remote_path: String,
+        overwrite: bool,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<String, CoreError> {
+        let mut file = tokio::fs::File::open(local_path).await?;
+        let meta = file.metadata().await?;
+        if !meta.is_file() {
+            return Err(CoreError::Tunnel(format!(
+                "本地路径不是普通文件：{}",
+                local_path.display()
+            )));
+        }
+        let total = meta.len();
+
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::FilePush).await?;
+        write_framed_message(
+            &mut send,
+            &FilePushRequest {
+                remote_path,
+                size_bytes: total,
+                overwrite,
+            },
+        )
+        .await?;
+
+        let status: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed stream before FilePush ack".into()))?;
+        if !status.ok {
+            let err = status.error.unwrap_or_else(|| "file push rejected".into());
+            if err.contains("权限") {
+                return Err(CoreError::PermissionDenied(err));
+            }
+            return Err(CoreError::Tunnel(err));
+        }
+
+        let mut hasher = Sha256::new();
+        let mut sent_bytes = 0u64;
+        let mut buf = vec![0u8; FILE_TRANSFER_CHUNK_BYTES];
+        on_progress(0, total);
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            write_framed_message(&mut send, &FileStreamFrame::Chunk(buf[..n].to_vec())).await?;
+            sent_bytes += n as u64;
+            on_progress(sent_bytes, total);
+        }
+
+        let sha256_hex = hex_lower(&hasher.finalize());
+        write_framed_message(
+            &mut send,
+            &FileStreamFrame::Finish {
+                sha256_hex: sha256_hex.clone(),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+
+        let done: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| {
+                CoreError::Tunnel("host closed stream before FilePush completion ack".into())
+            })?;
+        if !done.ok {
+            return Err(CoreError::Tunnel(
+                done.error
+                    .unwrap_or_else(|| "host failed finalizing pushed file".into()),
+            ));
+        }
+
+        Ok(sha256_hex)
+    }
+
+    /// Download `remote_path` from the remote Host to `local_path`.
+    ///
+    /// Automatically uses the fastest available authenticated transport:
+    /// 1. Direct Encrypted Bulk TCP (`0x0B`, AES-256-GCM + BLAKE3) when `DirectP2p` TCP is reachable
+    /// 2. Zero-copy raw QUIC stream (`0x0A`, BLAKE3) over NAT/Relay
+    /// 3. Legacy chunk-framed SHA-256 (`0x08`) on older Hosts.
+    pub async fn pull_file(
+        &self,
+        remote_path: String,
+        local_path: &Path,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<String, CoreError> {
+        if self.should_try_bulk_tcp() {
+            if let Some(res) = self
+                .try_pull_file_bulk_tcp(&remote_path, local_path, &mut on_progress)
+                .await
+            {
+                return res;
+            }
+        }
+
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::FilePullRaw)
+            .await?;
+        write_framed_message(
+            &mut send,
+            &FileRawPullRequest {
+                remote_path: remote_path.clone(),
+                preferred_hash: FileHashAlg::Blake3,
+            },
+        )
+        .await?;
+        let _ = send.finish();
+
+        let hdr_opt: Option<FileRawPullHeader> =
+            read_framed_message::<FileRawPullHeader>(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+                .await
+                .unwrap_or_default();
+        let Some(hdr) = hdr_opt else {
+            debug!("remote host does not support FilePullRaw (0x0A); falling back to legacy FilePull (0x08)");
+            return self
+                .pull_file_legacy(remote_path, local_path, on_progress)
+                .await;
+        };
+        if !hdr.ok {
+            let err = hdr.error.unwrap_or_else(|| "file pull rejected".into());
+            if err.contains("权限") {
+                return Err(CoreError::PermissionDenied(err));
+            }
+            return Err(CoreError::Tunnel(err));
+        }
+
+        if let Some(parent) = local_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        let part_path = temp_part_path(local_path);
+        let file = std::fs::File::create(&part_path)?;
+
+        let digest = match recv_file_from_quic_raw(
+            &mut recv,
+            file,
+            hdr.size_bytes,
+            hdr.hash_alg,
+            &mut on_progress,
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(e);
+            }
+        };
+
+        if local_path.exists() {
+            let _ = tokio::fs::remove_file(local_path).await;
+        }
+        tokio::fs::rename(&part_path, local_path).await?;
+        Ok(hex_lower(&digest))
+    }
+
+    async fn try_pull_file_bulk_tcp(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        on_progress: &mut impl FnMut(u64, u64),
+    ) -> Option<Result<String, CoreError>> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::BulkChannelNegotiate)
+            .await
+            .ok()?;
+        write_framed_message(
+            &mut send,
+            &BulkChannelRequest {
+                purpose: BulkChannelPurpose::FilePull {
+                    remote_path: remote_path.to_string(),
+                    preferred_hash: FileHashAlg::Blake3,
+                },
+            },
+        )
+        .await
+        .ok()?;
+
+        let offer = read_framed_message::<BulkChannelOffer>(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await
+            .ok()??;
+        if !offer.ok {
+            let err = offer.error.unwrap_or_else(|| "file pull rejected".into());
+            if err.contains("权限") {
+                return Some(Err(CoreError::PermissionDenied(err)));
+            }
+            return Some(Err(CoreError::Tunnel(err)));
+        }
+
+        let candidates = build_bulk_tcp_candidates(
+            self.inner.conn.direct_remote_ip(),
+            offer.port,
+            &offer.candidate_addrs,
+        );
+        let Some(tcp_stream) =
+            dial_bulk_tcp(&candidates, offer.session_token, Duration::from_millis(350)).await
+        else {
+            self.record_bulk_tcp_cooldown();
+            let _ = send.finish();
+            return None;
+        };
+
+        if let Some(parent) = local_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                    return Some(Err(CoreError::Io(e)));
+                }
+            }
+        }
+        let part_path = temp_part_path(local_path);
+        let file = match std::fs::File::create(&part_path) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(CoreError::Io(e))),
+        };
+        let (_bw, mut br) = match split_aead_tcp(
+            tcp_stream,
+            &offer.session_key,
+            offer.nonce_c2s,
+            offer.nonce_s2c,
+            true,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Some(Err(e));
+            }
+        };
+
+        let digest = match recv_file_from_bulk_tcp(
+            &mut br,
+            file,
+            offer.file_size,
+            offer.hash_alg,
+            on_progress,
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Some(Err(e));
+            }
+        };
+        let _ = send.finish();
+
+        if local_path.exists() {
+            let _ = tokio::fs::remove_file(local_path).await;
+        }
+        if let Err(e) = tokio::fs::rename(&part_path, local_path).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Some(Err(CoreError::Io(e)));
+        }
+        Some(Ok(hex_lower(&digest)))
+    }
+
+    /// Legacy chunk-framed SHA-256 file pull (`0x08`) retained for backwards compatibility.
+    pub async fn pull_file_legacy(
+        &self,
+        remote_path: String,
+        local_path: &Path,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<String, CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::FilePull).await?;
+        write_framed_message(&mut send, &FilePullRequest { remote_path }).await?;
+        let _ = send.finish();
+
+        let hdr: FilePullHeader = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed stream before FilePullHeader".into()))?;
+        if !hdr.ok {
+            let err = hdr.error.unwrap_or_else(|| "file pull rejected".into());
+            if err.contains("权限") {
+                return Err(CoreError::PermissionDenied(err));
+            }
+            return Err(CoreError::Tunnel(err));
+        }
+
+        if let Some(parent) = local_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        let part_path = temp_part_path(local_path);
+        let mut file = tokio::fs::File::create(&part_path).await?;
+        let mut hasher = Sha256::new();
+        let mut received = 0u64;
+        on_progress(0, hdr.size_bytes);
+
+        let expected_sha = loop {
+            match read_framed_message::<FileStreamFrame>(&mut recv, MAX_TUNNEL_FRAME_BYTES).await? {
+                Some(FileStreamFrame::Chunk(data)) => {
+                    file.write_all(&data).await?;
+                    hasher.update(&data);
+                    received += data.len() as u64;
+                    on_progress(received, hdr.size_bytes);
+                }
+                Some(FileStreamFrame::Finish { sha256_hex }) => {
+                    file.flush().await?;
+                    drop(file);
+                    break sha256_hex;
+                }
+                Some(FileStreamFrame::Abort { error }) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(CoreError::Tunnel(error));
+                }
+                None => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(CoreError::Tunnel(
+                        "file pull stream closed before Finish checksum".into(),
+                    ));
+                }
+            }
+        };
+
+        let actual_sha = hex_lower(&hasher.finalize());
+        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(CoreError::Tunnel(format!(
+                "SHA-256 校验不一致：期望 {expected_sha}，实际 {actual_sha}"
+            )));
+        }
+
+        if local_path.exists() {
+            let _ = tokio::fs::remove_file(local_path).await;
+        }
+        tokio::fs::rename(&part_path, local_path).await?;
+        Ok(actual_sha)
+    }
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+async fn pipe_tcp_and_quic(
+    tcp: TcpStream,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    tx_bytes: Arc<AtomicU64>,
+    rx_bytes: Arc<AtomicU64>,
+) {
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+
+    let t2q = async {
+        let mut buf = vec![0u8; TCP_FORWARD_BUF_BYTES];
+        loop {
+            match tcp_read.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = send.finish();
+                    break;
+                }
+                Ok(n) => {
+                    if send.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    let _ = send.finish();
+                    break;
+                }
+            }
+        }
+    };
+
+    let q2t = async {
+        let mut buf = vec![0u8; TCP_FORWARD_BUF_BYTES];
+        loop {
+            match recv.read(&mut buf).await {
+                Ok(Some(n)) if n > 0 => {
+                    if tcp_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::join!(t2q, q2t);
+}
+
+pub fn host_home_dir() -> String {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.trim().is_empty() {
+                return val;
+            }
+        }
+    }
+    ".".to_string()
+}
+
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return PathBuf::from(host_home_dir());
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        return PathBuf::from(host_home_dir()).join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+fn default_unix_shell() -> String {
+    if let Ok(sh) = std::env::var("SHELL") {
+        if !sh.trim().is_empty() {
+            return sh;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "/bin/zsh".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "/bin/sh".to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn enriched_macos_path() -> &'static str {
+    static CACHED_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED_PATH.get_or_init(|| {
+        let base = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+        let home = host_home_dir();
+        let extras = [
+            format!("{home}/.cargo/bin"),
+            "/opt/homebrew/bin".to_string(),
+            "/opt/homebrew/sbin".to_string(),
+            "/usr/local/bin".to_string(),
+        ];
+        let mut parts: Vec<String> = base.split(':').map(String::from).collect();
+        for extra in extras {
+            if !parts.iter().any(|p| p == &extra) {
+                parts.insert(0, extra);
+            }
+        }
+        parts.join(":")
+    })
+}
+
+fn temp_part_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(format!(".aether.{}.part", std::process::id()));
+    PathBuf::from(os)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn short_peer(id: &EndpointId) -> String {
+    let s = id.to_string();
+    if s.len() <= 14 {
+        s
+    } else {
+        format!("{}…{}", &s[..8], &s[s.len() - 4..])
+    }
+}
+
+/// Returns true if a PTY output chunk contains an ANSI DSR cursor-position query (`ESC [ 6 n`).
+/// Windows ConPTY / PowerShell PSReadLine blocks until the client replies `ESC [ <row> ; <col> R`.
+pub fn contains_dsr_cursor_query(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == b"\x1b[6n")
+}
+
+/// Strip ANSI CSI / OSC escape sequences for clean plain-text rendering inside egui terminal panes.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            } else if i < bytes.len() && bytes[i] == b']' {
+                // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if i < bytes.len() {
+                i += 1;
+                continue;
+            }
+        }
+        if bytes[i] == b'\r' {
+            i += 1;
+            continue;
+        }
+        let ch_start = i;
+        if let Some(ch) = input[ch_start..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_transport::iroh_backend::AetherEndpoint;
+    use aether_transport::session::TransportConfig;
+    use aether_transport::SecretKey;
+
+    async fn setup_tunnel_pair(
+        caps: TunnelCapabilities,
+    ) -> (
+        AetherEndpoint,
+        AetherEndpoint,
+        TunnelClient,
+        Arc<RwLock<TunnelCapabilities>>,
+    ) {
+        let client_key = SecretKey::generate();
+        let client_id = client_key.public();
+
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(client_id.to_string());
+
+        let host_ep = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(client_key))
+            .await
+            .unwrap();
+
+        let caps_lock = Arc::new(RwLock::new(caps));
+        let ctx = TunnelHostContext::new("test-host", Arc::clone(&caps_lock), None);
+
+        let host_ep_bg = host_ep.clone();
+        tokio::spawn(async move {
+            while let Ok(conn) = host_ep_bg.accept_authorized().await {
+                if conn.is_tunnel() {
+                    let ctx_c = ctx.clone();
+                    tokio::spawn(async move { serve_tunnel_connection(conn, ctx_c).await });
+                }
+            }
+        });
+
+        let client_conn = client_ep
+            .connect_tunnel(host_ep.endpoint_addr())
+            .await
+            .unwrap();
+        let client = TunnelClient::new(client_conn);
+        (host_ep, client_ep, client, caps_lock)
+    }
+
+    #[tokio::test]
+    async fn tunnel_info_exec_ports_pty_files_and_policy_end_to_end() {
+        let (host_ep, client_ep, client, caps_lock) =
+            setup_tunnel_pair(TunnelCapabilities::default()).await;
+
+        // 1. Info query
+        let info = client.info().await.unwrap();
+        assert_eq!(info.device_name, "test-host");
+        assert_eq!(info.os, current_os());
+        assert!(info.capabilities.allow_port_forward);
+        assert!(info.capabilities.allow_remote_terminal);
+        assert!(info.capabilities.allow_file_transfer);
+
+        // 2. Streaming Exec (stdout + exit code)
+        let out = client
+            .exec_capture(ExecRequest {
+                command: "echo aether_tunnel_ok".into(),
+                args: vec![],
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("aether_tunnel_ok"));
+
+        // Non-zero exit code propagation
+        let fail_out = client
+            .exec_capture(ExecRequest {
+                command: "exit 7".into(),
+                args: vec![],
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fail_out.exit_code, 7);
+
+        // 3. Local TCP Port Forward (client local port -> host echo server)
+        let host_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_echo_port = host_echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = host_echo.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let local_fwd = client
+            .start_local_forward(
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1".into(),
+                host_echo_port,
+            )
+            .await
+            .unwrap();
+        let mut s = TcpStream::connect(local_fwd.bound_addr).await.unwrap();
+        s.write_all(b"ping-local-fwd").await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        s.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping-local-fwd");
+        local_fwd.stop();
+
+        // 4. Reverse TCP Port Forward (host bound port -> client local echo server)
+        let client_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_echo_addr = client_echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = client_echo.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let rev_fwd = client
+            .start_reverse_forward(0, client_echo_addr)
+            .await
+            .unwrap();
+        assert!(rev_fwd.bound_remote_port > 0);
+        let mut rs = TcpStream::connect(("127.0.0.1", rev_fwd.bound_remote_port))
+            .await
+            .unwrap();
+        rs.write_all(b"ping-reverse-fwd").await.unwrap();
+        rs.shutdown().await.unwrap();
+        let mut rreply = Vec::new();
+        rs.read_to_end(&mut rreply).await.unwrap();
+        assert_eq!(&rreply, b"ping-reverse-fwd");
+        rev_fwd.stop();
+
+        // 5. Bidirectional verified file transfer: raw zero-copy BLAKE3 (0x09/0x0A) + 0-byte file + legacy SHA-256 (0x07/0x08)
+        let tmp_dir =
+            std::env::temp_dir().join(format!("aether-tunnel-file-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_file = tmp_dir.join("src.bin");
+        let pushed_file = tmp_dir.join("pushed.bin");
+        let pulled_file = tmp_dir.join("pulled.bin");
+        let empty_src = tmp_dir.join("empty.bin");
+        let empty_pushed = tmp_dir.join("empty_pushed.bin");
+        let legacy_pushed = tmp_dir.join("legacy_pushed.bin");
+        let legacy_pulled = tmp_dir.join("legacy_pulled.bin");
+        let sample_bytes: Vec<u8> = (0..(1_200 * 1024))
+            .map(|i| ((i * 31) % 251) as u8)
+            .collect();
+        std::fs::write(&src_file, &sample_bytes).unwrap();
+        std::fs::write(&empty_src, b"").unwrap();
+
+        let push_hash = client
+            .push_file(
+                &src_file,
+                pushed_file.to_string_lossy().to_string(),
+                true,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&pushed_file).unwrap(), sample_bytes);
+
+        let pull_hash = client
+            .pull_file(
+                pushed_file.to_string_lossy().to_string(),
+                &pulled_file,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_hash, pull_hash);
+        assert_eq!(std::fs::read(&pulled_file).unwrap(), sample_bytes);
+
+        // 0-byte empty file raw push
+        let empty_hash = client
+            .push_file(
+                &empty_src,
+                empty_pushed.to_string_lossy().to_string(),
+                true,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_hash, blake3::hash(b"").to_hex().as_str());
+        assert_eq!(std::fs::read(&empty_pushed).unwrap(), b"");
+
+        // Legacy 0x07/0x08 SHA-256 compatibility check
+        let leg_push_sha = client
+            .push_file_legacy(
+                &src_file,
+                legacy_pushed.to_string_lossy().to_string(),
+                true,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        let leg_pull_sha = client
+            .pull_file_legacy(
+                legacy_pushed.to_string_lossy().to_string(),
+                &legacy_pulled,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(leg_push_sha, leg_pull_sha);
+        assert_eq!(std::fs::read(&legacy_pulled).unwrap(), sample_bytes);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 6. Interactive Native PTY Shell (send command, resize, verify output, exit cleanly)
+        let mut pty = client
+            .open_pty(PtyOpenRequest {
+                cols: 100,
+                rows: 30,
+                shell: None,
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        pty.resize(120, 36).await.unwrap();
+        let mut cmd_sent = false;
+        let mut pty_collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while tokio::time::Instant::now() < deadline {
+            let wait = if cmd_sent {
+                Duration::from_secs(4)
+            } else {
+                Duration::from_millis(800)
+            };
+            match tokio::time::timeout(wait, pty.recv()).await {
+                Ok(Ok(Some(PtyServerMessage::Output(bytes)))) => {
+                    if contains_dsr_cursor_query(&bytes) {
+                        let _ = pty.send_input(b"\x1b[1;1R".to_vec()).await;
+                    }
+                    pty_collected.push_str(&String::from_utf8_lossy(&bytes));
+                    if !cmd_sent {
+                        cmd_sent = true;
+                        pty.send_input(b"echo AETHER_PTY_MARKER\r\nexit\r\n".to_vec())
+                            .await
+                            .unwrap();
+                    }
+                    if strip_ansi_escapes(&pty_collected).contains("AETHER_PTY_MARKER") {
+                        break;
+                    }
+                }
+                Err(_) if !cmd_sent => {
+                    cmd_sent = true;
+                    pty.send_input(b"echo AETHER_PTY_MARKER\r\nexit\r\n".to_vec())
+                        .await
+                        .unwrap();
+                }
+                Ok(Ok(Some(PtyServerMessage::Exit { .. }))) | Ok(Ok(None)) => break,
+                _ => break,
+            }
+        }
+        let _ = pty.close().await;
+        assert!(
+            strip_ansi_escapes(&pty_collected).contains("AETHER_PTY_MARKER"),
+            "expected marker in PTY output, got: {pty_collected}"
+        );
+
+        // 7. Dynamic Host policy enforcement (disable terminal & file transfer live)
+        {
+            let mut g = caps_lock.write().unwrap();
+            g.allow_remote_terminal = false;
+            g.allow_file_transfer = false;
+            g.allow_port_forward = false;
+        }
+        let denied_exec = client
+            .exec_capture(ExecRequest {
+                command: "echo should_fail".into(),
+                args: vec![],
+                cwd: None,
+            })
+            .await;
+        assert!(matches!(denied_exec, Err(CoreError::PermissionDenied(_))));
+
+        let denied_rev = client.start_reverse_forward(0, client_echo_addr).await;
+        assert!(matches!(denied_rev, Err(CoreError::PermissionDenied(_))));
+
+        client.close();
+        host_ep.close().await;
+        client_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_direct_upgrade_0x0c_promotes_live_client_and_executes_commands() {
+        let host_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        host_ep.set_allowed_peer_ids(vec![client_ep.endpoint_id().to_string()]);
+
+        let host_addr = host_ep.endpoint_addr();
+        let ctx = TunnelHostContext::new(
+            "DirectUpgradeHost",
+            Arc::new(RwLock::new(TunnelCapabilities::default())),
+            None,
+        );
+        let host_ep_bg = host_ep.clone();
+        let host_task = tokio::spawn(async move {
+            let conn = host_ep_bg.accept_once().await.unwrap();
+            serve_tunnel_connection(conn, ctx).await;
+        });
+
+        let client_conn = client_ep.connect_tunnel(host_addr).await.unwrap();
+        let client = TunnelClient::new(client_conn.clone());
+
+        // Trigger explicit 0x0C DirectUpgrade over the live tunnel and verify promotion.
+        let direct_addr = client
+            .try_upgrade_direct()
+            .await
+            .expect("0x0C direct upgrade");
+        assert!(direct_addr.ip().is_loopback());
+        assert!(client_conn.has_direct_link());
+        assert_eq!(client.link_metrics().path_mode, PathMode::DirectP2p);
+
+        // Info + exec now execute over the upgraded direct Ed25519-RPK noq QUIC link!
+        let info = client.info().await.unwrap();
+        assert_eq!(info.device_name, "DirectUpgradeHost");
+        let exec = client
+            .exec_capture(ExecRequest {
+                command: "echo DIRECT_UPGRADE_OK".into(),
+                args: vec![],
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(exec.exit_code, 0);
+        assert!(String::from_utf8_lossy(&exec.stdout).contains("DIRECT_UPGRADE_OK"));
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        client_ep.close().await;
+        host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_p1_p2_p3_fs_ping_socks5_and_audit_end_to_end() {
+        let host_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        host_ep.set_allowed_peer_ids(vec![client_ep.endpoint_id().to_string()]);
+
+        let audit_path =
+            std::env::temp_dir().join(format!("aether-tunnel-audit-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&audit_path);
+        let ctx = TunnelHostContext::new(
+            "PowerHost",
+            Arc::new(RwLock::new(TunnelCapabilities::default())),
+            None,
+        )
+        .with_audit_logger(AuditLogger::new(audit_path.clone()));
+
+        let host_addr = host_ep.endpoint_addr();
+        let host_ep_bg = host_ep.clone();
+        let host_task = tokio::spawn(async move {
+            let conn = host_ep_bg.accept_once().await.unwrap();
+            serve_tunnel_connection(conn, ctx).await;
+        });
+
+        let client_conn = client_ep.connect_tunnel(host_addr).await.unwrap();
+        let client = TunnelClient::new(client_conn);
+
+        // 1. Ping & online RTT sensing
+        let (pong, rtt_ms) = client.ping().await.unwrap();
+        assert_eq!(pong.device_name, "PowerHost");
+        assert!(!pong.privacy_active);
+        assert!(rtt_ms >= 0.0);
+
+        // 2. Remote filesystem ops: mkdir -> list -> rename -> remove
+        let tmp_root = std::env::temp_dir().join(format!("aether-fs-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let sub_a = tmp_root.join("alpha");
+        let sub_b = tmp_root.join("beta");
+        client
+            .fs_mkdir(sub_a.to_string_lossy().to_string())
+            .await
+            .unwrap();
+        let listing = client
+            .fs_list(tmp_root.to_string_lossy().to_string())
+            .await
+            .unwrap();
+        assert!(listing
+            .entries
+            .iter()
+            .any(|e| e.name == "alpha" && e.is_dir));
+        client
+            .fs_rename(
+                sub_a.to_string_lossy().to_string(),
+                sub_b.to_string_lossy().to_string(),
+            )
+            .await
+            .unwrap();
+        let listing2 = client
+            .fs_list(tmp_root.to_string_lossy().to_string())
+            .await
+            .unwrap();
+        assert!(listing2
+            .entries
+            .iter()
+            .any(|e| e.name == "beta" && e.is_dir));
+        client
+            .fs_remove(tmp_root.to_string_lossy().to_string(), true)
+            .await
+            .unwrap();
+        assert!(!tmp_root.exists());
+
+        // 3. RFC 1928 SOCKS5 dynamic proxy end-to-end TCP echo
+        let echo_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_srv.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+        let socks =
+            crate::socks5::start_socks5_proxy(client.clone(), "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+        let mut sc = TcpStream::connect(socks.bound_addr).await.unwrap();
+        sc.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greet_reply = [0u8; 2];
+        sc.read_exact(&mut greet_reply).await.unwrap();
+        assert_eq!(greet_reply, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&echo_port.to_be_bytes());
+        sc.write_all(&req).await.unwrap();
+        let mut conn_reply = [0u8; 10];
+        sc.read_exact(&mut conn_reply).await.unwrap();
+        assert_eq!(conn_reply[1], 0x00);
+        sc.write_all(b"hello-socks5").await.unwrap();
+        sc.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        sc.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"hello-socks5");
+        socks.stop();
+
+        // 4. Power action denied by default + structured audit log query
+        let denied = client.power_action(RemotePowerAction::LockScreen).await;
+        assert!(matches!(denied, Err(CoreError::PermissionDenied(_))));
+        let audit_entries = client.query_audit(20).await.unwrap();
+        assert!(audit_entries
+            .iter()
+            .any(|e| e.action == "power_action" && !e.allowed));
+        assert!(audit_entries
+            .iter()
+            .any(|e| e.action == "fs_mkdir" && e.allowed));
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        let _ = std::fs::remove_file(&audit_path);
+        client_ep.close().await;
+        host_ep.close().await;
+    }
+
+    #[test]
+    fn ansi_stripping_cleans_csi_and_osc_sequences() {
+        let raw = "\x1b]0;Window Title\x07\x1b[32muser@mac\x1b[0m:~$ hello\r\n";
+        assert_eq!(strip_ansi_escapes(raw), "user@mac:~$ hello\n");
+    }
+}

@@ -1,0 +1,74 @@
+name: iOS Device Build
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Source ref to build (defaults to the caller's ref)
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Verify iOS App (arm64, unsigned)
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-device-arm64
+
+      - name: Install XcodeGen
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip
+          echo 'a2e905fb68446e9bb4008cdfe2e13e3f176d0cbcca828b71770f8e53fca91b73  xcodegen.zip' | shasum -a 256 -c
+          unzip -q xcodegen.zip
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Build unsigned Release app for iPhone and iPad
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          bash scripts/ios-build-xcframework.sh --device-only
+          xcodebuild -project apps/ios/AetherDesk.xcodeproj -scheme AetherDesk \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/aether-ios" \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+
+      - name: Verify and archive the iOS device build
+        run: |
+          APP="$RUNNER_TEMP/aether-ios/Build/Products/Release-iphoneos/AetherDesk.app"
+          test -x "$APP/AetherDesk"
+          test "$(xcrun lipo -archs "$APP/AetherDesk")" = arm64
+          xcrun vtool -show-build "$APP/AetherDesk" | tee "$RUNNER_TEMP/aether-build-version.txt"
+          grep -Eq '^[[:space:]]*platform IOS$' "$RUNNER_TEMP/aether-build-version.txt"
+          test ! -e "$APP/embedded.mobileprovision"
+          if codesign --display "$APP" >/dev/null 2>&1; then
+            echo 'Expected an unsigned iOS app bundle.' >&2
+            exit 1
+          fi
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/AetherDesk-ios-arm64-unsigned-app.zip"
+
+      - name: Upload iOS build for verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-arm64-unsigned-app
+          path: ${{ runner.temp }}/AetherDesk-ios-arm64-unsigned-app.zip
+          if-no-files-found: error

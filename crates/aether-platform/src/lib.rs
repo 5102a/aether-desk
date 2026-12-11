@@ -1,0 +1,64 @@
+//! OS-specific native integration contracts and hardware backends for macOS, Windows, and Linux.
+
+pub mod hdr_tonemap;
+pub mod input_map;
+pub mod linux;
+pub mod macos;
+pub mod privacy;
+pub mod windows;
+#[cfg(target_os = "windows")]
+mod windows_host;
+pub mod windows_sddl;
+#[cfg(target_os = "windows")]
+pub mod windows_service;
+
+pub use aether_media::traits::{
+    CapturedFrame, EncodedFrame, EncoderConfig, MediaError, NativeFrameHandle, ScreenCapturer,
+    VideoDecoder, VideoEncoder,
+};
+use aether_protocol::control::OsKind;
+use aether_protocol::input::{PointerMoveDatagram, ReliableInputEvent};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("missing OS permission: {0}")]
+    MissingPermission(String),
+    #[error("input injection error: {0}")]
+    InputInjection(String),
+    #[error("virtual display error: {0}")]
+    VirtualDisplay(String),
+    #[error("backend not yet implemented on this OS: {0}")]
+    NotImplemented(&'static str),
+}
+
+/// Platform input injector (`CGEvent` on macOS, `SendInput` on Windows, `uinput`/Portal on Linux).
+pub trait InputInjector: Send {
+    fn inject_pointer(&mut self, event: PointerMoveDatagram) -> Result<(), PlatformError>;
+    fn inject_reliable(&mut self, event: ReliableInputEvent) -> Result<(), PlatformError>;
+    fn release_all_keys(&mut self) -> Result<(), PlatformError>;
+}
+
+/// Detects the current host operating system at compile time.
+pub const fn current_os() -> OsKind {
+    #[cfg(target_os = "windows")]
+    {
+        OsKind::Windows
+    }
+    #[cfg(target_os = "macos")]
+    {
+        OsKind::MacOs
+    }
+    #[cfg(target_os = "linux")]
+    {
+        OsKind::Linux
+    }
+    #[cfg(target_os = "android")]
+    {
+        OsKind::Android
+    }
+    #[cfg(target_os = "ios")]
+    {
+        OsKind::Ios
+    }
+}

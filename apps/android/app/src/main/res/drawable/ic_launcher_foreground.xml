@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left luminous prism wing -->
+    <path
+        android:fillColor="#FFC4EEFF"
+        android:pathData="M54,26 L31,79 L42.5,79 L54,51 Z" />
+    <!-- Right sky-cobalt prism wing -->
+    <path
+        android:fillColor="#FF38BDF8"
+        android:pathData="M54,26 L77,79 L65.5,79 L54,51 Z" />
+    <!-- Luminous P2P gateway bridge pill -->
+    <path
+        android:fillColor="#FFE8F6FF"
+        android:pathData="M45,62 h18 a3.5,3.5 0 0 1 0,7 h-18 a3.5,3.5 0 0 1 0,-7 z" />
+    <!-- Central gateway spark node -->
+    <path
+        android:fillColor="#FF0284C7"
+        android:pathData="M54,63.5 a2,2 0 1 0 0,4 a2,2 0 1 0 0,-4 z" />
+</vector>

@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to AetherDesk will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.5.1] - 2026-12-11
+
+### Added
+- Initial public open-source release baseline (`MIT OR Apache-2.0`).
+- Cross-platform Rust remote desktop and zero-trust tunnel workspace (`aether-protocol`, `aether-transport`, `aether-media`, `aether-platform`, `aether-renderer`, `aether-core`, `aether-mobile-ffi`).
+- Native desktop GUI (`AetherDesk` via `egui` + `wgpu`), headless daemon (`aether-host`), and full CLI (`aether-viewer`).
+- Android Jetpack Compose client (16 KB ELF page-aligned `arm64-v8a` via UniFFI) and iOS SwiftUI client with unsigned CI verification.
+- Explicit `schema_version` (`v2`) in `DeskAppConfig` with backward-compatible loading of legacy `v1` configurations.
+- Open-source community and security governance documentation (`SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue/PR templates).
+
+### Security & Privacy
+- Prevented `relay_token` from being re-serialized in plaintext into `app-config.json` (supports legacy read and `AETHER_RELAY_TOKEN` environment injection).
+- Redacted device hostnames, full EndpointIds, bearer/relay tokens, OS user home paths, and IPv4 addresses in exported diagnostic bundles.
+- Removed silent fallback to the Android `debug` keystore in release builds (emits `app-release-unsigned.apk` when `ANDROID_KEYSTORE_PATH` is unset).
+- Tracked `Cargo.lock` for reproducible locked builds across all platforms.

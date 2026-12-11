@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "od-design-system-project/v1",
+  "id": "aetherdesk-fusion-spatial-bento",
+  "name": "AetherDesk Fusion · Spatial Bento Glass (A+E 旗舰版)",
+  "category": "Remote Desktop & Developer Tools",
+  "description": "A+E 融合旗舰设计系统：E 空间悬浮毛玻璃 Dock/灵动岛 × A Bento 拼图网格，全端统一 Lucide 1.75px 图标、Inter+CJK/JetBrains Mono、三阶克制字重 (400/500/600) 与黄金控件比例。",
+  "source": {
+    "type": "local",
+    "path": "design/opendesign/aetherdesk-fusion-spatial-bento",
+    "importedAt": "2026-12-09T12:02:00.000Z"
+  },
+  "files": {
+    "design": "DESIGN.md",
+    "tokens": "tokens.css",
+    "designTokens": "design-tokens.json"
+  },
+  "importMode": "normalized",
+  "preview": {
+    "dir": "preview",
+    "pages": [
+      {
+        "path": "preview/prototypes.html",
+        "role": "overview",
+        "title": "A+E 融合旗舰 · 规范与五端原型稿"
+      }
+    ]
+  }
+}

@@ -1,0 +1,509 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Installer (${{ matrix.artifact_target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact_target: windows-x86_64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            installer_ext: exe
+          - artifact_target: macos-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            installer_ext: dmg
+          - artifact_target: macos-x86_64
+            os: macos-15
+            rust_target: x86_64-apple-darwin
+            installer_ext: dmg
+          - artifact_target: linux-x86_64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            installer_ext: tar.gz
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "Release tag must have the format vMAJOR.MINOR.PATCH with an optional prerelease suffix." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Speed up Windows builds (exclude workspace from Defender)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libwayland-dev libvulkan-dev
+
+      - name: Install Rust toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.artifact_target }}
+
+      - name: Build release binaries (AetherDesk GUI + CLI tools)
+        run: cargo build --release --target ${{ matrix.rust_target }} -p aether-desk -p aether-host -p aether-viewer
+
+      - name: Install the Rust license reporter
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+          fallback: none
+
+      - name: Add locked Rust dependency notices to packages
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARTIFACT_TARGET: ${{ matrix.artifact_target }}
+        run: |
+          python packaging/licenses/generate.py "$RUST_TARGET" > "$RUNNER_TEMP/aetherdesk-notices.txt"
+          mv "$RUNNER_TEMP/aetherdesk-notices.txt" THIRD_PARTY_NOTICES.txt
+          mkdir -p dist
+          cp THIRD_PARTY_NOTICES.txt "dist/AetherDesk-${TAG}-${ARTIFACT_TARGET}-third-party-notices.txt"
+
+      - name: Package Windows Installer (.exe via Inno Setup 6)
+        if: matrix.installer_ext == 'exe'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after Inno Setup installation"
+          }
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $binDir = (Resolve-Path "target/${{ matrix.rust_target }}/release").Path
+          $outDir = (Resolve-Path "dist").Path
+          $issPath = (Resolve-Path "packaging/windows/aether-desk.iss").Path
+
+          & $iscc "/DAppVersion=$version" "/DAppTag=$tag" "/DBinDir=$binDir" "/DOutDir=$outDir" $issPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          $expected = Join-Path $outDir "AetherDesk-$tag-windows-x86_64-setup.exe"
+          if (-not (Test-Path $expected)) {
+            throw "Expected installer not found: $expected"
+          }
+          $item = Get-Item $expected
+          Write-Host "Created Windows installer: $($item.Name) ($([Math]::Round($item.Length / 1MB, 2)) MB)"
+
+          # Also package a portable .tar.gz archive for atomic in-app / CLI self-updates.
+          $archivePath = Join-Path $outDir "AetherDesk-$tag-windows-x86_64.tar.gz"
+          $sourceDir = (Get-Location).Path
+          tar -czf $archivePath -C $binDir AetherDesk.exe aether-host.exe aether-viewer.exe -C $sourceDir LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.txt
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $archivePath)) {
+            throw "Failed creating Windows portable .tar.gz archive"
+          }
+          Write-Host "Created Windows portable archive: $archivePath"
+
+      - name: Package macOS Installer (.dmg with AetherDesk.app)
+        if: matrix.installer_ext == 'dmg'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          BIN_DIR="target/${{ matrix.rust_target }}/release"
+          OUT_DMG="dist/AetherDesk-${TAG}-${{ matrix.artifact_target }}.dmg"
+          bash packaging/macos/create-dmg.sh "${TAG}" "${{ matrix.artifact_target }}" "${BIN_DIR}" "${OUT_DMG}"
+          ls -lh "${OUT_DMG}"
+
+          # Build AetherDesk.icns alongside binaries so in-app self-updates also refresh macOS Dock/Finder icons.
+          STAGE_DIR="$(mktemp -d)"
+          cp "${BIN_DIR}/AetherDesk" "${BIN_DIR}/aether-host" "${BIN_DIR}/aether-viewer" "${STAGE_DIR}/"
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.txt "${STAGE_DIR}/"
+          ICONSET="${STAGE_DIR}/AetherDesk.iconset"
+          mkdir -p "${ICONSET}"
+          for s in 16 32 128 256 512; do
+            sips -z "${s}" "${s}" "assets/icon/icon-1024.png" --out "${ICONSET}/icon_${s}x${s}.png" >/dev/null
+            s2=$((s * 2))
+            sips -z "${s2}" "${s2}" "assets/icon/icon-1024.png" --out "${ICONSET}/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns "${ICONSET}" -o "${STAGE_DIR}/AetherDesk.icns"
+
+          OUT_TGZ="dist/AetherDesk-${TAG}-${{ matrix.artifact_target }}.tar.gz"
+          tar -czf "${OUT_TGZ}" -C "${STAGE_DIR}" AetherDesk aether-host aether-viewer AetherDesk.icns LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.txt
+          rm -rf "${STAGE_DIR}"
+          ls -lh "${OUT_TGZ}"
+
+      - name: Package Linux x86_64 Portable Archive (.tar.gz)
+        if: matrix.installer_ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          BIN_DIR="target/${{ matrix.rust_target }}/release"
+          mkdir -p dist
+          OUT_TGZ="dist/AetherDesk-${TAG}-${{ matrix.artifact_target }}.tar.gz"
+          tar -czf "${OUT_TGZ}" -C "${BIN_DIR}" AetherDesk aether-host aether-viewer -C "$PWD" LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.txt
+          ls -lh "${OUT_TGZ}"
+
+      - name: Upload installer and portable archive artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-desk-${{ matrix.artifact_target }}
+          path: |
+            dist/AetherDesk-*.${{ matrix.installer_ext }}
+            dist/AetherDesk-*.tar.gz
+            dist/AetherDesk-*-third-party-notices.txt
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android APK (arm64-v8a · 16 KB)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "Release tag must have the format vMAJOR.MINOR.PATCH with an optional prerelease suffix." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Install Linux host dependencies for uniffi-bindgen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+
+      - name: Set up Android SDK & NDK r27
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+          "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android-arm64
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Install the Rust license reporter
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+          fallback: none
+
+      - name: Cross-compile aether-mobile-ffi (arm64-v8a, 16 KB page-aligned)
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+        run: |
+          set -euo pipefail
+          mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a
+          cargo ndk -t arm64-v8a build --release -p aether-mobile-ffi
+          rm -f apps/android/app/src/main/jniLibs/arm64-v8a/*.so
+          cp target/aarch64-linux-android/release/libaether_mobile_ffi.so \
+             apps/android/app/src/main/jniLibs/arm64-v8a/libaether_mobile_ffi.so
+
+      - name: Regenerate UniFFI Kotlin bindings
+        run: |
+          set -euo pipefail
+          cargo build -p aether-mobile-ffi
+          cargo run -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libaether_mobile_ffi.so \
+            --language kotlin \
+            --config crates/aether-mobile-ffi/uniffi.toml \
+            --out-dir apps/android/app/src/main/java \
+            --no-format
+
+      - name: Add locked Rust dependency notices to the APK
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/aetherdesk-notices.txt"
+          mv "$RUNNER_TEMP/aetherdesk-notices.txt" THIRD_PARTY_NOTICES.txt
+          mkdir -p dist
+          cp THIRD_PARTY_NOTICES.txt "dist/AetherDesk-${TAG}-android-arm64-third-party-notices.txt"
+
+      - name: Decode optional Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/aetherdesk-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/aetherdesk-release.jks" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Build Android Release APK
+        working-directory: apps/android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Verify 16 KB ELF alignment & stage release APK
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          APK_SRC="apps/android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "${APK_SRC}" ]; then
+            APK_SRC="apps/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          fi
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          TMP_UNZIP="$(mktemp -d)"
+          unzip -q "${APK_SRC}" "lib/arm64-v8a/*.so" -d "${TMP_UNZIP}"
+          for so in "${TMP_UNZIP}"/lib/arm64-v8a/*.so; do
+            echo "==> Verifying 16 KB LOAD align: $(basename "${so}")"
+            "${READELF}" -l "${so}" | grep -E "LOAD"
+            "${READELF}" -l "${so}" | awk '$1=="LOAD" { align=$NF; if (align != "0x4000" && align != "0x10000") exit 1 }'
+          done
+          rm -rf "${TMP_UNZIP}"
+
+          mkdir -p dist
+          OUT_APK="dist/AetherDesk-${TAG}-android-arm64.apk"
+          cp "${APK_SRC}" "${OUT_APK}"
+          ls -lh "${OUT_APK}"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-desk-android-arm64
+          path: |
+            dist/AetherDesk-*-android-arm64.apk
+            dist/AetherDesk-*-android-arm64-third-party-notices.txt
+          if-no-files-found: error
+
+  build-ios:
+    name: iOS device build
+    uses: ./.github/workflows/ios-device.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build, build-android, build-ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "Release tag must have the format vMAJOR.MINOR.PATCH with an optional prerelease suffix." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: aether-desk-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Stage license and third-party notices
+        run: cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.txt release-assets/
+
+      - name: Generate SHA256SUMS.txt and latest.json update manifest
+        working-directory: release-assets
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha256sum AetherDesk-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          tag = os.environ["TAG"]
+          version = tag.lstrip("vV")
+          repo = os.environ["REPO"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def sha(path):
+              h = hashlib.sha256()
+              h.update(path.read_bytes())
+              return h.hexdigest()
+
+          targets = [
+              ("windows-x86_64", f"AetherDesk-{tag}-windows-x86_64.tar.gz", f"AetherDesk-{tag}-windows-x86_64-setup.exe"),
+              ("macos-arm64",    f"AetherDesk-{tag}-macos-arm64.tar.gz",    f"AetherDesk-{tag}-macos-arm64.dmg"),
+              ("macos-x86_64",   f"AetherDesk-{tag}-macos-x86_64.tar.gz",   f"AetherDesk-{tag}-macos-x86_64.dmg"),
+              ("linux-x86_64",   f"AetherDesk-{tag}-linux-x86_64.tar.gz",   f"AetherDesk-{tag}-linux-x86_64.tar.gz"),
+              ("android-arm64",  f"AetherDesk-{tag}-android-arm64.apk",     f"AetherDesk-{tag}-android-arm64.apk"),
+          ]
+          assets = {}
+          for key, tgz, inst in targets:
+              tgz_p = pathlib.Path(tgz)
+              inst_p = pathlib.Path(inst)
+              if tgz_p.exists():
+                  assets[key] = {
+                      "archive_name": tgz,
+                      "archive_url": f"{base}/{tgz}",
+                      "archive_sha256": sha(tgz_p),
+                      "installer_name": inst if inst_p.exists() else "",
+                      "installer_url": f"{base}/{inst}" if inst_p.exists() else "",
+                      "installer_sha256": sha(inst_p) if inst_p.exists() else "",
+                  }
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "assets": assets,
+          }
+          pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(pathlib.Path("latest.json").read_text(encoding="utf-8"))
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## AetherDesk ${TAG} — 全端安装包（Desktop + Android）
+
+          跨平台、超低延迟、端到端 P2P 优先远程桌面与应用网关（原生 Rust + \`egui\` + \`wgpu\`，移动端 Kotlin Compose / SwiftUI + UniFFI，零 Electron 外壳）。
+
+          ### 本次重点更新
+          - **全端统一品牌图标（Spatial Portal Prism）**：Windows / macOS / Android / iOS / 托盘 / 二维码 / 安全小浮窗统一视觉，更新安装与在线自更新自动刷新系统图标缓存。
+          - **A+E 融合旗舰 UI & 弹窗优先交互**：无边框圆角窗体、悬浮毛玻璃 Dock、UU 风格多屏标签顶栏 / 灵动玻璃顶岛一键切换、右下角鼠标穿透实时遥测面板、添加设备/授权居中弹窗。
+          - **扫码连接与共享链接（\`aether://connect?...\`）**：支持生成矢量二维码（自动携带局域网开机唤醒 MAC）、手机实时扫码、相册/图片二维码识别与链接直连。
+          - **被控端本地安全小浮窗**：Desktop 与 Android 进入被控态自动浮现，仅本机物理操作可点（远端输入自动拦截、防窥锁键鼠时仍可用），支持自由拖拽、吸边半隐藏、实时权限开关与一键强制断开。
+          - **多屏防窥壁纸直接上传**：支持上传图片/视频作为防窥幕布，多显示器各自独立渲染；支持远程电源控制（开机唤醒 WoL / 重启 / 关机 / 休眠 / 锁屏）。
+          - **控制端覆盖配置优先级**：首次接入沿用被控端默认配置，会话中调整的控制项保存在控制端设备覆盖记录中，不影响被控端默认设置。
+          - **Android 原生 16 KB APK**：全量 \`.so\` 满足 Android 15/16/17 16 KB 页对齐规范，支持双向互控、原生远程终端、端口映射与文件传输。
+
+          ### 直接下载安装
+
+          | 平台 | 架构 | 安装包 | 安装方式 |
+          | --- | --- | --- | --- |
+          | **Windows 10/11** | x86_64 | \`AetherDesk-${TAG}-windows-x86_64-setup.exe\` | 双击运行图形安装向导（支持开始菜单、桌面快捷方式与卸载） |
+          | **macOS** | Apple Silicon (M1–M4 / ARM64) | \`AetherDesk-${TAG}-macos-arm64.dmg\` | 双击挂载后将 \`AetherDesk.app\` 拖入「应用程序（Applications）」 |
+          | **macOS** | Intel (x86_64) | \`AetherDesk-${TAG}-macos-x86_64.dmg\` | 同上（适用于 Intel 芯片 Mac） |
+          | **Android** | ARM64 (16 KB Aligned) | \`AetherDesk-${TAG}-android-arm64.apk\` | 直接下载安装 APK（支持 Android 8.0–17，内置摄像头扫码与双向互控） |
+          | **Linux** | x86_64 (GUI + Headless Daemon/CLI) | \`AetherDesk-${TAG}-linux-x86_64.tar.gz\` | 解压后运行 \`aether-host daemon\` 或 \`aether-viewer service install\` |
+          | **校验文件** | All | \`SHA256SUMS.txt\` | 全量安装包 SHA-256 校验值 |
+
+          ### 开源许可与第三方告知
+
+          项目许可见 \`LICENSE-MIT\` 和 \`LICENSE-APACHE\`。各平台的 \`*-third-party-notices.txt\` 与对应安装包同时发布，也可单独下载，包括使用旧版应用升级的用户。
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "AetherDesk ${TAG}" \
+              --notes-file release-notes.md
+          fi

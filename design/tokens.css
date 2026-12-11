@@ -1,0 +1,112 @@
+/* design-systems/aetherdesk-fusion-spatial-bento/tokens.css — AetherDesk Fusion (A+E) */
+:root {
+  /* ─── Spatial Dark (Default) ───────────────────────────────────── */
+  --bg:           #0A0E17;
+  --surface:      rgba(22, 29, 44, 0.74);
+  --surface-warm: rgba(34, 44, 66, 0.68);
+  --fg:           #F4F7FC;
+  --fg-2:         #C7D2E3;
+  --muted:        #8494AD;
+  --meta:         #5D6D86;
+
+  --border:       rgba(255, 255, 255, 0.11);
+  --border-soft:  rgba(255, 255, 255, 0.06);
+  --accent:       #3B82F6;
+  --accent-on:    #FFFFFF;
+  --accent-hover: #60A5FA;
+  --accent-active:#2563EB;
+  --success:      #34D399;
+  --warn:         #FBBF24;
+  --danger:       #FB7185;
+
+  /* ─── Typography (Inter + CJK Humanist + JetBrains Mono) ───────── */
+  --font-display: "Inter", "SF Pro Display", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --font-body:    "Inter", "SF Pro Text", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono:    "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace;
+
+  --weight-regular:  400;
+  --weight-medium:   500;
+  --weight-semibold: 600;
+
+  --text-xs:   11px;
+  --text-sm:   12px;
+  --text-base: 13px;
+  --text-lg:   14px;
+  --text-xl:   16px;
+  --text-2xl:  20px;
+  --text-3xl:  26px;
+  --text-4xl:  34px;
+
+  --leading-body:     1.48;
+  --leading-tight:    1.25;
+  --tracking-display: -0.02em;
+
+  /* ─── Component-Scoped Spacing (4px Grid) ──────────────────────── */
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-12: 48px;
+  --gap-inline:  6px;
+  --gap-control: 8px;
+  --gap-grid:    12px;
+  --pad-card-sm: 14px;
+  --pad-card-lg: 18px;
+  --gap-section: 18px;
+
+  --section-y-desktop: 20px;
+  --section-y-tablet:  16px;
+  --section-y-phone:   12px;
+
+  /* ─── Control Height & Radius Scale ────────────────────────────── */
+  --ctrl-h-xs: 22px;
+  --ctrl-h-sm: 28px;
+  --ctrl-h-md: 34px;
+  --ctrl-h-lg: 40px;
+
+  --radius-sm:   8px;
+  --radius-md:   14px;
+  --radius-lg:   18px;
+  --radius-pill: 9999px;
+
+  --elev-flat:   none;
+  --elev-ring:   0 0 0 1px var(--border);
+  --elev-raised: 0 14px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --focus-ring:  0 0 0 2px rgba(56, 189, 248, 0.45);
+
+  --motion-fast:   150ms;
+  --motion-base:   220ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  --container-max:            1280px;
+  --container-gutter-desktop: 20px;
+  --container-gutter-tablet:  14px;
+  --container-gutter-phone:   12px;
+
+  /* ─── AetherDesk C-Extensions ──────────────────────────────────── */
+  --ad-chrome-bg:     rgba(14, 19, 31, 0.84);
+  --ad-tab-active:    rgba(255, 255, 255, 0.11);
+  --ad-accent-grad:   linear-gradient(135deg, #38BDF8 0%, #3B82F6 100%);
+  --ad-accent-soft:   rgba(56, 189, 248, 0.14);
+  --ad-accent-border: rgba(56, 189, 248, 0.36);
+  --ad-telemetry-bg:  rgba(10, 14, 22, 0.62);
+}
+
+[data-theme="light"] {
+  --bg:               #F3F6FB;
+  --surface:          rgba(255, 255, 255, 0.88);
+  --surface-warm:     rgba(235, 241, 250, 0.85);
+  --fg:               #0F172A;
+  --fg-2:             #334155;
+  --muted:            #64748B;
+  --meta:             #94A3B8;
+  --border:           rgba(15, 23, 42, 0.09);
+  --border-soft:      rgba(15, 23, 42, 0.05);
+  --accent:           #2563EB;
+  --success:          #16A34A;
+  --warn:             #D97706;
+  --danger:           #DC2626;
+  --elev-raised:      0 10px 30px rgba(15, 23, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --ad-chrome-bg:     rgba(232, 239, 248, 0.92);
+  --ad-tab-active:    #FFFFFF;
+  --ad-accent-grad:   linear-gradient(135deg, #2563EB 0%, #3B82F6 100%);
+  --ad-accent-soft:   rgba(37, 99, 235, 0.10);
+  --ad-accent-border: rgba(37, 99, 235, 0.28);
+}
