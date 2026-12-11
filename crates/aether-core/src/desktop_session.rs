@@ -26,12 +26,15 @@ use aether_protocol::control::{
     PrivacyScreenConfig, PrivacyScreenStatus, RemotePowerAction, SystemShortcut,
 };
 use aether_protocol::input::{PointerMoveDatagram, ReliableInputEvent};
-use aether_protocol::media::{StillRefinementFrame, VideoDeliveryMode};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use aether_protocol::media::StillRefinementFrame;
+use aether_protocol::media::VideoDeliveryMode;
 use aether_protocol::tunnel::PeerPermissions;
 use aether_protocol::wire::{
     decode_datagram_payload, DatagramHeader, DatagramKind, PingProbePayload,
 };
 use aether_transport::direct_p2p::DirectPunchPrepared;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use aether_transport::fec::FecFrameDescriptor;
 use aether_transport::iroh_backend::{
     AetherConnection, ControlReceiver, ControlSender, IncomingUniChannel, ReliableInputSender,
@@ -1423,6 +1426,7 @@ fn spawn_host_control_loop(
         // the QUIC SendStream never sends an unintended FIN, and so Host can reply with
         // `DirectUpgradeOffer` for OS-kernel TUN-bypass P2P hole-punching.
         let mut last_applied_kbps = initial_bitrate_kbps;
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let mut active_display_id: Option<u32> = None;
         let mut active_punch_task: Option<JoinHandle<()>> = None;
         let direct_ready_notify = Arc::new(Notify::new());
@@ -1728,7 +1732,10 @@ fn spawn_host_control_loop(
                     }
                 }
                 ControlMessage::SelectDisplay { display_id } => {
-                    active_display_id = Some(display_id);
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    {
+                        active_display_id = Some(display_id);
+                    }
                     if let Some(rt) = &display_switch_rt {
                         info!(
                             display_id,

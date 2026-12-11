@@ -172,7 +172,11 @@ pub enum AppEvent {
     UpdateCheckFinished(Result<Box<aether_core::updater::UpdateCheckResult>, String>),
     UpdateInstallResult(Result<String, String>),
     DaemonIpcCommand(DaemonRequest, tokio::sync::oneshot::Sender<DaemonResponse>),
+    // reason: tray menu events are emitted on Windows/macOS desktop builds
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     TrayShowWindow,
+    // reason: tray menu events are emitted on Windows/macOS desktop builds
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     TrayMenuAction(String),
     PickedPrivacyWallpaper(PathBuf),
     PickedQrImage {

@@ -80,6 +80,8 @@ pub(crate) enum RelayProxyOutcome {
 #[derive(Debug, Clone)]
 struct CandidateInterface {
     name: String,
+    // reason: interface index is bound via IP_BOUND_IF/IP_UNICAST_IF on Windows/macOS
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     index: u32,
     ipv4: Ipv4Addr,
     is_vpn_like: bool,

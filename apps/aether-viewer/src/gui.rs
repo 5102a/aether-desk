@@ -50,6 +50,8 @@ use winit::window::{Cursor, CursorIcon, CustomCursor, Window, WindowAttributes, 
 
 #[derive(Debug)]
 enum GuiEvent {
+    // reason: emitted by Windows/macOS hardware decode pipelines
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     VideoFrameReady,
     StillRefinement(StillRefinementFrame),
     CursorUpdate(CursorShapeUpdate),

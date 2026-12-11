@@ -1089,7 +1089,7 @@ async fn handle_host_exec(
 }
 
 fn build_exec_command(req: &ExecRequest) -> tokio::process::Command {
-    let mut cmd = if req.args.is_empty() {
+    let cmd = if req.args.is_empty() {
         #[cfg(target_os = "windows")]
         {
             let mut c = tokio::process::Command::new("powershell.exe");
@@ -1134,6 +1134,9 @@ fn build_exec_command(req: &ExecRequest) -> tokio::process::Command {
         c.args(&req.args);
         c
     };
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let mut cmd = cmd;
 
     #[cfg(target_os = "windows")]
     {
@@ -1396,12 +1399,15 @@ fn build_pty_command(req: &PtyOpenRequest) -> CommandBuilder {
             c.arg("-NoLogo");
             c
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
             let mut c = CommandBuilder::new(default_unix_shell());
-            #[cfg(target_os = "macos")]
             c.arg("-l");
             c
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            CommandBuilder::new(default_unix_shell())
         }
     };
 

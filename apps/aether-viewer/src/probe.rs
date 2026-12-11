@@ -113,6 +113,8 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+// reason: called by Windows/macOS video decode probe pipeline
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 fn frame_dims(h: &NativeFrameHandle) -> (u32, u32) {
     match h {
         NativeFrameHandle::CpuNv12 { width, height, .. }
