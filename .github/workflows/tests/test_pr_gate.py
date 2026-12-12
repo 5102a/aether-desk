@@ -44,10 +44,13 @@ class GateRegression(unittest.TestCase):
         commands = textwrap.dedent(step.split("run: |\n", 1)[1])
         if os.name == "nt":
             commands = commands.replace("python3 -I", '"$FIXTURE_PYTHON" -I')
+        head = self.commit(subject)
+        self.git("checkout", "-q", "--detach", self.base)
+        self.git("merge", "--no-ff", "-qm", "Merge candidate into base", head)
         result = subprocess.run(
             [shutil.which("bash"), "--noprofile", "--norc", "-c", commands],
             env={**os.environ, "FIXTURE_PYTHON": Path(sys.executable).as_posix(),
-                 "BASE": self.base, "HEAD": self.commit(subject)},
+                 "BASE": self.base, "HEAD": head},
             cwd=self.repo, capture_output=True, text=True,
         )
         return result.returncode, result.stdout + result.stderr
@@ -57,6 +60,17 @@ class GateRegression(unittest.TestCase):
         code, log = self.run_step("fix: ordinary change")
         self.assertEqual(code, 0, log)
         self.assertIn("PASS [static-guards]", log)
+
+    def test_governance_title_ignores_only_platform_merge(self):
+        (self.repo / "scripts/meta_gate.py").write_text("# governance change\n")
+        code, log = self.run_step("ci: dedicated change")
+        self.assertEqual(code, 0, log)
+
+    def test_invalid_governance_title(self):
+        (self.repo / "scripts/meta_gate.py").write_text("# governance change\n")
+        code, log = self.run_step("fix: unrelated change")
+        self.assertEqual(code, 1, log)
+        self.assertIn("without governance commit subject", log)
 
     def test_candidate_cannot_approve_itself(self):
         (self.repo / "scripts/meta_gate.py").write_text("raise SystemExit(0)\n")
