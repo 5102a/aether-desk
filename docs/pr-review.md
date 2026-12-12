@@ -12,7 +12,7 @@ GitHub Actions keeps a single summary comment up to date on the PR. Two reviewer
 
 The checks are static. A pending result requires a maintainer to investigate. Comments do not count as votes.
 
-A PR has two open discussions. Both fixes are confirmed in replies, but only one discussion is marked as resolved. The open discussion count drops to zero.
+A PR has two open discussions. Both fixes are confirmed in replies, but only one discussion is marked as resolved. The open discussion count drops to one.
 
 ### Adjust the roles
 
