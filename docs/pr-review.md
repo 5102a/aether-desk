@@ -12,6 +12,8 @@ GitHub Actions keeps a single summary comment up to date on the PR. Two reviewer
 
 The checks are static. A pending result requires a maintainer to investigate. Comments do not count as votes.
 
+A PR has two open discussions. Both fixes are confirmed in replies, but only one discussion is marked as resolved. The open discussion count drops to zero.
+
 ### Adjust the roles
 
 Edit the [role definitions](../.github/scripts/pr-review-roles.json) in a separate change. Keep the repository identifier and the three keys above. Change each role’s display name and focus as needed. Reviews use the base revision, so a PR cannot change its own review rules.
@@ -29,6 +31,8 @@ GitHub Actions 在 PR 下持续更新同一条汇总评论。两名评审各自�
 | 修复复验（`verification`） | 只有新提交的两路初审均未发现新问题时，才对照符合条件的原意见与修复差异。证据不足时保持讨论开放。 |
 
 以上均为静态检查。结果待定时，由维护者补充核查。评论不计作投票。
+
+一个 PR 有两条未解决的讨论。两处修复都已得到回复确认，但只有一条讨论标记为已解决，因此仍有一条讨论未解决。
 
 ### 调整角色
 
