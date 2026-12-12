@@ -71,7 +71,7 @@ python scripts/verify.py --static-only
 
 ## 开发部署与许可
 
-`aether-viewer service install` 会在 macOS 创建 LaunchAgent。[Windows 双机开发脚本](scripts/dual-dev-test.ps1) 接受 `-Target` 和 `-RemoteRepo`，也可使用 `AETHERDESK_TEST_TARGET` 和 `AETHERDESK_MAC_REPO`。请只在获准的隔离测试设备上运行。脚本默认会在 Mac 上拉取代码、构建、替换并重新签名应用，在有配置文件时启用被控端自启动，并重启应用。指定 `-SkipMacDeploy` 时只需提供目标，仍会执行远程会话测试。
+`aether-viewer service install` 会在 macOS 创建 LaunchAgent。[Windows 双机开发脚本](scripts/dual-dev-test.ps1) 接受 `-Target` 和 `-RemoteRepo`，也可使用 `AETHERDESK_TEST_TARGET` 和 `AETHERDESK_MAC_REPO`。请只在获准的隔离测试设备上运行。脚本默认会构建和安装 Windows 程序，可能停止本地应用和服务。它还会在 Mac 上拉取代码、构建、替换并重新签名应用，在有配置文件时启用被控端自启动，并重启应用。指定 `-SkipMacDeploy` 时只需提供目标。再加 `-SkipWindowsBuild` 可同时跳过本机安装。远程会话测试仍会执行。
 
 ## 安全与隐私说明
 
