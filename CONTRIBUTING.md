@@ -21,6 +21,8 @@ Use `type(scope): summary` with an optional scope. Choose `fix`, `feat`, `test`,
 
 For [protected governance changes](docs/control-partition.md), every branch commit needs one of the exact prefixes `ci:`, `chore(harness):` or `build(gate):`. Use `ci: check APK identity before upload`. The title `ci(android): change gate` fails the prefix check. Keep workflow, verification and license-tool changes separate from product code. For a breaking governance change keep the prefix and use the footer. The gate examines the real branch history, excluding GitHub's synthetic merge preview. Manually merged commits and bot commits on the branch have no blanket exemption.
 
+Keep [English](README.md) and [简体中文](README.zh-CN.md) in sync when changing features, commands, distribution or safety guidance.
+
 ## Code and review
 
 - Use Rust `snake_case` for functions and modules and `UpperCamelCase` for types. Propagate typed errors with `Result` and `?`. In desktop UI code use `DeskAppConfig` for persisted state. Keep wire formats in `aether-protocol` and transport authorization in `aether-transport`.
