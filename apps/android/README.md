@@ -4,7 +4,15 @@
 
 遵循项目官方设计系统 **`AetherDesk Fusion · Spatial Bento Glass`**（`AGENTS.md` & `design/DESIGN.md`，含 Spatial Dark / Porcelain Light 双模式、Phosphor Icons Regular v2.1.1、悬浮玻璃底部胶囊 Dock、悬浮 Toast）。
 
-## 一键构建与安装
+## 安装与恢复
+
+首次安装前，请确认发行说明明确列出 Android，包名为 `com.aetherdesk`。比对该版本 SHA256SUMS.txt 中的摘要，再运行 Android SDK 的 `apksigner verify --verbose --print-certs <APK>`。只有退出码为零且签名证书 SHA-256 与独立可信来源公布的发行指纹一致时才可继续。仅凭文件名或摘要无法确认发行者身份。
+
+验证失败或没有可信指纹时，请停止安装。更新中断时保留原应用和数据，重新打开并检查设备列表。不要卸载、清除数据、重新签名或用 Debug 包覆盖正式安装。
+
+## 本地开发构建
+
+需要 Android SDK Build Tools 35.0.0。脚本通过签名验证后才会调用 ADB。验证成功仅表示签名有效，不能确认发行者身份。未配置签名时，`-Release` 仅生成供检查的未签名构建。
 
 ```powershell
 # 编译 Rust arm64-v8a JNI 动态库 + 生成 Kotlin 绑定 + 打包 Debug APK

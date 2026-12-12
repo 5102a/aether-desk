@@ -65,7 +65,9 @@ cargo test --workspace --locked
 - **诊断包脱敏**：内置导出诊断包会自动脱敏设备名、EndpointId、Bearer/Relay Token、用户主目录路径与 IPv4 地址。
 - **漏洞上报**：请通过 [SECURITY.md](SECURITY.md) 中列出的 GitHub Security Advisories 私密上报通道提交，勿在公开 Issue 披露。
 
-## 多平台 GitHub Release 安装包（Windows / macOS / Linux / Android）
+## 下载与安装
+
+> **Android 安装前请先核验发行身份**。仅安装已通过签名校验且证书指纹与可信发行记录一致的版本。缺少可信记录时请暂缓安装。见 [验包与恢复说明](apps/android/README.md#安装与恢复)。
 
 仓库已内置 [ci.yml](.github/workflows/ci.yml) 与 [release.yml](.github/workflows/release.yml)（GitHub Actions 自动构建原生桌面安装包与 `SHA256SUMS.txt`）：
 
