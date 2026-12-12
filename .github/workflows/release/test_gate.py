@@ -25,13 +25,13 @@ class ReleaseTests(unittest.TestCase):
         old = Path.cwd()
         self.addCleanup(os.chdir, old)
         os.chdir(work.name)
-        env = patch.dict(os.environ, ANDROID_HOME="sdk", ANDROID_CERT_SHA256=PIN,
+        env = patch.dict(os.environ, ANDROID_HOME="sdk", ANDROID_PREVIOUS_VERSION_CODE="0", ANDROID_CERT_SHA256=PIN,
                          SOURCE_DATE="2026-01-01T00:00:00Z")
         env.start()
         self.addCleanup(env.stop)
         gradle = Path("apps/android/app/build.gradle.kts")
         gradle.parent.mkdir(parents=True)
-        gradle.write_text("versionCode = 123\n")
+        gradle.write_text('versionCode = 123\nversionName = "1.2.3"\n')
         for name in gate.LICENSES:
             Path(name).write_text("notice")
         self.root = Path("incoming")
@@ -77,6 +77,17 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("android-arm64", after)
         del after["android-arm64"]
         self.assertEqual(before, after)
+
+    def test_stable_tags_and_increasing_android_codes(self):
+        with self.assertRaisesRegex(ValueError, "invalid tag"):
+            gate.check_source("v1.2.3-rc1", COMMIT)
+        self.assertEqual(gate.check_android_version(TAG), "123")
+        with self.assertRaisesRegex(ValueError, "versionName"):
+            gate.check_android_version("v1.2.4")
+        for previous in ("", "123", "124"):
+            with patch.dict(os.environ, ANDROID_PREVIOUS_VERSION_CODE=previous):
+                with self.assertRaises(ValueError):
+                    gate.check_android_version(TAG)
 
     def test_missing_secrets(self):
         config = dict(ANDROID_CERT_SHA256=PIN, ANDROID_KEYSTORE_BASE64="fixture",

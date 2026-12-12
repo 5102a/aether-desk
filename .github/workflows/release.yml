@@ -26,6 +26,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE }}
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
@@ -60,6 +61,7 @@ jobs:
           if [ "$DESKTOP_ONLY" = true ]; then
             echo "mode=desktop" >> "$GITHUB_OUTPUT"
           else
+            python .github/workflows/release/gate.py android-version
             echo "mode=all" >> "$GITHUB_OUTPUT"
           fi
       - name: Exercise release gate with offline fixtures

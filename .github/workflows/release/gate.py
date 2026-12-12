@@ -26,12 +26,24 @@ def digest(path):
 
 
 def check_source(tag, commit):
-    require(re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", tag), "invalid tag")
+    require(re.fullmatch(r"v\d+\.\d+\.\d+", tag), "invalid tag")
     require(re.fullmatch("[0-9a-f]{40}", commit), "invalid commit")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     require(head == commit, "unexpected checkout")
     cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
     require(cargo["workspace"]["package"]["version"] == tag[1:], "Cargo version mismatch")
+
+
+def check_android_version(tag):
+    gradle = Path("apps/android/app/build.gradle.kts").read_text(encoding="utf-8")
+    codes = re.findall(r"^\s*versionCode\s*=\s*(\d+)\s*$", gradle, re.M)
+    names = re.findall(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', gradle, re.M)
+    require(names == [tag[1:]], "Gradle versionName must match the release tag")
+    previous = os.environ.get("ANDROID_PREVIOUS_VERSION_CODE", "")
+    require(previous.isdecimal(), "expected a reviewed previous Android version code")
+    require(len(codes) == 1 and int(previous) < int(codes[0]) <= 2100000000,
+            "Android versionCode must increase")
+    return codes[0]
 
 
 def signing_config():
@@ -53,9 +65,8 @@ def verify_android(apk, tag):
     require([s.lower() for s in signers] == [pin], "unexpected APK signing certificate")
     info = subprocess.check_output([tools / "aapt", "dump", "badging", apk], text=True)
     package = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", info, re.M)
-    gradle = Path("apps/android/app/build.gradle.kts").read_text(encoding="utf-8")
-    codes = re.findall(r"^\s*versionCode\s*=\s*(\d+)\s*$", gradle, re.M)
-    require(package and len(codes) == 1 and package.groups() == ("com.aetherdesk", codes[0], tag[1:]),
+    code = check_android_version(tag)
+    require(package and package.groups() == ("com.aetherdesk", code, tag[1:]),
             "APK package, version code or version name mismatch")
     require("application-debuggable" not in info, "debuggable APK")
     subprocess.run([tools / "zipalign", "-c", "-P", "16", "4", apk], check=True)
@@ -130,6 +141,8 @@ if __name__ == "__main__":
     match sys.argv[1:]:
         case ["check"]:
             pass
+        case ["android-version"]:
+            check_android_version(tag)
         case ["signing"]:
             signing_config()
         case ["record", target]:
