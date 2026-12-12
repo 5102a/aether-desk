@@ -14,6 +14,8 @@ The checks are static. A pending result requires a maintainer to investigate. Co
 
 A PR has two open discussions. Both fixes are confirmed in replies, but only one discussion is marked as resolved. The open discussion count drops to one.
 
+In a reconnect test, set a counter to 0. After connection B replaces A, only callbacks from B may increment it by one. Send two callbacks from B and check that the count reaches 1 and then 2. Send a delayed callback from A and verify that the count is still 3.
+
 ### Adjust the roles
 
 Edit the [role definitions](../.github/scripts/pr-review-roles.json) in a separate change. Keep the repository identifier and the three keys above. Change each role’s display name and focus as needed. Reviews use the base revision, so a PR cannot change its own review rules.
@@ -33,6 +35,8 @@ GitHub Actions 在 PR 下持续更新同一条汇总评论。两名评审各自�
 以上均为静态检查。结果待定时，由维护者补充核查。评论不计作投票。
 
 一个 PR 有两条未解决的讨论。两处修复都已得到回复确认，但只有一条讨论标记为已解决，因此仍有一条讨论未解决。
+
+在重连测试中，把计数器设为 0。连接 B 替换 A 后，只有来自 B 的回调才能让计数器加一。依次发送两个来自 B 的回调，分别检查计数为 1 和 2。再发送一个来自 A 的延迟回调，确认计数仍为 2。
 
 ### 调整角色
 
