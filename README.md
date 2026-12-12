@@ -30,7 +30,7 @@ aether-desk/
 │   ├── aether-protocol/       # 二进制帧格式、位深/4:4:4 协商、OWD 探针、静止 RGB 补帧、跨平台键鼠协议
 │   ├── aether-transport/      # iroh 1.5 QUIC 双轨传输、Ed25519 身份与 ACL、SIMD FEC 编解码器
 │   ├── aether-media/          # 零拷贝帧抽象、抓屏/硬编/硬解 Trait、OWD 延迟梯度控速与静止补帧调度
-│   ├── aether-platform/       # Windows / macOS / Linux 原生采集、编解码、虚拟屏与键鼠注入桥接
+│   ├── aether-platform/       # 平台桥接（Windows / macOS 采集，Linux 部分支持）
 │   ├── aether-core/           # 会话编排、硬件能力交集协商与强类型配置模型
 │   └── aether-mobile-ffi/     # Android (Kotlin) / iOS (Swift) UniFFI 共享绑定层
 ├── apps/
