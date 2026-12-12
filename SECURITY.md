@@ -39,7 +39,7 @@ AetherDesk is a remote desktop and remote terminal application. Users and audito
    - Optional Windows `AetherDeskService` runs under `LocalSystem` to support lock-screen and UAC secure-desktop rendering/input injection, with restricted service DACL/SDDL policies (`crates/aether-platform/src/windows_sddl.rs`).
    - Any bug allowing unauthenticated callers or low-privilege local users to escalate privileges, tamper with `device.key` / `app-config.json`, or inject unauthorized input is treated as **Critical/High severity**.
 4. **Credential & Diagnostic Hygiene**
-   - Desktop configuration omits `relay_token` when saving `app-config.json`. Mobile clients can persist relay credentials in plaintext in `aether_mobile_store.json`. Protect local files and backups. Rotate exposed tokens.
+   - Desktop configuration omits `relay_token` when saving `app-config.json`. Android and iOS omit the device and default relay token fields from `aether_mobile_store.json`. Re-enter tokens after restarting. Previously saved files, backups and shared links may still contain credentials. Do not embed tokens in relay URLs. Rotate exposed tokens.
    - Review diagnostics before sharing. Desktop diagnostic bundles redact device hostnames, full EndpointIds, bearer/relay tokens, OS user home paths, and IPv4 addresses.
 5. **Intended Use**
    - AetherDesk is strictly intended for authorized remote administration of your own devices. It intentionally displays visible host status indicators (tray/menu bar + local-only safety floating orb) and does not provide covert or stealth operation.
