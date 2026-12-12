@@ -34,6 +34,8 @@ Keep [English](README.md) and [简体中文](README.zh-CN.md) in sync when chang
 
 ### How to read an automated review
 
+See [review roles and configuration](docs/pr-review.md) for the scope of each review and how to read the results.
+
 The [PR reviewer](.github/workflows/pr-agent-review.yml) checks the public diff when the maintainer opens a ready pull request from this repository or marks a draft ready. Later pushes by the maintainer trigger another review while the PR remains ready. GitHub Actions posts line comments and keeps one summary per PR. Cloud review continues when the maintainer’s workstation is offline.
 
 For a reconnect defect, include a test that verifies input stops when a session ends. No comment can establish physical device behavior. After verifying and committing an eligible fix, local Codex can reply as the maintainer in the open bot thread. The bot can close its own thread only after verifying the fix. If someone replies manually, a maintainer verifies and closes the discussion. Check the reviewed commit and follow up on missing evidence or disputed findings. Forks keep the usual review process. Bot comments do not count as approvals.
