@@ -367,8 +367,9 @@ final class AetherAppState: ObservableObject {
                 )
                 if res.online && !res.os.isEmpty,
                    let idx = self.devices.firstIndex(where: { $0.id.caseInsensitiveCompare(dev.id) == .orderedSame }) {
-                    self.devices[idx].osHint = res.os
-                    self.saveStore()
+                    var next = self.devices
+                    next[idx].osHint = res.os
+                    if self.saveStore(nextDevices: next) { self.devices = next }
                 }
             }
         }
@@ -778,8 +779,9 @@ final class AetherAppState: ObservableObject {
 
     private func markLastConnected(_ id: String) {
         if let idx = devices.firstIndex(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
-            devices[idx].lastConnectedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-            saveStore()
+            var next = devices
+            next[idx].lastConnectedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if saveStore(nextDevices: next) { devices = next }
         }
     }
 }

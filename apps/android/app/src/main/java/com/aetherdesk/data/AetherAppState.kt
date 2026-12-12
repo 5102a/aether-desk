@@ -188,6 +188,7 @@ class AetherAppState(private val context: Context) {
             },
             osHint = inv.osHint.ifBlank { existing?.osHint ?: "Desktop" },
             lastConnectedAtMs = existing?.lastConnectedAtMs ?: 0L,
+            viewerOverrides = existing?.viewerOverrides ?: PerDeviceViewerOverrides(),
         )
         val nextPrefs = if (prefs.defaultRelayUrl.isBlank() && inv.relayUrl.isNotBlank()) {
             prefs.copy(defaultRelayUrl = inv.relayUrl, defaultRelayToken = inv.relayToken)
@@ -295,17 +296,22 @@ class AetherAppState(private val context: Context) {
             relayToken = device.relayToken.trim(),
         )
         val idx = devices.indexOfFirst { it.id.equals(cleanId, ignoreCase = true) }
+        if (!saveDevice(idx, normalized, nextPrefs)) return false
+        syncHostAllowlist()
+        probeDevice(normalized)
+        return true
+    }
+
+    private fun saveDevice(idx: Int, device: SavedDevice, nextPrefs: AppPrefs = prefs): Boolean {
         val next = devices.toMutableList()
-        if (idx >= 0) next[idx] = normalized else next.add(0, normalized)
+        if (idx >= 0) next[idx] = device else next.add(0, device)
         if (!saveStore(nextDevices = next, nextPrefs = nextPrefs)) return false
         if (nextPrefs != prefs) applyPrefs(nextPrefs)
         if (idx >= 0) {
-            devices[idx] = normalized
+            devices[idx] = device
         } else {
-            devices.add(0, normalized)
+            devices.add(0, device)
         }
-        syncHostAllowlist()
-        probeDevice(normalized)
         return true
     }
 
@@ -364,8 +370,7 @@ class AetherAppState(private val context: Context) {
             if (result.online && result.os.isNotBlank()) {
                 val idx = devices.indexOfFirst { it.id.equals(device.id, ignoreCase = true) }
                 if (idx >= 0 && devices[idx].osHint != result.os) {
-                    devices[idx] = devices[idx].copy(osHint = result.os)
-                    saveStore()
+                    saveDevice(idx, devices[idx].copy(osHint = result.os))
                 }
             }
         }
@@ -587,17 +592,16 @@ class AetherAppState(private val context: Context) {
     private fun updateDeviceViewerOverrides(
         deviceId: String,
         transform: (PerDeviceViewerOverrides) -> PerDeviceViewerOverrides,
-    ) {
+    ): Boolean {
         val idx = devices.indexOfFirst { it.id.equals(deviceId, ignoreCase = true) }
-        if (idx >= 0) {
-            devices[idx] = devices[idx].copy(viewerOverrides = transform(devices[idx].viewerOverrides))
-            saveStore()
-        }
+        if (idx < 0) return false
+        return saveDevice(idx, devices[idx].copy(viewerOverrides = transform(devices[idx].viewerOverrides)))
     }
 
     fun clearDeviceViewerOverrides(deviceId: String) {
-        updateDeviceViewerOverrides(deviceId) { PerDeviceViewerOverrides() }
-        showToast("已恢复为沿用被控端默认配置", ToastTone.INFO)
+        if (updateDeviceViewerOverrides(deviceId) { PerDeviceViewerOverrides() }) {
+            showToast("已恢复为沿用被控端默认配置", ToastTone.INFO)
+        }
     }
 
     fun updateViewerQuality(qualityKey: String, fps: Int) {
@@ -1000,8 +1004,7 @@ class AetherAppState(private val context: Context) {
     private fun markLastConnected(deviceId: String) {
         val idx = devices.indexOfFirst { it.id.equals(deviceId, ignoreCase = true) }
         if (idx >= 0) {
-            devices[idx] = devices[idx].copy(lastConnectedAtMs = System.currentTimeMillis())
-            saveStore()
+            saveDevice(idx, devices[idx].copy(lastConnectedAtMs = System.currentTimeMillis()))
         }
     }
 
@@ -1075,13 +1078,13 @@ class AetherAppState(private val context: Context) {
                 scope.launch {
                     val idx = devices.indexOfFirst { it.id.equals(peerId, ignoreCase = true) }
                     if (idx >= 0) {
-                        devices[idx] = devices[idx].copy(
+                        saveDevice(idx, devices[idx].copy(
                             lastConnectedAtMs = System.currentTimeMillis(),
                             osHint = peerOs.ifBlank { devices[idx].osHint },
-                        )
+                        ))
                     } else if (peerId.length >= 32 && peerName != "桌面工作台") {
-                        devices.add(
-                            0,
+                        saveDevice(
+                            idx,
                             SavedDevice(
                                 id = peerId,
                                 name = peerName.ifBlank { shortDeviceId(peerId) },
@@ -1092,7 +1095,6 @@ class AetherAppState(private val context: Context) {
                             )
                         )
                     }
-                    saveStore()
                 }
             }
 
