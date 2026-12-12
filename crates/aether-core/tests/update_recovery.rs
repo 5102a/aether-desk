@@ -22,12 +22,33 @@ async fn check(assets: Value) -> UpdateCheckResult {
         socket.write_all(response.as_bytes()).await.unwrap();
     });
     let result = check_for_update(Some(&url)).await.unwrap();
-    server.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
     result
 }
 
 #[tokio::test]
 async fn android_listing_never_supplies_a_desktop_update() {
+    // Keep proxy overrides local to this test process, including under a system proxy.
+    if std::env::var_os("AETHER_LOOPBACK_FIXTURE").is_none() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let status = command
+            .arg("--nocapture")
+            .env("AETHER_LOOPBACK_FIXTURE", "1")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let apk = json!({
         "archive_name":"mobile.apk", "archive_url":"https://example.invalid/mobile.apk",
         "archive_sha256":"a".repeat(64)
