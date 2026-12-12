@@ -59,6 +59,9 @@ jobs:
         if: github.event_name != 'pull_request'
         run: python3 -I scripts/verify.py --static-only
 
+      - name: Test PR reviewer offline
+        run: python3 -I -B -m unittest discover -s .github/scripts -p test_pr_agent_review.py
+
       - name: Exercise gate regression fixtures
         run: python3 -I .github/workflows/tests/test_pr_gate.py
 
