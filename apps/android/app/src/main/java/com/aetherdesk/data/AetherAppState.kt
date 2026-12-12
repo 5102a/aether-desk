@@ -139,9 +139,9 @@ class AetherAppState(private val context: Context) {
         }
     }
 
-    private fun saveStore(): Boolean {
+    private fun saveStore(nextDevices: List<SavedDevice> = devices.toList(), nextPrefs: AppPrefs = prefs): Boolean {
         try {
-            val payload = PersistedStore(devices = devices.toList(), prefs = prefs)
+            val payload = PersistedStore(devices = nextDevices, prefs = nextPrefs)
             val bytes = json.encodeToString(payload).encodeToByteArray()
             val stream = storeFile.startWrite()
             try {
@@ -161,6 +161,10 @@ class AetherAppState(private val context: Context) {
 
     fun updatePrefs(transform: (AppPrefs) -> AppPrefs) {
         val updated = transform(prefs)
+        if (saveStore(nextPrefs = updated)) applyPrefs(updated)
+    }
+
+    private fun applyPrefs(updated: AppPrefs) {
         if (updated.defaultRelayUrl != prefs.defaultRelayUrl) {
             devices.indices.filter { devices[it].relayUrl.isBlank() }.forEach { i ->
                 devices[i] = devices[i].copy(relayToken = "")
@@ -168,7 +172,6 @@ class AetherAppState(private val context: Context) {
         }
         prefs = updated
         core.setDeviceName(updated.deviceName)
-        saveStore()
     }
 
     fun importPairUri(uri: String, connectImmediately: Boolean = false): SavedDevice? {
@@ -186,15 +189,11 @@ class AetherAppState(private val context: Context) {
             osHint = inv.osHint.ifBlank { existing?.osHint ?: "Desktop" },
             lastConnectedAtMs = existing?.lastConnectedAtMs ?: 0L,
         )
-        if (prefs.defaultRelayUrl.isBlank() && inv.relayUrl.isNotBlank()) {
-            updatePrefs {
-                it.copy(
-                    defaultRelayUrl = inv.relayUrl,
-                    defaultRelayToken = inv.relayToken,
-                )
-            }
-        }
-        if (upsertDevice(saved)) showToast("已识别设备 ${saved.name}", ToastTone.SUCCESS)
+        val nextPrefs = if (prefs.defaultRelayUrl.isBlank() && inv.relayUrl.isNotBlank()) {
+            prefs.copy(defaultRelayUrl = inv.relayUrl, defaultRelayToken = inv.relayToken)
+        } else prefs
+        if (!upsertDevice(saved, nextPrefs)) return null
+        showToast("已识别设备 ${saved.name}", ToastTone.SUCCESS)
         if (connectImmediately || inv.autoConnect) {
             selectedDeviceDetailId = saved.id
             activeTab = MainTab.DEVICES
@@ -285,7 +284,7 @@ class AetherAppState(private val context: Context) {
         hostUiState = hostUiState.copy(previewOrb = preview)
     }
 
-    fun upsertDevice(device: SavedDevice): Boolean {
+    fun upsertDevice(device: SavedDevice, nextPrefs: AppPrefs = prefs): Boolean {
         val cleanId = device.id.trim()
         if (cleanId.isEmpty()) return false
         val normalized = device.copy(
@@ -296,23 +295,31 @@ class AetherAppState(private val context: Context) {
             relayToken = device.relayToken.trim(),
         )
         val idx = devices.indexOfFirst { it.id.equals(cleanId, ignoreCase = true) }
+        val next = devices.toMutableList()
+        if (idx >= 0) next[idx] = normalized else next.add(0, normalized)
+        if (!saveStore(nextDevices = next, nextPrefs = nextPrefs)) return false
+        if (nextPrefs != prefs) applyPrefs(nextPrefs)
         if (idx >= 0) {
             devices[idx] = normalized
         } else {
             devices.add(0, normalized)
         }
-        val saved = saveStore()
         syncHostAllowlist()
         probeDevice(normalized)
-        return saved
+        return true
     }
 
     fun removeDevice(deviceId: String) {
+        val next = devices.filterNot { it.id.equals(deviceId, ignoreCase = true) }
+        if (!saveStore(nextDevices = next)) {
+            showToast("未移除设备，请重试或停止被控服务", ToastTone.ERROR)
+            return
+        }
         devices.removeAll { it.id.equals(deviceId, ignoreCase = true) }
         if (selectedDeviceDetailId.equals(deviceId, ignoreCase = true)) {
             selectedDeviceDetailId = null
         }
-        saveStore()
+        syncHostAllowlist()
         showToast("已移除设备", ToastTone.INFO)
     }
 

@@ -374,14 +374,13 @@ private struct AddDeviceSheet: View {
                         if cleanUri.lowercased().hasPrefix("aether://") {
                             if state.importPairUri(cleanUri) { dismiss() }
                         } else if !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            state.upsertDevice(SavedDevice(
+                            if state.upsertDevice(SavedDevice(
                                 id: id,
                                 name: name,
                                 directAddr: directAddr,
                                 relayUrl: relayUrl,
                                 relayToken: relayToken
-                            ))
-                            dismiss()
+                            )) { dismiss() }
                         }
                     }
                 }

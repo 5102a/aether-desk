@@ -40,7 +40,6 @@ struct SettingsView: View {
                     HStack(spacing: 8) {
                         SecondaryGlassButton(title: "保存名称", icon: .checkCircle, palette: palette) {
                             state.updatePrefs { $0.deviceName = deviceNameDraft.isEmpty ? "iPhone" : deviceNameDraft }
-                            state.showToast("已更新设备名称", tone: .success)
                         }
                         SecondaryGlassButton(title: "复制配对链接", icon: .link, palette: palette) {
                             let uri = state.core.buildPairUri(relayUrl: state.prefs.defaultRelayUrl)

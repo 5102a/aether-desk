@@ -243,7 +243,6 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SecondaryGlassButton("保存名称", PhIcon.CHECK_CIRCLE, modifier = Modifier.weight(1f)) {
                         state.updatePrefs { it.copy(deviceName = deviceNameDraft.trim().ifEmpty { "Android 手机" }) }
-                        state.showToast("已更新设备名称", ToastTone.SUCCESS)
                     }
                     SecondaryGlassButton("复制共享链接", PhIcon.LINK, modifier = Modifier.weight(1f)) {
                         val uri = state.core.buildShareUri(prefs.defaultRelayUrl, prefs.defaultRelayToken, true)

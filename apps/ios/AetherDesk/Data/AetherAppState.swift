@@ -242,27 +242,32 @@ final class AetherAppState: ObservableObject {
         try? url.setResourceValues(values)
     }
 
-    func saveStore() {
-        let payload = PersistedStore(devices: devices, prefs: prefs)
+    @discardableResult
+    func saveStore(nextDevices: [SavedDevice]? = nil, nextPrefs: AppPrefs? = nil) -> Bool {
+        let payload = PersistedStore(devices: nextDevices ?? devices, prefs: nextPrefs ?? prefs)
         do {
             let data = try JSONEncoder().encode(payload)
             try data.write(to: storeURL, options: .atomic)
             Self.excludeFromBackup(storeURL)
+            return true
         } catch {
             showToast("设备设置保存失败", tone: .error)
+            return false
         }
     }
 
     func updatePrefs(_ mutate: (inout AppPrefs) -> Void) {
         let previousURL = prefs.defaultRelayUrl
-        mutate(&prefs)
+        var next = prefs
+        mutate(&next)
+        guard saveStore(nextPrefs: next) else { return }
+        prefs = next
         if previousURL != prefs.defaultRelayUrl {
             for index in devices.indices where devices[index].relayUrl.isEmpty {
                 devices[index].relayToken = ""
             }
         }
         core.setDeviceName(name: prefs.deviceName)
-        saveStore()
     }
 
     @discardableResult
@@ -270,36 +275,40 @@ final class AetherAppState: ObservableObject {
         guard let inv = parsePairUri(uri: uri.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return false
         }
-        upsertDevice(SavedDevice(
+        guard upsertDevice(SavedDevice(
             id: inv.endpointId,
             name: inv.deviceName.isEmpty ? shortDeviceId(inv.endpointId) : inv.deviceName,
             relayUrl: inv.relayUrl
-        ))
+        )) else { return false }
         showToast("已导入设备 \(inv.deviceName)", tone: .success)
         return true
     }
 
-    func upsertDevice(_ device: SavedDevice) {
+    func upsertDevice(_ device: SavedDevice) -> Bool {
         let cleanId = device.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else { return }
+        guard !cleanId.isEmpty else { return false }
         var dev = device
         dev.name = dev.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if dev.name.isEmpty { dev.name = shortDeviceId(cleanId) }
+        var next = devices
         if let idx = devices.firstIndex(where: { $0.id.caseInsensitiveCompare(cleanId) == .orderedSame }) {
-            devices[idx] = dev
+            next[idx] = dev
         } else {
-            devices.insert(dev, at: 0)
+            next.insert(dev, at: 0)
         }
-        saveStore()
+        guard saveStore(nextDevices: next) else { return false }
+        devices = next
         probeDevice(dev)
+        return true
     }
 
     func removeDevice(_ id: String) {
-        devices.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame }
+        let next = devices.filter { $0.id.caseInsensitiveCompare(id) != .orderedSame }
+        guard saveStore(nextDevices: next) else { return }
+        devices = next
         if selectedDeviceDetailId?.caseInsensitiveCompare(id) == .orderedSame {
             selectedDeviceDetailId = nil
         }
-        saveStore()
         showToast("已移除设备", tone: .info)
     }
 
