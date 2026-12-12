@@ -217,6 +217,8 @@ private struct DeviceDetailView: View {
     let device: SavedDevice
     let palette: AetherPalette
 
+    @State private var sessionToken = ""
+
     var body: some View {
         let probe = state.probeStates[device.id.lowercased()]
         ScrollView {
@@ -261,6 +263,17 @@ private struct DeviceDetailView: View {
 
                     PrimaryGlassButton(title: "连接远程桌面", icon: .monitor, palette: palette) {
                         state.connectRemoteDesktop(device)
+                    }
+                }
+
+                GlassBentoCard(palette: palette, padding: 14) {
+                    SecureField("专属中继令牌（重启后需重输）", text: $sessionToken)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    PrimaryGlassButton(title: "应用本次令牌", icon: .checkCircle, palette: palette) {
+                        state.setSessionToken(sessionToken, for: device.id)
+                        sessionToken = ""
                     }
                 }
 
@@ -344,9 +357,10 @@ private struct AddDeviceSheet: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     TextField("自定义中继地址（可选）", text: $relayUrl)
+                        .onChange(of: relayUrl) { _ in relayToken = "" }
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    TextField("中继访问令牌（可选）", text: $relayToken)
+                    SecureField("中继令牌（重启后需重输）", text: $relayToken)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 }
@@ -360,14 +374,13 @@ private struct AddDeviceSheet: View {
                         if cleanUri.lowercased().hasPrefix("aether://") {
                             if state.importPairUri(cleanUri) { dismiss() }
                         } else if !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            state.upsertDevice(SavedDevice(
+                            if state.upsertDevice(SavedDevice(
                                 id: id,
                                 name: name,
                                 directAddr: directAddr,
                                 relayUrl: relayUrl,
                                 relayToken: relayToken
-                            ))
-                            dismiss()
+                            )) { dismiss() }
                         }
                     }
                 }
