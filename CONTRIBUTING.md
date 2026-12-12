@@ -15,7 +15,7 @@ Thank you for your interest in contributing to AetherDesk!
 
 ## From a branch to a pull request
 
-Start from the latest `main` in the upstream repository. Use a fork if needed. Keep one intent per PR. These names are conventions for new work. For new branches use `type/short-topic` with lowercase English words and hyphens. Codex branches keep the `codex/` prefix. Examples include `fix/relay-reconnect` and `codex/docs/engineering-guide`. Avoid names like `fix/123`, machine names and personal identifiers. Leave published history intact.
+Start from the latest `main` in the upstream repository. Use a fork if needed. Keep one intent per PR. Use `type/short-topic` with exactly one ASCII slash in the short branch name, regardless of the author or tool. Choose the type by the change. Use lowercase English letters and digits in the topic, with at least one letter and single hyphens between words. Examples include `fix/relay-reconnect` and `docs/branch-naming`. Avoid extra prefixes or levels such as `fix/relay/reconnect` and number-only topics such as `fix/123`. Keep personal details out of names and leave published history intact.
 
 Use `type(scope): summary` with an optional scope. Choose `fix`, `feat`, `test`, `docs` or `refactor` for ordinary changes. Prefer `fix(android): reject unsigned APKs before installation` over `fix: update stuff`. Explain the reason, risks and recovery steps in the body when needed. Mark ordinary breaking changes with `!` and a `BREAKING CHANGE:` footer describing migration.
 
