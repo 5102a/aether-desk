@@ -1,88 +1,77 @@
 # AetherDesk
 
-跨平台、超低延迟、端到端 P2P 优先的自研远程控制引擎与多端应用，采用 **路线 A2** 架构：**Rust + `iroh` QUIC 双轨传输 + SIMD FEC + OWD 延迟梯度控速 + 混合写代码锐利管线 + `wgpu` 统一零拷贝渲染**。
+English · [简体中文](README.zh-CN.md) · [Full documentation on GitHub](https://github.com/5102a/aether-desk#readme)
 
-> 完整架构设计（v2.0 / 路线 A2）、硬件能力矩阵、二进制协议定义、双轨传输与拥塞控制、跨系统键鼠映射、安全模型与五端演进路线详见 [docs/SPEC.md](docs/SPEC.md)。
+AetherDesk lets you work on another computer through a remote desktop, a terminal or a file transfer. The Rust engine prefers a direct connection. You can also use a private relay when the two devices cannot reach each other directly.
 
-首次使用请先查看[平台可用状态、验包和权限说明](docs/installation.md)。iOS 目前提供未签名构建验证，Android 安装需要独立核实发行证书。
+Start with the [platform table](#choose-a-build) or [try the command line](#build-and-check-locally) without connecting to another device. Only use AetherDesk on systems you are authorized to control.
 
-## 核心特性
+## Choose a build
 
-- **一期优先场景**：Windows（RTX 4090）控制端 ↔ macOS（Apple Silicon M2 Pro）被控端，满足高强度远程写代码办公。
-- **双轨自适应传输（路线 A2）**：
-  - **`DirectP2p` 模式**：QUIC Datagram + `reed-solomon-simd`（AVX2/Neon）自适应 FEC + OWD 单程延迟梯度控速（防止 QUIC 拥塞控制引入排队延迟）；
-  - **`RelayFallback` 模式**：自动关闭 FEC（避免在可靠 TCP/TLS 443 中继上浪费冗余带宽），切至 MoQ 风格**按帧可取消的单向 QUIC Stream**，新帧到达直接取消过期旧帧。
-- **混合写代码锐利画质**：
-  - 动态画面走全硬件编码（Mac M2 Pro 跑 `HEVC 10-bit 4:2:0`，Win 4090 Host 原生跑 `HEVC 4:4:4`）；
-  - 停手静止 150–250ms 后自动下发无损 RGB 脏区补帧（`StillRefinement`），写代码字体 100% 像素级锐利。
-- **无画面零信任隧道（`ALPN aether-tunnel/1`）**：
-  - 与远程桌面复用同一条 Ed25519 鉴权 + P2P 打洞 / 私有中继 QUIC 隧道，无需开启系统 SSH 或配置路由器；
-  - 支持 **TCP 正向/反向端口转发**（`forward -L / -R`）、**流式远程命令执行**（`exec`）、**原生交互式 PTY 终端**（`shell`，支持 `zsh`/`pwsh`/`vim`/`htop`/`tmux`）与 **SHA-256 校验双向文件快传**（`push` / `pull`）；
-  - 被控端支持独立实时权限开关（端口转发默认仅限 `127.0.0.1`，可按需放开局域网目标）。
-- **全端统一内核**：桌面端（Win / Mac / Linux，统一 `wgpu` 渲染）与移动端（Android / iOS，经 `UniFFI` 桥接）共享同一套 Rust 协议、传输与加密引擎。
+Use the [release page](https://github.com/5102a/aether-desk/releases) to check what a specific tag actually ships. Replace `<tag>` with the tag including its leading `v`. CI artifacts are for testing.
 
-## 仓库结构
+| Platform | Package and limits |
+| --- | --- |
+| Windows x86_64 | Run `AetherDesk-<tag>-windows-x86_64-setup.exe` after verification. The optional host service runs as LocalSystem. A viewer does not require this service. |
+| macOS | Choose `AetherDesk-<tag>-macos-arm64.dmg` for Apple silicon or `AetherDesk-<tag>-macos-x86_64.dmg` for Intel. Drag the app to Applications. On a host, allow Screen Recording for capture and Accessibility for input. |
+| Linux x86_64 | Extract `AetherDesk-<tag>-linux-x86_64.tar.gz` into a separate directory. Linux hosts currently lack live desktop capture. Input uses X11's `xdotool`. Native Wayland input is unavailable. |
+| Android arm64 | Only consider `AetherDesk-<tag>-android-arm64.apk` when the release explicitly includes Android and you can verify its signer. Camera access is for QR scanning. Screen sharing needs system capture consent and a foreground service. Remote touch and navigation actions such as Back and Home need Accessibility. |
+| iOS and iPadOS | Source builds only. CI checks an unsigned arm64 device app. Installation requires signing and device provisioning. Allow local network access for LAN connections. |
 
-```text
-aether-desk/
-├── docs/SPEC.md               # 完整技术规格书（v2.0 / 路线 A2）
-├── crates/
-│   ├── aether-protocol/       # 二进制帧格式、位深/4:4:4 协商、OWD 探针、静止 RGB 补帧、跨平台键鼠协议
-│   ├── aether-transport/      # iroh 1.5 QUIC 双轨传输、Ed25519 身份与 ACL、SIMD FEC 编解码器
-│   ├── aether-media/          # 零拷贝帧抽象、抓屏/硬编/硬解 Trait、OWD 延迟梯度控速与静止补帧调度
-│   ├── aether-platform/       # 平台桥接（Windows / macOS 采集，Linux 部分支持）
-│   ├── aether-core/           # 会话编排、硬件能力交集协商与强类型配置模型
-│   └── aether-mobile-ffi/     # Android (Kotlin) / iOS (Swift) UniFFI 共享绑定层
-├── apps/
-│   ├── aether-desk/           # 一体化原生桌面图形客户端（Host + Viewer，egui + wgpu）
-│   ├── aether-host/           # 被控端命令行守护进程（Mac / Win / Linux）
-│   ├── aether-viewer/         # 控制端命令行 / 独立窗口工具（Win / Mac / Linux）
-│   ├── android/               # Android 原生客户端（Kotlin + Jetpack Compose + MediaCodec + 16 KB UniFFI）
-│   └── ios/                   # iOS / iPadOS 原生客户端（Swift + SwiftUI + VideoToolbox/Metal + UniFFI）
-├── assets/icon/               # 应用图标（PNG / Windows ICO）
-├── packaging/                 # Windows Inno Setup (.iss) 与 macOS (.dmg) 打包脚本
-└── deploy/relay/              # 私有 iroh-relay + Caddy TLS 443 部署套件
+### Verify before installing
+
+1. Download the file, `SHA256SUMS.txt` and the platform's third-party notices from the same release. Compare the exact filename and full SHA-256 digest. Replace `FILE` with your download path. Use `Get-FileHash -Algorithm SHA256 -LiteralPath FILE` in PowerShell, `shasum -a 256 FILE` on macOS or `sha256sum FILE` on Linux.
+2. A matching checksum alone cannot authenticate a publisher. Check the source commit and [release provenance](.github/workflows/release/README.md). Stop if expected evidence is missing or the operating system rejects the package.
+3. For Android, run `aapt dump badging FILE` and confirm the package ID is `com.aetherdesk`. Run `apksigner verify --verbose --print-certs FILE` from Android SDK Build Tools 35.0.0. Require exit code 0 and compare the signer certificate SHA-256 with an independently trusted release fingerprint. Without a trusted match, leave the APK uninstalled.
+
+If an update is interrupted, keep the existing app and data. Verify a fresh desktop package separately and restore a complete trusted copy with its configuration if needed. Avoid mixing files across versions. On Android, keep the original installation and do not clear its data.
+
+## First connection
+
+1. Open AetherDesk on both devices. The **host** is the computer you want to reach. The **viewer** controls it. Verify the viewer's Ed25519 endpoint ID through a separate trusted channel before adding it to the host allowlist. An empty allowlist denies access.
+2. Add the host on the viewer, verify its ID and start a session. Grant only the features you need. Input, audio, clipboard, files, terminal access and forwarding can expose data or services to the other device.
+3. If the terminal works but the screen is blank, check capture permissions and the network path. Desktop media over a relay is off by default (`allow_relay_media = false`). A terminal connection can succeed while screen capture waits for a direct path.
+4. To withdraw access, disconnect on the host, remove the viewer from its allowlist and check that it cannot reconnect. Stop screen sharing and revoke unused permissions.
+
+## Build and check locally
+
+From the repository root, use [rustup](https://rustup.rs/) with Rust 1.91 or later, `rustfmt`, `clippy` and Python 3.11+. Windows builds need MSVC and the Windows SDK. On macOS install Xcode Command Line Tools. For Linux packages see [CI](.github/workflows/ci.yml). The first build may download dependencies.
+
+```sh
+cargo test --locked -p aether-protocol --test compat_vectors
+cargo run --locked -p aether-viewer -- --help
 ```
 
-## 本地构建与验证
+Expect the protocol compatibility tests to pass and the viewer to print usage and exit. Neither command starts a remote session. Use the following command to build the desktop app and both command-line tools.
 
-- **Rust 工具链**：Rust `>= 1.91`（通过 [rustup](https://rustup.rs/) 安装）。
-- **Windows**：Visual Studio 2022 Build Tools（MSVC + Windows 10/11 SDK）。
-- **macOS**：Xcode Command Line Tools（用于 `ScreenCaptureKit` / `VideoToolbox` / `Metal` / `CGEvent` 桥接）。
+```sh
+cargo build --locked -p aether-desk -p aether-host -p aether-viewer
+```
 
-```bash
-# 零参数本地完整验收（格式化 + Clippy 严检 + 锁定依赖测试 + 静态安全/防旁路自检）
-python scripts/verify.py
+Run `python scripts/verify.py` for the workspace checks. To isolate a failure, run the individual steps.
 
-# 或分步执行 Cargo 检查
+```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
+python scripts/verify.py --static-only
 ```
 
-## 安全与隐私说明
+Mobile development uses JDK 17, Android SDK 35, NDK r27 and `cargo-ndk` for Android, or macOS, Xcode and XcodeGen for iOS. The [Android](apps/android/README.md) and [iOS](apps/ios/README.md) build notes are in Chinese.
 
-- **默认拒绝白名单**：Host 强制校验对端 Ed25519 `EndpointId` 白名单（空白名单默认拒绝全部连接），所有 P2P 与自建中继流量全程走 QUIC TLS 1.3 端到端加密。
-- **凭据存储**。桌面端保存配置时省略中继令牌，移动端的默认和设备中继令牌仅在当前进程中使用，重启后需重新输入。请保护应用目录、备份及分享链接。
-- **诊断包脱敏**：内置导出诊断包会自动脱敏设备名、EndpointId、Bearer/Relay Token、用户主目录路径与 IPv4 地址。
-- **漏洞上报**：请通过 [SECURITY.md](SECURITY.md) 中列出的 GitHub Security Advisories 私密上报通道提交，勿在公开 Issue 披露。
+## How it works
 
-## 下载与安装
+- **Transport.** `DirectP2p` uses QUIC datagrams, adaptive SIMD forward error correction and one-way delay feedback. Where relay media is enabled, `RelayFallback` uses cancellable per-frame streams without that FEC layer. See the [private relay guide](deploy/relay/README.md) for a relay-only probe.
+- **Desktop video.** The initial target was a Windows RTX 4090 viewer controlling an Apple M2 Pro Mac. Codec negotiation depends on both ends. The Apple silicon profile supports HEVC 10-bit 4:2:0. Compatible Windows NVENC hosts can also negotiate 4:4:4. `StillRefinement` can send lossless RGB updates for static text.
+- **Screen-free access.** The `aether-tunnel/1` protocol supports `exec`, interactive PTYs via `shell` (for example, `zsh` or `pwsh` with tools such as `vim` and `tmux`), TCP forwarding with `forward -L` or `-R`, and `push` and `pull` transfers with BLAKE3 or SHA-256 integrity checks. It requires no SSH server. Host policy restricts forwarding targets to loopback by default.
+- **Code map.** [crates](crates/) contains the protocol, transport, media, platform backends, renderer, session core and UniFFI bridge. [apps](apps/) contains the egui/wgpu desktop client, host and viewer tools, Kotlin/Compose Android app and SwiftUI iOS app. See [icons](assets/icon/), [packaging](packaging/) and the [architecture specification in Chinese](docs/SPEC.md). The [installation and recovery guide in Chinese](docs/installation.md) covers platform-specific troubleshooting.
 
-> **Android 安装前请先核验发行身份**。仅安装已通过签名校验且证书指纹与可信发行记录一致的版本。缺少可信记录时请暂缓安装。见 [验包与恢复说明](apps/android/README.md#安装与恢复)。
+For development, `aether-viewer service install` creates a macOS LaunchAgent. The [Windows two-machine script](scripts/dual-dev-test.ps1) accepts `-Target` and `-RemoteRepo` or `AETHERDESK_TEST_TARGET` and `AETHERDESK_MAC_REPO`. Use only an authorized, isolated test pair. By default it builds and installs Windows binaries, which can stop the local app and service. It also pulls code on the Mac, builds, replaces and re-signs the app, enables host autostart when a configuration exists and restarts the app. With `-SkipMacDeploy`, only the target is required. Add `-SkipWindowsBuild` to skip local installation too. Remote session tests still run.
 
-仓库已内置 [ci.yml](.github/workflows/ci.yml) 与 [release.yml](.github/workflows/release.yml)（GitHub Actions 自动构建原生桌面安装包与 `SHA256SUMS.txt`）：
+## Privacy, support and licensing
 
-- **直接安装产物**：
-  - Windows x86_64：`AetherDesk-<tag>-windows-x86_64-setup.exe`（Inno Setup 6 图形安装向导）
-  - macOS Apple Silicon (M1–M4)：`AetherDesk-<tag>-macos-arm64.dmg`（拖入 Applications 即装即用）
-  - macOS Intel：`AetherDesk-<tag>-macos-x86_64.dmg`
-  - Linux x86_64：`AetherDesk-<tag>-linux-x86_64.tar.gz`
+Session traffic is encrypted end to end. Direct file transfers and port forwarding can use AES-256-GCM over TCP with keys negotiated over authenticated QUIC. A relay can observe addresses, timing and traffic volume. Desktop update checks contact GitHub or your configured manifest server. Desktop configuration omits relay tokens on save. Mobile clients keep default and device-specific tokens in memory. Re-enter them after restart in settings or the device details. Keep tokens out of relay URLs. Protect device keys, backups and invitations. Older files or shared links may contain credentials.
 
-安装前请核对[下载摘要与来源](docs/installation.md#下载后先验包)，并查看对应平台的第三方声明。
+Use [Issues](https://github.com/5102a/aether-desk/issues) for ordinary bugs. Include the version, platform and steps to reproduce. Desktop diagnostics redact common identifiers, tokens, home paths and IPv4 addresses. Inspect them before sharing. Read the [security policy](SECURITY.md) and report vulnerabilities [privately](https://github.com/5102a/aether-desk/security/advisories/new).
 
-## 开发部署与许可
-
-macOS 通过 `aether-viewer service install` 根据已安装的程序位置和当前用户目录生成 LaunchAgent。Windows 双机开发脚本使用 `-Target` 和 `-RemoteRepo`，也可通过 `AETHERDESK_TEST_TARGET` 和 `AETHERDESK_MAC_REPO` 设置，跳过 Mac 部署时只需指定目标。
-
-工作区 Cargo 包声明 `MIT OR Apache-2.0`，可选择 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。参与贡献请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，第三方素材和组件见 [第三方告知](THIRD_PARTY_NOTICES.txt)。软件许可证不授予 AetherDesk 名称或标志的商标使用权。
+See [Contributing](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md) and [third-party notices](THIRD_PARTY_NOTICES.txt). Workspace packages are available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). These licenses do not grant trademark rights to the AetherDesk name or logo.
