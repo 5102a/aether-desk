@@ -6,11 +6,9 @@
 
 ## 安装与恢复
 
-**请勿安装 AetherDesk-v0.5.1-android-arm64.apk**。该包的 SHA-256 为 `29c57e93fc6092dfdcbbe21c1ff2b03064f8ec6998a424997dcede7f6bb3ff4c`。它与同版 SHA256SUMS.txt 和 latest.json 相符，但未通过 Android SDK Build Tools 35.0.0 的签名验证。
+首次安装前，请确认发行说明明确列出 Android，包名为 `com.aetherdesk`。比对该版本 SHA256SUMS.txt 中的摘要，再运行 Android SDK 的 `apksigner verify --verbose --print-certs <APK>`。只有退出码为零且签名证书 SHA-256 与独立可信来源公布的发行指纹一致时才可继续。仅凭文件名或摘要无法确认发行者身份。
 
-- 下载中或安装失败时，取消重试并移除下载的 APK。打开原应用，检查设备列表和配对状态。请勿卸载、清除数据、重新签名或关闭系统校验。
-- 尚未安装时，请等待新的已验证版本。已有安装时，只有包名、签名身份及版本升级条件相容才能原位升级。不要用 Debug 包覆盖现有安装。遇到签名冲突请停止。
-- 对后续 APK，先比对该版本摘要，再用 SDK 的 `apksigner verify --verbose --print-certs <APK>` 检查退出码和签名证书 SHA-256。与独立可信来源的发行证书指纹或已验证旧版比对。缺少可信指纹或验证失败时不要安装。
+验证失败或没有可信指纹时，请停止安装。更新中断时保留原应用和数据，重新打开并检查设备列表。不要卸载、清除数据、重新签名或用 Debug 包覆盖正式安装。
 
 ## 本地开发构建
 

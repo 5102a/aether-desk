@@ -67,7 +67,7 @@ cargo test --workspace --locked
 
 ## 下载与安装
 
-> **Android 暂停安装 v0.5.1**。该版本 APK 与校验清单一致，但签名验证失败。即使下载页或第三方更新工具仍列出此包，也请取消安装，保留现有应用和数据。见 [验包与恢复说明](apps/android/README.md#安装与恢复)。桌面端使用独立的更新包。
+> **Android 安装前请先核验发行身份**。仅安装已通过签名校验且证书指纹与可信发行记录一致的版本。缺少可信记录时请暂缓安装。见 [验包与恢复说明](apps/android/README.md#安装与恢复)。
 
 仓库已内置 [ci.yml](.github/workflows/ci.yml) 与 [release.yml](.github/workflows/release.yml)（GitHub Actions 自动构建原生桌面安装包与 `SHA256SUMS.txt`）：
 
