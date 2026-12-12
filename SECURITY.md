@@ -10,7 +10,7 @@ Please include as much of the following information as possible:
 
 - Affected component (`aether-desk`, `aether-host`, `aether-viewer`, `aether-transport`, `aether-platform`, `aether-core`, Android, iOS, or relay deployment).
 - Affected version / git commit SHA and OS / architecture.
-- Reproduction steps or proof-of-concept.
+- Reproduction steps using synthetic devices and data. Exclude private keys, relay tokens, pairing links, QR codes, unredacted logs and configuration backups.
 - Potential impact (e.g., unauthorized remote control, privilege escalation, credential leakage, or denial of service).
 
 ## Response SLA
@@ -39,7 +39,7 @@ AetherDesk is a remote desktop and remote terminal application. Users and audito
    - Optional Windows `AetherDeskService` runs under `LocalSystem` to support lock-screen and UAC secure-desktop rendering/input injection, with restricted service DACL/SDDL policies (`crates/aether-platform/src/windows_sddl.rs`).
    - Any bug allowing unauthenticated callers or low-privilege local users to escalate privileges, tamper with `device.key` / `app-config.json`, or inject unauthorized input is treated as **Critical/High severity**.
 4. **Credential & Diagnostic Hygiene**
-   - `relay_token` is never re-serialized in plaintext to `app-config.json`; prefer passing relay credentials via environment variables (`AETHER_RELAY_TOKEN`) or CLI flags.
-   - Exported diagnostic bundles redact device hostnames, full EndpointIds, bearer/relay tokens, OS user home paths, and IPv4 addresses.
+   - Desktop configuration omits `relay_token` when saving `app-config.json`. Mobile clients can persist relay credentials in plaintext in `aether_mobile_store.json`. Protect local files and backups. Rotate exposed tokens.
+   - Review diagnostics before sharing. Desktop diagnostic bundles redact device hostnames, full EndpointIds, bearer/relay tokens, OS user home paths, and IPv4 addresses.
 5. **Intended Use**
    - AetherDesk is strictly intended for authorized remote administration of your own devices. It intentionally displays visible host status indicators (tray/menu bar + local-only safety floating orb) and does not provide covert or stealth operation.
