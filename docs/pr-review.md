@@ -14,7 +14,11 @@ The checks are static. A pending result requires a maintainer to investigate. Co
 
 A PR has two open discussions. Both fixes are confirmed in replies, but only one discussion is marked as resolved. The open discussion count drops to one.
 
+### Check for stale callbacks
+
 In a reconnect test, set a counter to 0. After connection B replaces A, only callbacks from B may increment it by one. Send two callbacks from B and check that the count reaches 1 and then 2. Send a delayed callback from A and verify that the count is still 2.
+
+Repeat the test from zero with the delayed callback first. For A, B, B the counts should be 0, 1, 2. Checking only the final value could hide a missed B callback and an incorrectly counted A callback.
 
 ### Adjust the roles
 
@@ -36,7 +40,11 @@ GitHub Actions 在 PR 下持续更新同一条汇总评论。两名评审各自�
 
 一个 PR 有两条未解决的讨论。两处修复都已得到回复确认，但只有一条讨论标记为已解决，因此仍有一条讨论未解决。
 
+### 检查旧连接的延迟回调
+
 在重连测试中，把计数器设为 0。连接 B 替换 A 后，只有来自 B 的回调才能让计数器加一。依次发送两个来自 B 的回调，分别检查计数为 1 和 2。再发送一个来自 A 的延迟回调，确认计数仍为 2。
+
+将计数器归零，再让延迟回调先到达。按 A、B、B 的顺序发送回调，计数应依次为 0、1、2。只检查最终值，可能漏掉一次 B 回调未计入、一次 A 回调被误计的情况。
 
 ### 调整角色
 
