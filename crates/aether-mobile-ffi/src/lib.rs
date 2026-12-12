@@ -119,14 +119,35 @@ fn mobile_os_kind() -> OsKind {
 
 fn build_transport_config(relay_url: &str, relay_token: &str) -> TransportConfig {
     let mut cfg = TransportConfig::default();
-    let clean_relay = relay_url.trim();
-    if !clean_relay.is_empty() {
-        cfg.relay_urls = vec![clean_relay.to_string()];
-        cfg.use_default_public_relays = false;
+    let urls = aether_core::transport::session::parse_relay_url_list(relay_url);
+    let tokens = aether_core::transport::session::parse_relay_token_list(relay_token);
+    let shared_token = if tokens.len() == 1 {
+        tokens[0].clone()
+    } else {
+        tokens.first().cloned().flatten()
+    };
+    if let Some(tok) = &shared_token {
+        cfg.relay_auth_token = Some(tok.clone());
     }
-    let clean_token = relay_token.trim();
-    if !clean_token.is_empty() {
-        cfg.relay_auth_token = Some(clean_token.to_string());
+    if !urls.is_empty() {
+        cfg.relay_urls = urls.clone();
+        cfg.relay_servers = urls
+            .into_iter()
+            .enumerate()
+            .map(|(idx, url)| {
+                let per_relay_tok = if tokens.len() > 1 {
+                    tokens
+                        .get(idx)
+                        .cloned()
+                        .flatten()
+                        .or_else(|| shared_token.clone())
+                } else {
+                    shared_token.clone()
+                };
+                aether_core::transport::session::RelayServerConfig::new(url, per_relay_tok)
+            })
+            .collect();
+        cfg.use_default_public_relays = false;
     }
     cfg
 }
@@ -153,9 +174,8 @@ fn build_target_addr(
         })?;
         addr = addr.with_ip_addr(sock);
     }
-    let clean_relay = relay_url.trim();
-    if !clean_relay.is_empty() {
-        let relay: RelayUrl = clean_relay.parse().map_err(|e| MobileError::Message {
+    for single_relay in aether_core::transport::session::parse_relay_url_list(relay_url) {
+        let relay: RelayUrl = single_relay.parse().map_err(|e| MobileError::Message {
             msg: format!("中继地址格式无效：{e}"),
         })?;
         addr = addr.with_relay_url(relay);
@@ -426,19 +446,29 @@ pub fn mobile_recommended_profile(on_cellular: bool) -> MobileClientProfile {
 /// Parse an `aether://connect?...`, `aether://pair?...`, or web share URL payload.
 #[uniffi::export]
 pub fn parse_pair_uri(uri: String) -> Option<MobilePairInvite> {
-    PairInvite::parse_uri(&uri)
-        .ok()
-        .map(|inv| MobilePairInvite {
+    PairInvite::parse_uri(&uri).ok().map(|inv| {
+        let mut all_relays = Vec::new();
+        if !inv.relay_url.trim().is_empty() {
+            all_relays.push(inv.relay_url.trim().to_string());
+        }
+        for b in inv.backup_relays {
+            if !b.trim().is_empty() && !all_relays.iter().any(|e| e.eq_ignore_ascii_case(b.trim()))
+            {
+                all_relays.push(b.trim().to_string());
+            }
+        }
+        MobilePairInvite {
             endpoint_id: inv.endpoint_id,
             device_name: inv.device_name,
-            relay_url: inv.relay_url,
+            relay_url: all_relays.join(","),
             relay_token: inv.relay_token,
             direct_addr: inv.direct_addr,
             mac_address: inv.mac_address,
             assist_code: inv.assist_code,
             os_hint: inv.os_hint,
             auto_connect: inv.auto_connect,
-        })
+        }
+    })
 }
 
 /// Broadcast an IEEE 802.3 Wake-on-LAN magic packet over local Wi-Fi/LAN to power on a target PC.
@@ -1658,41 +1688,248 @@ impl MobileViewerSession {
     }
 }
 
+enum MobileViewerCycleOutcome {
+    HandoverReady {
+        new_conn: Box<AetherConnection>,
+        switch_event: aether_core::transport::relay_failover::RelaySwitchEvent,
+    },
+    AutoReconnect {
+        last_reason: String,
+    },
+    Finished(String),
+}
+
+async fn dial_mobile_peer_for_handover(
+    endpoint: AetherEndpoint,
+    base_target: EndpointAddr,
+    target_relay_url: String,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Option<AetherConnection> {
+    let parsed_relay = target_relay_url.parse::<RelayUrl>().ok()?;
+    let dial_addr = endpoint.peer_addr_with_relay(&base_target, &parsed_relay);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if *stop_rx.borrow() {
+            return None;
+        }
+        let connect_fut = endpoint.connect(dial_addr.clone());
+        let attempt = tokio::select! {
+            _ = stop_rx.changed() => return None,
+            res = tokio::time::timeout(Duration::from_secs(4), connect_fut) => res,
+        };
+        if let Ok(Ok(conn)) = attempt {
+            return Some(conn);
+        }
+        tokio::select! {
+            _ = stop_rx.changed() => return None,
+            _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+    }
+    None
+}
+
+// reason: internal viewer pipeline wiring UniFFI session channels across seamless handovers
 #[allow(clippy::too_many_arguments)]
 async fn run_mobile_viewer_pipeline(
     secret_key: SecretKey,
     viewer_cfg: ViewerConfig,
     target_addr: EndpointAddr,
-    reliable_rx: mpsc::UnboundedReceiver<ReliableInputEvent>,
-    pointer_rx: mpsc::UnboundedReceiver<PointerMoveDatagram>,
+    mut reliable_rx: mpsc::UnboundedReceiver<ReliableInputEvent>,
+    mut pointer_rx: mpsc::UnboundedReceiver<PointerMoveDatagram>,
     mut ctrl_cmd_rx: mpsc::UnboundedReceiver<ControlMessage>,
     view_only_flag: Arc<AtomicBool>,
     mut stop_rx: watch::Receiver<bool>,
     callback: Arc<dyn MobileViewerCallback>,
 ) -> anyhow::Result<String> {
     let endpoint = AetherEndpoint::bind(viewer_cfg.transport.clone(), Some(secret_key)).await?;
-    let target_id_text = target_addr.id.to_string();
+    let multi_relay_enabled = endpoint.configured_relay_urls().len() >= 2;
+    let mut relay_switch_rx = endpoint.subscribe_relay_switches();
 
-    let connect_fut = endpoint.connect(target_addr);
-    let conn = tokio::select! {
-        _ = stop_rx.changed() => {
-            endpoint.close().await;
-            return Ok("已取消连接".to_string());
-        }
-        res = tokio::time::timeout(Duration::from_secs(22), connect_fut) => {
-            match res {
-                Ok(Ok(c)) => c,
-                Ok(Err(e)) => {
-                    endpoint.close().await;
-                    return Err(e.into());
-                }
-                Err(_) => {
-                    endpoint.close().await;
-                    anyhow::bail!("连接超时（请确认电脑端已开启被控、中继配置一致且已信任本机 ID）");
+    let active_reliable_tx: Arc<
+        std::sync::RwLock<Option<mpsc::UnboundedSender<ReliableInputEvent>>>,
+    > = Arc::new(std::sync::RwLock::new(None));
+    let active_pointer_tx: Arc<
+        std::sync::RwLock<Option<mpsc::UnboundedSender<PointerMoveDatagram>>>,
+    > = Arc::new(std::sync::RwLock::new(None));
+    let rel_slot = Arc::clone(&active_reliable_tx);
+    let rel_router = tokio::spawn(async move {
+        while let Some(ev) = reliable_rx.recv().await {
+            if let Ok(g) = rel_slot.read() {
+                if let Some(tx) = g.as_ref() {
+                    let _ = tx.send(ev);
                 }
             }
         }
+    });
+    let ptr_slot = Arc::clone(&active_pointer_tx);
+    let ptr_router = tokio::spawn(async move {
+        while let Some(pt) = pointer_rx.recv().await {
+            if let Ok(g) = ptr_slot.read() {
+                if let Some(tx) = g.as_ref() {
+                    let _ = tx.send(pt);
+                }
+            }
+        }
+    });
+
+    let mut saved_select_display: Option<ControlMessage> = None;
+    let mut saved_update_pref: Option<ControlMessage> = None;
+    let mut saved_privacy_cmd: Option<ControlMessage> = None;
+    let mut pre_connected: Option<AetherConnection> = None;
+    let mut is_handover = false;
+    let mut pending_post_notice: Option<String> = None;
+    let mut auto_reconnect_streak: u32 = 0;
+
+    let final_result: anyhow::Result<String> = loop {
+        let conn = if let Some(ready) = pre_connected.take() {
+            ready
+        } else {
+            let dial_addr = if let Some(active_relay) = endpoint.active_relay_url() {
+                endpoint.peer_addr_with_relay(&target_addr, &active_relay)
+            } else {
+                target_addr.clone()
+            };
+            let connect_fut = endpoint.connect(dial_addr);
+            let dial_timeout = if is_handover {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(22)
+            };
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    break Ok("已取消连接".to_string());
+                }
+                res = tokio::time::timeout(dial_timeout, connect_fut) => {
+                    match res {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => {
+                            if is_handover && multi_relay_enabled && auto_reconnect_streak < 3 {
+                                auto_reconnect_streak += 1;
+                                tokio::select! {
+                                    _ = stop_rx.changed() => break Ok("已主动断开连接".to_string()),
+                                    _ = tokio::time::sleep(Duration::from_millis(800)) => continue,
+                                }
+                            }
+                            break Err(e.into());
+                        }
+                        Err(_) => {
+                            if is_handover && multi_relay_enabled && auto_reconnect_streak < 3 {
+                                auto_reconnect_streak += 1;
+                                continue;
+                            }
+                            break Err(anyhow::anyhow!(
+                                "连接超时（请确认电脑端已开启被控、中继配置一致且已信任本机 ID）"
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        auto_reconnect_streak = 0;
+        let outcome = run_mobile_viewer_single_connection(
+            &endpoint,
+            conn,
+            &viewer_cfg,
+            &target_addr,
+            multi_relay_enabled,
+            is_handover,
+            pending_post_notice.take(),
+            &active_reliable_tx,
+            &active_pointer_tx,
+            &mut ctrl_cmd_rx,
+            &mut saved_select_display,
+            &mut saved_update_pref,
+            &mut saved_privacy_cmd,
+            &view_only_flag,
+            &mut stop_rx,
+            &mut relay_switch_rx,
+            &callback,
+        )
+        .await;
+
+        match outcome {
+            Ok(MobileViewerCycleOutcome::HandoverReady {
+                new_conn,
+                switch_event,
+            }) => {
+                is_handover = true;
+                pre_connected = Some(*new_conn);
+                pending_post_notice = Some(if switch_event.is_primary {
+                    "已无感切回优先主中继".to_string()
+                } else {
+                    format!("已无感切换至备用中继 #{}", switch_event.to_index)
+                });
+                continue;
+            }
+            Ok(MobileViewerCycleOutcome::AutoReconnect { last_reason }) => {
+                if *stop_rx.borrow() || !multi_relay_enabled || auto_reconnect_streak >= 3 {
+                    break Ok(last_reason);
+                }
+                is_handover = true;
+                auto_reconnect_streak += 1;
+                callback.on_host_notice(1, "中继波动，正在自动切换备用中继恢复连接…".to_string());
+                let _ = tokio::time::timeout(Duration::from_secs(3), relay_switch_rx.recv()).await;
+                pending_post_notice = Some("已自动切换中继并恢复连接".to_string());
+                continue;
+            }
+            Ok(MobileViewerCycleOutcome::Finished(reason)) => break Ok(reason),
+            Err(err) => {
+                if is_handover
+                    && multi_relay_enabled
+                    && auto_reconnect_streak < 3
+                    && !*stop_rx.borrow()
+                {
+                    auto_reconnect_streak += 1;
+                    tokio::select! {
+                        _ = stop_rx.changed() => break Ok("已主动断开连接".to_string()),
+                        _ = tokio::time::sleep(Duration::from_millis(600)) => continue,
+                    }
+                }
+                break Err(err);
+            }
+        }
     };
+
+    if let Ok(mut g) = active_reliable_tx.write() {
+        *g = None;
+    }
+    if let Ok(mut g) = active_pointer_tx.write() {
+        *g = None;
+    }
+    rel_router.abort();
+    ptr_router.abort();
+    endpoint.close().await;
+    if let Ok(ref reason) = final_result {
+        info!(reason = %reason, "mobile viewer pipeline stopped");
+    }
+    final_result
+}
+
+// reason: internal single-connection mobile viewer cycle sharing router handles across handovers
+#[allow(clippy::too_many_arguments)]
+async fn run_mobile_viewer_single_connection(
+    endpoint: &AetherEndpoint,
+    conn: AetherConnection,
+    viewer_cfg: &ViewerConfig,
+    target_addr: &EndpointAddr,
+    multi_relay_enabled: bool,
+    is_handover: bool,
+    post_handover_notice: Option<String>,
+    active_reliable_tx: &Arc<std::sync::RwLock<Option<mpsc::UnboundedSender<ReliableInputEvent>>>>,
+    active_pointer_tx: &Arc<std::sync::RwLock<Option<mpsc::UnboundedSender<PointerMoveDatagram>>>>,
+    ctrl_cmd_rx: &mut mpsc::UnboundedReceiver<ControlMessage>,
+    saved_select_display: &mut Option<ControlMessage>,
+    saved_update_pref: &mut Option<ControlMessage>,
+    saved_privacy_cmd: &mut Option<ControlMessage>,
+    view_only_flag: &Arc<AtomicBool>,
+    stop_rx: &mut watch::Receiver<bool>,
+    relay_switch_rx: &mut tokio::sync::broadcast::Receiver<
+        aether_core::transport::relay_failover::RelaySwitchEvent,
+    >,
+    callback: &Arc<dyn MobileViewerCallback>,
+) -> anyhow::Result<MobileViewerCycleOutcome> {
+    let target_id_text = target_addr.id.to_string();
 
     // Prefer 8-bit H.264 / HEVC so every Android MediaCodec & Apple VideoToolbox Surface decodes
     // smoothly with zero 10-bit format mismatch.
@@ -1709,11 +1946,10 @@ async fn run_mobile_viewer_pipeline(
         max_fps: 60,
     };
 
-    let session = match viewer_perform_handshake(&conn, &viewer_cfg, caps, None).await {
+    let session = match viewer_perform_handshake(&conn, viewer_cfg, caps, None).await {
         Ok(s) => s,
         Err(e) => {
             conn.close(1, b"handshake error");
-            endpoint.close().await;
             return Err(e.into());
         }
     };
@@ -1722,23 +1958,39 @@ async fn run_mobile_viewer_pipeline(
     let disp_w = session.displays.first().map(|d| d.width).unwrap_or(1920);
     let disp_h = session.displays.first().map(|d| d.height).unwrap_or(1080);
 
-    callback.on_connected(MobileViewerConnectInfo {
-        host_name: session.host_name.clone(),
-        host_id: target_id_text,
-        host_os: os_kind_label(session.host_os),
-        codec: codec_label(negotiated.codec),
-        bit_depth: match negotiated.bit_depth {
-            BitDepth::Bit10 => 10,
-            BitDepth::Bit8 => 8,
-        },
-        display_width: disp_w,
-        display_height: disp_h,
-        displays: session.displays.iter().map(to_mobile_display).collect(),
-    });
+    if !is_handover {
+        callback.on_connected(MobileViewerConnectInfo {
+            host_name: session.host_name.clone(),
+            host_id: target_id_text,
+            host_os: os_kind_label(session.host_os),
+            codec: codec_label(negotiated.codec),
+            bit_depth: match negotiated.bit_depth {
+                BitDepth::Bit10 => 10,
+                BitDepth::Bit8 => 8,
+            },
+            display_width: disp_w,
+            display_height: disp_h,
+            displays: session.displays.iter().map(to_mobile_display).collect(),
+        });
+    } else {
+        callback.on_displays_updated(session.displays.iter().map(to_mobile_display).collect());
+        if let Some(notice) = post_handover_notice {
+            callback.on_host_notice(0, notice);
+        }
+    }
+
+    let (cycle_rel_tx, cycle_rel_rx) = mpsc::unbounded_channel();
+    let (cycle_ptr_tx, cycle_ptr_rx) = mpsc::unbounded_channel();
+    if let Ok(mut g) = active_reliable_tx.write() {
+        *g = Some(cycle_rel_tx);
+    }
+    if let Ok(mut g) = active_pointer_tx.write() {
+        *g = Some(cycle_ptr_tx);
+    }
 
     let input_tx = conn.open_reliable_input_stream().await?;
-    let input_task = spawn_reliable_input_sender(conn.clone(), input_tx, reliable_rx);
-    let ptr_task = spawn_pointer_coalescer(conn.clone(), pointer_rx);
+    let input_task = spawn_reliable_input_sender(conn.clone(), input_tx, cycle_rel_rx);
+    let ptr_task = spawn_pointer_coalescer(conn.clone(), cycle_ptr_rx);
 
     let (mut ctrl_sender, mut ctrl_receiver) = session.control.split();
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(32);
@@ -1747,6 +1999,22 @@ async fn run_mobile_viewer_pipeline(
         let _ = ctrl_out_tx.try_send(ControlMessage::SetInputMode {
             relative_mouse: false,
             view_only: true,
+        });
+    }
+    if is_handover {
+        if let Some(cmd) = saved_select_display.clone() {
+            let _ = ctrl_out_tx.try_send(cmd);
+        }
+        if let Some(cmd) = saved_update_pref.clone() {
+            let _ = ctrl_out_tx.try_send(cmd);
+        }
+        if let Some(cmd) = saved_privacy_cmd.clone() {
+            let _ = ctrl_out_tx.try_send(cmd);
+        }
+        let primary_disp = session.displays.first().map(|d| d.display_id).unwrap_or(0);
+        let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+            display_id: primary_disp,
+            reason: KeyframeReason::Initial,
         });
     }
 
@@ -1842,14 +2110,67 @@ async fn run_mobile_viewer_pipeline(
         }
     };
 
+    let mut cycle_outcome: Option<MobileViewerCycleOutcome> = None;
+    let (handover_tx, mut handover_rx) = mpsc::channel::<(
+        AetherConnection,
+        aether_core::transport::relay_failover::RelaySwitchEvent,
+    )>(1);
+    let mut handover_task: Option<tokio::task::JoinHandle<()>> = None;
+
     loop {
         tokio::select! {
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
                     end_reason = "已主动断开连接".to_string();
                     conn.close(0, b"mobile user disconnect");
+                    cycle_outcome = Some(MobileViewerCycleOutcome::Finished(end_reason.clone()));
                     break;
                 }
+            }
+            Ok(sw) = relay_switch_rx.recv() => {
+                let metrics = conn.link_metrics(0.0);
+                if metrics.path_mode == PathMode::DirectP2p {
+                    info!(
+                        to = %sw.to_url,
+                        is_primary = sw.is_primary,
+                        "mobile relay switched while on DirectP2p; keeping live direct link untouched"
+                    );
+                } else {
+                    let notice = if sw.is_primary {
+                        "高优先级主中继已恢复，正在无感切回…".to_string()
+                    } else {
+                        format!("主中继异常，正在无感切至备用中继 #{}…", sw.to_index)
+                    };
+                    callback.on_host_notice(0, notice);
+                    if let Some(prev) = handover_task.take() {
+                        prev.abort();
+                    }
+                    let ep_c = endpoint.clone();
+                    let addr_c = target_addr.clone();
+                    let stop_c = stop_rx.clone();
+                    let h_tx = handover_tx.clone();
+                    let to_url = sw.to_url.clone();
+                    handover_task = Some(tokio::spawn(async move {
+                        if let Some(new_conn) =
+                            dial_mobile_peer_for_handover(ep_c, addr_c, to_url, stop_c).await
+                        {
+                            let _ = h_tx.send((new_conn, sw)).await;
+                        }
+                    }));
+                }
+            }
+            Some((new_conn, sw)) = handover_rx.recv() => {
+                info!(
+                    to = %sw.to_url,
+                    is_primary = sw.is_primary,
+                    "mobile Make-Before-Break handover ready; swapping active relay stream"
+                );
+                conn.close(0, b"mobile relay handover");
+                cycle_outcome = Some(MobileViewerCycleOutcome::HandoverReady {
+                    new_conn: Box::new(new_conn),
+                    switch_event: sw,
+                });
+                break;
             }
             _ = ping_interval.tick() => {
                 ping_seq = ping_seq.wrapping_add(1);
@@ -1944,7 +2265,7 @@ async fn run_mobile_viewer_pipeline(
                                     &mut sequencer,
                                     &mut last_pli_sent,
                                     &ctrl_out_tx,
-                                    &callback,
+                                    callback,
                                 );
                             }
                             Ok(ReassembleOutcome::Incomplete { lost_frames }) => {
@@ -1990,12 +2311,18 @@ async fn run_mobile_viewer_pipeline(
                         &mut sequencer,
                         &mut last_pli_sent,
                         &ctrl_out_tx,
-                        &callback,
+                        callback,
                     );
                 }
             }
             maybe_cmd = ctrl_cmd_rx.recv() => {
                 if let Some(cmd) = maybe_cmd {
+                    match &cmd {
+                        ControlMessage::SelectDisplay { .. } => *saved_select_display = Some(cmd.clone()),
+                        ControlMessage::UpdatePreference(_) => *saved_update_pref = Some(cmd.clone()),
+                        ControlMessage::SetPrivacyScreen(_) => *saved_privacy_cmd = Some(cmd.clone()),
+                        _ => {}
+                    }
                     let _ = ctrl_out_tx.try_send(cmd);
                 }
             }
@@ -2027,14 +2354,23 @@ async fn run_mobile_viewer_pipeline(
         }
     }
 
+    if let Some(t) = handover_task.take() {
+        t.abort();
+    }
     input_task.abort();
     ptr_task.abort();
     ctrl_tx_task.abort();
     uni_rx_task.abort();
     ctrl_rx_task.abort();
-    endpoint.close().await;
-    info!(reason = %end_reason, "mobile viewer pipeline stopped");
-    Ok(end_reason)
+    if let Some(outcome) = cycle_outcome {
+        return Ok(outcome);
+    }
+    if multi_relay_enabled && !*stop_rx.borrow() {
+        return Ok(MobileViewerCycleOutcome::AutoReconnect {
+            last_reason: end_reason,
+        });
+    }
+    Ok(MobileViewerCycleOutcome::Finished(end_reason))
 }
 
 // ============================================================================

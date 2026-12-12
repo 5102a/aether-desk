@@ -2250,7 +2250,7 @@ impl AetherDeskApp {
                 let transport = self.config.build_transport_config(false);
                 let secret = self.secret_key.clone();
                 let proxy = self.proxy.clone();
-                let relay_url = self.config.relay_url.clone();
+                let all_relays = self.config.all_relay_urls();
                 let host_label_bg = host_label.clone();
                 self.rt_handle.spawn(async move {
                     let res: anyhow::Result<String> = async {
@@ -2262,10 +2262,8 @@ impl AetherDeskApp {
                                 addr = addr.with_ip_addr(sa);
                             }
                         }
-                        if !relay_url.trim().is_empty() {
-                            if let Ok(ru) =
-                                relay_url.trim().parse::<aether_core::transport::RelayUrl>()
-                            {
+                        for relay_s in &all_relays {
+                            if let Ok(ru) = relay_s.parse::<aether_core::transport::RelayUrl>() {
                                 addr = addr.with_relay_url(ru);
                             }
                         }
@@ -4284,6 +4282,9 @@ impl AetherDeskApp {
             }
             if !inv.relay_url.is_empty() && self.config.relay_url.trim().is_empty() {
                 self.config.relay_url = inv.relay_url;
+            }
+            if !inv.backup_relays.is_empty() && self.config.backup_relay_urls.is_empty() {
+                self.config.backup_relay_urls = inv.backup_relays;
             }
             if !inv.relay_token.is_empty() && self.config.relay_token.trim().is_empty() {
                 self.config.relay_token = inv.relay_token;

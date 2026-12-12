@@ -1088,6 +1088,7 @@ fn run_pair_uri(rest: &[String]) -> anyhow::Result<i32> {
         endpoint_id: key.public().to_string(),
         device_name: cfg.effective_device_name(),
         relay_url: cfg.relay_url.clone(),
+        backup_relays: cfg.backup_relay_urls.clone(),
         ..Default::default()
     };
     let uri = invite.to_uri();

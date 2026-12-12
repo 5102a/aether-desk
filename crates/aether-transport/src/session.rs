@@ -5,6 +5,122 @@ use serde::{Deserialize, Serialize};
 use crate::fec::FecPolicy;
 use crate::TransportError;
 
+/// Individual private `iroh-relay` server entry with optional per-relay auth token.
+///
+/// Entries in [`TransportConfig::relay_servers`] are strictly ordered by priority:
+/// index `0` is the highest-priority primary relay (e.g. GCP SG), index `1+` are backups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayServerConfig {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+}
+
+impl RelayServerConfig {
+    pub fn new(url: impl Into<String>, auth_token: Option<String>) -> Self {
+        let token = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Self {
+            url: url.into().trim().to_string(),
+            auth_token: token,
+        }
+    }
+}
+
+/// Tuning knobs for priority relay failover and automatic failback when >= 2 relays are configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayFailoverPolicy {
+    /// Interval between background health checks (ms). Default: 5000 ms.
+    #[serde(default = "default_relay_probe_interval_ms")]
+    pub probe_interval_ms: u64,
+    /// Per-probe TCP/HTTP reachability timeout (ms). Default: 2500 ms.
+    #[serde(default = "default_relay_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    /// Consecutive failures on active relay before failing over to a backup. Default: 2.
+    #[serde(default = "default_relay_failover_threshold")]
+    pub failover_threshold: u8,
+    /// Consecutive healthy probes on a higher-priority relay before failing back. Default: 2.
+    #[serde(default = "default_relay_failback_threshold")]
+    pub failback_threshold: u8,
+    /// Minimum cooldown between relay switches to prevent flapping (ms). Default: 15000 ms.
+    #[serde(default = "default_relay_switch_cooldown_ms")]
+    pub min_switch_cooldown_ms: u64,
+    /// Make-before-break overlap window keeping old & new relays open together (ms). Default: 8000 ms.
+    #[serde(default = "default_relay_handover_grace_ms")]
+    pub handover_grace_ms: u64,
+}
+
+const fn default_relay_probe_interval_ms() -> u64 {
+    5_000
+}
+const fn default_relay_probe_timeout_ms() -> u64 {
+    2_500
+}
+const fn default_relay_failover_threshold() -> u8 {
+    2
+}
+const fn default_relay_failback_threshold() -> u8 {
+    2
+}
+const fn default_relay_switch_cooldown_ms() -> u64 {
+    15_000
+}
+const fn default_relay_handover_grace_ms() -> u64 {
+    8_000
+}
+
+impl Default for RelayFailoverPolicy {
+    fn default() -> Self {
+        Self {
+            probe_interval_ms: default_relay_probe_interval_ms(),
+            probe_timeout_ms: default_relay_probe_timeout_ms(),
+            failover_threshold: default_relay_failover_threshold(),
+            failback_threshold: default_relay_failback_threshold(),
+            min_switch_cooldown_ms: default_relay_switch_cooldown_ms(),
+            handover_grace_ms: default_relay_handover_grace_ms(),
+        }
+    }
+}
+
+/// Split a single or multi-relay string (comma, semicolon, or newline delimited) into ordered,
+/// deduplicated relay URLs while preserving priority order.
+pub fn parse_relay_url_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in raw.split([',', ';', '\n', '\r']) {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Parse an optional token string that may either be a single shared token or a comma/newline
+/// aligned list of tokens corresponding to [`parse_relay_url_list`].
+pub fn parse_relay_token_list(raw: &str) -> Vec<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    raw.split([',', ';', '\n', '\r'])
+        .map(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+        .collect()
+}
+
 /// Transport configuration shared by Host, Desktop Viewer, and Mobile FFI SDK.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransportConfig {
@@ -12,6 +128,13 @@ pub struct TransportConfig {
     pub relay_urls: Vec<String>,
     /// Optional shared bearer token for authenticating against a private `iroh-relay` (`access.shared_token`).
     pub relay_auth_token: Option<String>,
+    /// Priority-ordered relay server list with optional per-relay auth tokens.
+    /// Index `0` has highest priority; when `>= 2` entries exist, automatic failover & failback is active.
+    #[serde(default)]
+    pub relay_servers: Vec<RelayServerConfig>,
+    /// Priority relay failover & auto-failback tuning policy.
+    #[serde(default)]
+    pub relay_failover: RelayFailoverPolicy,
     /// Allow fallback to relay when direct UDP hole-punching is blocked by strict NAT.
     pub allow_relay_fallback: bool,
     /// When `relay_urls` is empty and `allow_relay_fallback` is true, allow connecting to default n0 relays.
@@ -40,6 +163,8 @@ impl Default for TransportConfig {
         Self {
             relay_urls: Vec::new(),
             relay_auth_token: None,
+            relay_servers: Vec::new(),
+            relay_failover: RelayFailoverPolicy::default(),
             allow_relay_fallback: true,
             use_default_public_relays: true,
             allowed_peer_ids: Vec::new(),
@@ -53,11 +178,65 @@ impl Default for TransportConfig {
 }
 
 impl TransportConfig {
+    /// Resolve the effective priority-ordered list of configured private relay servers.
+    ///
+    /// Priority order:
+    /// 1. Explicit [`Self::relay_servers`] entries (index 0 = highest priority), inheriting
+    ///    [`Self::relay_auth_token`] when an entry omits its own `auth_token`.
+    /// 2. Any additional URLs present in [`Self::relay_urls`] (supporting comma/newline-separated
+    ///    multi-URL strings for CLI/FFI ergonomics), deduplicated case-insensitively.
+    pub fn effective_relay_servers(&self) -> Vec<RelayServerConfig> {
+        let default_token = self
+            .relay_auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut out: Vec<RelayServerConfig> = Vec::new();
+        let mut push_unique = |url: &str, token: Option<String>| {
+            let clean = url.trim();
+            if clean.is_empty() {
+                return;
+            }
+            if out
+                .iter()
+                .any(|existing| existing.url.eq_ignore_ascii_case(clean))
+            {
+                return;
+            }
+            let effective_token = token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| default_token.clone());
+            out.push(RelayServerConfig {
+                url: clean.to_string(),
+                auth_token: effective_token,
+            });
+        };
+
+        for entry in &self.relay_servers {
+            for u in parse_relay_url_list(&entry.url) {
+                push_unique(&u, entry.auth_token.clone());
+            }
+        }
+        for raw in &self.relay_urls {
+            for u in parse_relay_url_list(raw) {
+                push_unique(&u, None);
+            }
+        }
+        out
+    }
+
     /// Offline loopback-only configuration (no public relay / DNS discovery) for tests and local dev.
     pub fn loopback() -> Self {
         Self {
             relay_urls: Vec::new(),
             relay_auth_token: None,
+            relay_servers: Vec::new(),
+            relay_failover: RelayFailoverPolicy::default(),
             allow_relay_fallback: false,
             use_default_public_relays: false,
             allowed_peer_ids: Vec::new(),

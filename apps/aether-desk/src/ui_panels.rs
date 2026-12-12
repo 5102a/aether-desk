@@ -2545,6 +2545,9 @@ impl AetherDeskApp {
                     if self.config.relay_url.trim().is_empty() && !inv.relay_url.trim().is_empty() {
                         self.config.relay_url = inv.relay_url;
                     }
+                    if self.config.backup_relay_urls.is_empty() && !inv.backup_relays.is_empty() {
+                        self.config.backup_relay_urls = inv.backup_relays;
+                    }
                     if self.config.relay_token.trim().is_empty()
                         && !inv.relay_token.trim().is_empty()
                     {
@@ -6146,7 +6149,7 @@ impl AetherDeskApp {
                     ui.end_row();
 
                     ui.label(
-                        RichText::new("中继地址")
+                        RichText::new("主中继地址")
                             .size(12.0)
                             .color(pal.text_secondary),
                     );
@@ -6154,9 +6157,29 @@ impl AetherDeskApp {
                         .add(
                             egui::TextEdit::singleline(&mut self.config.relay_url)
                                 .desired_width(field_width)
-                                .hint_text("https://relay.example.com（留空用默认）"),
+                                .hint_text("https://primary-relay.example.com（最高优先级）"),
                         )
                         .changed();
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("备用中继")
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    );
+                    let mut backup_joined = self.config.backup_relay_urls.join(", ");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut backup_joined)
+                                .desired_width(field_width)
+                                .hint_text("https://backup.example.com（多个用逗号分隔，主恢复后自动切回）"),
+                        )
+                        .changed()
+                    {
+                        self.config.backup_relay_urls =
+                            aether_core::transport::session::parse_relay_url_list(&backup_joined);
+                        changed = true;
+                    }
                     ui.end_row();
 
                     ui.label(
@@ -6747,6 +6770,7 @@ impl AetherDeskApp {
             endpoint_id: self.local_endpoint_id.clone(),
             device_name: self.config.effective_device_name(),
             relay_url: self.config.relay_url.clone(),
+            backup_relays: self.config.backup_relay_urls.clone(),
             relay_token: if self.share_qr_include_token {
                 self.config.relay_token.clone()
             } else {

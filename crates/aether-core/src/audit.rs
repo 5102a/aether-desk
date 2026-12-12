@@ -205,6 +205,7 @@ pub struct PairInvite {
     pub endpoint_id: String,
     pub device_name: String,
     pub relay_url: String,
+    pub backup_relays: Vec<String>,
     pub relay_token: String,
     pub direct_addr: String,
     pub mac_address: String,
@@ -233,6 +234,13 @@ impl PairInvite {
         if !self.relay_url.trim().is_empty() {
             out.push_str("&relay=");
             out.push_str(&url_encode_simple(self.relay_url.trim()));
+        }
+        for backup in &self.backup_relays {
+            let trimmed = backup.trim();
+            if !trimmed.is_empty() {
+                out.push_str("&backup_relay=");
+                out.push_str(&url_encode_simple(trimmed));
+            }
         }
         if !self.relay_token.trim().is_empty() {
             out.push_str("&token=");
@@ -291,6 +299,17 @@ impl PairInvite {
                     "id" => invite.endpoint_id = val,
                     "name" => invite.device_name = val,
                     "relay" => invite.relay_url = val,
+                    "backup_relay" => {
+                        for item in aether_transport::session::parse_relay_url_list(&val) {
+                            if !invite
+                                .backup_relays
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(&item))
+                            {
+                                invite.backup_relays.push(item);
+                            }
+                        }
+                    }
                     "token" => invite.relay_token = val,
                     "direct" => invite.direct_addr = val,
                     "mac" => invite.mac_address = val,
@@ -553,6 +572,7 @@ mod tests {
             endpoint_id: "5dbe9a124c39b5b8a92bd46754ef1de70f8ccd1f93f66f155bde86af0b89fb5e".into(),
             device_name: "Pixel 8a".into(),
             relay_url: "https://relay.example.com".into(),
+            backup_relays: vec!["https://backup.example.com".into()],
             relay_token: "tok123".into(),
             direct_addr: "192.0.2.10:4100".into(),
             mac_address: "AA:BB:CC:DD:EE:FF".into(),
