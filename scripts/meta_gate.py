@@ -2,9 +2,10 @@
 """Anti-tampering and anti-bypass meta-gate for AetherDesk pull requests.
 
 Usage:
-  python scripts/meta_gate.py --base <base_ref> [--head <head_ref>] [--allow-governance]
+  python scripts/meta_gate.py --base <base_ref> [--head <head_ref>] [--branch <short_name>] [--allow-governance]
 
 Enforces:
+  - PR short branch names and the structure of every non-merge commit title.
   1. No newly added `#[allow(...)]` or `#[ignore]` without an explicit justification comment.
   2. No net reduction in test assertions (`assert!`, `assert_eq!`, `assert_ne!`) in Rust test modules.
   3. Governance/gate path isolation: protected paths may only be modified in dedicated
@@ -18,6 +19,7 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 import subprocess
@@ -40,6 +42,11 @@ GOVERNANCE_SUBJECT_PREFIXES = (
     "ci:",
     "build(gate):",
 )
+
+CHANGE_TYPES = r"(?:feat|fix|docs|refactor|test|chore|ci|build|perf|style|revert)"
+BRANCH_RE = re.compile(CHANGE_TYPES + r"/(?=[a-z0-9-]*[a-z])[a-z0-9]+(?:-[a-z0-9]+)*")
+TITLE_RE = re.compile(CHANGE_TYPES + r"(?:\([^()\s:]+\))?!?: \S[^\r\n]*")
+
 
 RFC5737_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.")
 
@@ -67,6 +74,14 @@ HOME_PATH_RE = re.compile(
 )
 
 
+def valid_branch(branch: str) -> bool:
+    return BRANCH_RE.fullmatch(branch) is not None
+
+
+def valid_title(title: str) -> bool:
+    return TITLE_RE.fullmatch(title) is not None
+
+
 def git_capture(*args: str) -> str:
     proc = subprocess.run(
         ["git", *args],
@@ -91,39 +106,24 @@ def is_product_path(path: str) -> bool:
     return path.startswith(("crates/", "apps/"))
 
 
-def get_diff_text(base: str, head: str | None) -> tuple[str, list[str], list[str]]:
-    if head:
-        diff_range = f"{base}...{head}"
-        diff = git_capture("diff", "--unified=3", diff_range)
-        changed = [
-            p for p in git_capture("diff", "--name-only", diff_range).splitlines() if p
-        ]
-        subjects = [
-            s
-            for s in git_capture("log", "--format=%s", f"{base}..{head}").splitlines()
-            if s
-        ]
-        return diff, changed, subjects
+def get_diff_text(base: str, head: str | None) -> tuple[str, list[str]]:
+    # A local check without --head also includes tracked working tree changes.
+    dirty = not head and git_capture("status", "--porcelain").strip()
+    diff_range = base if dirty else f"{base}...{head or 'HEAD'}"
+    diff = git_capture("diff", "--unified=3", diff_range)
+    changed = git_capture("diff", "--name-only", diff_range).splitlines()
+    return diff, changed
 
-    # No explicit --head: compare <base> against current working tree if dirty,
-    # or <base>...HEAD if clean (covering both branch commits and local edits).
-    status = git_capture("status", "--porcelain").strip()
-    if status:
-        diff = git_capture("diff", "--unified=3", base)
-        changed = [
-            p for p in git_capture("diff", "--name-only", base).splitlines() if p
-        ]
-    else:
-        diff = git_capture("diff", "--unified=3", f"{base}...HEAD")
-        changed = [
-            p for p in git_capture("diff", "--name-only", f"{base}...HEAD").splitlines() if p
-        ]
-    subjects = [
-        s
-        for s in git_capture("log", "--format=%s", f"{base}..HEAD").splitlines()
-        if s
-    ]
-    return diff, changed, subjects
+
+def branch_commits(base: str, head: str) -> list[tuple[str, str]]:
+    # Read the first physical line. %s folds a multiline paragraph into a subject.
+    history = git_capture("log", "--no-merges", "-z", "--format=%H %B", f"{base}..{head}")
+    commits = []
+    for record in history.split("\0"):
+        if record:
+            oid, _, message = record.partition(" ")
+            commits.append((oid, message.partition("\n")[0]))
+    return commits
 
 
 def parse_file_hunks(diff_text: str) -> dict[str, list[tuple[int, str, str]]]:
@@ -180,15 +180,25 @@ def main() -> int:
         action="store_true",
         help="Explicitly allow protected governance/gate path edits",
     )
+    parser.add_argument("--branch", default=os.environ.get("AETHER_PR_BRANCH"),
+                        help="PR short branch name; enables branch and title checks")
     args = parser.parse_args()
 
     try:
-        diff_text, changed_files, commit_subjects = get_diff_text(args.base, args.head)
+        diff_text, changed_files = get_diff_text(args.base, args.head)
+        commits = branch_commits(args.base, args.head or "HEAD")
     except RuntimeError as exc:
         print(f"ERROR [meta-gate] {exc}", file=sys.stderr)
         return 2
 
     violations: list[str] = []
+
+    if args.branch is not None:
+        if not valid_branch(args.branch):
+            violations.append("invalid PR branch: expected type/short-topic with one slash")
+        for oid, title in commits:
+            if not valid_title(title):
+                violations.append(f"{oid[:12]}: expected type(scope): summary or type: summary")
 
     # Check 3: Governance / protected-gate path isolation (Hard Rule 2)
     touched_gov = [f for f in changed_files if is_governance_path(f)]
@@ -199,9 +209,9 @@ def main() -> int:
             f"product code ({', '.join(touched_prod[:5])}) in the same diff"
         )
     if touched_gov and not args.allow_governance:
-        valid_subjects = bool(commit_subjects) and all(
+        valid_subjects = bool(commits) and all(
             any(subj.startswith(pfx) for pfx in GOVERNANCE_SUBJECT_PREFIXES)
-            for subj in commit_subjects
+            for _, subj in commits
         )
         if not valid_subjects:
             violations.append(

@@ -28,6 +28,7 @@ jobs:
       - name: Run trusted PR gates before executing candidate build code
         if: github.event_name == 'pull_request'
         env:
+          AETHER_PR_BRANCH: ${{ github.event.pull_request.head.ref }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -35,10 +36,24 @@ jobs:
           # Run the base revision's scripts against the checked-out merge tree.
           # A fresh checkout's .git is outside candidate files and one level below the root.
           test -d .git
+          test -n "$AETHER_PR_BRANCH"
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]]
           git show "$BASE:scripts/meta_gate.py" > .git/trusted_meta.py
           git show "$BASE:scripts/verify.py" > .git/trusted_verify.py
           python3 -I .git/trusted_meta.py --base "$BASE" --head "$HEAD"
           python3 -I -c 'import runpy; runpy.run_path(".git/trusted_verify.py")["run_static_guards"]()'
+
+      - name: Exercise the proposed gate on its own PR in addition to the trusted checks
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          AETHER_PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet "$BASE...$HEAD" -- scripts/meta_gate.py; then
+            python3 -I scripts/meta_gate.py --base "$BASE" --head "$HEAD" --branch="$AETHER_PR_BRANCH"
+          fi
 
       - name: Run local static guards on non-PR builds
         if: github.event_name != 'pull_request'
