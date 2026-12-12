@@ -1,8 +1,10 @@
 # AetherDesk
 
-跨平台、超低延迟、端到端 P2P 优先的自研远程控制引擎与多端应用，采用 **路线 A2** 架构：**Rust + `iroh 1.5` QUIC 双轨传输 + SIMD FEC + OWD 延迟梯度控速 + 混合写代码锐利管线 + `wgpu` 统一零拷贝渲染**。
+跨平台、超低延迟、端到端 P2P 优先的自研远程控制引擎与多端应用，采用 **路线 A2** 架构：**Rust + `iroh` QUIC 双轨传输 + SIMD FEC + OWD 延迟梯度控速 + 混合写代码锐利管线 + `wgpu` 统一零拷贝渲染**。
 
 > 完整架构设计（v2.0 / 路线 A2）、硬件能力矩阵、二进制协议定义、双轨传输与拥塞控制、跨系统键鼠映射、安全模型与五端演进路线详见 [docs/SPEC.md](docs/SPEC.md)。
+
+首次使用请先查看[平台可用状态、验包和权限说明](docs/installation.md)。iOS 目前提供未签名构建验证，Android 安装需要独立核实发行证书。
 
 ## 核心特性
 
@@ -44,7 +46,7 @@ aether-desk/
 
 ## 本地构建与验证
 
-- **Rust 工具链**：Rust `>= 1.91`（匹配 `iroh 1.5` MSRV，通过 [rustup](https://rustup.rs/) 安装）。
+- **Rust 工具链**：Rust `>= 1.91`（通过 [rustup](https://rustup.rs/) 安装）。
 - **Windows**：Visual Studio 2022 Build Tools（MSVC + Windows 10/11 SDK）。
 - **macOS**：Xcode Command Line Tools（用于 `ScreenCaptureKit` / `VideoToolbox` / `Metal` / `CGEvent` 桥接）。
 
@@ -61,7 +63,7 @@ cargo test --workspace --locked
 ## 安全与隐私说明
 
 - **默认拒绝白名单**：Host 强制校验对端 Ed25519 `EndpointId` 白名单（空白名单默认拒绝全部连接），所有 P2P 与自建中继流量全程走 QUIC TLS 1.3 端到端加密。
-- **凭据不落盘**：`relay_token` 支持通过 `AETHER_RELAY_TOKEN` 环境变量或 `--relay-token` 参数注入（兼容读取旧配置），但绝不明文重新写入 `app-config.json`。
+- **凭据存储**。桌面端保存配置时省略中继令牌，移动端配置可能保存明文令牌。请保护应用目录、备份及分享链接。
 - **诊断包脱敏**：内置导出诊断包会自动脱敏设备名、EndpointId、Bearer/Relay Token、用户主目录路径与 IPv4 地址。
 - **漏洞上报**：请通过 [SECURITY.md](SECURITY.md) 中列出的 GitHub Security Advisories 私密上报通道提交，勿在公开 Issue 披露。
 
@@ -75,11 +77,9 @@ cargo test --workspace --locked
   - Windows x86_64：`AetherDesk-<tag>-windows-x86_64-setup.exe`（Inno Setup 6 图形安装向导）
   - macOS Apple Silicon (M1–M4)：`AetherDesk-<tag>-macos-arm64.dmg`（拖入 Applications 即装即用）
   - macOS Intel：`AetherDesk-<tag>-macos-x86_64.dmg`
-- **发版方式**：打语义化版本 Tag 并推送（或在 GitHub Actions 手动触发 `Release` 工作流）：
-  ```bash
-  git tag -a v0.2.0 -m "Release v0.2.0"
-  git push origin v0.2.0
-  ```
+  - Linux x86_64：`AetherDesk-<tag>-linux-x86_64.tar.gz`
+
+安装前请核对[下载摘要与来源](docs/installation.md#下载后先验包)，并查看对应平台的第三方声明。
 
 ## 开发部署与许可
 
