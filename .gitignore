@@ -18,6 +18,7 @@ apps/android/build/
 apps/android/**/build/
 apps/android/local.properties
 apps/android/app/src/main/jniLibs/
+apps/android/aether-client-sdk/src/main/jniLibs/
 apps/ios/Frameworks/
 *.apk
 *.aab

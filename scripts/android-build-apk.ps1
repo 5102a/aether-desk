@@ -17,7 +17,7 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:JAVA_HOME\bin;$androidRoot\platfor
 Write-Host "==> 1. Cross-compiling Rust aether-mobile-ffi for Android arm64-v8a (16 KB page-aligned)..."
 Push-Location $root
 try {
-    $jniDir = Join-Path $root 'apps\android\app\src\main\jniLibs'
+    $jniDir = Join-Path $root 'apps\android\aether-client-sdk\src\main\jniLibs'
     $arm64Dir = Join-Path $jniDir 'arm64-v8a'
     New-Item -ItemType Directory -Force -Path $arm64Dir | Out-Null
     $prevRustFlags = $env:RUSTFLAGS
@@ -41,7 +41,7 @@ try {
         --library $metaLib `
         --language kotlin `
         --config (Join-Path $root 'crates\aether-mobile-ffi\uniffi.toml') `
-        --out-dir (Join-Path $root 'apps\android\app\src\main\java')
+        --out-dir (Join-Path $root 'apps\android\aether-client-sdk\src\main\java')
     if ($LASTEXITCODE -ne 0) { throw "uniffi-bindgen failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location
