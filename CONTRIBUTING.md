@@ -21,7 +21,7 @@ The PR gate accepts `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `b
 
 Reviewers assess clarity, intent and risk. Describe observable changes, explain recovery when relevant and document breaking changes in a `BREAKING CHANGE:` footer. These are review guidelines. The title check only validates structure.
 
-For [protected governance changes](docs/control-partition.md), every non-merge branch commit needs one of the exact prefixes `ci:`, `chore(harness):` or `build(gate):`. Use `ci: check APK identity before upload`. The title `ci(android): change gate` fails the prefix check. Keep workflow, verification and license-tool changes separate from product code. For a breaking governance change keep the prefix and use the footer. Git parent count identifies merges. Ordinary commits by bots and single-parent titles starting with `Merge` get no exemption.
+For [protected governance changes](docs/control-partition.md), every branch commit, including merges on that branch, needs one of the exact prefixes `ci:`, `chore(harness):` or `build(gate):`. Use `ci: check APK identity before upload`. The title `ci(android): change gate` fails the prefix check. Keep workflow, verification and license-tool changes separate from product code. For a breaking governance change keep the prefix and use the footer. Only the general title rule skips commits with multiple parents. GitHub’s synthetic merge preview is outside the PR commit range. Ordinary commits by bots and single-parent titles starting with `Merge` get no exemption.
 
 Keep [English](README.md) and [简体中文](README.zh-CN.md) in sync when changing features, commands, distribution or safety guidance.
 

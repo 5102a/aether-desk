@@ -87,6 +87,31 @@ class GateRegression(unittest.TestCase):
         code, log = self.run_step("fix(core)!: 重新连接")
         self.assertEqual(code, 0, log)
 
+    def test_governance_branch_merge_still_needs_governance_prefix(self):
+        self.git("checkout", "-qb", "ci/side")
+        (self.repo / "scripts/verify.py").write_text("# revised checks\n")
+        self.commit("ci: update verifier")
+        self.git("checkout", "-qb", "ci/gates", self.base)
+        (self.repo / "notes.md").write_text("initial")
+        self.commit("ci: explain verification")
+        self.git("merge", "--no-ff", "-qm", "Automatic merge", "ci/side")
+        (self.repo / "notes.md").write_text("updated")
+        code, log = self.run_step("ci: finish verification", branch="ci/gates")
+        self.assertEqual(code, 1, log)
+        self.assertIn("without governance commit subject", log)
+
+    def test_body_does_not_repair_an_empty_summary(self):
+        self.shell.write_text("fn changed() {}\n")
+        code, log = self.run_step("fix:\nthis is the body")
+        self.assertEqual(code, 1, log)
+        self.assertIn("expected type", log)
+
+    def test_trailing_non_ascii_space_is_part_of_the_branch(self):
+        self.shell.write_text("fn changed() {}\n")
+        code, log = self.run_step("fix: #123", branch="fix/relay\u00a0")
+        self.assertEqual(code, 1, log)
+        self.assertIn("invalid PR branch", log)
+
     def test_branch_and_title_formats(self):
         import runpy
         rules = runpy.run_path(str(ROOT / "scripts" / "meta_gate.py"))
@@ -97,7 +122,7 @@ class GateRegression(unittest.TestCase):
                        "fix/-a", "fix/a-", "fix／a", "fix/a\n", "agent/fix/a", "author/a",
                        "origin/fix/a", "refs/heads/fix/a"):
             self.assertFalse(rules["valid_branch"](branch), branch)
-        for title in ("feat: 连接", "fix!: change", "test(ffi)!: test migration",
+        for title in ("fix: #123", "feat: 连接", "fix!: change", "test(ffi)!: test migration",
                       "ci: validate", "chore(harness): check", "build(gate): verify"):
             self.assertTrue(rules["valid_title"](title), title)
         for title in ("change: issue", "fix: ", "fix:  ", "fix:no space", "fix( ): empty",

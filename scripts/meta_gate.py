@@ -115,14 +115,14 @@ def get_diff_text(base: str, head: str | None) -> tuple[str, list[str]]:
     return diff, changed
 
 
-def branch_commits(base: str, head: str) -> list[tuple[str, str]]:
+def branch_commits(base: str, head: str) -> list[tuple[str, str, bool]]:
     # Read the first physical line. %s folds a multiline paragraph into a subject.
-    history = git_capture("log", "--no-merges", "-z", "--format=%H %B", f"{base}..{head}")
+    history = git_capture("log", "-z", "--format=%H%x09%P%x09%B", f"{base}..{head}")
     commits = []
     for record in history.split("\0"):
         if record:
-            oid, _, message = record.partition(" ")
-            commits.append((oid, message.partition("\n")[0]))
+            oid, parents, message = record.split("\t", 2)
+            commits.append((oid, message.partition("\n")[0], len(parents.split()) > 1))
     return commits
 
 
@@ -196,8 +196,8 @@ def main() -> int:
     if args.branch is not None:
         if not valid_branch(args.branch):
             violations.append("invalid PR branch: expected type/short-topic with one slash")
-        for oid, title in commits:
-            if not valid_title(title):
+        for oid, title, is_merge in commits:
+            if not is_merge and not valid_title(title):
                 violations.append(f"{oid[:12]}: expected type(scope): summary or type: summary")
 
     # Check 3: Governance / protected-gate path isolation (Hard Rule 2)
@@ -209,9 +209,10 @@ def main() -> int:
             f"product code ({', '.join(touched_prod[:5])}) in the same diff"
         )
     if touched_gov and not args.allow_governance:
+        # Governance prefixes also apply to merges authored on the PR branch.
         valid_subjects = bool(commits) and all(
             any(subj.startswith(pfx) for pfx in GOVERNANCE_SUBJECT_PREFIXES)
-            for _, subj in commits
+            for _, subj, _ in commits
         )
         if not valid_subjects:
             violations.append(
