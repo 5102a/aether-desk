@@ -38,7 +38,7 @@ class GateRegression(unittest.TestCase):
         self.git("commit", "-qm", subject)
         return self.git("rev-parse", "HEAD")
 
-    def run_step(self, subject):
+    def run_step(self, subject, branch="fix/relay-reconnect", base=None):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         step = workflow.split("- name: Run trusted PR gates", 1)[1].split("\n      - name:", 1)[0]
         commands = textwrap.dedent(step.split("run: |\n", 1)[1])
@@ -50,10 +50,85 @@ class GateRegression(unittest.TestCase):
         result = subprocess.run(
             [shutil.which("bash"), "--noprofile", "--norc", "-c", commands],
             env={**os.environ, "FIXTURE_PYTHON": Path(sys.executable).as_posix(),
-                 "BASE": self.base, "HEAD": head},
+                 "BASE": base or self.base, "HEAD": head, "AETHER_PR_BRANCH": branch},
             cwd=self.repo, capture_output=True, text=True,
         )
         return result.returncode, result.stdout + result.stderr
+
+    def test_invalid_branch_is_rejected_by_base(self):
+        self.shell.write_text("fn changed() {}\n")
+        code, log = self.run_step("fix: reconnect", branch="fix/relay/reconnect")
+        self.assertEqual(code, 1, log)
+        self.assertIn("invalid PR branch", log)
+
+    def test_missing_base_fails_closed(self):
+        self.shell.write_text("fn changed() {}\n")
+        code, log = self.run_step("fix: reconnect", base="0" * 40)
+        self.assertNotEqual(code, 0, log)
+        self.assertNotIn("PASS [meta-gate]", log)
+
+    def test_bad_commit_cannot_hide_behind_a_valid_tip(self):
+        self.shell.write_text("fn first() {}\n")
+        bad = self.commit("Merge this change")
+        self.shell.write_text("fn final_change() {}\n")
+        code, log = self.run_step("fix(core)!: 重新连接")
+        self.assertEqual(code, 1, log)
+        self.assertIn(bad[:12], log)
+
+    def test_real_merge_is_exempt_but_parents_are_checked(self):
+        self.git("checkout", "-qb", "test/side")
+        self.shell.write_text("fn side() {}\n")
+        self.commit("test(core): exercise a reconnect")
+        self.git("checkout", "-qb", "fix/reconnect", self.base)
+        (self.repo / "notes.md").write_text("initial")
+        self.commit("docs: document reconnects")
+        self.git("merge", "--no-ff", "-qm", "Automatic merge", "test/side")
+        (self.repo / "notes.md").write_text("updated")
+        code, log = self.run_step("fix(core)!: 重新连接")
+        self.assertEqual(code, 0, log)
+
+    def test_governance_branch_merge_still_needs_governance_prefix(self):
+        self.git("checkout", "-qb", "ci/side")
+        (self.repo / "scripts/verify.py").write_text("# revised checks\n")
+        self.commit("ci: update verifier")
+        self.git("checkout", "-qb", "ci/gates", self.base)
+        (self.repo / "notes.md").write_text("initial")
+        self.commit("ci: explain verification")
+        self.git("merge", "--no-ff", "-qm", "Automatic merge", "ci/side")
+        (self.repo / "notes.md").write_text("updated")
+        code, log = self.run_step("ci: finish verification", branch="ci/gates")
+        self.assertEqual(code, 1, log)
+        self.assertIn("without governance commit subject", log)
+
+    def test_body_does_not_repair_an_empty_summary(self):
+        self.shell.write_text("fn changed() {}\n")
+        code, log = self.run_step("fix:\nthis is the body")
+        self.assertEqual(code, 1, log)
+        self.assertIn("expected type", log)
+
+    def test_trailing_non_ascii_space_is_part_of_the_branch(self):
+        self.shell.write_text("fn changed() {}\n")
+        code, log = self.run_step("fix: #123", branch="fix/relay\u00a0")
+        self.assertEqual(code, 1, log)
+        self.assertIn("invalid PR branch", log)
+
+    def test_branch_and_title_formats(self):
+        import runpy
+        rules = runpy.run_path(str(ROOT / "scripts" / "meta_gate.py"))
+        for branch in ("fix/relay-reconnect", "ci/branch-checks", "docs/v2", "perf/2x"):
+            self.assertTrue(rules["valid_branch"](branch), branch)
+        for branch in ("", "fix", "fix/", "fix/123", "fix/12-34", "fix/A", "Fix/a",
+                       "fix/中文", "fix/a b", "fix/a_b", "fix/a/b", "fix//a", "fix/a--b",
+                       "fix/-a", "fix/a-", "fix／a", "fix/a\n", "agent/fix/a", "author/a",
+                       "origin/fix/a", "refs/heads/fix/a"):
+            self.assertFalse(rules["valid_branch"](branch), branch)
+        for title in ("fix: #123", "feat: 连接", "fix!: change", "test(ffi)!: test migration",
+                      "ci: validate", "chore(harness): check", "build(gate): verify"):
+            self.assertTrue(rules["valid_title"](title), title)
+        for title in ("change: issue", "fix: ", "fix:  ", "fix:no space", "fix( ): empty",
+                      "fix(): empty", "feat:  extra space", "feat: \t", "Fix: case",
+                      "Merge branch", "fix: \nbody", "fix(scope: no closing parenthesis"):
+            self.assertFalse(rules["valid_title"](title), title)
 
     def test_normal(self):
         self.shell.write_text("fn changed() {}\n")
