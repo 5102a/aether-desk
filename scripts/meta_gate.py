@@ -193,6 +193,11 @@ def main() -> int:
     # Check 3: Governance / protected-gate path isolation (Hard Rule 2)
     touched_gov = [f for f in changed_files if is_governance_path(f)]
     touched_prod = [f for f in changed_files if is_product_path(f)]
+    if touched_gov and touched_prod:
+        violations.append(
+            f"governance paths ({', '.join(touched_gov)}) must not be mixed with "
+            f"product code ({', '.join(touched_prod[:5])}) in the same diff"
+        )
     if touched_gov and not args.allow_governance:
         valid_subjects = bool(commit_subjects) and all(
             any(subj.startswith(pfx) for pfx in GOVERNANCE_SUBJECT_PREFIXES)
@@ -203,11 +208,6 @@ def main() -> int:
                 f"protected governance paths modified without governance commit subject "
                 f"({', '.join(GOVERNANCE_SUBJECT_PREFIXES)}) or --allow-governance: "
                 f"{', '.join(touched_gov)}"
-            )
-        if touched_prod:
-            violations.append(
-                f"governance paths ({', '.join(touched_gov)}) must not be mixed with "
-                f"product code ({', '.join(touched_prod[:5])}) in the same diff"
             )
 
     file_hunks = parse_file_hunks(diff_text)
@@ -302,7 +302,7 @@ def main() -> int:
             if kind in ("+", " "):
                 prev_line_content = content
 
-        if is_rust and removed_asserts > added_asserts and not args.allow_governance:
+        if is_rust and removed_asserts > added_asserts:
             violations.append(
                 f"{rel_path}: net test assertion reduction detected "
                 f"(removed={removed_asserts}, added={added_asserts})"
