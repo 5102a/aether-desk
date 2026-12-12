@@ -212,26 +212,42 @@ jobs:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
         run: |
           set -euo pipefail
-          mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a
+          if [ -d "apps/android/aether-client-sdk" ]; then
+            ANDROID_FFI_MAIN="apps/android/aether-client-sdk/src/main"
+          else
+            ANDROID_FFI_MAIN="apps/android/app/src/main"
+          fi
+          mkdir -p "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a"
           cargo ndk -t arm64-v8a build --release --locked -p aether-mobile-ffi
-          rm -f apps/android/app/src/main/jniLibs/arm64-v8a/*.so
+          rm -f "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/"*.so
           cp target/aarch64-linux-android/release/libaether_mobile_ffi.so \
-             apps/android/app/src/main/jniLibs/arm64-v8a/libaether_mobile_ffi.so
+             "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/libaether_mobile_ffi.so"
 
       - name: Regenerate UniFFI Kotlin bindings
         run: |
           set -euo pipefail
+          if [ -d "apps/android/aether-client-sdk" ]; then
+            ANDROID_FFI_JAVA="apps/android/aether-client-sdk/src/main/java"
+          else
+            ANDROID_FFI_JAVA="apps/android/app/src/main/java"
+          fi
           cargo build --locked -p aether-mobile-ffi
           cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
             --library target/debug/libaether_mobile_ffi.so \
             --language kotlin \
             --config crates/aether-mobile-ffi/uniffi.toml \
-            --out-dir apps/android/app/src/main/java \
+            --out-dir "${ANDROID_FFI_JAVA}" \
             --no-format
 
-      - name: Build Android APK (Debug)
+      - name: Build Android SDK & APK (Debug)
         working-directory: apps/android
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -euo pipefail
+          if [ -d "aether-client-sdk" ]; then
+            gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleRelease :app:assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
 
       - name: Verify 16 KB ELF alignment for all packaged .so libraries
         run: |
