@@ -67,16 +67,31 @@ try {
 }
 
 $apkRel = if ($Release) {
-    if (Test-Path (Join-Path $root 'apps\android\app\build\outputs\apk\release\app-release.apk')) {
-        'apps\android\app\build\outputs\apk\release\app-release.apk'
-    } else {
-        'apps\android\app\build\outputs\apk\release\app-release-unsigned.apk'
+    # An earlier signed build may still be present beside this build's unsigned output.
+    $releaseDir = 'apps\android\app\build\outputs\apk\release'
+    $metadata = Get-Content -Raw -LiteralPath (Join-Path $root "$releaseDir\output-metadata.json") | ConvertFrom-Json
+    $outputs = @($metadata.elements)
+    if ($outputs.Count -ne 1 -or $outputs[0].outputFile -cnotin @('app-release.apk', 'app-release-unsigned.apk')) {
+        throw 'Expected exactly one recognized release APK in Gradle output metadata.'
     }
+    Join-Path $releaseDir $outputs[0].outputFile
 } else {
     'apps\android\app\build\outputs\apk\debug\app-debug.apk'
 }
 $apkPath = Join-Path $root $apkRel
-Write-Host "==> APK ready: $apkPath"
+if (-not (Test-Path -LiteralPath $apkPath -PathType Leaf)) {
+    throw "Missing Gradle output: $apkPath"
+}
+if ($Release -and $outputs[0].outputFile -eq 'app-release-unsigned.apk') {
+    if ($Install) { throw 'Cannot install an unsigned release APK. Keep the existing installation.' }
+    Write-Warning "Unsigned build for inspection only. Do not install or distribute: $apkPath"
+    return
+}
+
+$signer = Join-Path $androidRoot 'build-tools\35.0.0\lib\apksigner.jar'
+& "$jdkRoot\bin\java.exe" -jar $signer verify $apkPath
+if ($LASTEXITCODE -ne 0) { throw 'APK signature verification failed. Installation stopped.' }
+Write-Host "==> APK signature verified: $apkPath"
 
 if ($Install) {
     Write-Host "==> Installing APK to connected ADB device..."
