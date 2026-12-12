@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.util.AtomicFile
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -48,7 +49,7 @@ class AetherAppState(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    private val storeFile = File(context.filesDir, "aether_mobile_store.json")
+    private val storeFile = AtomicFile(File(context.filesDir, "aether_mobile_store.json"))
     private val toastSeq = AtomicLong(1L)
     private val ptySeq = AtomicLong(1L)
     private val forwardSeq = AtomicLong(1L)
@@ -126,28 +127,45 @@ class AetherAppState(private val context: Context) {
     // ------------------------------------------------------------------------
 
     private fun loadStore() {
-        if (!storeFile.exists()) return
         try {
-            val parsed = json.decodeFromString<PersistedStore>(storeFile.readText())
+            val parsed = json.decodeFromString<PersistedStore>(storeFile.readFully().decodeToString())
             prefs = parsed.prefs
             devices.clear()
             devices.addAll(parsed.devices)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed reading persisted store: ${e.message}")
+        } catch (_: java.io.FileNotFoundException) {
+            // First launch has no store.
+        } catch (_: Exception) {
+            Log.w(TAG, "Failed reading persisted store")
         }
     }
 
-    private fun saveStore() {
+    private fun saveStore(): Boolean {
         try {
             val payload = PersistedStore(devices = devices.toList(), prefs = prefs)
-            storeFile.writeText(json.encodeToString(payload))
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed saving store: ${e.message}")
+            val bytes = json.encodeToString(payload).encodeToByteArray()
+            val stream = storeFile.startWrite()
+            try {
+                stream.write(bytes)
+                storeFile.finishWrite(stream)
+                return true
+            } catch (e: Exception) {
+                storeFile.failWrite(stream)
+                throw e
+            }
+        } catch (_: Exception) {
+            Log.w(TAG, "Failed saving store")
+            showToast("设备设置保存失败", ToastTone.ERROR)
+            return false
         }
     }
 
     fun updatePrefs(transform: (AppPrefs) -> AppPrefs) {
         val updated = transform(prefs)
+        if (updated.defaultRelayUrl != prefs.defaultRelayUrl) {
+            devices.indices.filter { devices[it].relayUrl.isBlank() }.forEach { i ->
+                devices[i] = devices[i].copy(relayToken = "")
+            }
+        }
         prefs = updated
         core.setDeviceName(updated.deviceName)
         saveStore()
@@ -162,7 +180,9 @@ class AetherAppState(private val context: Context) {
             directAddr = inv.directAddr.ifBlank { existing?.directAddr.orEmpty() },
             macAddress = inv.macAddress.ifBlank { existing?.macAddress.orEmpty() },
             relayUrl = inv.relayUrl.ifBlank { existing?.relayUrl.orEmpty() },
-            relayToken = inv.relayToken.ifBlank { existing?.relayToken.orEmpty() },
+            relayToken = inv.relayToken.ifBlank {
+                existing?.takeIf { inv.relayUrl.isBlank() || inv.relayUrl == it.relayUrl }?.relayToken.orEmpty()
+            },
             osHint = inv.osHint.ifBlank { existing?.osHint ?: "Desktop" },
             lastConnectedAtMs = existing?.lastConnectedAtMs ?: 0L,
         )
@@ -170,12 +190,11 @@ class AetherAppState(private val context: Context) {
             updatePrefs {
                 it.copy(
                     defaultRelayUrl = inv.relayUrl,
-                    defaultRelayToken = inv.relayToken.ifBlank { it.defaultRelayToken },
+                    defaultRelayToken = inv.relayToken,
                 )
             }
         }
-        upsertDevice(saved)
-        showToast("已识别设备 ${saved.name}", ToastTone.SUCCESS)
+        if (upsertDevice(saved)) showToast("已识别设备 ${saved.name}", ToastTone.SUCCESS)
         if (connectImmediately || inv.autoConnect) {
             selectedDeviceDetailId = saved.id
             activeTab = MainTab.DEVICES
@@ -266,9 +285,9 @@ class AetherAppState(private val context: Context) {
         hostUiState = hostUiState.copy(previewOrb = preview)
     }
 
-    fun upsertDevice(device: SavedDevice) {
+    fun upsertDevice(device: SavedDevice): Boolean {
         val cleanId = device.id.trim()
-        if (cleanId.isEmpty()) return
+        if (cleanId.isEmpty()) return false
         val normalized = device.copy(
             id = cleanId,
             name = device.name.trim().ifEmpty { shortDeviceId(cleanId) },
@@ -282,9 +301,10 @@ class AetherAppState(private val context: Context) {
         } else {
             devices.add(0, normalized)
         }
-        saveStore()
+        val saved = saveStore()
         syncHostAllowlist()
         probeDevice(normalized)
+        return saved
     }
 
     fun removeDevice(deviceId: String) {
@@ -300,7 +320,7 @@ class AetherAppState(private val context: Context) {
         device.relayUrl.ifBlank { prefs.defaultRelayUrl }
 
     fun effectiveRelayToken(device: SavedDevice): String =
-        device.relayToken.ifBlank { prefs.defaultRelayToken }
+        prefs.tokenFor(device)
 
     fun isDeviceConnected(deviceId: String): Boolean =
         activeViewer?.device?.id.equals(deviceId, ignoreCase = true) ||

@@ -86,12 +86,15 @@ struct SettingsView: View {
                 GlassBentoCard(palette: palette, padding: 18) {
                     sectionTitle("网络与自定义中继", icon: .globe)
                     Spacer().frame(height: 10)
-                    TextField("默认中继 URL（可选）", text: $relayUrlDraft)
+                    TextField("默认中继 URL（可选）", text: Binding(
+                        get: { relayUrlDraft },
+                        set: { relayUrlDraft = $0; relayTokenDraft = "" }
+                    ))
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     Spacer().frame(height: 8)
-                    TextField("中继访问令牌（可选）", text: $relayTokenDraft)
+                    SecureField("中继令牌（重启后需重输）", text: $relayTokenDraft)
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -101,7 +104,6 @@ struct SettingsView: View {
                             $0.defaultRelayUrl = relayUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                             $0.defaultRelayToken = relayTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         }
-                        state.showToast("已保存网络设置", tone: .success)
                     }
                 }
 

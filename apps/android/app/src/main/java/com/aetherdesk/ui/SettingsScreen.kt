@@ -326,7 +326,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = relayUrlDraft,
-                    onValueChange = { relayUrlDraft = it },
+                    onValueChange = { relayUrlDraft = it; relayTokenDraft = "" },
                     label = { Text("默认中继 URL（可选）", fontSize = 12.sp) },
                     singleLine = true,
                     colors = fieldColors,
@@ -336,7 +336,8 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = relayTokenDraft,
                     onValueChange = { relayTokenDraft = it },
-                    label = { Text("中继访问令牌（可选）", fontSize = 12.sp) },
+                    label = { Text("中继令牌（重启后需重输）", fontSize = 12.sp) },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     singleLine = true,
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
@@ -353,7 +354,6 @@ fun SettingsScreen(
                                 defaultRelayToken = relayTokenDraft.trim(),
                             )
                         }
-                        state.showToast("已保存网络设置", ToastTone.SUCCESS)
                     },
                 )
             }

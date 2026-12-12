@@ -10,6 +10,10 @@ struct SavedDevice: Identifiable, Codable, Equatable {
     var relayToken: String = ""
     var osHint: String = "Desktop"
     var lastConnectedAtMs: Int64 = 0
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, directAddr, relayUrl, osHint, lastConnectedAtMs
+    }
 }
 
 struct DeviceProbeSnapshot: Equatable {
@@ -61,6 +65,10 @@ struct AppPrefs: Codable {
     var touchMode: TouchInputMode = .trackpad
     var showTelemetryOverlay: Bool = true
     var themeMode: AetherThemeMode = .dark
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceName, defaultRelayUrl, defaultQuality, defaultFps, touchMode, showTelemetryOverlay, themeMode
+    }
 }
 
 struct PersistedStore: Codable {
@@ -195,6 +203,8 @@ final class AetherAppState: ObservableObject {
         let coreDir = docs.appendingPathComponent("core", isDirectory: true)
         try? FileManager.default.createDirectory(at: coreDir, withIntermediateDirectories: true)
 
+        Self.excludeFromBackup(coreDir)
+        Self.excludeFromBackup(storeURL)
         let loadedStore = (try? Data(contentsOf: storeURL)).flatMap {
             try? JSONDecoder().decode(PersistedStore.self, from: $0)
         }
@@ -225,15 +235,32 @@ final class AetherAppState: ObservableObject {
 
     // MARK: - Store & Devices
 
+    private static func excludeFromBackup(_ location: URL) {
+        var url = location
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
     func saveStore() {
         let payload = PersistedStore(devices: devices, prefs: prefs)
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: storeURL)
+        do {
+            let data = try JSONEncoder().encode(payload)
+            try data.write(to: storeURL, options: .atomic)
+            Self.excludeFromBackup(storeURL)
+        } catch {
+            showToast("设备设置保存失败", tone: .error)
         }
     }
 
     func updatePrefs(_ mutate: (inout AppPrefs) -> Void) {
+        let previousURL = prefs.defaultRelayUrl
         mutate(&prefs)
+        if previousURL != prefs.defaultRelayUrl {
+            for index in devices.indices where devices[index].relayUrl.isEmpty {
+                devices[index].relayToken = ""
+            }
+        }
         core.setDeviceName(name: prefs.deviceName)
         saveStore()
     }
@@ -281,7 +308,14 @@ final class AetherAppState: ObservableObject {
     }
 
     func effectiveRelayToken(_ dev: SavedDevice) -> String {
-        dev.relayToken.isEmpty ? prefs.defaultRelayToken : dev.relayToken
+        if !dev.relayToken.isEmpty { return dev.relayToken }
+        return effectiveRelayUrl(dev) == prefs.defaultRelayUrl ? prefs.defaultRelayToken : ""
+    }
+
+    func setSessionToken(_ token: String, for id: String) {
+        guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
+        devices[index].relayToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        probeDevice(devices[index])
     }
 
     func isDeviceConnected(_ id: String) -> Bool {
