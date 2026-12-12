@@ -14,7 +14,7 @@ The checks are static. A pending result requires a maintainer to investigate. Co
 
 A PR has two open discussions. Both fixes are confirmed in replies, but only one discussion is marked as resolved. The open discussion count drops to one.
 
-In a reconnect test, set a counter to 0. After connection B replaces A, only callbacks from B may increment it by one. Send two callbacks from B and check that the count reaches 1 and then 2. Send a delayed callback from A and verify that the count is still 3.
+In a reconnect test, set a counter to 0. After connection B replaces A, only callbacks from B may increment it by one. Send two callbacks from B and check that the count reaches 1 and then 2. Send a delayed callback from A and verify that the count is still 2.
 
 ### Adjust the roles
 
