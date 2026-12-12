@@ -5,34 +5,43 @@ Thank you for your interest in contributing to AetherDesk!
 ## Prerequisites
 
 - **Rust**: `>= 1.91` (`rustfmt` and `clippy` components installed via `rustup`).
-- **Python 3**: used by local verification (`scripts/verify.py`), meta-gate (`scripts/meta_gate.py`), and license notice generation.
+- **Python 3.11+**: used by local verification (`scripts/verify.py`), meta-gate (`scripts/meta_gate.py`), and license notice generation.
 - **Platform SDKs**:
   - **Windows**: Visual Studio 2022 Build Tools (MSVC + Windows 10/11 SDK).
   - **macOS**: Xcode Command Line Tools (`ScreenCaptureKit`, `VideoToolbox`, `Metal`, `CGEvent`).
   - **Linux**: `pkg-config`, `libasound2-dev`, X11/Wayland/Vulkan development headers (see `.github/workflows/ci.yml`).
   - **Android**: JDK 17, Android SDK 35, NDK r27, `cargo-ndk`.
-  - **iOS**: macOS + Xcode 16+ (for `apps/ios`).
+  - **iOS**: macOS + Xcode and XcodeGen (see `.github/workflows/ios-device.yml` for the tested build environment).
 
-## Development Workflow
+## From a branch to a pull request
 
-1. Fork the repository and create a feature branch from `main`.
-2. Follow the UI design tokens and guidelines in `AGENTS.md` and `design/DESIGN.md` for desktop/mobile UI changes.
-3. Keep changes scoped and atomic. Do not mix product feature changes with CI/governance/gate changes in the same PR.
-4. Run the zero-argument local verification entrypoint before opening a PR:
+Start from the latest `main` in the upstream repository. Use a fork if needed. Keep one intent per PR. These names are conventions for new work. For new branches use `type/short-topic` with lowercase English words and hyphens. Codex branches keep the `codex/` prefix. Examples include `fix/relay-reconnect` and `codex/docs/engineering-guide`. Avoid names like `fix/123`, machine names and personal identifiers. Leave published history intact.
 
-   ```bash
-   python scripts/verify.py
-   ```
+Use `type(scope): summary` with an optional scope. Choose `fix`, `feat`, `test`, `docs` or `refactor` for ordinary changes. Prefer `fix(android): reject unsigned APKs before installation` over `fix: update stuff`. Explain the reason, risks and recovery steps in the body when needed. Mark ordinary breaking changes with `!` and a `BREAKING CHANGE:` footer describing migration.
 
-   This executes formatting checks (`cargo fmt --all -- --check`), strict linting (`cargo clippy --workspace --all-targets -- -D warnings`), locked workspace tests (`cargo test --workspace --locked`), and static boundary/leakage checks.
-5. For PRs targeting `main`, CI also enforces `python3 scripts/meta_gate.py --base origin/main` to prevent test weakening, unapproved suppression attributes, boundary bypasses, and accidental secret leakage.
+For [protected governance changes](docs/control-partition.md), every branch commit needs one of the exact prefixes `ci:`, `chore(harness):` or `build(gate):`. Use `ci: check APK identity before upload`. The title `ci(android): change gate` fails the prefix check. Keep workflow, verification and license-tool changes separate from product code. For a breaking governance change keep the prefix and use the footer. The gate examines the real branch history, excluding GitHub's synthetic merge preview. Manually merged commits and bot commits on the branch have no blanket exemption.
 
-## Coding Standards
+## Code and review
 
-- Keep `Cargo.lock` updated whenever `Cargo.toml` dependencies change, and verify with `--locked`.
-- Do not add `#[allow(...)]` or `#[ignore]` without a clear justification comment explaining why the exception is necessary.
-- Never commit private keys (`*.key`, `*.pem`, `*.p12`), `.env` files, personal VPS/LAN IPs, or local absolute paths.
-- Follow conventional commit prefixes (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
+- Use Rust `snake_case` for functions and modules and `UpperCamelCase` for types. Propagate typed errors with `Result` and `?`. In desktop UI code use `DeskAppConfig` for persisted state. Keep wire formats in `aether-protocol` and transport authorization in `aether-transport`.
+- Give each async task, stream and listener an owner. Handle disconnect and cancellation, bound waits in tests and release resources on failure. See [ActiveLocalForward](crates/aether-core/src/tunnel.rs) for a handle that stops work on drop.
+- Follow [UI conventions](AGENTS.md) and [design tokens](design/DESIGN.md). Check permission denial and revocation on mobile. Test serialized output with synthetic values. Keep credentials, keys, real peer IDs, private paths and raw diagnostic data out of commits and logs.
+- Update `Cargo.lock` when dependency resolution changes. When the FFI changes, regenerate UniFFI bindings from the Rust source using the platform build commands. For packaging changes, check notices with [the license generator](packaging/licenses/generate.py) using `cargo-about` 0.9.3 and the target triple. Never add signing material to build fixtures.
+
+## Verification and merge
+
+Run these commands from the root, after fetching `main`. If `origin` is your fork, run `git fetch upstream main` and substitute `upstream/main` below.
+
+```sh
+python scripts/verify.py
+python scripts/meta_gate.py --base origin/main --head HEAD
+```
+
+The first runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked` and static guards. For quick feedback use `python scripts/verify.py --static-only` or `cargo test --locked -p aether-core`. Stage new files before checking tracked files. The explicit head comparison checks commits. Never suppress a failure or drop assertions to pass a gate. Explain any justified `#[allow]` or `#[ignore]` with a same-line or preceding-line `// reason:` comment.
+
+Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md). Include relevant failing cases, expected result, commands and exit codes, and untested platforms. For state, access or update changes show interruption, recovery and retained configuration with disposable data. On Windows with JDK 17 and SDK 35 set `JAVA_HOME` and `ANDROID_HOME` and run `./scripts/tests/android-apk.ps1` for offline install rejection. For gate changes run `python -I .github/workflows/tests/test_pr_gate.py`. Use [release fixtures](.github/workflows/release/README.md) for signing and asset checks.
+
+The Fast Gate in [CI](.github/workflows/ci.yml) runs trusted baseline checks before its build steps. Parallel jobs cover desktops for Windows x86_64, Linux x86_64 and macOS arm64, Android debug packaging and unsigned iOS device builds. Branch protection requires Fast Gate and the three desktop jobs. Review all applicable results and rerun on the updated combination after a base change. Obtain required reviews, including [code owners](.github/CODEOWNERS) where applicable, and resolve discussions before merging. Signing and release are separate operations. Report vulnerabilities [privately](SECURITY.md).
 
 ## Licensing
 
