@@ -1,0 +1,22 @@
+[package]
+name = "aether-c-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Stable C99 ABI shared library for embedding AetherDesk client capabilities on Windows, Linux, and macOS"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+aether-mobile-ffi = { path = "../aether-mobile-ffi" }
+serde_json.workspace = true
+
+[dev-dependencies]
+aether-core.workspace = true
+aether-protocol.workspace = true
+aether-transport.workspace = true
+tokio.workspace = true

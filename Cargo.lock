@@ -168,6 +168,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether-c-abi"
+version = "0.5.1"
+dependencies = [
+ "aether-core",
+ "aether-mobile-ffi",
+ "aether-protocol",
+ "aether-transport",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "aether-core"
 version = "0.5.1"
 dependencies = [
