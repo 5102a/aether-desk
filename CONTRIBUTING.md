@@ -32,6 +32,12 @@ Keep [English](README.md) and [简体中文](README.zh-CN.md) in sync when chang
 - Follow [UI conventions](AGENTS.md) and [design tokens](design/DESIGN.md). Check permission denial and revocation on mobile. Test serialized output with synthetic values. Keep credentials, private keys, `.env` files, real peer IDs, private network addresses, personal paths and raw diagnostic data out of commits and logs.
 - Update `Cargo.lock` when dependency resolution changes. When the FFI changes, regenerate UniFFI bindings from the Rust source using the platform build commands. For packaging changes, compare shipped [third-party notices](THIRD_PARTY_NOTICES.txt) against [the license generator](packaging/licenses/generate.py) using `cargo-about` 0.9.3 and the target triple. Never add signing material to build fixtures.
 
+### How to read an automated review
+
+For a maintainer's own pull request from this repository, the [review workflow](.github/workflows/pr-agent-review.yml) checks the public diff for correctness and device-specific risks. A suggested change to reconnection handling, for example, still needs a test that verifies input stops when a session ends. A model cannot confirm behavior on a physical device.
+
+The maintainer's local agent posts findings on the affected lines and links them from one PR comment. Reply on the original thread with the fix and a reproducible check. If the agent is offline, comments may arrive later. Missing evidence calls for manual review. Forks follow the normal contributor workflow, and automated comments do not grant approval.
+
 ## Verification and merge
 
 Run these commands from the root, after fetching `main`. If `origin` is your fork, run `git fetch upstream main` and substitute `upstream/main` below.
