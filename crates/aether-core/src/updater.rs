@@ -176,56 +176,63 @@ pub fn verify_and_extract_tar_gz(
     }
     std::fs::create_dir_all(stage_dir)?;
 
-    let gz = GzDecoder::new(archive_bytes);
-    let mut archive = Archive::new(gz);
-    let mut extracted = Vec::new();
-    let mut has_binary = false;
+    let extract_result = (|| -> Result<Vec<PathBuf>, CoreError> {
+        let gz = GzDecoder::new(archive_bytes);
+        let mut archive = Archive::new(gz);
+        let mut extracted = Vec::new();
+        let mut has_binary = false;
 
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        if !entry.header().entry_type().is_file() {
-            continue;
+        for entry_res in archive.entries()? {
+            let mut entry = entry_res?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let rel = entry.path()?.into_owned();
+            if rel.is_absolute()
+                || rel.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(CoreError::Tunnel(format!(
+                    "rejected unsafe archive entry path: {}",
+                    rel.display()
+                )));
+            }
+            let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_binary = is_allowed_binary_name(file_name);
+            if !is_binary && !UPDATE_NOTICE_FILES.contains(&file_name) {
+                continue;
+            }
+            let dst = stage_dir.join(file_name);
+            let mut out = std::fs::File::create(&dst)?;
+            std::io::copy(&mut entry, &mut out)?;
+            out.flush()?;
+            #[cfg(unix)]
+            if is_binary {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+            }
+            has_binary |= is_binary;
+            extracted.push(dst);
         }
-        let rel = entry.path()?.into_owned();
-        if rel.is_absolute()
-            || rel.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
-            return Err(CoreError::Tunnel(format!(
-                "rejected unsafe archive entry path: {}",
-                rel.display()
-            )));
-        }
-        let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let is_binary = is_allowed_binary_name(file_name);
-        if !is_binary && !UPDATE_NOTICE_FILES.contains(&file_name) {
-            continue;
-        }
-        let dst = stage_dir.join(file_name);
-        let mut out = std::fs::File::create(&dst)?;
-        std::io::copy(&mut entry, &mut out)?;
-        out.flush()?;
-        #[cfg(unix)]
-        if is_binary {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
-        }
-        has_binary |= is_binary;
-        extracted.push(dst);
-    }
 
-    if !has_binary {
-        return Err(CoreError::Tunnel(
-            "update archive contained no recognized AetherDesk binaries".into(),
-        ));
+        if !has_binary {
+            return Err(CoreError::Tunnel(
+                "update archive contained no recognized AetherDesk binaries".into(),
+            ));
+        }
+        Ok(extracted)
+    })();
+
+    if extract_result.is_err() {
+        let _ = std::fs::remove_dir_all(stage_dir);
     }
-    Ok(extracted)
+    extract_result
 }
 
 fn is_allowed_binary_name(name: &str) -> bool {
@@ -290,8 +297,10 @@ pub fn spawn_self_update_helper_with_mode(
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive on Windows;
+        // combining them causes powershell.exe to exit silently without running the script.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
         let notice_names = UPDATE_NOTICE_FILES
             .map(|name| format!("'{name}'"))
@@ -384,7 +393,7 @@ pub fn spawn_self_update_helper_with_mode(
                 "-File",
             ])
             .arg(&script_path)
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
