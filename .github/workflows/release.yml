@@ -335,14 +335,26 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleRelease --no-daemon
 
-      - name: Verify 16 KB ELF alignment & stage release APK
+      - name: Verify 16 KB ELF alignment, APK signature & stage release APK
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          APK_SRC="apps/android/app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "${APK_SRC}" ]; then
+          if [ -n "${ANDROID_KEYSTORE_PATH:-}" ]; then
+            APK_SRC="apps/android/app/build/outputs/apk/release/app-release.apk"
+            if [ ! -f "${APK_SRC}" ]; then
+              echo "Expected signed release APK at ${APK_SRC} when ANDROID_KEYSTORE_PATH is configured." >&2
+              exit 1
+            fi
+            APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+            echo "==> Verifying Android Release APK signature"
+            "${APKSIGNER}" verify --verbose --print-certs "${APK_SRC}"
+          else
             APK_SRC="apps/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+            if [ ! -f "${APK_SRC}" ]; then
+              echo "Expected unsigned release APK at ${APK_SRC}." >&2
+              exit 1
+            fi
           fi
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           TMP_UNZIP="$(mktemp -d)"
@@ -358,6 +370,10 @@ jobs:
           OUT_APK="dist/AetherDesk-${TAG}-android-arm64.apk"
           cp "${APK_SRC}" "${OUT_APK}"
           ls -lh "${OUT_APK}"
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/aetherdesk-release.jks"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
@@ -380,6 +396,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Resolve release tag
         id: meta
@@ -462,6 +480,13 @@ jobs:
           pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           print(pathlib.Path("latest.json").read_text(encoding="utf-8"))
           PY
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/AetherDesk-*
+            release-assets/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         env:
