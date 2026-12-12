@@ -25,6 +25,28 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Run trusted PR gates before executing candidate build code
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Run the base revision's scripts against the checked-out merge tree.
+          # A fresh checkout's .git is outside candidate files and one level below the root.
+          test -d .git
+          git show "$BASE:scripts/meta_gate.py" > .git/trusted_meta.py
+          git show "$BASE:scripts/verify.py" > .git/trusted_verify.py
+          python3 -I .git/trusted_meta.py --base "$BASE" --head "$HEAD"
+          python3 -I -c 'import runpy; runpy.run_path(".git/trusted_verify.py")["run_static_guards"]()'
+
+      - name: Run local static guards on non-PR builds
+        if: github.event_name != 'pull_request'
+        run: python3 -I scripts/verify.py --static-only
+
+      - name: Exercise gate regression fixtures
+        run: python3 -I .github/workflows/tests/test_pr_gate.py
+
       - name: Install Linux desktop/audio build dependencies
         run: |
           sudo apt-get update
@@ -51,12 +73,6 @@ jobs:
 
       - name: Run core protocol, core, and transport tests (locked)
         run: cargo test --locked -p aether-protocol -p aether-core -p aether-transport
-
-      - name: Run PR anti-tampering and anti-bypass meta-gate
-        if: github.event_name == 'pull_request'
-        run: |
-          git fetch --no-tags --depth=50 origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}" || true
-          python3 scripts/meta_gate.py --base "origin/${{ github.base_ref }}"
 
   check-and-test:
     name: Build & Test (${{ matrix.name }})

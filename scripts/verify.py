@@ -10,6 +10,7 @@ Runs:
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import subprocess
@@ -163,6 +164,12 @@ def run_static_guards() -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--static-only", action="store_true", help="run only tracked-file guards")
+    if parser.parse_args().static_only:
+        run_static_guards()
+        return 0
+
     run_step("fmt", ["cargo", "fmt", "--all", "--", "--check"])
     run_step(
         "clippy",
