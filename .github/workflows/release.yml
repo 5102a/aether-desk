@@ -11,14 +11,64 @@ on:
         required: true
         type: string
 
+      desktop_only:
+        description: "Explicitly publish only desktop packages"
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE }}
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  source:
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.source.outputs.mode }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate release source and select platforms
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKTOP_ONLY: ${{ inputs.desktop_only }}
+        run: |
+          set -euo pipefail
+          python .github/workflows/release/gate.py check
+          ref="refs/tags/$TAG"
+          git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" > "$RUNNER_TEMP/release-ref"
+          test "$(awk -v ref="$ref" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : tag }' "$RUNNER_TEMP/release-ref")" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .behind_by)" = 0
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          if [ "$DESKTOP_ONLY" = true ]; then
+            echo "mode=desktop" >> "$GITHUB_OUTPUT"
+          else
+            python .github/workflows/release/gate.py android-version
+            echo "mode=all" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Exercise release gate with offline fixtures
+        run: python -B .github/workflows/release/test_gate.py
+
   build:
+    needs: source
     name: Build Installer (${{ matrix.artifact_target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -43,24 +93,14 @@ jobs:
             installer_ext: tar.gz
 
     steps:
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "Release tag must have the format vMAJOR.MINOR.PATCH with an optional prerelease suffix." >&2
-            exit 1
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Speed up Windows builds (exclude workspace from Defender)
         if: runner.os == 'Windows'
@@ -101,7 +141,6 @@ jobs:
         shell: bash
         env:
           RUST_TARGET: ${{ matrix.rust_target }}
-          TAG: ${{ steps.meta.outputs.tag }}
           ARTIFACT_TARGET: ${{ matrix.artifact_target }}
         run: |
           python packaging/licenses/generate.py "$RUST_TARGET" > "$RUNNER_TEMP/aetherdesk-notices.txt"
@@ -114,8 +153,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $version = "${{ steps.meta.outputs.version }}"
+          $tag = $env:TAG
+          $version = "${{ needs.source.outputs.version }}"
 
           $iscc = @(
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -168,7 +207,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
           BIN_DIR="target/${{ matrix.rust_target }}/release"
           OUT_DMG="dist/AetherDesk-${TAG}-${{ matrix.artifact_target }}.dmg"
           bash packaging/macos/create-dmg.sh "${TAG}" "${{ matrix.artifact_target }}" "${BIN_DIR}" "${OUT_DMG}"
@@ -197,45 +235,44 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
           BIN_DIR="target/${{ matrix.rust_target }}/release"
           mkdir -p dist
           OUT_TGZ="dist/AetherDesk-${TAG}-${{ matrix.artifact_target }}.tar.gz"
           tar -czf "${OUT_TGZ}" -C "${BIN_DIR}" AetherDesk aether-host aether-viewer -C "$PWD" LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.txt
           ls -lh "${OUT_TGZ}"
 
+
+      - name: Bind desktop outputs to this source
+        run: python .github/workflows/release/gate.py record ${{ matrix.artifact_target }}
+
       - name: Upload installer and portable archive artifacts
         uses: actions/upload-artifact@v4
         with:
           name: aether-desk-${{ matrix.artifact_target }}
           path: |
+            dist/receipt.json
             dist/AetherDesk-*.${{ matrix.installer_ext }}
             dist/AetherDesk-*.tar.gz
             dist/AetherDesk-*-third-party-notices.txt
           if-no-files-found: error
 
+
   build-android:
+    needs: source
+    if: needs.source.outputs.mode == 'all'
+    env:
+      ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
     name: Build Android APK (arm64-v8a · 16 KB)
     runs-on: ubuntu-24.04
     steps:
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "Release tag must have the format vMAJOR.MINOR.PATCH with an optional prerelease suffix." >&2
-            exit 1
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -309,23 +346,26 @@ jobs:
             --no-format
 
       - name: Add locked Rust dependency notices to the APK
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/aetherdesk-notices.txt"
           mv "$RUNNER_TEMP/aetherdesk-notices.txt" THIRD_PARTY_NOTICES.txt
           mkdir -p dist
           cp THIRD_PARTY_NOTICES.txt "dist/AetherDesk-${TAG}-android-arm64-third-party-notices.txt"
 
-      - name: Decode optional Android release keystore
+
+      - name: Require Android signing configuration
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/aetherdesk-release.jks"
-            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/aetherdesk-release.jks" >> "${GITHUB_ENV}"
-          fi
+          umask 077
+          python .github/workflows/release/gate.py signing
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/aetherdesk-release.jks"
+          test -s "$RUNNER_TEMP/aetherdesk-release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/aetherdesk-release.jks" >> "$GITHUB_ENV"
 
       - name: Build Android Release APK
         working-directory: apps/android
@@ -336,26 +376,11 @@ jobs:
         run: gradle assembleRelease --no-daemon
 
       - name: Verify 16 KB ELF alignment, APK signature & stage release APK
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          if [ -n "${ANDROID_KEYSTORE_PATH:-}" ]; then
-            APK_SRC="apps/android/app/build/outputs/apk/release/app-release.apk"
-            if [ ! -f "${APK_SRC}" ]; then
-              echo "Expected signed release APK at ${APK_SRC} when ANDROID_KEYSTORE_PATH is configured." >&2
-              exit 1
-            fi
-            APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
-            echo "==> Verifying Android Release APK signature"
-            "${APKSIGNER}" verify --verbose --print-certs "${APK_SRC}"
-          else
-            APK_SRC="apps/android/app/build/outputs/apk/release/app-release-unsigned.apk"
-            if [ ! -f "${APK_SRC}" ]; then
-              echo "Expected unsigned release APK at ${APK_SRC}." >&2
-              exit 1
-            fi
-          fi
+
+          APK_SRC="apps/android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK_SRC"
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           TMP_UNZIP="$(mktemp -d)"
           unzip -q "${APK_SRC}" "lib/arm64-v8a/*.so" -d "${TMP_UNZIP}"
@@ -371,6 +396,8 @@ jobs:
           cp "${APK_SRC}" "${OUT_APK}"
           ls -lh "${OUT_APK}"
 
+          python .github/workflows/release/gate.py record android-arm64
+
       - name: Clean up temporary Android keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/aetherdesk-release.jks"
@@ -380,155 +407,82 @@ jobs:
         with:
           name: aether-desk-android-arm64
           path: |
+            dist/receipt.json
             dist/AetherDesk-*-android-arm64.apk
             dist/AetherDesk-*-android-arm64-third-party-notices.txt
           if-no-files-found: error
 
   build-ios:
+    needs: source
     name: iOS device build
     uses: ./.github/workflows/ios-device.yml
     with:
-      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      ref: ${{ github.sha }}
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build, build-android, build-ios]
-    runs-on: ubuntu-latest
+    needs: [source, build, build-android, build-ios]
+    if: >-
+      always() && !cancelled() && needs.source.result == 'success' &&
+      needs.build.result == 'success' && needs.build-ios.result == 'success' &&
+      ((needs.source.outputs.mode == 'desktop' && needs.build-android.result == 'skipped') ||
+       (needs.source.outputs.mode == 'all' && needs.build-android.result == 'success'))
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "Release tag must have the format vMAJOR.MINOR.PATCH with an optional prerelease suffix." >&2
-            exit 1
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Download all platform installers
+      - name: Install APK inspection tools
+        if: needs.source.outputs.mode == 'all'
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"'
+      - name: Download isolated build artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: aether-desk-*
-          path: release-assets
-          merge-multiple: true
-
-      - name: Stage license and third-party notices
-        run: cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.txt release-assets/
-
-      - name: Generate SHA256SUMS.txt and latest.json update manifest
-        working-directory: release-assets
+          path: incoming
+      - name: Recheck every package before writing the update manifest
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          sha256sum AetherDesk-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          python3 - <<'PY'
-          import datetime, hashlib, json, os, pathlib
-
-          tag = os.environ["TAG"]
-          version = tag.lstrip("vV")
-          repo = os.environ["REPO"]
-          base = f"https://github.com/{repo}/releases/download/{tag}"
-
-          def sha(path):
-              h = hashlib.sha256()
-              h.update(path.read_bytes())
-              return h.hexdigest()
-
-          targets = [
-              ("windows-x86_64", f"AetherDesk-{tag}-windows-x86_64.tar.gz", f"AetherDesk-{tag}-windows-x86_64-setup.exe"),
-              ("macos-arm64",    f"AetherDesk-{tag}-macos-arm64.tar.gz",    f"AetherDesk-{tag}-macos-arm64.dmg"),
-              ("macos-x86_64",   f"AetherDesk-{tag}-macos-x86_64.tar.gz",   f"AetherDesk-{tag}-macos-x86_64.dmg"),
-              ("linux-x86_64",   f"AetherDesk-{tag}-linux-x86_64.tar.gz",   f"AetherDesk-{tag}-linux-x86_64.tar.gz"),
-              ("android-arm64",  f"AetherDesk-{tag}-android-arm64.apk",     f"AetherDesk-{tag}-android-arm64.apk"),
-          ]
-          assets = {}
-          for key, tgz, inst in targets:
-              tgz_p = pathlib.Path(tgz)
-              inst_p = pathlib.Path(inst)
-              if tgz_p.exists():
-                  assets[key] = {
-                      "archive_name": tgz,
-                      "archive_url": f"{base}/{tgz}",
-                      "archive_sha256": sha(tgz_p),
-                      "installer_name": inst if inst_p.exists() else "",
-                      "installer_url": f"{base}/{inst}" if inst_p.exists() else "",
-                      "installer_sha256": sha(inst_p) if inst_p.exists() else "",
-                  }
-
-          manifest = {
-              "version": version,
-              "tag": tag,
-              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "assets": assets,
-          }
-          pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-          print(pathlib.Path("latest.json").read_text(encoding="utf-8"))
-          PY
-
-      - name: Attest build provenance for release artifacts
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            release-assets/AetherDesk-*
-            release-assets/SHA256SUMS.txt
-
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+          MODE: ${{ needs.source.outputs.mode }}
         run: |
           set -euo pipefail
-          cat > release-notes.md <<EOF
-          ## AetherDesk ${TAG} — 全端安装包（Desktop + Android）
-
-          跨平台、超低延迟、端到端 P2P 优先远程桌面与应用网关（原生 Rust + \`egui\` + \`wgpu\`，移动端 Kotlin Compose / SwiftUI + UniFFI，零 Electron 外壳）。
-
-          ### 本次重点更新
-          - **全端统一品牌图标（Spatial Portal Prism）**：Windows / macOS / Android / iOS / 托盘 / 二维码 / 安全小浮窗统一视觉，更新安装与在线自更新自动刷新系统图标缓存。
-          - **A+E 融合旗舰 UI & 弹窗优先交互**：无边框圆角窗体、悬浮毛玻璃 Dock、UU 风格多屏标签顶栏 / 灵动玻璃顶岛一键切换、右下角鼠标穿透实时遥测面板、添加设备/授权居中弹窗。
-          - **扫码连接与共享链接（\`aether://connect?...\`）**：支持生成矢量二维码（自动携带局域网开机唤醒 MAC）、手机实时扫码、相册/图片二维码识别与链接直连。
-          - **被控端本地安全小浮窗**：Desktop 与 Android 进入被控态自动浮现，仅本机物理操作可点（远端输入自动拦截、防窥锁键鼠时仍可用），支持自由拖拽、吸边半隐藏、实时权限开关与一键强制断开。
-          - **多屏防窥壁纸直接上传**：支持上传图片/视频作为防窥幕布，多显示器各自独立渲染；支持远程电源控制（开机唤醒 WoL / 重启 / 关机 / 休眠 / 锁屏）。
-          - **控制端覆盖配置优先级**：首次接入沿用被控端默认配置，会话中调整的控制项保存在控制端设备覆盖记录中，不影响被控端默认设置。
-          - **Android 原生 16 KB APK**：全量 \`.so\` 满足 Android 15/16/17 16 KB 页对齐规范，支持双向互控、原生远程终端、端口映射与文件传输。
-
-          ### 直接下载安装
-
-          | 平台 | 架构 | 安装包 | 安装方式 |
-          | --- | --- | --- | --- |
-          | **Windows 10/11** | x86_64 | \`AetherDesk-${TAG}-windows-x86_64-setup.exe\` | 双击运行图形安装向导（支持开始菜单、桌面快捷方式与卸载） |
-          | **macOS** | Apple Silicon (M1–M4 / ARM64) | \`AetherDesk-${TAG}-macos-arm64.dmg\` | 双击挂载后将 \`AetherDesk.app\` 拖入「应用程序（Applications）」 |
-          | **macOS** | Intel (x86_64) | \`AetherDesk-${TAG}-macos-x86_64.dmg\` | 同上（适用于 Intel 芯片 Mac） |
-          | **Android** | ARM64 (16 KB Aligned) | \`AetherDesk-${TAG}-android-arm64.apk\` | 直接下载安装 APK（支持 Android 8.0–17，内置摄像头扫码与双向互控） |
-          | **Linux** | x86_64 (GUI + Headless Daemon/CLI) | \`AetherDesk-${TAG}-linux-x86_64.tar.gz\` | 解压后运行 \`aether-host daemon\` 或 \`aether-viewer service install\` |
-          | **校验文件** | All | \`SHA256SUMS.txt\` | 全量安装包 SHA-256 校验值 |
-
-          ### 开源许可与第三方告知
-
-          项目许可见 \`LICENSE-MIT\` 和 \`LICENSE-APACHE\`。各平台的 \`*-third-party-notices.txt\` 与对应安装包同时发布，也可单独下载，包括使用旧版应用升级的用户。
-          EOF
-
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --notes-file release-notes.md
-          else
-            gh release create "${TAG}" release-assets/* \
-              --title "AetherDesk ${TAG}" \
-              --notes-file release-notes.md
+          export SOURCE_DATE="$(date -u +%FT%TZ)"
+          python .github/workflows/release/gate.py assemble "$MODE"
+          (cd release-assets && sha256sum --strict -c SHA256SUMS.txt)
+      - name: Attest all deliverables including manifest, checksums and notices
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+      - name: Create a new release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.source.outputs.mode }}
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$TAG"
+          git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" > "$RUNNER_TEMP/release-ref"
+          test "$(awk -v ref="$ref" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : tag }' "$RUNNER_TEMP/release-ref")" = "$GITHUB_SHA"
+          (cd release-assets && sha256sum --strict -c SHA256SUMS.txt)
+          echo "AetherDesk $TAG ($GITHUB_SHA)" > release-notes.md
+          echo "Windows x86_64, macOS arm64/x86_64, Linux x86_64" >> release-notes.md
+          if [ "$MODE" = all ]; then
+            echo "Android arm64 · Verify APK signature and compare the pinned certificate before installing." >> release-notes.md
           fi
+          echo "See SHA256SUMS.txt, LICENSE-MIT, LICENSE-APACHE and the platform notices." >> release-notes.md
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > "$RUNNER_TEMP/release-tags"
+          if grep -Fxq "$TAG" "$RUNNER_TEMP/release-tags"; then
+            echo "Refusing to replace an existing release or draft." >&2
+            exit 1
+          fi
+          gh release create "$TAG" release-assets/* --verify-tag \
+            --title "AetherDesk $TAG" --notes-file release-notes.md
