@@ -2944,7 +2944,17 @@ impl AetherDeskApp {
                 DaemonResponse::Ok("Host restarted".into())
             }
             DaemonRequest::GetConfig => DaemonResponse::Config(Box::new(self.config.clone())),
-            DaemonRequest::UpdateConfig(new_cfg) => {
+            DaemonRequest::UpdateConfig(mut new_cfg) => {
+                if new_cfg.relay_token.trim().is_empty()
+                    && (!new_cfg.relay_url.trim().is_empty()
+                        || new_cfg
+                            .backup_relay_urls
+                            .iter()
+                            .any(|u| !u.trim().is_empty()))
+                    && !self.config.relay_token.trim().is_empty()
+                {
+                    new_cfg.relay_token = self.config.relay_token.clone();
+                }
                 self.config = *new_cfg;
                 self.save_config(false);
                 self.sync_live_allowlist();

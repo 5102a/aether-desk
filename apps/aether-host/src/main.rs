@@ -817,7 +817,20 @@ async fn handle_daemon_ipc_request(
             Ok(g) => DaemonResponse::Config(Box::new(g.clone())),
             Err(_) => DaemonResponse::Error("config lock poisoned".into()),
         },
-        DaemonRequest::UpdateConfig(new_cfg) => {
+        DaemonRequest::UpdateConfig(mut new_cfg) => {
+            if new_cfg.relay_token.trim().is_empty()
+                && (!new_cfg.relay_url.trim().is_empty()
+                    || new_cfg
+                        .backup_relay_urls
+                        .iter()
+                        .any(|u| !u.trim().is_empty()))
+            {
+                if let Ok(existing) = state.config.lock() {
+                    if !existing.relay_token.trim().is_empty() {
+                        new_cfg.relay_token = existing.relay_token.clone();
+                    }
+                }
+            }
             if let Err(e) = new_cfg.save_to(&state.config_path) {
                 return DaemonResponse::Error(format!("save config failed: {e}"));
             }
