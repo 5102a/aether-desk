@@ -96,7 +96,7 @@ pub enum TunnelSubcommand {
     },
     Update {
         check_only: bool,
-        restart_gui: bool,
+        relaunch_override: Option<aether_core::updater::UpdateRelaunchMode>,
         manifest_url: Option<String>,
         json: bool,
     },
@@ -232,19 +232,27 @@ fn parse_version(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
 
 fn parse_update(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
     let mut check_only = false;
-    let mut restart_gui = false;
+    let mut relaunch_override: Option<aether_core::updater::UpdateRelaunchMode> = None;
     let mut manifest_url = None;
     let mut json = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => check_only = true,
-            "--restart-gui" => restart_gui = true,
+            "--restart-gui" => {
+                relaunch_override = Some(aether_core::updater::UpdateRelaunchMode::Gui)
+            }
+            "--restart-daemon" => {
+                relaunch_override = Some(aether_core::updater::UpdateRelaunchMode::HeadlessDaemon)
+            }
+            "--no-restart" => {
+                relaunch_override = Some(aether_core::updater::UpdateRelaunchMode::None)
+            }
             "--json" => json = true,
             "--manifest-url" => manifest_url = Some(next_slice(&mut it, "--manifest-url")?),
             "-h" | "--help" => {
                 println!(
-                    "Usage: aether-viewer update [--check] [--restart-gui] [--manifest-url URL] [--json]"
+                    "Usage: aether-viewer update [--check] [--restart-gui | --restart-daemon | --no-restart] [--manifest-url URL] [--json]"
                 );
                 std::process::exit(0);
             }
@@ -253,7 +261,7 @@ fn parse_update(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
     }
     Ok(TunnelSubcommand::Update {
         check_only,
-        restart_gui,
+        relaunch_override,
         manifest_url,
         json,
     })
@@ -1209,7 +1217,7 @@ pub async fn run_tunnel_subcommand(cmd: TunnelSubcommand) -> anyhow::Result<i32>
         }
         TunnelSubcommand::Update {
             check_only,
-            restart_gui,
+            relaunch_override,
             manifest_url,
             json,
         } => {
@@ -1242,6 +1250,39 @@ pub async fn run_tunnel_subcommand(cmd: TunnelSubcommand) -> anyhow::Result<i32>
                     check.latest_tag, check.release_target
                 )
             })?;
+            let relaunch_mode = match relaunch_override {
+                Some(explicit) => explicit,
+                None => {
+                    let ipc_path = aether_core::app_config::DeskAppConfig::daemon_ipc_file_path();
+                    match aether_core::daemon_ipc::send_daemon_request(
+                        &ipc_path,
+                        aether_core::daemon_ipc::DaemonRequest::Status,
+                    )
+                    .await
+                    {
+                        Ok(Some(aether_core::daemon_ipc::DaemonResponse::Status(st))) => {
+                            match st.mode {
+                                aether_core::daemon_ipc::DaemonMode::Gui => {
+                                    aether_core::updater::UpdateRelaunchMode::Gui
+                                }
+                                aether_core::daemon_ipc::DaemonMode::Headless => {
+                                    aether_core::updater::UpdateRelaunchMode::HeadlessDaemon
+                                }
+                                aether_core::daemon_ipc::DaemonMode::SystemService => {
+                                    aether_core::updater::UpdateRelaunchMode::None
+                                }
+                            }
+                        }
+                        _ => aether_core::updater::UpdateRelaunchMode::None,
+                    }
+                }
+            };
+            let restart_gui = relaunch_mode == aether_core::updater::UpdateRelaunchMode::Gui;
+            let relaunch_label = match relaunch_mode {
+                aether_core::updater::UpdateRelaunchMode::Gui => "gui",
+                aether_core::updater::UpdateRelaunchMode::HeadlessDaemon => "headless_daemon",
+                aether_core::updater::UpdateRelaunchMode::None => "none",
+            };
             let stage_dir = std::env::temp_dir().join(format!(
                 "aether-update-{}-{}",
                 check.latest_tag,
@@ -1254,7 +1295,7 @@ pub async fn run_tunnel_subcommand(cmd: TunnelSubcommand) -> anyhow::Result<i32>
                 );
             }
             aether_core::updater::download_and_stage_release(asset, &stage_dir).await?;
-            aether_core::updater::spawn_self_update_helper(&stage_dir, restart_gui)?;
+            aether_core::updater::spawn_self_update_helper_with_mode(&stage_dir, relaunch_mode)?;
             if json {
                 println!(
                     "{}",
@@ -1263,11 +1304,12 @@ pub async fn run_tunnel_subcommand(cmd: TunnelSubcommand) -> anyhow::Result<i32>
                         "from_version": check.current_version,
                         "to_version": check.latest_version,
                         "restart_gui": restart_gui,
+                        "relaunch_mode": relaunch_label,
                     }))?
                 );
             } else {
                 println!(
-                    "Verified and staged v{}; swap helper launched (restart_gui={restart_gui}).",
+                    "Verified and staged v{}; swap helper launched (relaunch_mode={relaunch_label}).",
                     check.latest_version
                 );
             }

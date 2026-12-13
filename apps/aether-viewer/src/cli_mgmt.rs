@@ -7,7 +7,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use aether_core::app_config::{short_id, DeskAppConfig};
+use aether_core::app_config::{
+    normalize_nic_mac, now_unix_secs, parse_grant_ttl, short_id, DeskAppConfig,
+};
 use aether_core::audit::{read_recent_audit_entries, send_wol_magic_packet, PairInvite};
 use aether_core::daemon_ipc::{send_daemon_request, DaemonRequest, DaemonResponse};
 use aether_core::platform::privacy::encode_image_file_to_privacy_qoi;
@@ -250,14 +252,23 @@ async fn save_config_and_sync_daemon(cfg: &DeskAppConfig) -> anyhow::Result<()> 
 }
 
 async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
-    let json = rest.iter().any(|a| a == "--json");
-    let view_only = rest.iter().any(|a| a == "--view-only");
-    let pos: Vec<&str> = rest
-        .iter()
-        .filter(|a| !a.starts_with('-'))
-        .map(String::as_str)
-        .collect();
-    let action = pos.first().copied().unwrap_or("list");
+    let mut json = false;
+    let mut view_only = false;
+    let mut ttl_raw: Option<String> = None;
+    let mut nic_raw: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--view-only" => view_only = true,
+            "--ttl" => ttl_raw = Some(next_val(&mut it, "--ttl")?),
+            "--nic" => nic_raw = Some(next_val(&mut it, "--nic")?),
+            _ if arg.starts_with('-') => bail!("unknown option for `peer`: {arg}"),
+            _ => pos.push(arg.clone()),
+        }
+    }
+    let action = pos.first().map(String::as_str).unwrap_or("list");
     let cfg_path = DeskAppConfig::config_file_path();
     let mut cfg = DeskAppConfig::load_or_default(&cfg_path);
 
@@ -268,6 +279,7 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
             } else if cfg.allowed_peers.is_empty() {
                 println!("No authorized peers configured.");
             } else {
+                let now = now_unix_secs();
                 for p in &cfg.allowed_peers {
                     let mode = if !p.permissions.input_control {
                         "view-only"
@@ -276,7 +288,13 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                     } else {
                         "standard"
                     };
-                    println!("  {:<20} {} [{}]", p.label, p.id, mode);
+                    let validity = p.cli_validity_tag_at(now);
+                    let nic_note = p
+                        .bound_nic_mac
+                        .as_deref()
+                        .map(|m| format!(" nic={m}"))
+                        .unwrap_or_default();
+                    println!("  {:<20} {} [{mode} | {validity}]{nic_note}", p.label, p.id);
                 }
             }
             Ok(0)
@@ -284,10 +302,20 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
         "add" => {
             let id = pos
                 .get(1)
-                .copied()
-                .context("Usage: peer add <ENDPOINT_ID> [LABEL] [--view-only]")?;
-            let label = pos.get(2).copied().unwrap_or("");
-            if !cfg.add_allowed_peer(id, label) {
+                .map(String::as_str)
+                .context(
+                    "Usage: peer add <ENDPOINT_ID> [LABEL] [--view-only] [--ttl 1h|24h|7d|30d|permanent] [--nic AA:BB:CC:DD:EE:FF]",
+                )?;
+            let label = pos.get(2).map(String::as_str).unwrap_or("");
+            let expires_at = match ttl_raw.as_deref() {
+                Some(raw) => parse_grant_ttl(raw)?.map(|secs| now_unix_secs().saturating_add(secs)),
+                None => None,
+            };
+            let bound_nic = match nic_raw.as_deref() {
+                Some(raw) => Some(normalize_nic_mac(raw)?),
+                None => None,
+            };
+            if !cfg.add_allowed_peer_with_grant(id, label, expires_at, bound_nic.clone()) {
                 bail!("invalid peer EndpointId");
             }
             if view_only {
@@ -300,8 +328,16 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                 }
             }
             save_config_and_sync_daemon(&cfg).await?;
+            let ttl_desc = match expires_at {
+                Some(ts) => format!("expires_at={ts}"),
+                None => "permanent".to_string(),
+            };
+            let nic_desc = bound_nic
+                .as_deref()
+                .map(|m| format!(", nic={m}"))
+                .unwrap_or_default();
             println!(
-                "Authorized peer '{}' ({})",
+                "Authorized peer '{}' ({}) [{ttl_desc}{nic_desc}]",
                 if label.is_empty() {
                     short_id(id)
                 } else {
@@ -314,7 +350,7 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
         "remove" | "rm" => {
             let needle = pos
                 .get(1)
-                .copied()
+                .map(String::as_str)
                 .context("Usage: peer remove <ID_OR_LABEL>")?;
             if !cfg.remove_allowed_peer(needle) {
                 bail!("peer '{needle}' not found");

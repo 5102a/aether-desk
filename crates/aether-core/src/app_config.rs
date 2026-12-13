@@ -2,19 +2,84 @@
 //! used identically by `AetherDesk` (Desktop GUI), `aether-host` (Headless Core Daemon),
 //! and `aether-viewer` (Full CLI).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_protocol::control::{PrivacyScreenFit, SessionPreference};
 use aether_protocol::input::ModifierMapMode;
 use aether_protocol::media::QualityPreset;
 use aether_protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_transport::identity::load_or_generate_secret_key;
+use aether_transport::p2p_boost::discover_physical_nic_macs_sync;
 use aether_transport::session::{parse_relay_url_list, TransportConfig};
 use aether_transport::SecretKey;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{HostConfig, ViewerConfig};
 use crate::CoreError;
+
+const SEALED_RELAY_CREDS_VERSION: u32 = 1;
+const SEALED_RELAY_CREDS_AAD: &[u8] = b"aetherdesk-relay-creds-v1";
+const SEALED_SLOT_AAD: &[u8] = b"aetherdesk-relay-creds-slot-v1";
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Normalize a hardware NIC MAC address to uppercase `AA:BB:CC:DD:EE:FF`.
+pub fn normalize_nic_mac(raw: &str) -> Result<String, CoreError> {
+    let bytes = crate::audit::parse_mac_address(raw)?;
+    Ok(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
+}
+
+/// Parse a peer authorization TTL string into optional duration seconds.
+///
+/// Accepts `"permanent"`, `"forever"`, `"infinite"`, `"unlimited"`, `"none"`, or `"0"` for
+/// unlimited authorization (`Ok(None)`), or duration values like `"30m"`, `"1h"`, `"24h"`,
+/// `"7d"`, `"30d"`, `"3600s"`, or raw positive seconds (`Ok(Some(secs))`).
+pub fn parse_grant_ttl(raw: &str) -> Result<Option<u64>, CoreError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.as_str(),
+            "permanent" | "forever" | "infinite" | "unlimited" | "none" | "0"
+        )
+    {
+        return Ok(None);
+    }
+    let (num_part, mult) = if let Some(v) = trimmed.strip_suffix('d') {
+        (v, 86_400u64)
+    } else if let Some(v) = trimmed.strip_suffix('h') {
+        (v, 3_600u64)
+    } else if let Some(v) = trimmed.strip_suffix('m') {
+        (v, 60u64)
+    } else if let Some(v) = trimmed.strip_suffix('s') {
+        (v, 1u64)
+    } else {
+        (trimmed.as_str(), 1u64)
+    };
+    let count: u64 = num_part.trim().parse().map_err(|_| {
+        CoreError::Tunnel(format!(
+            "invalid grant TTL '{raw}' (expected permanent, 30m, 1h, 24h, 7d, 30d, or seconds)"
+        ))
+    })?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let secs = count
+        .checked_mul(mult)
+        .ok_or_else(|| CoreError::Tunnel(format!("grant TTL '{raw}' overflows u64")))?;
+    Ok(Some(secs))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerEntry {
@@ -22,6 +87,50 @@ pub struct PeerEntry {
     pub label: String,
     #[serde(default)]
     pub permissions: PeerPermissions,
+    /// Optional Unix timestamp (seconds) when this peer authorization expires.
+    /// `None` means permanent (unlimited) authorization until explicitly revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+    /// Optional bound physical NIC MAC address (`AA:BB:CC:DD:EE:FF`) recorded for this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_nic_mac: Option<String>,
+    /// Unix timestamp (seconds) when this authorization was granted or renewed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_at_unix: Option<u64>,
+}
+
+impl PeerEntry {
+    pub fn is_expired_at(&self, now_unix: u64) -> bool {
+        self.expires_at_unix.is_some_and(|exp| now_unix >= exp)
+    }
+
+    pub fn is_active_at(&self, now_unix: u64) -> bool {
+        !self.is_expired_at(now_unix)
+    }
+
+    pub fn remaining_secs_at(&self, now_unix: u64) -> Option<u64> {
+        self.expires_at_unix.map(|exp| exp.saturating_sub(now_unix))
+    }
+
+    pub fn validity_label_at(&self, now_unix: u64) -> String {
+        match self.remaining_secs_at(now_unix) {
+            None => "永久有效".to_string(),
+            Some(0) => "已过期".to_string(),
+            Some(secs) if secs >= 86_400 => format!("剩余 {}天", secs.div_ceil(86_400)),
+            Some(secs) if secs >= 3_600 => format!("剩余 {}小时", secs.div_ceil(3_600)),
+            Some(secs) => format!("剩余 {}分钟", secs.div_ceil(60)),
+        }
+    }
+
+    pub fn cli_validity_tag_at(&self, now_unix: u64) -> String {
+        match self.remaining_secs_at(now_unix) {
+            None => "permanent".to_string(),
+            Some(0) => "EXPIRED".to_string(),
+            Some(secs) if secs >= 86_400 => format!("expires in {}d", secs.div_ceil(86_400)),
+            Some(secs) if secs >= 3_600 => format!("expires in {}h", secs.div_ceil(3_600)),
+            Some(secs) => format!("expires in {}m", secs.div_ceil(60)),
+        }
+    }
 }
 
 /// Per-host Viewer-side session overrides saved locally on the Controller (`SavedHost`).
@@ -400,17 +509,27 @@ impl DeskAppConfig {
         Self::config_dir().join("audit.jsonl")
     }
 
+    pub fn relay_creds_file_path() -> PathBuf {
+        Self::config_dir().join("relay-creds.sealed")
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => {
-                let mut cfg = serde_json::from_str::<Self>(&raw).unwrap_or_default();
-                if cfg.schema_version < CURRENT_CONFIG_SCHEMA_VERSION {
-                    cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
-                }
-                cfg
-            }
-            Err(_) => Self::default(),
+        let mut cfg = read_config_with_backup(path).unwrap_or_default();
+        if cfg.schema_version < CURRENT_CONFIG_SCHEMA_VERSION {
+            cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
         }
+        let creds_path = sealed_creds_path_for(path);
+        let key_path = device_key_path_for(path);
+        if cfg.relay_token.trim().is_empty() {
+            if let Some(unsealed) = unseal_relay_token_if_available(&creds_path, &key_path) {
+                cfg.relay_token = unsealed;
+            }
+        } else if key_path.is_file() && !creds_path.is_file() {
+            // Auto-migrate legacy plaintext relay_token into the hardware-bound sealed store
+            // on first load so subsequent saves/upgrades never lose relay connectivity.
+            let _ = seal_relay_token_for_device(&creds_path, &key_path, &cfg.relay_token);
+        }
+        cfg
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), CoreError> {
@@ -419,7 +538,22 @@ impl DeskAppConfig {
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| CoreError::Tunnel(format!("serialize config failed: {e}")))?;
-        std::fs::write(path, body)?;
+        atomic_write_config_with_backup(path, body.as_bytes())?;
+
+        // Persist relay credentials ONLY in the separate hardware/device-key-bound sealed vault
+        // when this installation already has a `device.key`. `app-config.json` never contains
+        // plaintext `relay_token`.
+        let key_path = device_key_path_for(path);
+        let creds_path = sealed_creds_path_for(path);
+        if key_path.is_file() {
+            if self.relay_token.trim().is_empty() {
+                if creds_path.exists() {
+                    let _ = std::fs::remove_file(&creds_path);
+                }
+            } else {
+                seal_relay_token_for_device(&creds_path, &key_path, &self.relay_token)?;
+            }
+        }
         Ok(())
     }
 
@@ -490,12 +624,7 @@ impl DeskAppConfig {
         transport.configure_relays(self.relay_fields(), &raw_token);
 
         if include_allowlist {
-            transport.allowed_peer_ids = self
-                .allowed_peers
-                .iter()
-                .map(|p| p.id.trim().to_string())
-                .filter(|id| !id.is_empty())
-                .collect();
+            transport.allowed_peer_ids = self.active_allowed_peer_ids();
         }
         transport
     }
@@ -536,7 +665,38 @@ impl DeskAppConfig {
         }
     }
 
+    pub fn active_allowed_peer_ids(&self) -> Vec<String> {
+        self.active_allowed_peer_ids_at(now_unix_secs())
+    }
+
+    pub fn active_allowed_peer_ids_at(&self, now_unix: u64) -> Vec<String> {
+        self.allowed_peers
+            .iter()
+            .filter(|p| p.is_active_at(now_unix))
+            .map(|p| p.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect()
+    }
+
+    pub fn is_peer_active_at(&self, peer_id: &str, now_unix: u64) -> bool {
+        let needle = peer_id.trim();
+        self.allowed_peers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(needle))
+            .is_some_and(|p| p.is_active_at(now_unix))
+    }
+
     pub fn add_allowed_peer(&mut self, id: &str, label: &str) -> bool {
+        self.add_allowed_peer_with_grant(id, label, None, None)
+    }
+
+    pub fn add_allowed_peer_with_grant(
+        &mut self,
+        id: &str,
+        label: &str,
+        expires_at_unix: Option<u64>,
+        bound_nic_mac: Option<String>,
+    ) -> bool {
         let clean_id = id.trim();
         if clean_id.is_empty() {
             return false;
@@ -546,19 +706,64 @@ impl DeskAppConfig {
         } else {
             label.trim().to_string()
         };
+        let normalized_nic = bound_nic_mac
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| normalize_nic_mac(s).ok());
+        let now = now_unix_secs();
         if let Some(existing) = self
             .allowed_peers
             .iter_mut()
             .find(|p| p.id.eq_ignore_ascii_case(clean_id))
         {
             existing.label = clean_label;
+            existing.expires_at_unix = expires_at_unix;
+            if normalized_nic.is_some() {
+                existing.bound_nic_mac = normalized_nic;
+            }
+            existing.granted_at_unix = Some(now);
             return true;
         }
         self.allowed_peers.push(PeerEntry {
             id: clean_id.to_string(),
             label: clean_label,
             permissions: PeerPermissions::default(),
+            expires_at_unix,
+            bound_nic_mac: normalized_nic,
+            granted_at_unix: Some(now),
         });
+        true
+    }
+
+    pub fn set_peer_grant_expiry(&mut self, id: &str, expires_at_unix: Option<u64>) -> bool {
+        let needle = id.trim();
+        let Some(existing) = self
+            .allowed_peers
+            .iter_mut()
+            .find(|p| p.id.eq_ignore_ascii_case(needle))
+        else {
+            return false;
+        };
+        existing.expires_at_unix = expires_at_unix;
+        existing.granted_at_unix = Some(now_unix_secs());
+        true
+    }
+
+    pub fn set_peer_bound_nic(&mut self, id: &str, bound_nic_mac: Option<String>) -> bool {
+        let needle = id.trim();
+        let Some(existing) = self
+            .allowed_peers
+            .iter_mut()
+            .find(|p| p.id.eq_ignore_ascii_case(needle))
+        else {
+            return false;
+        };
+        existing.bound_nic_mac = bound_nic_mac
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| normalize_nic_mac(s).ok());
         true
     }
 
@@ -711,6 +916,297 @@ fn default_device_name() -> String {
                 "Linux-Host".to_string()
             }
         })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SealedKeySlot {
+    nonce_hex: String,
+    wrapped_dek_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SealedRelayCredsFile {
+    version: u32,
+    #[serde(default)]
+    nic_slots: Vec<SealedKeySlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_only_slot: Option<SealedKeySlot>,
+    nonce_hex: String,
+    ciphertext_hex: String,
+}
+
+fn sealed_creds_path_for(cfg_path: &Path) -> PathBuf {
+    cfg_path.with_file_name("relay-creds.sealed")
+}
+
+fn device_key_path_for(cfg_path: &Path) -> PathBuf {
+    cfg_path.with_file_name("device.key")
+}
+
+fn backup_config_path_for(cfg_path: &Path) -> PathBuf {
+    let mut os = cfg_path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn read_config_with_backup(path: &Path) -> Option<DeskAppConfig> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(cfg) = serde_json::from_str::<DeskAppConfig>(&raw) {
+            return Some(cfg);
+        }
+    }
+    let bak = backup_config_path_for(path);
+    if let Ok(raw) = std::fs::read_to_string(&bak) {
+        if let Ok(cfg) = serde_json::from_str::<DeskAppConfig>(&raw) {
+            return Some(cfg);
+        }
+    }
+    None
+}
+
+fn atomic_write_bytes(
+    path: &Path,
+    bytes: &[u8],
+    restrict_owner_only: bool,
+) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp.{}.{nanos}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        #[cfg(unix)]
+        if restrict_owner_only {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = restrict_owner_only;
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn atomic_write_config_with_backup(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Ok(prev) = std::fs::read_to_string(path) {
+        if serde_json::from_str::<DeskAppConfig>(&prev).is_ok() {
+            let bak = backup_config_path_for(path);
+            let _ = atomic_write_bytes(&bak, prev.as_bytes(), false);
+        }
+    }
+    atomic_write_bytes(path, bytes, false)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let clean = s.trim();
+    if !clean.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        let byte = u8::from_str_radix(&clean[i..i + 2], 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+fn derive_slot_kek(device_key_bytes: &[u8], nic_mac: Option<&str>) -> [u8; 32] {
+    let mut material = Vec::with_capacity(device_key_bytes.len() + 32);
+    material.extend_from_slice(device_key_bytes);
+    if let Some(mac) = nic_mac {
+        material.push(b'|');
+        material.extend_from_slice(mac.as_bytes());
+        blake3::derive_key("aetherdesk-relay-creds-nic-slot-v1", &material)
+    } else {
+        blake3::derive_key("aetherdesk-relay-creds-device-slot-v1", &material)
+    }
+}
+
+fn aead_seal(
+    key_bytes: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+    rng: &SystemRandom,
+) -> Result<(String, String), CoreError> {
+    let mut nonce_raw = [0u8; 12];
+    rng.fill(&mut nonce_raw)
+        .map_err(|_| CoreError::Tunnel("CSPRNG failed while sealing relay credentials".into()))?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key_bytes)
+        .map_err(|_| CoreError::Tunnel("failed creating AEAD key".into()))?;
+    let key = LessSafeKey::new(unbound);
+    let mut in_out = plaintext.to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_raw),
+        Aad::from(aad),
+        &mut in_out,
+    )
+    .map_err(|_| CoreError::Tunnel("AEAD encryption failed".into()))?;
+    Ok((encode_hex(&nonce_raw), encode_hex(&in_out)))
+}
+
+fn aead_open(key_bytes: &[u8; 32], aad: &[u8], nonce_hex: &str, ct_hex: &str) -> Option<Vec<u8>> {
+    let nonce_vec = decode_hex(nonce_hex)?;
+    let nonce_arr: [u8; 12] = nonce_vec.try_into().ok()?;
+    let mut in_out = decode_hex(ct_hex)?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key_bytes).ok()?;
+    let key = LessSafeKey::new(unbound);
+    let pt = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_arr),
+            Aad::from(aad),
+            &mut in_out,
+        )
+        .ok()?;
+    Some(pt.to_vec())
+}
+
+fn read_device_key_bytes(key_path: &Path) -> Option<[u8; 32]> {
+    let secret = load_or_generate_secret_key(key_path).ok()?;
+    Some(secret.to_bytes())
+}
+
+fn seal_relay_token_with_nics(
+    creds_path: &Path,
+    device_key_bytes: &[u8; 32],
+    nics: &[String],
+    relay_token: &str,
+) -> Result<(), CoreError> {
+    let rng = SystemRandom::new();
+    let mut dek = [0u8; 32];
+    rng.fill(&mut dek)
+        .map_err(|_| CoreError::Tunnel("CSPRNG failed generating relay DEK".into()))?;
+    let (nonce_hex, ciphertext_hex) =
+        aead_seal(&dek, SEALED_RELAY_CREDS_AAD, relay_token.as_bytes(), &rng)?;
+
+    let mut nic_slots = Vec::new();
+    for mac in nics {
+        let kek = derive_slot_kek(device_key_bytes, Some(mac));
+        let (slot_nonce, wrapped) = aead_seal(&kek, SEALED_SLOT_AAD, &dek, &rng)?;
+        nic_slots.push(SealedKeySlot {
+            nonce_hex: slot_nonce,
+            wrapped_dek_hex: wrapped,
+        });
+    }
+    let device_only_slot = if nic_slots.is_empty() {
+        let kek = derive_slot_kek(device_key_bytes, None);
+        let (slot_nonce, wrapped) = aead_seal(&kek, SEALED_SLOT_AAD, &dek, &rng)?;
+        Some(SealedKeySlot {
+            nonce_hex: slot_nonce,
+            wrapped_dek_hex: wrapped,
+        })
+    } else {
+        None
+    };
+
+    let envelope = SealedRelayCredsFile {
+        version: SEALED_RELAY_CREDS_VERSION,
+        nic_slots,
+        device_only_slot,
+        nonce_hex,
+        ciphertext_hex,
+    };
+    let json = serde_json::to_string_pretty(&envelope)
+        .map_err(|e| CoreError::Tunnel(format!("serialize sealed relay creds failed: {e}")))?;
+    atomic_write_bytes(creds_path, json.as_bytes(), true)
+}
+
+fn unseal_relay_token_with_nics(
+    creds_path: &Path,
+    device_key_bytes: &[u8; 32],
+    nics: &[String],
+) -> Option<String> {
+    let raw = std::fs::read_to_string(creds_path).ok()?;
+    let env: SealedRelayCredsFile = serde_json::from_str(&raw).ok()?;
+    if env.version != SEALED_RELAY_CREDS_VERSION {
+        return None;
+    }
+
+    let mut unwrapped_dek: Option<[u8; 32]> = None;
+    if !env.nic_slots.is_empty() {
+        'outer: for mac in nics {
+            let kek = derive_slot_kek(device_key_bytes, Some(mac));
+            for slot in &env.nic_slots {
+                if let Some(dek_vec) = aead_open(
+                    &kek,
+                    SEALED_SLOT_AAD,
+                    &slot.nonce_hex,
+                    &slot.wrapped_dek_hex,
+                ) {
+                    if let Ok(arr) = <[u8; 32]>::try_from(dek_vec.as_slice()) {
+                        unwrapped_dek = Some(arr);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    } else if let Some(slot) = &env.device_only_slot {
+        let kek = derive_slot_kek(device_key_bytes, None);
+        if let Some(dek_vec) = aead_open(
+            &kek,
+            SEALED_SLOT_AAD,
+            &slot.nonce_hex,
+            &slot.wrapped_dek_hex,
+        ) {
+            if let Ok(arr) = <[u8; 32]>::try_from(dek_vec.as_slice()) {
+                unwrapped_dek = Some(arr);
+            }
+        }
+    }
+
+    let dek = unwrapped_dek?;
+    let pt = aead_open(
+        &dek,
+        SEALED_RELAY_CREDS_AAD,
+        &env.nonce_hex,
+        &env.ciphertext_hex,
+    )?;
+    String::from_utf8(pt).ok()
+}
+
+fn seal_relay_token_for_device(
+    creds_path: &Path,
+    key_path: &Path,
+    relay_token: &str,
+) -> Result<(), CoreError> {
+    let Some(device_key_bytes) = read_device_key_bytes(key_path) else {
+        return Ok(());
+    };
+    let nics = discover_physical_nic_macs_sync();
+    seal_relay_token_with_nics(creds_path, &device_key_bytes, &nics, relay_token)
+}
+
+fn unseal_relay_token_if_available(creds_path: &Path, key_path: &Path) -> Option<String> {
+    if !creds_path.is_file() || !key_path.is_file() {
+        return None;
+    }
+    let device_key_bytes = read_device_key_bytes(key_path)?;
+    let nics = discover_physical_nic_macs_sync();
+    unseal_relay_token_with_nics(creds_path, &device_key_bytes, &nics)
 }
 
 #[cfg(test)]
@@ -926,5 +1422,132 @@ mod tests {
         let reloaded: DeskAppConfig = serde_json::from_str(&saved).unwrap();
         assert!(reloaded.relay_credentials(Some("later".into())).is_empty());
         assert_eq!(reloaded.all_relay_urls(), cfg.all_relay_urls());
+    }
+
+    #[test]
+    fn sealed_relay_creds_survive_upgrades_and_bind_to_device_key_and_nics() {
+        let dir = unique_temp_dir("sealed-relay-creds");
+        let cfg_path = dir.join("app-config.json");
+        let key_path = dir.join("device.key");
+        let creds_path = dir.join("relay-creds.sealed");
+
+        let _key = DeskAppConfig::load_or_create_device_key(&key_path).expect("create device.key");
+        let cfg = DeskAppConfig {
+            device_name: "Seamless-Mac".to_string(),
+            relay_url: "https://relay.example.com/".to_string(),
+            relay_token: "super-secret-relay-token-061".to_string(),
+            auto_start_host: true,
+            ..Default::default()
+        };
+        cfg.save_to(&cfg_path).expect("save config + sealed creds");
+
+        // Plaintext token must never appear in app-config.json OR relay-creds.sealed.
+        let raw_cfg = std::fs::read_to_string(&cfg_path).expect("read app-config.json");
+        assert!(!raw_cfg.contains("super-secret-relay-token-061"));
+        let raw_sealed = std::fs::read_to_string(&creds_path).expect("read relay-creds.sealed");
+        assert!(!raw_sealed.contains("super-secret-relay-token-061"));
+
+        // Reloading simulates an upgrade/restart: token + auto_start_host + tunnel caps all survive.
+        let reloaded = DeskAppConfig::load_or_default(&cfg_path);
+        assert_eq!(reloaded.relay_token, "super-secret-relay-token-061");
+        assert!(reloaded.auto_start_host);
+        assert!(reloaded.tunnel_capabilities.allow_remote_terminal);
+
+        // Explicitly clearing relay_token removes the sealed file.
+        let mut cleared = reloaded;
+        cleared.relay_token.clear();
+        cleared.save_to(&cfg_path).expect("save cleared token");
+        assert!(!creds_path.exists());
+
+        // Deterministic NIC binding unit check: matching NIC unlocks; foreign NIC or key fails closed.
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
+        let nics_a = vec![
+            "AA:BB:CC:DD:EE:01".to_string(),
+            "AA:BB:CC:DD:EE:02".to_string(),
+        ];
+        seal_relay_token_with_nics(&creds_path, &key_a, &nics_a, "nic-bound-token")
+            .expect("seal with two NICs");
+        // Switching from Wi-Fi (01) to Ethernet (02) still unlocks seamlessly.
+        assert_eq!(
+            unseal_relay_token_with_nics(&creds_path, &key_a, &["AA:BB:CC:DD:EE:02".to_string()])
+                .as_deref(),
+            Some("nic-bound-token")
+        );
+        // Foreign NIC on another machine fails closed even with key_a.
+        assert!(unseal_relay_token_with_nics(
+            &creds_path,
+            &key_a,
+            &["FF:EE:DD:CC:BB:99".to_string()]
+        )
+        .is_none());
+        // Different device.key fails closed even with matching NIC.
+        assert!(unseal_relay_token_with_nics(&creds_path, &key_b, &nics_a).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_config_recovers_from_atomic_backup() {
+        let dir = unique_temp_dir("atomic-bak-recovery");
+        let cfg_path = dir.join("app-config.json");
+        let mut cfg = DeskAppConfig {
+            device_name: "Durable-Host".to_string(),
+            auto_start_host: true,
+            ..Default::default()
+        };
+        assert!(cfg.add_allowed_peer(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "Windows-CLI"
+        ));
+        cfg.save_to(&cfg_path).expect("initial save");
+        cfg.save_to(&cfg_path).expect("second save creates .bak");
+
+        // Simulate abrupt truncation mid-upgrade.
+        std::fs::write(&cfg_path, "{ truncated").expect("corrupt primary");
+        let recovered = DeskAppConfig::load_or_default(&cfg_path);
+        assert_eq!(recovered.device_name, "Durable-Host");
+        assert!(recovered.auto_start_host);
+        assert_eq!(recovered.allowed_peers.len(), 1);
+        assert_eq!(recovered.allowed_peers[0].label, "Windows-CLI");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_grant_ttl_permanent_expiry_and_nic_binding() {
+        assert_eq!(parse_grant_ttl("permanent").unwrap(), None);
+        assert_eq!(parse_grant_ttl("0").unwrap(), None);
+        assert_eq!(parse_grant_ttl("30m").unwrap(), Some(1_800));
+        assert_eq!(parse_grant_ttl("24h").unwrap(), Some(86_400));
+        assert_eq!(parse_grant_ttl("7d").unwrap(), Some(604_800));
+        assert!(parse_grant_ttl("not-a-ttl").is_err());
+        assert_eq!(
+            normalize_nic_mac("aa-bb-cc-dd-ee-ff").unwrap(),
+            "AA:BB:CC:DD:EE:FF"
+        );
+
+        let mut cfg = DeskAppConfig::default();
+        assert!(cfg.add_allowed_peer_with_grant(
+            "peer-perm",
+            "Perm",
+            None,
+            Some("aa:bb:cc:dd:ee:01".into())
+        ));
+        assert!(cfg.add_allowed_peer_with_grant("peer-temp", "Temp", Some(2_000), None));
+        assert_eq!(
+            cfg.allowed_peers[0].bound_nic_mac.as_deref(),
+            Some("AA:BB:CC:DD:EE:01")
+        );
+        assert_eq!(
+            cfg.active_allowed_peer_ids_at(1_500),
+            vec!["peer-perm".to_string(), "peer-temp".to_string()]
+        );
+        assert!(cfg.is_peer_active_at("peer-temp", 1_999));
+        assert!(!cfg.is_peer_active_at("peer-temp", 2_000));
+        assert_eq!(
+            cfg.active_allowed_peer_ids_at(2_000),
+            vec!["peer-perm".to_string()]
+        );
     }
 }

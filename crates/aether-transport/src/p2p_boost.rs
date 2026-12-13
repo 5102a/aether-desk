@@ -210,6 +210,56 @@ pub fn discover_physical_interfaces_sync() -> Vec<PhysicalInterface> {
     out
 }
 
+/// Synchronously enumerate stable physical NIC hardware MAC addresses (uppercase `AA:BB:CC:DD:EE:FF`)
+/// with zero subprocesses. Virtual, loopback, tunnel, bridge, zero, broadcast, and multicast MACs
+/// are excluded; both currently up and temporarily disconnected physical NICs are included so
+/// switching Wi-Fi <-> Ethernet does not lose hardware identity.
+pub fn discover_physical_nic_macs_sync() -> Vec<String> {
+    let mut macs = Vec::new();
+    for iface in netdev::get_interfaces() {
+        if matches!(
+            iface.if_type,
+            InterfaceType::Loopback
+                | InterfaceType::Tunnel
+                | InterfaceType::Ppp
+                | InterfaceType::ProprietaryVirtual
+                | InterfaceType::Bridge
+                | InterfaceType::PeerToPeerWireless
+        ) {
+            continue;
+        }
+        if is_virtual_or_tun_interface(&iface.name) {
+            continue;
+        }
+        if let Some(ref friendly) = iface.friendly_name {
+            if is_virtual_or_tun_interface(friendly) {
+                continue;
+            }
+        }
+        if let Some(ref desc) = iface.description {
+            if is_virtual_or_tun_interface(desc) {
+                continue;
+            }
+        }
+        let Some(mac) = iface.mac_addr else {
+            continue;
+        };
+        let b = mac.octets();
+        if b == [0; 6] || b == [0xff; 6] || (b[0] & 0x01) != 0 {
+            continue;
+        }
+        let formatted = format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            b[0], b[1], b[2], b[3], b[4], b[5]
+        );
+        if !macs.contains(&formatted) {
+            macs.push(formatted);
+        }
+    }
+    macs.sort();
+    macs
+}
+
 /// Async wrapper around [`discover_physical_interfaces_sync`] that never blocks the Tokio reactor.
 pub async fn discover_physical_interfaces() -> Vec<PhysicalInterface> {
     tokio::task::spawn_blocking(discover_physical_interfaces_sync)

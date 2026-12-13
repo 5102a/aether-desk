@@ -200,6 +200,7 @@ pub struct HostHandle {
     tunnel_caps: Arc<RwLock<TunnelCapabilities>>,
     allow_power: Arc<AtomicBool>,
     peer_perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    peer_expiries: Arc<RwLock<HashMap<String, Option<u64>>>>,
     active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
     active_view_only: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
@@ -286,6 +287,12 @@ impl HostHandle {
                 guard.insert(p.id.trim().to_ascii_lowercase(), p.permissions);
             }
         }
+        if let Ok(mut guard) = self.peer_expiries.write() {
+            guard.clear();
+            for p in peers {
+                guard.insert(p.id.trim().to_ascii_lowercase(), p.expires_at_unix);
+            }
+        }
     }
 
     pub fn set_allowed_peer_ids(&self, peers: Vec<String>) {
@@ -344,11 +351,16 @@ pub fn start_host_service(
     let allow_power = Arc::new(AtomicBool::new(cfg.allow_power_control));
     let allow_power_task = Arc::clone(&allow_power);
     let mut perm_map = HashMap::new();
+    let mut expiry_map = HashMap::new();
     for p in &cfg.allowed_peers {
-        perm_map.insert(p.id.trim().to_ascii_lowercase(), p.permissions);
+        let key = p.id.trim().to_ascii_lowercase();
+        perm_map.insert(key.clone(), p.permissions);
+        expiry_map.insert(key, p.expires_at_unix);
     }
     let peer_perms = Arc::new(RwLock::new(perm_map));
     let peer_perms_task = Arc::clone(&peer_perms);
+    let peer_expiries = Arc::new(RwLock::new(expiry_map));
+    let peer_expiries_task = Arc::clone(&peer_expiries);
     let active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>> =
         Arc::new(Mutex::new(None));
     let active_desktop_stop_task = Arc::clone(&active_desktop_stop);
@@ -369,6 +381,7 @@ pub fn start_host_service(
             tunnel_caps_task,
             allow_power_task,
             peer_perms_task,
+            peer_expiries_task,
             active_desktop_stop_task,
             active_view_only_task,
             default_privacy_task,
@@ -394,6 +407,7 @@ pub fn start_host_service(
         tunnel_caps,
         allow_power,
         peer_perms,
+        peer_expiries,
         active_desktop_stop,
         active_view_only,
         default_privacy,
@@ -411,6 +425,7 @@ async fn run_host_loop(
     tunnel_caps: Arc<RwLock<TunnelCapabilities>>,
     allow_power: Arc<AtomicBool>,
     peer_perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    peer_expiries: Arc<RwLock<HashMap<String, Option<u64>>>>,
     shared_active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
     shared_active_view_only: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     shared_default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
@@ -568,6 +583,28 @@ async fn run_host_loop(
                 }
             }
         };
+
+        let incoming_peer = conn.remote_id().to_string();
+        let incoming_peer_low = incoming_peer.to_ascii_lowercase();
+        let is_expired = peer_expiries
+            .read()
+            .ok()
+            .and_then(|g| g.get(&incoming_peer_low).copied().flatten())
+            .is_some_and(|exp| aether_core::app_config::now_unix_secs() >= exp);
+        if is_expired {
+            audit_logger.record(
+                &incoming_peer,
+                "peer_auth_expired",
+                "peer authorization TTL expired",
+                false,
+            );
+            let _ = proxy.send_event(AppEvent::HostLog(format!(
+                "已拦截过期授权设备：{}",
+                aether_core::app_config::short_id(&incoming_peer)
+            )));
+            drop(conn);
+            continue;
+        }
 
         // Headless tunnel connections (port forward, exec, PTY, file transfer) always run
         // concurrently without interrupting desktop sessions or blocking subsequent connections.
