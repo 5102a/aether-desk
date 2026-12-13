@@ -256,7 +256,6 @@ jobs:
           cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
             --library target/debug/libaether_mobile_ffi.so \
             --language kotlin \
-            --config crates/aether-mobile-ffi/uniffi.toml \
             --out-dir "${ANDROID_FFI_JAVA}" \
             --no-format
 
