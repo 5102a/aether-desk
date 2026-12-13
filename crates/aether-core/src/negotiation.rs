@@ -53,7 +53,7 @@ impl HostMediaCapabilities {
         {
             Self::macos_apple_silicon()
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "host-platform"))]
         {
             let codecs = aether_platform::windows::probe_windows_hardware_encoders();
             Self {
@@ -63,7 +63,10 @@ impl HostMediaCapabilities {
                 supports_still_rgb_refinement: true,
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "windows", feature = "host-platform")
+        )))]
         {
             Self::generic_fallback()
         }

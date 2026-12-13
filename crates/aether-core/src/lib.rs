@@ -2,20 +2,26 @@
 
 pub mod agent_hub;
 pub mod app_config;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(
+    feature = "desktop-io",
+    not(any(target_os = "android", target_os = "ios"))
+))]
 pub mod audio_out;
 pub mod audit;
 pub mod bulk_tcp;
+#[cfg(feature = "desktop-io")]
 pub mod clipboard;
 pub mod config;
 pub mod daemon_ipc;
 pub mod desktop_session;
 pub mod mux;
 pub mod negotiation;
+#[cfg(feature = "host-platform")]
 pub mod service_install;
 pub mod session;
 pub mod socks5;
 pub mod tunnel;
+#[cfg(feature = "updater")]
 pub mod updater;
 pub mod version;
 

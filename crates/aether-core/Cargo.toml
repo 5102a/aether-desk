@@ -8,31 +8,38 @@ repository.workspace = true
 homepage.workspace = true
 description.workspace = true
 
+[features]
+default = ["host-platform", "desktop-io", "qr-image-decode", "updater"]
+host-platform = ["aether-platform/host-os"]
+desktop-io = ["dep:arboard", "dep:cpal", "dep:portable-pty"]
+qr-image-decode = ["dep:image", "dep:rqrr"]
+updater = ["dep:flate2", "dep:tar"]
+
 [dependencies]
 aether-media.workspace = true
-aether-platform.workspace = true
+aether-platform = { path = "../aether-platform", default-features = false }
 aether-protocol.workspace = true
 aether-transport.workspace = true
 blake3.workspace = true
 bytes.workspace = true
-flate2.workspace = true
-image.workspace = true
+flate2 = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 postcard.workspace = true
 qrcode.workspace = true
 reqwest.workspace = true
-rqrr.workspace = true
+rqrr = { workspace = true, optional = true }
 ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 socket2.workspace = true
-tar.workspace = true
+tar = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-arboard.workspace = true
-cpal.workspace = true
-portable-pty.workspace = true
+arboard = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true }
+portable-pty = { workspace = true, optional = true }

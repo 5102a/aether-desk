@@ -16,7 +16,7 @@ aether-mobile-ffi = { path = "../aether-mobile-ffi" }
 serde_json.workspace = true
 
 [dev-dependencies]
-aether-core.workspace = true
+aether-core = { path = "../aether-core", default-features = false }
 aether-protocol.workspace = true
 aether-transport.workspace = true
 tokio.workspace = true

@@ -64,15 +64,16 @@ pub fn point_in_local_safety_orb(x: i32, y: i32) -> bool {
     x >= l && x <= r && y >= t && y <= b
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "host-os"))]
 use aether_media::qoi::decode_to_rgba8;
+#[cfg(feature = "host-os")]
 use aether_media::qoi::encode_rgba8;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "host-os"))]
 use aether_protocol::control::PrivacyScreenFit;
 use aether_protocol::control::{
     PrivacyScreenConfig, PrivacyScreenMode, PrivacyScreenStatus, RemotePowerAction, SystemShortcut,
 };
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "host-os"))]
 use tracing::{info, warn};
 
 use crate::PlatformError;
@@ -80,6 +81,7 @@ use crate::PlatformError;
 /// Load a local PNG/JPEG/WebP/BMP/GIF wallpaper image (or extract a crisp poster frame from an
 /// MP4/MOV/MKV/WebM video via `ffmpeg` if available), cap dimensions to 1920x1080 while preserving
 /// aspect ratio, and encode to compact lossless QOI RGBA8 for `PrivacyScreenMode::CustomImage`.
+#[cfg(feature = "host-os")]
 pub fn encode_image_file_to_privacy_qoi(path: &Path) -> Result<(u32, u32, Vec<u8>), PlatformError> {
     let clean_str = path
         .to_string_lossy()
@@ -157,6 +159,15 @@ pub fn encode_image_file_to_privacy_qoi(path: &Path) -> Result<(u32, u32, Vec<u8
     Ok((w, h, qoi))
 }
 
+#[cfg(not(feature = "host-os"))]
+pub fn encode_image_file_to_privacy_qoi(
+    _path: &Path,
+) -> Result<(u32, u32, Vec<u8>), PlatformError> {
+    Err(PlatformError::NotImplemented(
+        "privacy wallpaper image encoding requires `host-os` feature",
+    ))
+}
+
 /// Summarize a `PrivacyScreenMode` into a concise human-readable label.
 pub fn summarize_privacy_mode(mode: &PrivacyScreenMode) -> String {
     match mode {
@@ -188,7 +199,7 @@ struct PrivacyInner {
     active: AtomicBool,
     blocking_input: AtomicBool,
     mode_summary: Mutex<String>,
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "host-os"))]
     win_state: Mutex<Option<win_curtain::WinCurtainHandle>>,
 }
 
@@ -205,14 +216,14 @@ impl PrivacyCurtainController {
                 active: AtomicBool::new(false),
                 blocking_input: AtomicBool::new(false),
                 mode_summary: Mutex::new("已关闭".to_string()),
-                #[cfg(target_os = "windows")]
+                #[cfg(all(target_os = "windows", feature = "host-os"))]
                 win_state: Mutex::new(None),
             }),
         }
     }
 
     pub fn is_active(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "host-os"))]
         {
             let live = crate::macos::privacy_curtain_is_active();
             if !live && self.inner.active.load(Ordering::Relaxed) {
@@ -221,7 +232,7 @@ impl PrivacyCurtainController {
             }
             return live;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", feature = "host-os")))]
         {
             self.inner.active.load(Ordering::Relaxed)
         }
@@ -255,7 +266,7 @@ impl PrivacyCurtainController {
 
         let summary = summarize_privacy_mode(&cfg.mode);
 
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "host-os"))]
         {
             let active_flag = Arc::new(AtomicBool::new(true));
             let active_flag_sync = Arc::clone(&active_flag);
@@ -298,7 +309,7 @@ impl PrivacyCurtainController {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "host-os"))]
         {
             match apply_macos_curtain(&cfg) {
                 Ok(()) => {
@@ -329,7 +340,7 @@ impl PrivacyCurtainController {
             }
         }
 
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(not(all(any(target_os = "windows", target_os = "macos"), feature = "host-os")))]
         {
             let _ = summary;
             PrivacyScreenStatus {
@@ -342,11 +353,11 @@ impl PrivacyCurtainController {
     }
 
     pub fn disable(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "host-os"))]
         {
             win_curtain::hide(&self.inner.win_state);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "host-os"))]
         {
             crate::macos::privacy_curtain_hide();
         }
@@ -360,18 +371,18 @@ impl PrivacyCurtainController {
 
 impl Drop for PrivacyInner {
     fn drop(&mut self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "host-os"))]
         {
             win_curtain::hide(&self.win_state);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "host-os"))]
         {
             crate::macos::privacy_curtain_hide();
         }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "host-os"))]
 fn apply_macos_curtain(cfg: &PrivacyScreenConfig) -> Result<(), String> {
     match &cfg.mode {
         PrivacyScreenMode::SolidBlack => {
@@ -408,7 +419,7 @@ fn apply_macos_curtain(cfg: &PrivacyScreenConfig) -> Result<(), String> {
 
 /// Execute a gated OS power action (Host MUST verify `allow_power_control` + peer ACL first!).
 pub fn execute_power_action(action: RemotePowerAction) -> Result<String, PlatformError> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "host-os"))]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -449,7 +460,7 @@ pub fn execute_power_action(action: RemotePowerAction) -> Result<String, Platfor
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "host-os"))]
     {
         match action {
             RemotePowerAction::LockScreen => {
@@ -478,7 +489,7 @@ pub fn execute_power_action(action: RemotePowerAction) -> Result<String, Platfor
         }
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(all(any(target_os = "windows", target_os = "macos"), feature = "host-os")))]
     {
         match action {
             RemotePowerAction::LockScreen => {
@@ -555,7 +566,7 @@ pub fn execute_system_shortcut(
             }
         }
         SystemShortcut::CtrlAltDel => {
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "host-os"))]
             {
                 // When running as NT AUTHORITY\SYSTEM service, synthesize a genuine kernel SAS
                 // Ctrl+Alt+Del (works on the Windows Lock Screen & Desktop!). Fall back to
@@ -570,7 +581,7 @@ pub fn execute_system_shortcut(
                 // Force Quit Applications dialog: Cmd + Option + Esc
                 send_combo(injector, &[0xE3, 0xE2, 0x29])
             }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            #[cfg(not(any(all(target_os = "windows", feature = "host-os"), target_os = "macos")))]
             {
                 send_combo(injector, &[0xE0, 0xE2, 0x4C])
             }
@@ -629,7 +640,7 @@ pub fn execute_system_shortcut(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "host-os"))]
 mod win_curtain {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -1283,7 +1294,7 @@ mod win_curtain {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-os"))]
 mod tests {
     use aether_media::qoi::decode_to_rgba8;
 
