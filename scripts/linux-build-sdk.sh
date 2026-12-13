@@ -16,8 +16,8 @@ SKIP_TESTS=0
 for arg in "$@"; do
   case "$arg" in
     --release)
-      PROFILE="release"
-      CARGO_FLAGS+=(--release)
+      PROFILE="release-unstripped"
+      CARGO_FLAGS+=(--profile release-unstripped)
       ;;
     --skip-tests)
       SKIP_TESTS=1
@@ -37,15 +37,10 @@ C_ABI_SO="$TARGET_DIR/libaether_c_abi.so"
 echo "==> 2. Generating UniFFI Python bindings..."
 PY_FFI_DIR="$ROOT_DIR/sdk/python/aether-client/src/aether_client/_ffi"
 mkdir -p "$PY_FFI_DIR"
-# Release profile enables `strip = "symbols"`, which strips UniFFI metadata sections on Linux ELF.
-# Extract UniFFI metadata from an unstripped debug build while still bundling the requested profile binary.
-UNIFFI_META_SO="$FFI_SO"
-if [[ "$PROFILE" == "release" ]]; then
-  cargo build --locked -p aether-mobile-ffi
-  UNIFFI_META_SO="$ROOT_DIR/target/debug/libaether_mobile_ffi.so"
-fi
-cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
-  --library "$UNIFFI_META_SO" \
+# Extract UniFFI metadata directly from the unstripped release build (no second Debug compile),
+# then strip symbols only on the staged distribution copies.
+cargo run --locked -p aether-uniffi-bindgen --bin uniffi-bindgen -- generate \
+  --library "$FFI_SO" \
   --language python \
   --out-dir "$PY_FFI_DIR"
 cp "$FFI_SO" "$PY_FFI_DIR/libaether_mobile_ffi.so"
@@ -56,6 +51,9 @@ DIST_DIR="$ROOT_DIR/dist/sdk/linux-${ARCH}"
 mkdir -p "$DIST_DIR/lib/pkgconfig" "$DIST_DIR/include"
 cp "$C_ABI_SO" "$DIST_DIR/lib/libaether_c_abi.so"
 cp "$FFI_SO" "$DIST_DIR/lib/libaether_mobile_ffi.so"
+if [[ "$PROFILE" == "release-unstripped" ]] && command -v strip >/dev/null 2>&1; then
+  strip --strip-unneeded "$DIST_DIR/lib/libaether_c_abi.so" "$DIST_DIR/lib/libaether_mobile_ffi.so" "$PY_FFI_DIR/libaether_mobile_ffi.so"
+fi
 cp "$ROOT_DIR/sdk/c/include/aether_client.h" "$DIST_DIR/include/aether_client.h"
 sed "s|@PREFIX@|$DIST_DIR|g" "$ROOT_DIR/sdk/linux/aether-client.pc.in" > "$DIST_DIR/lib/pkgconfig/aether-client.pc"
 

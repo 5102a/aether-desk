@@ -1,5 +1,6 @@
 mod agent_cli;
 mod cli_mgmt;
+#[cfg(feature = "gui")]
 mod gui;
 mod probe;
 mod tunnel_cli;
@@ -254,7 +255,15 @@ fn main() -> anyhow::Result<()> {
     }
 
     if cli.gui {
-        return gui::run_gui_session(rt.handle().clone(), endpoint, viewer_cfg, target_addr);
+        #[cfg(feature = "gui")]
+        {
+            return gui::run_gui_session(rt.handle().clone(), endpoint, viewer_cfg, target_addr);
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            rt.block_on(endpoint.close());
+            bail!("--gui requires building aether-viewer with `--features gui` (use AetherDesk for desktop GUI)");
+        }
     }
 
     rt.block_on(run_headless_cli(

@@ -32,7 +32,7 @@ echo "==> 2. Building aether-mobile-ffi staticlibs..."
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
 export MACOSX_DEPLOYMENT_TARGET=13.0
 for target in "${TARGETS[@]}"; do
-  cargo build --release --locked -p aether-mobile-ffi --lib --target "$target"
+  cargo rustc --release --locked -p aether-mobile-ffi --lib --target "$target" --crate-type staticlib
 done
 
 echo "==> 3. Generating UniFFI Swift bindings into $FFI_SRC_DIR..."
@@ -40,7 +40,7 @@ TMP_GEN="$(mktemp -d)"
 trap 'rm -rf "$TMP_GEN"' EXIT
 mkdir -p "$FFI_SRC_DIR" "$SDK_DIR/Frameworks"
 
-cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+cargo run --locked -p aether-uniffi-bindgen --bin uniffi-bindgen -- generate \
   --library "$ROOT_DIR/target/aarch64-apple-darwin/release/libaether_mobile_ffi.a" \
   --language swift \
   --out-dir "$TMP_GEN"

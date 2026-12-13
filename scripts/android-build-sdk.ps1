@@ -29,20 +29,23 @@ if (-not $SkipRust) {
         $prevRustFlags = $env:RUSTFLAGS
         $env:RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384'
         try {
-            cargo ndk -t arm64-v8a build --release -p aether-mobile-ffi
+            cargo ndk -t arm64-v8a build --profile release-unstripped -p aether-mobile-ffi
             if ($LASTEXITCODE -ne 0) { throw "cargo ndk build failed ($LASTEXITCODE)" }
         } finally {
             $env:RUSTFLAGS = $prevRustFlags
         }
+        $builtSo = Join-Path $root 'target\aarch64-linux-android\release-unstripped\libaether_mobile_ffi.so'
         Remove-Item (Join-Path $arm64Dir '*.so') -Force -ErrorAction SilentlyContinue
-        Copy-Item -Force (Join-Path $root 'target\aarch64-linux-android\release\libaether_mobile_ffi.so') $arm64So
+        Copy-Item -Force $builtSo $arm64So
+        $llvmStrip = Join-Path $env:ANDROID_NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe'
+        if (Test-Path $llvmStrip) {
+            & $llvmStrip --strip-unneeded $arm64So
+            if ($LASTEXITCODE -ne 0) { throw "llvm-strip failed ($LASTEXITCODE)" }
+        }
 
-        Write-Host "==> 2. Regenerating UniFFI Kotlin bindings..."
-        cargo build -p aether-mobile-ffi
-        if ($LASTEXITCODE -ne 0) { throw "host build for uniffi metadata failed ($LASTEXITCODE)" }
-        $metaLib = Join-Path $root 'target\debug\aether_mobile_ffi.dll'
-        cargo run -p aether-mobile-ffi --bin uniffi-bindgen -- generate `
-            --library $metaLib `
+        Write-Host "==> 2. Regenerating UniFFI Kotlin bindings directly from Android .so (no host core rebuild)..."
+        cargo run -p aether-uniffi-bindgen --bin uniffi-bindgen -- generate `
+            --library $builtSo `
             --language kotlin `
             --out-dir (Join-Path $sdkModuleDir 'src\main\java')
         if ($LASTEXITCODE -ne 0) { throw "uniffi-bindgen failed ($LASTEXITCODE)" }

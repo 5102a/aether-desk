@@ -8,9 +8,13 @@ repository.workspace = true
 homepage.workspace = true
 description.workspace = true
 
+[features]
+default = []
+gui = ["dep:aether-renderer", "dep:wgpu", "dep:winit"]
+
 [dependencies]
 aether-core.workspace = true
-aether-renderer.workspace = true
+aether-renderer = { workspace = true, optional = true }
 anyhow.workspace = true
 crossterm.workspace = true
 serde.workspace = true
@@ -18,5 +22,5 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-wgpu.workspace = true
-winit.workspace = true
+wgpu = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
