@@ -190,11 +190,10 @@ fn main() -> anyhow::Result<()> {
     } else {
         TransportConfig::default()
     };
-    if !cli.relay_urls.is_empty() {
-        transport.relay_urls = cli.relay_urls.clone();
-        transport.use_default_public_relays = false;
-    }
-    transport.relay_auth_token = cli.relay_token;
+    transport.configure_relays(
+        cli.relay_urls,
+        cli.relay_token.as_deref().unwrap_or_default(),
+    );
 
     let mut viewer_cfg = ViewerConfig {
         transport: transport.clone(),
@@ -226,7 +225,7 @@ fn main() -> anyhow::Result<()> {
     for ip in cli.direct_addrs {
         target_addr = target_addr.with_ip_addr(ip);
     }
-    for url_str in &cli.relay_urls {
+    for url_str in &viewer_cfg.transport.relay_urls {
         let relay_url: RelayUrl = url_str
             .parse()
             .with_context(|| format!("invalid relay url: {url_str}"))?;
