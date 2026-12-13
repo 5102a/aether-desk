@@ -28,7 +28,7 @@ class AetherStreamSlot:
         self._core = core
         self._ffi = ffi
         self._lock = threading.Lock()
-        self._cb_lock = threading.Lock()
+        self._cb_lock = threading.RLock()  # Handlers may reconnect this slot.
         self._session: Any = None
         self._gen = 0
         self._connected_gen = 0
@@ -96,6 +96,10 @@ class AetherStreamSlot:
             with self._cb_lock:
                 if self._is_current_gen(gen):
                     cb_state(snap)
+
+        # The state handler may have disconnected or replaced this attempt.
+        if not self._is_current_gen(gen):
+            return
 
         slot = self
 

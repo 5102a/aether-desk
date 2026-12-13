@@ -1113,7 +1113,8 @@ mod tests {
             on_disconnected: Some(on_disc),
         };
         let c_preset = CString::new("smooth").unwrap();
-        let mut stale_err = string_to_cptr("stale".to_string());
+        let previous_error = string_to_cptr("stale".to_string());
+        let mut stale_err = previous_error;
         let viewer = unsafe {
             aether_viewer_connect(
                 core,
@@ -1128,6 +1129,7 @@ mod tests {
                 &mut stale_err,
             )
         };
+        unsafe { aether_string_free(previous_error) };
         assert!(
             stale_err.is_null(),
             "err_out must be cleared to NULL on success"

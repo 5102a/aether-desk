@@ -5,6 +5,8 @@ from enum import Enum
 import re
 from typing import Any
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
 
 class AetherConnectionState(str, Enum):
     IDLE = "idle"
@@ -40,29 +42,36 @@ class AetherConnectTarget:
         if not (1 <= self.target_fps <= 240):
             raise ValueError(f"target_fps ({self.target_fps}) must be within 1..240")
 
+        for value in (*self.backup_relay_urls, *self.backup_relay_tokens):
+            if re.search(r"[,;\r\n]", value.strip()):
+                raise ValueError("each backup relay slot must contain a single URL or token")
+
     def _resolved_relay_pairs(self) -> list[tuple[str, str]]:
-        raw_primary_urls = [u.strip() for u in re.split(r"[,;\r\n]+", self.relay_url) if u.strip()]
-        raw_primary_tokens = [t.strip() for t in re.split(r"[,;\r\n]+", self.relay_token)]
-        primary_tok_default = raw_primary_tokens[0] if raw_primary_tokens else ""
-
+        # Pair before filtering: empty fields occupy a slot and CRLF is one separator.
+        urls = re.split(r"\r\n|[,;\r\n]", self.relay_url)
+        tokens = re.split(r"\r\n|[,;\r\n]", self.relay_token)
         candidates: list[tuple[str, str]] = []
-        for idx, url in enumerate(raw_primary_urls):
-            tok = raw_primary_tokens[idx] if idx < len(raw_primary_tokens) and raw_primary_tokens[idx] else primary_tok_default
-            candidates.append((url, tok))
-        for idx, raw_url in enumerate(self.backup_relay_urls):
-            url = raw_url.strip()
-            if not url:
-                continue
-            cand_tok = self.backup_relay_tokens[idx].strip() if idx < len(self.backup_relay_tokens) else ""
-            candidates.append((url, cand_tok or primary_tok_default))
+        for group_urls, group_tokens in (
+            (urls, tokens),
+            (self.backup_relay_urls, self.backup_relay_tokens),
+        ):
+            for idx, raw_url in enumerate(group_urls):
+                url = raw_url.strip()
+                if url:
+                    token = group_tokens[idx].strip() if idx < len(group_tokens) else ""
+                    candidates.append((url, token))
 
+        # An explicitly shared credential also applies to backup-only configurations.
+        default = tokens[0].strip() if len(tokens) == 1 else ""
+        if candidates:
+            default = candidates[0][1] or default
         seen: set[str] = set()
         ordered: list[tuple[str, str]] = []
         for url, tok in candidates:
-            key = url.lower()
+            key = url.translate(_ASCII_LOWER)
             if key not in seen:
                 seen.add(key)
-                ordered.append((url, tok))
+                ordered.append((url, tok or default))
         return ordered
 
     def effective_relay_url_spec(self) -> str:
@@ -71,7 +80,7 @@ class AetherConnectTarget:
     def effective_relay_token_spec(self) -> str:
         pairs = self._resolved_relay_pairs()
         if not pairs:
-            return self.relay_token.strip()
+            return ""
         tokens = [tok for _, tok in pairs]
         if len(set(tokens)) <= 1:
             return tokens[0]

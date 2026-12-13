@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 
 SDK_SRC = Path(__file__).resolve().parents[1] / "src"
@@ -84,6 +85,27 @@ class ModelAndHidTests(unittest.TestCase):
             "https://p.example.com,https://b1.example.com,https://b2.example.com",
         )
         self.assertEqual(multi_primary.effective_relay_token_spec(), "tok-p,tok-p,tok-b2")
+
+    def test_relay_credentials_follow_original_slots(self) -> None:
+        target = AetherConnectTarget(
+            host_id="peer-1",
+            relay_url="p,,b;P\r\nc",
+            relay_token="main,unused,,duplicate\r\nthird",
+        )
+        self.assertEqual(target.effective_relay_url_spec(), "p,b,c")
+        self.assertEqual(target.effective_relay_token_spec(), "main,main,third")
+        sole = AetherConnectTarget(host_id="peer-1", relay_url=",b", relay_token="skip,second")
+        self.assertEqual(sole.effective_relay_token_spec(), "second")
+        fallback = AetherConnectTarget(host_id="peer-1", relay_url=",b,c", relay_token="skip,second,")
+        self.assertEqual(fallback.effective_relay_token_spec(), "second")
+        empty = AetherConnectTarget(host_id="peer-1", relay_url="", relay_token="skip,second")
+        self.assertEqual(empty.effective_relay_token_spec(), "")
+
+    def test_backup_slots_are_single_values(self) -> None:
+        with self.assertRaises(ValueError):
+            AetherConnectTarget(host_id="peer-1", backup_relay_urls=("b,c",))
+        with self.assertRaises(ValueError):
+            AetherConnectTarget(host_id="peer-1", backup_relay_tokens=("b;c",))
 
     def test_connect_target_validation(self) -> None:
         with self.assertRaises(ValueError):
@@ -173,6 +195,25 @@ class _FakeCore:
 
 
 class SlotLifecycleAndReconnectTests(unittest.TestCase):
+    def test_reentrant_connect_from_state_handler_supersedes_outer_attempt(self) -> None:
+        core = _FakeCore()
+        slot = AetherStreamSlot("reentrant", core, _FakeFfi())
+
+        def reconnect(state: AetherStreamState) -> None:
+            if state.host_id == "first" and state.connection_state == AetherConnectionState.CONNECTING:
+                slot.connect(AetherConnectTarget(host_id="second"))
+
+        slot.set_state_handler(reconnect)
+        worker = threading.Thread(
+            target=slot.connect, args=(AetherConnectTarget(host_id="first"),), daemon=True
+        )
+        worker.start()
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive(), "reentrant callback deadlocked")
+        self.assertEqual(slot.state.host_id, "second")
+        self.assertEqual(len(core.sessions), 1)
+        self.assertFalse(core.sessions[0].disconnected)
+
     def test_stale_callbacks_ignored_in_both_orders_after_reconnect(self) -> None:
         # Order 1: B, B, A -> counts must reach 1, 2 and stay 2 after stale A callback.
         core = _FakeCore()

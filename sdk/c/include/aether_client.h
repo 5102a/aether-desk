@@ -13,6 +13,10 @@ typedef struct AetherCoreHandle AetherCoreHandle;
 typedef struct AetherViewerHandle AetherViewerHandle;
 typedef struct AetherTunnelHandle AetherTunnelHandle;
 
+/* Callbacks may run on worker threads before connect returns. Synchronize
+ * access to user_data and keep it and callback code alive through disconnect
+ * and the return of any callback that called disconnect. Callback strings
+ * and frame bytes are borrowed only until that callback returns. */
 typedef struct AetherViewerCallbacks {
     void *user_data;
     void (*on_connected_json)(void *user_data, const char *info_json);
@@ -32,6 +36,10 @@ typedef struct AetherViewerCallbacks {
     void (*on_disconnected)(void *user_data, const char *reason);
 } AetherViewerCallbacks;
 
+/* Free each non-NULL char * result and each error string exactly once with
+ * aether_string_free. An optional err_out is overwritten on every call, so
+ * release its previous value before reuse. Destroy/disconnect each owned
+ * handle once, after all other calls using that handle have finished. */
 void aether_string_free(char *ptr);
 uint16_t aether_protocol_version(void);
 char *aether_sdk_version(void);
