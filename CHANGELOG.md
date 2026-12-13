@@ -5,6 +5,20 @@ All notable changes to AetherDesk will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-13
+
+### Added
+- Built-in P2P A2A (Agent2Agent) Agent Hub & Bridge over E2EE QUIC tunnels (`ALPN_AETHER_TUNNEL_V1`) with zero relay server modifications (#37):
+  - Local bearer-authenticated HTTP/SSE A2A JSON-RPC 2.0 gateway (`127.0.0.1:17860`, `0600` `agent-hub.json`).
+  - Zero-popup auto-waking local CLI adapters for `codex`, `claude`, `agy`, `custom-cli`, and upstream `a2a-http` proxy, with structured JSON error and stderr tail summarization.
+  - Cross-device BLAKE3 artifact staging and QUIC pull (`aether://artifact/<endpoint_id>/<artifact_id>/<name>`).
+  - CLI (`aether-viewer agent ...` with deduplicated `--stream` rendering) and standard MCP stdio server (`aether-viewer mcp-hub`).
+  - Desktop Spatial Bento Glass `Agent 桥接` tab with per-saved-host discovery toggles, local agent registry, cross-device task dispatch, file attachment, and live streaming output.
+- Additive Android SDK regression test advisory summaries (#36).
+
+### Fixed
+- Load sealed relay credentials via `DeskAppConfig::load_or_default` in `aether-viewer` tunnel CLI and preserve existing sealed `relay_token` across `DaemonRequest::UpdateConfig` IPC roundtrips (#37).
+
 ## [0.6.1] - 2026-12-13
 
 ### Added
