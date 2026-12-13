@@ -98,6 +98,11 @@ class AetherStreamStateTest {
 
     private class FakeSession : SlotViewerSession {
         var disconnected = false
+        var failKeyframe = false
+        var afterPress: (() -> Unit)? = null
+        val buttons = mutableListOf<Boolean>()
+        val power = mutableListOf<String>()
+        val viewOnlyCalls = mutableListOf<Boolean>()
         val keys = mutableListOf<Pair<UShort, Boolean>>()
         val clipboard = mutableListOf<String>()
         val selectedDisplays = mutableListOf<UInt>()
@@ -106,31 +111,31 @@ class AetherStreamStateTest {
 
         override fun disconnect() { disconnected = true }
         override fun sendPointerMove(displayId: UInt, x: Float, y: Float, dx: Short, dy: Short) {}
-        override fun sendMouseButton(displayId: UInt, x: Float, y: Float, button: String, pressed: Boolean) {}
+        override fun sendMouseButton(displayId: UInt, x: Float, y: Float, button: String, pressed: Boolean) { buttons.add(pressed); if (pressed) afterPress?.invoke() }
         override fun sendMouseWheel(displayId: UInt, x: Float, y: Float, deltaX: Float, deltaY: Float) {}
-        override fun sendKey(hidUsage: UShort, pressed: Boolean) { keys.add(hidUsage to pressed) }
+        override fun sendKey(hidUsage: UShort, pressed: Boolean) { keys.add(hidUsage to pressed); if (pressed) afterPress?.invoke() }
         override fun sendShortcutSequence(hidUsages: List<UShort>) {}
         override fun sendSystemShortcut(name: String) {}
         override fun sendClipboardText(text: String) { clipboard.add(text) }
         override fun selectDisplay(displayId: UInt) { selectedDisplays.add(displayId) }
         override fun updateQuality(qualityPreset: String, targetFps: UShort) {}
-        override fun setViewOnly(viewOnly: Boolean) {}
+        override fun setViewOnly(viewOnly: Boolean) { viewOnlyCalls.add(viewOnly) }
         override fun setPrivacyScreen(enabled: Boolean) { privacyCalls.add(enabled) }
-        override fun requestKeyframe(displayId: UInt) { keyframes.add(displayId) }
-        override fun sendPowerAction(action: String) {}
+        override fun requestKeyframe(displayId: UInt) { check(!failKeyframe); keyframes.add(displayId) }
+        override fun sendPowerAction(action: String) { power.add(action) }
     }
 
     private class FakeVideoSink : SlotVideoSink {
         var frameCount = 0
         var resetCount = 0
-        var released = false
+        var releaseCount = 0
         override fun attachSurface(newSurface: Surface?, width: Int, height: Int, codecName: String) {}
         override fun detachSurface() {}
         override fun resetCodec() { resetCount += 1 }
         override fun submitFrame(codecName: String, isKeyframe: Boolean, timestampUs: Long, annexB: ByteArray) {
             frameCount += 1
         }
-        override fun release() { released = true }
+        override fun release() { releaseCount += 1 }
     }
 
     private class FakeCore(
@@ -253,5 +258,109 @@ class AetherStreamStateTest {
         slotVo.connect(AetherConnectTarget(hostId = "host-vo", viewOnly = true))
         assertFalse(slotVo.sendText("中文"))
         assertTrue(coreVo.sessions[0].clipboard.isEmpty())
+    }
+
+    @Test
+    fun relayCredentialsStayPairedAcrossCrLfAndDeduplication() {
+        val target = AetherConnectTarget(
+            hostId = "host",
+            relayUrl = "https://p\r\nhttps://P\r\nhttps://b",
+            relayToken = "primary\r\nduplicate\r\nbackup",
+        )
+        assertEquals("https://p,https://b", target.effectiveRelayUrlSpec())
+        assertEquals("primary,backup", target.effectiveRelayTokenSpec())
+        assertFalse(target.toString().contains("primary"))
+        assertFalse(target.copy(backupRelayTokens = listOf("secret")).toString().contains("secret"))
+        assertEquals("", AetherConnectTarget("host", relayToken = "unbound").effectiveRelayTokenSpec())
+    }
+
+    @Test
+    fun unboundTokensDoNotFollowBackupOrEmptyUrlSlots() {
+        val target = AetherConnectTarget(
+            "host", relayToken = "unbound", backupRelayUrls = listOf("https://b"),
+        )
+        assertEquals("", target.effectiveRelayTokenSpec())
+        val multi = target.copy(relayUrl = "https://a,,https://c", relayToken = "a,unused,c")
+        assertEquals("a,c,a", multi.effectiveRelayTokenSpec())
+        val anonymous = target.copy(relayUrl = "https://a", relayToken = "", backupRelayTokens = listOf("b"))
+        assertEquals(",b", anonymous.effectiveRelayTokenSpec())
+    }
+
+    @Test
+    fun rejectsDelimitedBackupEntriesThatWouldShiftCredentials() {
+        val target = AetherConnectTarget("host", relayUrl = "https://p", relayToken = "primary")
+        for (invalid in listOf(
+            target.copy(relayToken = "one,two"),
+            target.copy(backupRelayUrls = listOf("https://a,https://b")),
+            target.copy(backupRelayUrls = listOf("https://a"), backupRelayTokens = listOf("a;b")),
+            target.copy(relayUrl = "", relayToken = "", backupRelayUrls = listOf("https://a", "https://b"),
+                backupRelayTokens = listOf("a", "")),
+        )) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                invalid.effectiveRelayTokenSpec()
+            }
+        }
+    }
+
+    private fun connected() = MobileViewerConnectInfo(
+        "Host", "host", "windows", "h264", 8u, 1920u, 1080u, emptyList(),
+    )
+
+    @Test
+    fun inputWaitsForHandshakeAndRespectsViewOnlyChangedDuringDial() {
+        lateinit var slot: AetherStreamSlot
+        val core = FakeCore { _, _ -> slot.setViewOnly(true) }
+        slot = AetherStreamSlot("slot", core, FakeVideoSink(), Dispatchers.Unconfined)
+        slot.connect(AetherConnectTarget("host"))
+        val s = core.sessions.single()
+        slot.sendHidKey(4u, true)
+        assertTrue(s.keys.isEmpty())
+        core.callbacks.single().onConnected(connected())
+        assertEquals(listOf(true), s.viewOnlyCalls)
+        slot.sendClipboardText("blocked")
+        slot.sendMouseClick(0f, 0f)
+        slot.sendPowerAction("lock")
+        slot.sendHidKey(4u, true)
+        assertTrue(s.clipboard.isEmpty() && s.buttons.isEmpty() && s.power.isEmpty() && s.keys.isEmpty())
+        slot.setViewOnly(false)
+        slot.sendMouseClick(0f, 0f)
+        assertEquals(listOf(true, false), s.buttons)
+        slot.release()
+    }
+
+    @Test
+    fun staleClickAndTextCannotContinueAfterSessionChanges() {
+        val core = FakeCore { cb, _ -> cb.onConnected(connected()) }
+        val slot = AetherStreamSlot("slot", core, FakeVideoSink(), Dispatchers.Unconfined)
+        slot.connect(AetherConnectTarget("first"))
+        val first = core.sessions.single()
+        first.afterPress = { slot.connect(AetherConnectTarget("second")) }
+        slot.sendMouseClick(0f, 0f)
+        val second = core.sessions.last()
+        assertTrue(first.disconnected)
+        assertTrue(second.buttons.isEmpty())
+        second.afterPress = { slot.disconnect() }
+        assertFalse(slot.sendText("ab"))
+        assertEquals(1, second.keys.size)
+        slot.release()
+    }
+
+    @Test
+    fun failedInitialCommandsCloseOpenedSessionAndResetDecoder() {
+        val core = FakeCore { cb, s ->
+            s.failKeyframe = true
+            cb.onConnected(connected())
+        }
+        val sink = FakeVideoSink()
+        val slot = AetherStreamSlot("slot", core, sink, Dispatchers.Unconfined)
+        slot.connect(AetherConnectTarget("host"))
+        assertEquals(AetherConnectionState.ERROR, slot.state.value.connectionState)
+        assertTrue(core.sessions.single().disconnected)
+        assertEquals(2, sink.resetCount)
+        slot.release()
+        slot.release()
+        slot.disconnect()
+        assertEquals(1, sink.releaseCount)
+        assertEquals(2, sink.resetCount)
     }
 }

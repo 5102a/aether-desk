@@ -22,7 +22,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 internal interface SlotViewerSession {
@@ -64,7 +63,13 @@ internal interface SlotVideoSink {
 }
 
 private class RealSlotViewerSession(private val inner: MobileViewerSession) : SlotViewerSession {
-    override fun disconnect() = inner.disconnect()
+    override fun disconnect() {
+        try {
+            inner.disconnect()
+        } finally {
+            inner.close()
+        }
+    }
     override fun sendPointerMove(displayId: UInt, x: Float, y: Float, dx: Short, dy: Short) =
         inner.sendPointerMove(displayId, x, y, dx, dy)
     override fun sendMouseButton(displayId: UInt, x: Float, y: Float, button: String, pressed: Boolean) =
@@ -163,8 +168,6 @@ class AetherStreamSlot internal constructor(
      * renders without waiting for the next periodic IDR.
      */
     fun attachSurface(surface: Surface) {
-        val currentSession: SlotViewerSession?
-        val activeDisplayId: UInt
         synchronized(lock) {
             if (released) return
             val snap = _state.value
@@ -175,11 +178,9 @@ class AetherStreamSlot internal constructor(
                 height = snap.displayHeight,
                 codecName = snap.codec,
             )
-            currentSession = session
-            activeDisplayId = snap.activeDisplayId
+            session?.requestKeyframe(snap.activeDisplayId)
             _state.value = snap.copy(hasAttachedSurface = true)
         }
-        currentSession?.requestKeyframe(activeDisplayId)
     }
 
     /**
@@ -188,6 +189,7 @@ class AetherStreamSlot internal constructor(
      */
     fun detachSurface() {
         synchronized(lock) {
+            if (released) return
             attachedSurface = null
             decoder.detachSurface()
             _state.value = _state.value.copy(hasAttachedSurface = false)
@@ -196,6 +198,8 @@ class AetherStreamSlot internal constructor(
 
     /** Connect (or reconnect) this slot to [target]. */
     fun connect(target: AetherConnectTarget) {
+        if (synchronized(lock) { released }) return
+        val (relayUrls, relayTokens) = target.relaySpecs()
         val oldSession: SlotViewerSession?
         val gen: Long
         synchronized(lock) {
@@ -261,6 +265,7 @@ class AetherStreamSlot internal constructor(
                 if (activeSession != null) {
                     applyInitialSessionCommands(
                         activeSession,
+                        gen,
                         initialId,
                         shouldSelectDisplay,
                         target.privacyScreenOverride,
@@ -281,8 +286,6 @@ class AetherStreamSlot internal constructor(
             }
 
             override fun onDisplaysUpdated(displays: List<MobileDisplayInfo>) {
-                var keyframeSession: SlotViewerSession? = null
-                var keyframeDisplayId: UInt = 0u
                 synchronized(lock) {
                     if (released || currentGen != gen) return
                     val cur = _state.value
@@ -302,11 +305,9 @@ class AetherStreamSlot internal constructor(
                     )
                     if (sizeChanged || displayChanged) {
                         reconfigureAttachedSurfaceLocked(newW, newH, cur.codec)
-                        keyframeSession = session
-                        keyframeDisplayId = resolvedDisplayId
+                        session?.requestKeyframe(resolvedDisplayId)
                     }
                 }
-                keyframeSession?.requestKeyframe(keyframeDisplayId)
             }
 
             override fun onTelemetry(telemetry: MobileTelemetry) {
@@ -338,9 +339,10 @@ class AetherStreamSlot internal constructor(
             }
 
             override fun onDisconnected(reason: String) {
-                synchronized(lock) {
+                val completed = synchronized(lock) {
                     if (released || currentGen != gen) return
                     currentGen += 1L
+                    val old = session
                     session = null
                     connectedGen = 0L
                     pendingInitialDisplayId = null
@@ -350,7 +352,9 @@ class AetherStreamSlot internal constructor(
                         telemetry = null,
                         lastError = reason.ifBlank { null },
                     )
+                    old
                 }
+                completed?.disconnect()
             }
         }
 
@@ -361,8 +365,8 @@ class AetherStreamSlot internal constructor(
                 val opened = core.connectViewer(
                     hostId = target.hostId.trim(),
                     directAddr = target.directAddr.trim(),
-                    relayUrl = target.effectiveRelayUrlSpec(),
-                    relayToken = target.effectiveRelayTokenSpec(),
+                    relayUrl = relayUrls,
+                    relayToken = relayTokens,
                     qualityPreset = target.qualityPreset,
                     targetFps = target.targetFps.toUShort(),
                     viewOnly = target.viewOnly,
@@ -377,6 +381,7 @@ class AetherStreamSlot internal constructor(
                         stale = true
                     } else {
                         session = opened
+                        if (_state.value.viewOnly != target.viewOnly) opened.setViewOnly(_state.value.viewOnly)
                         if (connectedGen == gen && pendingInitialDisplayId != null) {
                             replayDisplayId = pendingInitialDisplayId
                             replaySelect = pendingSelectDisplay
@@ -390,21 +395,31 @@ class AetherStreamSlot internal constructor(
                 }
                 val replayId = replayDisplayId
                 if (replayId != null) {
-                    applyInitialSessionCommands(opened, replayId, replaySelect, replayPrivacy)
+                    applyInitialSessionCommands(opened, gen, replayId, replaySelect, replayPrivacy)
                 }
             } catch (e: Exception) {
-                synchronized(lock) {
-                    if (released || currentGen != gen) return@launch
-                    currentGen += 1L
-                    session = null
-                    _state.value = _state.value.copy(
-                        connectionState = AetherConnectionState.ERROR,
-                        telemetry = null,
-                        lastError = e.message ?: "Failed to connect viewer session",
-                    )
-                }
+                failConnection(gen, e)
             }
         }
+    }
+
+    private fun failConnection(gen: Long, error: Exception) {
+        val failed = synchronized(lock) {
+            if (released || currentGen != gen) return
+            val old = session
+            currentGen++
+            session = null
+            connectedGen = 0L
+            pendingInitialDisplayId = null
+            decoder.resetCodec()
+            _state.value = _state.value.copy(
+                connectionState = AetherConnectionState.ERROR,
+                telemetry = null,
+                lastError = error.message ?: "Failed to connect viewer session",
+            )
+            old
+        }
+        failed?.disconnect()
     }
 
     /** Disconnect the active remote session while keeping this slot reusable. */
@@ -452,24 +467,24 @@ class AetherStreamSlot internal constructor(
         return pt.x.coerceIn(0f, 1f) to pt.y.coerceIn(0f, 1f)
     }
 
+    // Native input calls only enqueue events. Serialize each enqueue with session
+    // replacement, and recheck identity between events in a compound operation.
+    private fun inputSessionLocked(): SlotViewerSession? =
+        session?.takeIf { connectedGen == currentGen && !_state.value.viewOnly }
+
     fun sendPointerMove(normX: Float, normY: Float, dx: Int = 0, dy: Int = 0) {
-        val x = normX.coerceIn(0f, 1f)
-        val y = normY.coerceIn(0f, 1f)
-        val s: SlotViewerSession
-        val disp: UInt
         synchronized(lock) {
-            s = session ?: return
+            val s = inputSessionLocked() ?: return
             val snap = _state.value
-            disp = snap.activeDisplayId
-            _state.value = snap.copy(cursorNormX = x, cursorNormY = y)
+            val x = normX.coerceIn(0f, 1f)
+            val y = normY.coerceIn(0f, 1f)
+            s.sendPointerMove(
+                snap.activeDisplayId, x, y,
+                dx.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+                dy.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+            )
+            if (session === s) _state.value = _state.value.copy(cursorNormX = x, cursorNormY = y)
         }
-        s.sendPointerMove(
-            displayId = disp,
-            x = x,
-            y = y,
-            dx = dx.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
-            dy = dy.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
-        )
     }
 
     fun sendMouseButton(
@@ -478,17 +493,13 @@ class AetherStreamSlot internal constructor(
         button: AetherMouseButton,
         pressed: Boolean,
     ) {
-        val x = normX.coerceIn(0f, 1f)
-        val y = normY.coerceIn(0f, 1f)
-        val s: SlotViewerSession
-        val disp: UInt
         synchronized(lock) {
-            s = session ?: return
-            val snap = _state.value
-            disp = snap.activeDisplayId
-            _state.value = snap.copy(cursorNormX = x, cursorNormY = y)
+            val s = inputSessionLocked() ?: return
+            val x = normX.coerceIn(0f, 1f)
+            val y = normY.coerceIn(0f, 1f)
+            s.sendMouseButton(_state.value.activeDisplayId, x, y, button.wireValue, pressed)
+            if (session === s) _state.value = _state.value.copy(cursorNormX = x, cursorNormY = y)
         }
-        s.sendMouseButton(disp, x, y, button.wireValue, pressed)
     }
 
     fun sendMouseClick(
@@ -496,8 +507,16 @@ class AetherStreamSlot internal constructor(
         normY: Float,
         button: AetherMouseButton = AetherMouseButton.LEFT,
     ) {
-        sendMouseButton(normX, normY, button, pressed = true)
-        sendMouseButton(normX, normY, button, pressed = false)
+        synchronized(lock) {
+            val s = inputSessionLocked() ?: return
+            val display = _state.value.activeDisplayId
+            val x = normX.coerceIn(0f, 1f)
+            val y = normY.coerceIn(0f, 1f)
+            s.sendMouseButton(display, x, y, button.wireValue, true)
+            if (inputSessionLocked() !== s) return
+            s.sendMouseButton(display, x, y, button.wireValue, false)
+            if (session === s) _state.value = _state.value.copy(cursorNormX = x, cursorNormY = y)
+        }
     }
 
     fun sendMouseScroll(
@@ -506,81 +525,65 @@ class AetherStreamSlot internal constructor(
         deltaX: Float = 0f,
         deltaY: Float = 0f,
     ) {
-        val s: SlotViewerSession
-        val disp: UInt
         synchronized(lock) {
-            s = session ?: return
-            disp = _state.value.activeDisplayId
+            inputSessionLocked()?.sendMouseWheel(
+                _state.value.activeDisplayId, normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f), deltaX, deltaY,
+            )
         }
-        s.sendMouseWheel(
-            displayId = disp,
-            x = normX.coerceIn(0f, 1f),
-            y = normY.coerceIn(0f, 1f),
-            deltaX = deltaX,
-            deltaY = deltaY,
-        )
     }
 
     fun sendHidKey(hidUsage: UShort, pressed: Boolean) {
-        val s = synchronized(lock) { session } ?: return
-        s.sendKey(hidUsage, pressed)
+        synchronized(lock) { inputSessionLocked()?.sendKey(hidUsage, pressed) }
     }
 
-    /** Map an Android `KeyEvent.KEYCODE_*` to USB HID and send it. Returns `false` if unmapped. */
+    /** Returns false when unmapped, disconnected or read-only. */
     fun sendAndroidKeyCode(keyCode: Int, pressed: Boolean): Boolean {
         val hid = AndroidKeyToHidMapper.fromAndroidKeyCode(keyCode) ?: return false
-        val s = synchronized(lock) { session } ?: return false
-        s.sendKey(hid, pressed)
-        return true
+        synchronized(lock) {
+            val s = inputSessionLocked() ?: return false
+            s.sendKey(hid, pressed)
+            return true
+        }
     }
 
-    /**
-     * Type a short text string into the remote host.
-     * Pure US-QWERTY ASCII characters are sent as HID keystrokes; if any non-ASCII character is
-     * present, the full text is sent via remote clipboard sync instead (returning `false` to let
-     * callers know clipboard fallback was used).
-     */
+    /** Type US-QWERTY text. Returns false for clipboard fallback or interrupted input. */
     fun sendText(text: String): Boolean {
-        val s: SlotViewerSession
-        val viewOnly: Boolean
-        synchronized(lock) {
-            s = session ?: return false
-            viewOnly = _state.value.viewOnly
-        }
-        if (viewOnly) return false
-        if (text.isEmpty()) return true
-        val normalized = text.replace("\r\n", "\n")
-        val mapped = normalized.map { AndroidKeyToHidMapper.fromAsciiChar(it) }
+        val s = synchronized(lock) { inputSessionLocked() } ?: return false
+        val mapped = text.replace("\r\n", "\n").map { AndroidKeyToHidMapper.fromAsciiChar(it) }
         if (mapped.any { it == null }) {
-            s.sendClipboardText(text)
+            synchronized(lock) {
+                if (inputSessionLocked() === s) s.sendClipboardText(text)
+            }
             return false
+        }
+        fun key(hid: UShort, pressed: Boolean): Boolean = synchronized(lock) {
+            if (inputSessionLocked() !== s) return false
+            s.sendKey(hid, pressed)
+            true
         }
         mapped.forEach { pair ->
             val (hid, shift) = pair!!
-            if (shift) s.sendKey(AndroidKeyToHidMapper.HID_LEFT_SHIFT, true)
-            s.sendKey(hid, true)
-            s.sendKey(hid, false)
-            if (shift) s.sendKey(AndroidKeyToHidMapper.HID_LEFT_SHIFT, false)
+            if (shift && !key(AndroidKeyToHidMapper.HID_LEFT_SHIFT, true)) return false
+            if (!key(hid, true) || !key(hid, false)) return false
+            if (shift && !key(AndroidKeyToHidMapper.HID_LEFT_SHIFT, false)) return false
         }
         return true
     }
 
     fun sendVirtualShortcut(name: String) {
-        val s = synchronized(lock) { session } ?: return
+        val s = synchronized(lock) { inputSessionLocked() } ?: return
         val seq = virtualShortcutHidSequence(name)
-        if (seq.isNotEmpty()) {
-            s.sendShortcutSequence(seq)
+        synchronized(lock) {
+            if (seq.isNotEmpty() && inputSessionLocked() === s) s.sendShortcutSequence(seq)
         }
     }
 
     fun sendSystemShortcut(name: String) {
-        synchronized(lock) { session }?.sendSystemShortcut(name)
+        synchronized(lock) { inputSessionLocked()?.sendSystemShortcut(name) }
     }
 
     fun sendClipboardText(text: String) {
-        if (text.isNotEmpty()) {
-            synchronized(lock) { session }?.sendClipboardText(text)
-        }
+        if (text.isNotEmpty()) synchronized(lock) { inputSessionLocked()?.sendClipboardText(text) }
     }
 
     // ------------------------------------------------------------------------
@@ -588,8 +591,8 @@ class AetherStreamSlot internal constructor(
     // ------------------------------------------------------------------------
 
     fun selectDisplay(displayId: UInt) {
-        val s: SlotViewerSession?
         synchronized(lock) {
+            if (released) return
             val cur = _state.value
             val target = cur.displays.firstOrNull { it.displayId == displayId }
             val newW = target?.width?.toInt()?.coerceAtLeast(320) ?: cur.displayWidth
@@ -602,54 +605,56 @@ class AetherStreamSlot internal constructor(
             if (newW != cur.displayWidth || newH != cur.displayHeight) {
                 reconfigureAttachedSurfaceLocked(newW, newH, cur.codec)
             }
-            s = session
+            session?.selectDisplay(displayId)
         }
-        s?.selectDisplay(displayId)
     }
 
     fun updateQuality(qualityPreset: String, targetFps: Int) {
         val clampedFps = targetFps.coerceIn(1, 240)
-        val s = synchronized(lock) {
+        synchronized(lock) {
+            if (released) return
+            session?.updateQuality(qualityPreset, clampedFps.toUShort())
             _state.value = _state.value.copy(qualityPreset = qualityPreset, targetFps = clampedFps)
-            session
         }
-        s?.updateQuality(qualityPreset, clampedFps.toUShort())
     }
 
     fun setViewOnly(viewOnly: Boolean) {
-        val s = synchronized(lock) {
+        synchronized(lock) {
+            if (released) return
+            session?.setViewOnly(viewOnly)
             _state.value = _state.value.copy(viewOnly = viewOnly)
-            session
         }
-        s?.setViewOnly(viewOnly)
     }
 
     fun setPrivacyScreen(enabled: Boolean) {
-        synchronized(lock) { session }?.setPrivacyScreen(enabled)
+        synchronized(lock) { session?.setPrivacyScreen(enabled) }
     }
 
     fun requestKeyframe() {
-        val (s, disp) = synchronized(lock) { session to _state.value.activeDisplayId }
-        s?.requestKeyframe(disp)
+        synchronized(lock) { session?.requestKeyframe(_state.value.activeDisplayId) }
     }
 
     fun sendPowerAction(action: String) {
-        synchronized(lock) { session }?.sendPowerAction(action)
+        synchronized(lock) { inputSessionLocked()?.sendPowerAction(action) }
     }
 
     private fun applyInitialSessionCommands(
         activeSession: SlotViewerSession,
+        gen: Long,
         initialId: UInt,
         shouldSelectDisplay: Boolean,
         privacyOverride: Boolean?,
     ) {
-        if (shouldSelectDisplay) {
-            activeSession.selectDisplay(initialId)
+        try {
+            synchronized(lock) {
+                if (session !== activeSession || currentGen != gen) return
+                if (shouldSelectDisplay) activeSession.selectDisplay(initialId)
+                if (privacyOverride != null && session === activeSession) activeSession.setPrivacyScreen(privacyOverride)
+                if (session === activeSession) activeSession.requestKeyframe(initialId)
+            }
+        } catch (e: Exception) {
+            failConnection(gen, e)
         }
-        if (privacyOverride != null) {
-            activeSession.setPrivacyScreen(privacyOverride)
-        }
-        activeSession.requestKeyframe(initialId)
     }
 
     private fun reconfigureAttachedSurfaceLocked(width: Int, height: Int, codec: String) {
@@ -666,6 +671,7 @@ class AetherStreamSlot internal constructor(
     ) {
         val oldSession: SlotViewerSession?
         synchronized(lock) {
+            if (released) return
             if (markReleased) {
                 released = true
             }

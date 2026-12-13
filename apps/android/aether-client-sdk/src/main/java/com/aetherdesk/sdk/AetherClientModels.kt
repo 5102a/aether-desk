@@ -40,49 +40,51 @@ data class AetherConnectTarget(
         require(targetFps in 1..240) { "targetFps must be within 1..240" }
     }
 
-    private fun resolvedRelayPairs(): List<Pair<String, String>> {
-        val rawPrimaryUrls = relayUrl.split(',', ';', '\n', '\r')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        val rawPrimaryTokens = relayToken.split(',', ';', '\n', '\r').map { it.trim() }
-        val defaultPrimaryTok = rawPrimaryTokens.firstOrNull().orEmpty()
+    // Keep credentials out of logs, including URLs that might contain user info.
+    override fun toString() = "AetherConnectTarget(qualityPreset=$qualityPreset, targetFps=$targetFps, viewOnly=$viewOnly)"
 
-        val candidates = mutableListOf<Pair<String, String>>()
-        rawPrimaryUrls.forEachIndexed { idx, url ->
-            val tok = rawPrimaryTokens.getOrNull(idx)?.takeIf { it.isNotEmpty() } ?: defaultPrimaryTok
-            candidates.add(url to tok)
-        }
-        backupRelayUrls.forEachIndexed { idx, rawUrl ->
-            val url = rawUrl.trim()
-            if (url.isEmpty()) return@forEachIndexed
-            val tok = backupRelayTokens.getOrNull(idx)?.trim().orEmpty().ifEmpty { defaultPrimaryTok }
-            candidates.add(url to tok)
-        }
+    private fun fields(spec: String) = spec.replace("\r\n", "\n")
+        .split(',', ';', '\n', '\r').map { it.trim() }
 
-        val dedup = LinkedHashMap<String, Pair<String, String>>()
-        for ((url, tok) in candidates) {
-            val key = url.lowercase()
-            if (!dedup.containsKey(key)) {
-                dedup[key] = url to tok
+    internal fun relaySpecs(): Pair<String, String> {
+        val primaryUrls = fields(relayUrl)
+        val primaryTokens = fields(relayToken)
+        val defaultToken = primaryTokens.first().takeIf { primaryUrls.first().isNotBlank() }.orEmpty()
+        require(primaryTokens.size == 1 || primaryTokens.size == primaryUrls.size) {
+            "Supply one shared token or one slot per primary URL"
+        }
+        val relays = linkedMapOf<String, Pair<String, String>>()
+
+        fun add(url: String, token: String) {
+            if (url.isBlank()) return
+            // Match Rust's eq_ignore_ascii_case, preserving the original spelling.
+            val key = url.map { if (it in 'A'..'Z') it.lowercaseChar() else it }.joinToString("")
+            relays.putIfAbsent(key, url to token.ifEmpty { defaultToken })
+        }
+        primaryUrls.forEachIndexed { i, url -> add(url, primaryTokens.getOrNull(i).orEmpty()) }
+        backupRelayUrls.forEachIndexed { i, raw ->
+            val token = backupRelayTokens.getOrNull(i).orEmpty()
+            require(fields(raw).size == 1 && fields(token).size == 1) {
+                "Each backup entry must contain a single URL or token"
             }
+            add(raw.trim(), token.trim())
         }
-        return dedup.values.toList()
+
+        val tokens = relays.values.map { it.second }
+        // Native transport inherits the first token for every empty slot. Never
+        // accidentally share a backup-only credential with a different endpoint.
+        require(tokens.firstOrNull().isNullOrEmpty() || tokens.none { it.isEmpty() }) {
+            "Explicit tokens required when the first backup has a private token"
+        }
+        val tokenSpec = tokens.distinct().singleOrNull() ?: tokens.joinToString(",")
+        return relays.values.joinToString(",") { it.first } to tokenSpec
     }
 
     /** Encode primary + backup relay URLs in strict priority order for the Rust transport layer. */
-    fun effectiveRelayUrlSpec(): String = resolvedRelayPairs().joinToString(",") { it.first }
+    fun effectiveRelayUrlSpec(): String = relaySpecs().first
 
     /** Encode shared or per-relay auth tokens aligned with [effectiveRelayUrlSpec]. */
-    fun effectiveRelayTokenSpec(): String {
-        val pairs = resolvedRelayPairs()
-        if (pairs.isEmpty()) return relayToken.trim()
-        val tokens = pairs.map { it.second }
-        return if (tokens.toSet().size <= 1) {
-            tokens.first()
-        } else {
-            tokens.joinToString(",")
-        }
-    }
+    fun effectiveRelayTokenSpec(): String = relaySpecs().second
 }
 
 /**

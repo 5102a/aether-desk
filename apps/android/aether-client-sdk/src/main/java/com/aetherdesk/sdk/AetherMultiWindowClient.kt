@@ -6,8 +6,6 @@ import com.aetherdesk.ffi.AetherMobileCore
 import com.aetherdesk.ffi.MobilePairInvite
 import com.aetherdesk.ffi.MobileProbeResult
 import com.aetherdesk.ffi.parsePairUri
-import com.aetherdesk.ffi.protocolVersion
-import com.aetherdesk.ffi.sdkVersion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +34,7 @@ class AetherMultiWindowClient(
     val shortLocalId: String = core.shortLocalId()
 
     private val lock = Any()
+    private var closed = false
     private val slotMap = LinkedHashMap<String, AetherStreamSlot>()
 
     private val _slotIds = MutableStateFlow<List<String>>(emptyList())
@@ -57,11 +56,12 @@ class AetherMultiWindowClient(
         relayUrl: String = "",
         relayToken: String = "",
     ): MobileProbeResult = withContext(Dispatchers.IO) {
+        val (urls, tokens) = AetherConnectTarget(hostId, directAddr, relayUrl, relayToken).relaySpecs()
         core.probeHost(
             hostId = hostId.trim(),
             directAddr = directAddr.trim(),
-            relayUrl = relayUrl.trim(),
-            relayToken = relayToken.trim(),
+            relayUrl = urls,
+            relayToken = tokens,
         )
     }
 
@@ -70,6 +70,7 @@ class AetherMultiWindowClient(
         val key = slotId.trim()
         require(key.isNotEmpty()) { "slotId must not be blank" }
         synchronized(lock) {
+            check(!closed) { "Client is closed" }
             val existing = slotMap[key]
             if (existing != null) return existing
             val created = AetherStreamSlot(slotId = key, core = core)
@@ -132,7 +133,14 @@ class AetherMultiWindowClient(
 
     /** Release all slots and shut down the underlying native [AetherMobileCore] Tokio runtime. */
     override fun close() {
-        closeAll()
-        core.close()
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+        }
+        try {
+            closeAll()
+        } finally {
+            core.close()
+        }
     }
 }

@@ -27,10 +27,10 @@
   .\scripts\android-build-sdk.ps1
   ```
 - **独立 Release AAR 路径**：`apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar`
-- **兼容性约束（已验证）**：
+- **兼容性约束**：
   - **零 `androidx.compose.*` 传递依赖**：可与 PICO Spatial SDK 的 `exclude("androidx.compose.ui", ...)` 和平共处。
   - **JVM 字节码目标**：`Java 11` / `jvmTarget = "11"`，同时兼容 `spatial-workbench`（Java 11 / Kotlin 2.1）与 `aether-desk:app`（Java 17 / Kotlin 2.0）。
-  - **ABI 与页对齐**：`arm64-v8a`，包含 16 KB 页对齐的 `libaether_mobile_ffi.so` 及 `net.java.dev.jna:jna:5.17.0@aar`。
+  - **ABI 与页对齐**：`arm64-v8a`，SDK AAR 包含 16 KB 页对齐的 `libaether_mobile_ffi.so`，JNA 由 Gradle 依赖 `net.java.dev.jna:jna:5.17.0@aar` 提供。
   - **Android SDK 基线**：`minSdk = 26`，`compileSdk = 35`。
 
 ### 在 `spatial-workbench` 中引入
@@ -61,7 +61,7 @@ val slot = client.connectSlot(
         directAddr = "",
         relayUrl = primaryRelayUrl,
         relayToken = primaryRelayToken,
-        backupRelayUrls = listOf(backupRelayUrl), // 可选：主中继不可达自动切备，恢复后无感自动切回
+        backupRelayUrls = listOf(backupRelayUrl), // 可选：需要支持多中继的 Rust FFI
         backupRelayTokens = listOf(),             // 可选：留空继承 primaryRelayToken，或按序填独立 Token
         qualityPreset = "coding_sharp",           // "coding_sharp" | "smooth" | "bandwidth_saver"
         targetFps = 60,
@@ -75,9 +75,13 @@ val slot = client.connectSlot(
   // 将已有实时流无缝改投到另一个 PICO 窗口的 Surface
   client.rerouteSlotSurface(fromSlotId = "workbench_aux_stream_1", targetSurface = windowBSurface)
   ```
-- **释放**：单窗口关闭调用 `client.closeSlot(slotId)`；应用退出调用 `client.closeAll()`。
+- **释放**：单窗口关闭调用 `client.closeSlot(slotId)`；`client.closeAll()` 只清空窗口。应用退出调用 `client.close()` 同时释放核心。
+
+多中继必须使用同版本、支持按位置解析令牌的 Rust FFI。升级时先完整重编原生库，不得复用旧版单中继库。主地址串支持逗号、分号或换行分隔。传入一个共享令牌，或为每个原始地址提供一个令牌槽（含空地址和重复地址）。每个备用列表元素只允许一个值。备用令牌留空会继承已绑定的主令牌，应仅对受信的同凭据中继使用。无法无歧义编码的配置会被拒绝。
 
 ### 3.2 单窗口流与交互：`AetherStreamSlot`
+
+仅在已连接且关闭只读模式时发送键鼠、剪贴板和电源操作。
 
 - **状态订阅（无 Compose 依赖）**：
   - `slot.state: StateFlow<AetherStreamState>`：包含 `connectionState`、`hostName`、`hostOs`、`displayWidth`、`displayHeight`、`aspectRatio`、`activeDisplayId`、`displays`、`telemetry`、`privacyActive`、`viewOnly`、`lastError`、`hasAttachedSurface`。
@@ -99,6 +103,6 @@ val slot = client.connectSlot(
 
 ## 4. `aether-desk` 后续演进预留（Phase 2+）
 
-1. **CI / Release 同步更新（独立 `ci:` PR）**：因本仓 `meta_gate.py` 要求工作流变更与业务代码分离，`.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 中 `jniLibs` / `uniffi-bindgen` 目标路径将在独立 `ci:` 提交中切换至 `apps/android/aether-client-sdk/src/main/...`。
+1. **CI / Release 同步更新**：工作流已按模块是否存在选择原生库和绑定目录，后续治理变更仍通过独立 PR 提交。
 2. **动态虚拟副屏**：在 `aether-protocol` 与 Win/Mac Host 增加「按 Pico 窗口分辨率动态创建/销毁虚拟副屏」指令。
 3. **单连接多视频轨**：当前阶段通过「每空间窗口一个 `AetherStreamSlot`」实现多屏同显；后续可升级为单 QUIC 连接多显示流复用。

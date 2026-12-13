@@ -40,7 +40,7 @@
 1. **核心逻辑 100% 收敛在 Rust**：传输、打洞、主备中继自动切换/回切、鉴权、协议协商、隧道能力只在 Rust 层写一遍，各端 SDK 绝不重造网络/协议轮子。
 2. **零 UI 框架锁死**：SDK 本体**不引入** `androidx.compose.*`、SwiftUI 页面、egui 等强耦合 UI 框架，只暴露纯状态流（`StateFlow` / `AsyncStream` / `watch` / 回调）与底层渲染目标（Android `Surface`、`AVSampleBufferDisplayLayer`、`HWND`/`ID3D11Texture2D`/`wgpu::Surface`）。这样可同时嵌入 Jetpack Compose、PICO Spatial SDK、SwiftUI、UIKit、AppKit、WinUI 3、Unity、Electron 等任意界面框架。
 3. **多窗口原生建模**：所有平台 SDK 统一提供 `AetherMultiWindowClient` + `AetherStreamSlot` 抽象，允许单个 App 共享 1 份 Ed25519 身份与 QUIC 运行时，同时把多台 PC/Mac/手机的屏幕投送到不同窗口，并支持**不断连热切输出窗口**。
-4. **原生支持主备中继优先级**：所有端 `ConnectTarget` 统一支持 `primaryRelay` + `backupRelays`（共享或独立 Token），自动继承底层 Rust 的故障切备与高优先级恢复无感回切能力。
+4. **主备中继设计目标**：所有端 `ConnectTarget` 统一支持 `primaryRelay` + `backupRelays`（共享或独立 Token），实际故障切备和恢复行为取决于配套 Rust 传输层，需另做端到端验证。
 
 ---
 
@@ -60,7 +60,7 @@
 
 ## 3. 四大平台 SDK 规划与目录布局
 
-### 3.1 Android / XR 通用 SDK（已完成 · v0.5.1）
+### 3.1 Android / XR 通用 SDK（本地制品版本 0.5.1）
 - **适用范围**：Android 8.0–17 手机/平板、Pico Space Pro（PICO OS 6）、Meta Quest、Android XR / TV / 车机。
 - **代码位置**：`apps/android/aether-client-sdk/`
 - **产物与坐标**：
@@ -134,7 +134,7 @@
 
 | 阶段 | 目标产物 | 核心交付 | 验收标准 |
 | --- | --- | --- | --- |
-| **Phase 1（已完成）** | Android / XR SDK | `apps/android/aether-client-sdk` + `scripts/android-build-sdk.ps1` + 主备中继无感切换 | `:aether-client-sdk:testDebugUnitTest`、Release AAR、`publishToMavenLocal`、`:app:assembleDebug` 全绿 |
+| **Phase 1** | Android / XR SDK | `apps/android/aether-client-sdk` + `scripts/android-build-sdk.ps1` + 主备中继参数编码 | `:aether-client-sdk:testDebugUnitTest`、Release AAR、`publishToMavenLocal`、`:app:assembleDebug`，另验收实际中继切换 |
 | **Phase 2（下一步推荐）** | Apple 统一 Swift SDK（iOS + macOS + visionOS） | `sdk/apple/AetherClientSDK`（Swift Package + Multi-platform XCFramework + 无 UIKit 的 `VideoToolboxStreamRenderer` + `AetherMultiWindowClient`） | macOS CI / 本机 `swift test` + `xcodebuild` 验证 iOS & macOS 双端编通，`apps/ios` 切换依赖零回归 |
 | **Phase 3** | Desktop Python + C ABI SDK（Win / Mac / Linux） | `sdk/python/aether-client`（UniFFI Python）+ `crates/aether-c-abi`（`aether_client.h` + `.dll`/`.dylib`/`.so`）+ 构建脚本 | Python & C 最小 Demo 实连本地 loopback `aether-host`，走通建连、收帧、键鼠与隧道 `exec` |
 | **Phase 4** | C# / Unity / 内置 `HWND`/`wl_surface` 渲染适配 + 发版流水线 | `sdk/dotnet`、原生窗口句柄渲染绑定、独立 `ci:` PR 接入多平台 SDK 产物发布（GitHub Release / Maven / SPM / PyPI） | 三平台 CI 自动产出校验过的 SDK 制品与 SHA256 |
