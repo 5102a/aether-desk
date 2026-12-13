@@ -85,8 +85,14 @@ aether-platform = { path = "crates/aether-platform" }
 aether-renderer = { path = "crates/aether-renderer" }
 aether-core = { path = "crates/aether-core" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 opt-level = 3
 strip = "symbols"

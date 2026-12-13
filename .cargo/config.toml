@@ -1,0 +1,7 @@
+# Cross-platform build & linker speedups (100% stable rustc flags).
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "split-debuginfo=unpacked"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "split-debuginfo=unpacked"]
