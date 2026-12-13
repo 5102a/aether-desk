@@ -1,0 +1,60 @@
+{
+  "name": "@aetherdesk/sdk",
+  "version": "0.7.0",
+  "description": "TypeScript/Node.js SDK, CLI, and MCP stdio bridge for AetherDesk's E2EE P2P A2A Agent Hub",
+  "keywords": [
+    "aetherdesk",
+    "a2a",
+    "agent2agent",
+    "mcp",
+    "model-context-protocol",
+    "p2p",
+    "quic",
+    "remote-agent"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/5102a/aether-desk#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/5102a/aether-desk.git",
+    "directory": "sdk/js/aether-agent-sdk"
+  },
+  "bugs": {
+    "url": "https://github.com/5102a/aether-desk/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "aether-hub": "./dist/cli.js",
+    "aether-mcp-hub": "./dist/mcp-bin.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/test/sdk.test.js",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}
