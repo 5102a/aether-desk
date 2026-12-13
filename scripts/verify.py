@@ -11,6 +11,7 @@ Runs:
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
@@ -88,11 +89,61 @@ def strip_cfg_test_tail(text: str) -> str:
     return text if idx == -1 else text[:idx]
 
 
+SKILL_MANIFEST = ".harness/skills.json"
+SKILL_NAMES = {
+    "session-coordinator",
+    "engineering-controls-auditor",
+    "quality-assurance-coordinator",
+    "skill-evaluator",
+}
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def check_skill_manifest(tracked: list[pathlib.Path]) -> None:
+    # Pin both entry points. Never open or execute paths supplied by the manifest.
+    for name in (SKILL_MANIFEST, "AGENTS.md", "scripts/verify.py"):
+        path = REPO_ROOT / name
+        if path not in tracked or path.resolve(strict=True) != path:
+            raise ValueError(f"expected a tracked file without redirection: {name}")
+
+    data = json.loads(
+        (REPO_ROOT / SKILL_MANIFEST).read_text(encoding="utf-8"),
+        object_pairs_hook=unique_object,
+    )
+    if not isinstance(data, dict) or set(data) != {"schema", "skills", "guide", "check"}:
+        raise ValueError("expected schema, skills, guide and check")
+    if type(data["schema"]) is not int or data["schema"] != 1:
+        raise ValueError("expected schema 1")
+    skills = data["skills"]
+    if not isinstance(skills, dict) or set(skills) != SKILL_NAMES:
+        raise ValueError("expected exactly: " + ", ".join(sorted(SKILL_NAMES)))
+    for name, digest in skills.items():
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError(f"{name} requires a lowercase SHA-256 digest")
+    if data["guide"] != "AGENTS.md" or data["check"] != "scripts/verify.py":
+        raise ValueError("expected guide AGENTS.md and check scripts/verify.py")
+    guide = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    if not re.search(r"(?<!!)\[[^\]\n]+\]\(\.harness/skills\.json\)", guide):
+        raise ValueError("AGENTS.md must link to the skill manifest")
+
+
 def run_static_guards() -> None:
     print("==> [static-guards] Checking black-box boundaries & sensitive patterns", flush=True)
     violations: list[str] = []
 
-    for path in list_tracked_files():
+    tracked = list_tracked_files()
+    try:
+        check_skill_manifest(tracked)
+    except (OSError, ValueError, RuntimeError) as exc:
+        violations.append(f"{SKILL_MANIFEST}: {exc}")
+
+    for path in tracked:
         rel = path.relative_to(REPO_ROOT).as_posix()
 
         # Skip self-inspection of pattern definitions in verify.py / meta_gate.py
