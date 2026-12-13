@@ -45,7 +45,6 @@ try {
     cargo run -p aether-mobile-ffi --bin uniffi-bindgen -- generate `
         --library $metaLib `
         --language kotlin `
-        --config (Join-Path $root 'crates\aether-mobile-ffi\uniffi.toml') `
         --out-dir (Join-Path $root 'apps\android\aether-client-sdk\src\main\java')
     if ($LASTEXITCODE -ne 0) { throw "uniffi-bindgen failed ($LASTEXITCODE)" }
 } finally {

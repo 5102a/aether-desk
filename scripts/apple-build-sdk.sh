@@ -43,7 +43,6 @@ mkdir -p "$FFI_SRC_DIR" "$SDK_DIR/Frameworks"
 cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
   --library "$ROOT_DIR/target/aarch64-apple-darwin/release/libaether_mobile_ffi.a" \
   --language swift \
-  --config "$ROOT_DIR/crates/aether-mobile-ffi/uniffi.toml" \
   --out-dir "$TMP_GEN"
 
 cp "$TMP_GEN/AetherMobileFFI.swift" "$FFI_SRC_DIR/AetherMobileFFI.swift"
