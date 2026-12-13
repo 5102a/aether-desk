@@ -46,6 +46,16 @@ class HardwareVideoDecoder {
         }
     }
 
+    /**
+     * Stop and release the active `MediaCodec` instance while retaining the currently attached
+     * [Surface] reference so idle/disconnected slots do not hold scarce hardware decoder slots.
+     */
+    fun resetCodec() {
+        synchronized(lock) {
+            releaseCodecLocked()
+        }
+    }
+
     fun submitFrame(codecName: String, isKeyframe: Boolean, timestampUs: Long, annexB: ByteArray) {
         if (annexB.isEmpty()) return
         synchronized(lock) {
@@ -114,9 +124,10 @@ class HardwareVideoDecoder {
             }
             format.setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time priority
             val mc = MediaCodec.createDecoderByType(currentMime)
+            // Assign immediately so `releaseCodecLocked()` always releases `mc` if `configure()` or `start()` throws.
+            codec = mc
             mc.configure(format, surf, null, 0)
             mc.start()
-            codec = mc
             started = true
             awaitingKeyframe = true
             Log.i(TAG, "Started MediaCodec $currentMime (${currentWidth}x${currentHeight})")

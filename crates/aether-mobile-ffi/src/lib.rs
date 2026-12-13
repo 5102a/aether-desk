@@ -59,6 +59,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
+mod client_endpoint;
+use client_endpoint::{EndpointPool, Lease, Role};
+
 uniffi::setup_scaffolding!();
 
 fn now_us() -> u64 {
@@ -503,6 +506,7 @@ pub fn virtual_shortcut_hid_sequence(shortcut_name: String) -> Vec<u16> {
 #[derive(uniffi::Object)]
 pub struct AetherMobileCore {
     rt: Arc<Runtime>,
+    pool: Arc<EndpointPool>,
     secret_key: SecretKey,
     device_name: Mutex<String>,
 }
@@ -518,21 +522,15 @@ impl AetherMobileCore {
             load_or_generate_secret_key(&key_path).map_err(|e| MobileError::Message {
                 msg: format!("初始化设备密钥失败：{e}"),
             })?;
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("aether-mobile-rt")
-            .build()
-            .map_err(|e| MobileError::Message {
-                msg: format!("创建异步运行时失败：{e}"),
-            })?;
+        let (rt, pool) = EndpointPool::for_identity(&secret_key)?;
         let name = if device_name.trim().is_empty() {
             "AetherDesk Mobile".to_string()
         } else {
             device_name.trim().to_string()
         };
         Ok(Arc::new(Self {
-            rt: Arc::new(rt),
+            rt,
+            pool,
             secret_key,
             device_name: Mutex::new(name),
         }))
@@ -626,13 +624,8 @@ impl AetherMobileCore {
         };
         let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
         let transport = build_transport_config(&relay_url, &relay_token);
-        let secret = self.secret_key.clone();
         self.rt.block_on(async move {
-            let endpoint = AetherEndpoint::bind(transport, Some(secret))
-                .await
-                .map_err(|e| MobileError::Message {
-                    msg: format!("初始化本地连接失败：{e}"),
-                })?;
+            let endpoint = self.pool.acquire(&transport, Role::Client, None).await?;
             let conn = tokio::time::timeout(
                 Duration::from_secs(15),
                 endpoint.connect_tunnel(target_addr),
@@ -645,17 +638,17 @@ impl AetherMobileCore {
                 msg: format!("连接目标设备失败：{e}"),
             })?;
             let client = TunnelClient::new(conn);
-            let res = tokio::time::timeout(Duration::from_secs(10), client.power_action(act))
-                .await
+            let response =
+                tokio::time::timeout(Duration::from_secs(10), client.power_action(act)).await;
+            client.close();
+            endpoint.release().await;
+            response
                 .map_err(|_| MobileError::Message {
                     msg: "电源指令响应超时".to_string(),
                 })?
                 .map_err(|e| MobileError::Message {
                     msg: format!("执行远端电源操作失败：{e}"),
-                });
-            client.close();
-            endpoint.close().await;
-            res
+                })
         })
     }
 
@@ -683,10 +676,8 @@ impl AetherMobileCore {
             }
         };
         let transport = build_transport_config(&relay_url, &relay_token);
-        let secret = self.secret_key.clone();
-
         self.rt.block_on(async move {
-            let endpoint = match AetherEndpoint::bind(transport, Some(secret)).await {
+            let endpoint = match self.pool.acquire(&transport, Role::Client, None).await {
                 Ok(ep) => ep,
                 Err(e) => {
                     return MobileProbeResult {
@@ -763,7 +754,7 @@ impl AetherMobileCore {
                 },
             };
 
-            endpoint.close().await;
+            endpoint.release().await;
             res
         })
     }
@@ -816,12 +807,12 @@ impl AetherMobileCore {
         let (stop_tx, stop_rx) = watch::channel(false);
         let view_only_flag = Arc::new(AtomicBool::new(view_only));
         let view_only_task = Arc::clone(&view_only_flag);
-        let secret_key = self.secret_key.clone();
+        let pool = Arc::clone(&self.pool);
         let cb: Arc<dyn MobileViewerCallback> = Arc::from(callback);
 
         self.rt.spawn(async move {
             let reason = match run_mobile_viewer_pipeline(
-                secret_key,
+                pool,
                 viewer_cfg,
                 target_addr,
                 reliable_rx,
@@ -865,16 +856,11 @@ impl AetherMobileCore {
             });
         }
         let transport = build_transport_config(&relay_url, &relay_token);
-        let secret_key = self.secret_key.clone();
+        let pool = Arc::clone(&self.pool);
         let rt = Arc::clone(&self.rt);
 
         self.rt.block_on(async move {
-            let endpoint = AetherEndpoint::bind(transport, Some(secret_key))
-                .await
-                .map_err(|e| MobileError::Message {
-                    msg: format!("初始化本地端点失败：{e}"),
-                })?;
-
+            let endpoint = pool.acquire(&transport, Role::Client, None).await?;
             let conn = match tokio::time::timeout(
                 Duration::from_secs(18),
                 endpoint.connect_tunnel(target_addr),
@@ -883,13 +869,13 @@ impl AetherMobileCore {
             {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => {
-                    endpoint.close().await;
+                    endpoint.release().await;
                     return Err(MobileError::Message {
                         msg: format!("隧道连接失败：{e}"),
                     });
                 }
                 Err(_) => {
-                    endpoint.close().await;
+                    endpoint.release().await;
                     return Err(MobileError::Message {
                         msg: "隧道连接超时（请确认对方已开启被控并将本机 ID 加入信任列表）"
                             .to_string(),
@@ -898,14 +884,20 @@ impl AetherMobileCore {
             };
 
             let client = TunnelClient::new(conn);
-            let info_resp = tokio::time::timeout(Duration::from_secs(8), client.info())
-                .await
-                .map_err(|_| MobileError::Message {
-                    msg: "获取远端设备信息超时".to_string(),
-                })?
-                .map_err(|e| MobileError::Message {
-                    msg: format!("获取远端设备信息失败：{e}"),
-                })?;
+            let info_resp = match tokio::time::timeout(Duration::from_secs(8), client.info()).await
+            {
+                Ok(Ok(info)) => info,
+                failure => {
+                    client.close();
+                    endpoint.release().await;
+                    let msg = if failure.is_err() {
+                        "获取远端设备信息超时"
+                    } else {
+                        "获取远端设备信息失败"
+                    };
+                    return Err(MobileError::Message { msg: msg.into() });
+                }
+            };
             let metrics = client.link_metrics();
             let info = MobileTunnelInfo {
                 device_name: info_resp.device_name,
@@ -921,7 +913,7 @@ impl AetherMobileCore {
 
             Ok(Arc::new(MobileTunnelSession {
                 rt,
-                endpoint,
+                endpoint: Mutex::new(Some(endpoint)),
                 client,
                 info,
                 ptys: Mutex::new(HashMap::new()),
@@ -968,14 +960,14 @@ impl AetherMobileCore {
         let video_slot = Arc::clone(&active_video_tx);
         let peer_stop_slot = Arc::clone(&active_peer_stop);
         let input_flag = Arc::clone(&input_enabled);
-        let secret_key = self.secret_key.clone();
+        let pool = Arc::clone(&self.pool);
         let cb: Arc<dyn MobileHostCallback> = Arc::from(callback);
         let w = screen_width.max(360);
         let h = screen_height.max(640);
 
         self.rt.spawn(async move {
             if let Err(e) = run_mobile_host_loop(
-                secret_key,
+                pool,
                 host_cfg,
                 w,
                 h,
@@ -995,6 +987,7 @@ impl AetherMobileCore {
         });
 
         Ok(Arc::new(MobileHostSession {
+            _runtime: Arc::clone(&self.rt),
             stop_tx,
             shared_endpoint,
             active_video_tx,
@@ -1015,6 +1008,7 @@ struct MobileHostOutboundFrame {
 
 #[derive(uniffi::Object)]
 pub struct MobileHostSession {
+    _runtime: Arc<Runtime>,
     stop_tx: watch::Sender<bool>,
     shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
     active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
@@ -1084,7 +1078,7 @@ impl MobileHostSession {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_mobile_host_loop(
-    secret_key: SecretKey,
+    pool: Arc<EndpointPool>,
     host_cfg: HostConfig,
     screen_w: u32,
     screen_h: u32,
@@ -1096,12 +1090,23 @@ async fn run_mobile_host_loop(
     cb: Arc<dyn MobileHostCallback>,
 ) -> anyhow::Result<()> {
     cb.on_status_changed(true, false, None, "正在启动移动被控服务…".to_string());
-    let endpoint = AetherEndpoint::bind(host_cfg.transport.clone(), Some(secret_key)).await?;
+    let endpoint = pool
+        .acquire(&host_cfg.transport, Role::Host, Some(stop_rx.clone()))
+        .await?;
     if let Ok(mut g) = shared_endpoint.lock() {
         *g = Some(endpoint.clone());
     }
 
-    let relay_online = endpoint.wait_online(Duration::from_secs(6)).await;
+    let relay_online = tokio::select! {
+        online = endpoint.wait_online(Duration::from_secs(6)) => online,
+        _ = wait_mobile_stop(&mut stop_rx) => {
+            if let Ok(mut g) = shared_endpoint.lock() {
+                *g = None;
+            }
+            endpoint.release().await;
+            return Ok(());
+        }
+    };
     cb.on_status_changed(
         true,
         relay_online,
@@ -1120,15 +1125,16 @@ async fn run_mobile_host_loop(
     );
     let desktop_gate = Arc::new(tokio::sync::Mutex::new(()));
     let mut active_desktop_stop: Option<watch::Sender<DesktopSessionState>> = None;
+    // The listener may be stopped while outbound windows still own this endpoint.
+    let mut inbound = tokio::task::JoinSet::new();
+    let (host_lifetime, _) = watch::channel(());
 
     loop {
+        // Reap completed handlers without cancelling a partially accepted handshake.
+        while inbound.try_join_next().is_some() {}
         let conn = tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
+            biased;
+            _ = wait_mobile_stop(&mut stop_rx) => break,
             accepted = endpoint.accept_authorized() => {
                 match accepted {
                     Ok(c) => c,
@@ -1144,8 +1150,12 @@ async fn run_mobile_host_loop(
             let peer_id = conn.remote_id().to_string();
             cb.on_peer_connected(peer_id, "桌面工作台".to_string(), "Desktop".to_string());
             let ctx_c = tunnel_ctx.clone();
-            tokio::spawn(async move {
-                serve_tunnel_connection(conn, ctx_c).await;
+            let mut shutdown = host_lifetime.subscribe();
+            inbound.spawn(async move {
+                tokio::select! {
+                    _ = serve_tunnel_connection(conn.clone(), ctx_c) => {},
+                    _ = shutdown.changed() => conn.close(0, b"mobile host stopped"),
+                }
             });
             continue;
         }
@@ -1164,7 +1174,7 @@ async fn run_mobile_host_loop(
         let video_slot = Arc::clone(&active_video_tx);
         let input_flag = Arc::clone(&input_enabled);
         let cb_c = Arc::clone(&cb);
-        tokio::spawn(async move {
+        inbound.spawn(async move {
             let _guard = gate_c.lock().await;
             run_mobile_desktop_host_session(
                 conn,
@@ -1187,8 +1197,41 @@ async fn run_mobile_host_loop(
     if let Ok(mut g) = shared_endpoint.lock() {
         *g = None;
     }
-    endpoint.close().await;
+    endpoint.set_allowed_peer_ids(Vec::new());
+    drop(host_lifetime);
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        while inbound.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        inbound.shutdown().await;
+    }
+    endpoint.release().await;
     Ok(())
+}
+
+// Keep the viewer's preference separate from the phone owner's input permission.
+// Serialize mode changes and callback delivery across both QUIC input paths.
+#[derive(Default)]
+struct MobileHostInput {
+    view_only: bool,
+    keys: aether_core::platform::input_map::HeldKeyTracker,
+}
+
+impl MobileHostInput {
+    fn allowed(&self, enabled: &AtomicBool) -> bool {
+        !self.view_only && enabled.load(Ordering::Acquire)
+    }
+
+    fn reset(&mut self, cb: &dyn MobileHostCallback) {
+        for event in self.keys.drain_release_events() {
+            if let ReliableInputEvent::Key { hid_usage, .. } = event {
+                cb.on_key_event(hid_usage, false);
+            }
+        }
+        // A regular button-up commits a tap, swipe or Back action on Android.
+        cb.on_pointer_event("cancel".into(), 0.0, 0.0, String::new(), false, 0.0);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1219,15 +1262,22 @@ async fn run_mobile_desktop_host_session(
         is_virtual: false,
         is_primary: true,
     };
-    let session =
-        match host_perform_handshake(&conn, &host_cfg, &host_caps, vec![display], None).await {
+    let session = tokio::select! {
+        biased;
+        _ = stop_rx.changed() => {
+            let state = *stop_rx.borrow();
+            conn.close(state.close_code(), b"mobile host session ended");
+            return;
+        }
+        result = host_perform_handshake(&conn, &host_cfg, &host_caps, vec![display], None) => match result {
             Ok(s) => s,
             Err(e) => {
                 warn!(error = %e, "mobile host handshake failed");
                 conn.close(1, b"handshake failed");
                 return;
             }
-        };
+        },
+    };
 
     let peer_id = conn.remote_id().to_string();
     let client_name = session.client_device_name.clone();
@@ -1275,6 +1325,8 @@ async fn run_mobile_desktop_host_session(
     // 2. Datagram handler (PingProbe reply + PointerMove).
     let conn_dg = conn.clone();
     let cb_dg = Arc::clone(&cb);
+    let host_input = Arc::new(Mutex::new(MobileHostInput::default()));
+    let gate_dg = Arc::clone(&host_input);
     let input_dg = Arc::clone(&input_enabled);
     let dg_task = tokio::spawn(async move {
         let mut reply_seq = 0u32;
@@ -1300,7 +1352,11 @@ async fn run_mobile_desktop_host_session(
                         }
                     }
                 }
-                DatagramKind::PointerMove if input_dg.load(Ordering::Relaxed) => {
+                DatagramKind::PointerMove => {
+                    let Ok(gate) = gate_dg.lock() else { continue };
+                    if !gate.allowed(&input_dg) {
+                        continue;
+                    }
                     if let Ok((_, ptr)) = decode_datagram_payload::<PointerMoveDatagram>(raw) {
                         cb_dg.on_pointer_event(
                             "move".to_string(),
@@ -1320,15 +1376,20 @@ async fn run_mobile_desktop_host_session(
     // 3. Reliable input stream handler (mouse buttons, wheel, keyboard).
     let conn_uni = conn.clone();
     let cb_uni = Arc::clone(&cb);
+    let gate_uni = Arc::clone(&host_input);
     let input_uni = Arc::clone(&input_enabled);
     let uni_task = tokio::spawn(async move {
         while let Ok(ch) = conn_uni.accept_uni_channel().await {
             if let IncomingUniChannel::ReliableInput(mut rx) = ch {
                 let cb_in = Arc::clone(&cb_uni);
+                let gate_in = Arc::clone(&gate_uni);
                 let input_in = Arc::clone(&input_uni);
                 tokio::spawn(async move {
                     while let Ok(Some(ev)) = rx.recv().await {
-                        if !input_in.load(Ordering::Relaxed) {
+                        let Ok(mut gate) = gate_in.lock() else { break };
+                        if !gate.allowed(&input_in)
+                            && !matches!(ev, ReliableInputEvent::ReleaseAllKeys)
+                        {
                             continue;
                         }
                         match ev {
@@ -1362,9 +1423,10 @@ async fn run_mobile_desktop_host_session(
                                 );
                             }
                             ReliableInputEvent::Key { hid_usage, state } => {
+                                gate.keys.record(hid_usage, state);
                                 cb_in.on_key_event(hid_usage, state == KeyState::Pressed);
                             }
-                            ReliableInputEvent::ReleaseAllKeys => {}
+                            ReliableInputEvent::ReleaseAllKeys => gate.reset(cb_in.as_ref()),
                         }
                     }
                 });
@@ -1384,6 +1446,7 @@ async fn run_mobile_desktop_host_session(
     });
 
     let conn_ctrl = conn.clone();
+    let gate_ctrl = Arc::clone(&host_input);
     let cb_ctrl = Arc::clone(&cb);
     let ctrl_recv_task = tokio::spawn(async move {
         while let Ok(Some(msg)) = ctrl_rx.recv().await {
@@ -1412,7 +1475,20 @@ async fn run_mobile_desktop_host_session(
                         }
                     });
                 }
+                ControlMessage::SetInputMode { view_only, .. } => {
+                    let Ok(mut gate) = gate_ctrl.lock() else {
+                        break;
+                    };
+                    gate.view_only = view_only;
+                    if view_only {
+                        gate.reset(cb_ctrl.as_ref());
+                    }
+                }
                 ControlMessage::SendSystemShortcut(sc) => {
+                    let Ok(gate) = gate_ctrl.lock() else { break };
+                    if !gate.allowed(&input_enabled) {
+                        continue;
+                    }
                     let code = match sc {
                         SystemShortcut::ShowDesktop => 0xE3,  // Home
                         SystemShortcut::SwitchWindow => 0x2B, // Recents
@@ -1555,13 +1631,11 @@ impl MobileViewerSession {
             return;
         }
         let tx = self.reliable_tx.clone();
+        // Queue presses before returning, so a later mode reset cannot overtake them.
+        for &code in &hid_usages {
+            self.send_key(code, true);
+        }
         self.rt.spawn(async move {
-            for &code in &hid_usages {
-                let _ = tx.send(ReliableInputEvent::Key {
-                    hid_usage: code,
-                    state: KeyState::Pressed,
-                });
-            }
             tokio::time::sleep(Duration::from_millis(16)).await;
             for &code in hid_usages.iter().rev() {
                 let _ = tx.send(ReliableInputEvent::Key {
@@ -1623,7 +1697,11 @@ impl MobileViewerSession {
     }
 
     pub fn set_view_only(&self, view_only: bool) {
-        self.view_only.store(view_only, Ordering::Relaxed);
+        let was_view_only = self.view_only.swap(view_only, Ordering::AcqRel);
+        if view_only && !was_view_only {
+            // Ordered after the last press, even if the control stream arrives first.
+            let _ = self.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
+        }
         let _ = self.ctrl_cmd_tx.send(ControlMessage::SetInputMode {
             relative_mouse: false,
             view_only,
@@ -1729,7 +1807,7 @@ async fn dial_mobile_peer_for_handover(
 // reason: internal viewer pipeline wiring UniFFI session channels across seamless handovers
 #[allow(clippy::too_many_arguments)]
 async fn run_mobile_viewer_pipeline(
-    secret_key: SecretKey,
+    pool: Arc<EndpointPool>,
     viewer_cfg: ViewerConfig,
     target_addr: EndpointAddr,
     mut reliable_rx: mpsc::UnboundedReceiver<ReliableInputEvent>,
@@ -1739,7 +1817,13 @@ async fn run_mobile_viewer_pipeline(
     mut stop_rx: watch::Receiver<bool>,
     callback: Arc<dyn MobileViewerCallback>,
 ) -> anyhow::Result<String> {
-    let endpoint = AetherEndpoint::bind(viewer_cfg.transport.clone(), Some(secret_key)).await?;
+    let endpoint = pool
+        .acquire(
+            &viewer_cfg.transport,
+            Role::Viewer(target_addr.id),
+            Some(stop_rx.clone()),
+        )
+        .await?;
     let multi_relay_enabled = endpoint.configured_relay_urls().len() >= 2;
     let mut relay_switch_rx = endpoint.subscribe_relay_switches();
 
@@ -1833,7 +1917,7 @@ async fn run_mobile_viewer_pipeline(
         let cycle_started_at = Instant::now();
         let outcome = run_mobile_viewer_single_connection(
             &endpoint,
-            conn,
+            conn.clone(),
             &viewer_cfg,
             &target_addr,
             multi_relay_enabled,
@@ -1852,6 +1936,8 @@ async fn run_mobile_viewer_pipeline(
         )
         .await;
 
+        // Close this cycle's streams even on an early error. Other roles stay connected.
+        conn.close(0, b"mobile viewer cycle ended");
         if cycle_started_at.elapsed() >= Duration::from_secs(10) {
             auto_reconnect_streak = 0;
         }
@@ -1918,7 +2004,7 @@ async fn run_mobile_viewer_pipeline(
     }
     rel_router.abort();
     ptr_router.abort();
-    endpoint.close().await;
+    endpoint.release().await;
     if let Ok(ref reason) = final_result {
         info!(reason = %reason, "mobile viewer pipeline stopped");
     }
@@ -2520,11 +2606,17 @@ impl MobileForwardEntry {
 #[derive(uniffi::Object)]
 pub struct MobileTunnelSession {
     rt: Arc<Runtime>,
-    endpoint: AetherEndpoint,
+    endpoint: Mutex<Option<Lease>>,
     client: TunnelClient,
     info: MobileTunnelInfo,
     ptys: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<PtyClientWriter>>>>,
     forwards: Mutex<HashMap<u64, MobileForwardEntry>>,
+}
+
+impl Drop for MobileTunnelSession {
+    fn drop(&mut self) {
+        self.client.close();
+    }
 }
 
 #[uniffi::export]
@@ -2909,16 +3001,90 @@ impl MobileTunnelSession {
             }
         }
         self.client.close();
-        let ep = self.endpoint.clone();
-        self.rt.spawn(async move {
-            ep.close().await;
-        });
+        if let Ok(mut endpoint) = self.endpoint.lock() {
+            drop(endpoint.take());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_host_requires_both_local_permission_and_viewer_input_mode() {
+        let enabled = AtomicBool::new(true);
+        let mut gate = MobileHostInput::default();
+        assert!(gate.allowed(&enabled));
+        gate.view_only = true;
+        assert!(!gate.allowed(&enabled));
+        enabled.store(false, Ordering::Release);
+        gate.view_only = false;
+        assert!(!gate.allowed(&enabled));
+    }
+
+    #[test]
+    fn entering_view_only_resets_keyboard_and_mouse_before_blocking_more_input() {
+        let (reliable_tx, mut reliable_rx) = mpsc::unbounded_channel();
+        let (pointer_tx, mut pointer_rx) = mpsc::unbounded_channel();
+        let (ctrl_cmd_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (stop_tx, _) = watch::channel(false);
+        let session = MobileViewerSession {
+            rt: Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            ),
+            reliable_tx,
+            pointer_tx,
+            ctrl_cmd_tx,
+            view_only: Arc::new(AtomicBool::new(false)),
+            stop_tx,
+        };
+        session.send_key(0xe0, true);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
+        session.set_view_only(true);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(ControlMessage::SetInputMode {
+                view_only: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            reliable_rx.try_recv(),
+            Ok(ReliableInputEvent::Key {
+                state: KeyState::Pressed,
+                ..
+            })
+        ));
+        assert!(matches!(
+            reliable_rx.try_recv(),
+            Ok(ReliableInputEvent::MouseButton {
+                state: KeyState::Pressed,
+                ..
+            })
+        ));
+        assert_eq!(
+            reliable_rx.try_recv().unwrap(),
+            ReliableInputEvent::ReleaseAllKeys
+        );
+        session.send_key(0xe0, false);
+        session.send_key(4, true);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), false);
+        session.send_mouse_button(0, 0.5, 0.5, "right".into(), true);
+        session.send_pointer_move(0, 0.5, 0.5, 0, 0);
+        session.send_system_shortcut("lock".into());
+        assert!(reliable_rx.try_recv().is_err());
+        assert!(pointer_rx.try_recv().is_err());
+        assert!(ctrl_rx.try_recv().is_err());
+        session.set_view_only(false);
+        session.send_key(4, true);
+        assert!(matches!(
+            reliable_rx.try_recv(),
+            Ok(ReliableInputEvent::Key { hid_usage: 4, .. })
+        ));
+    }
 
     #[test]
     fn mobile_relay_slots_are_preserved_before_trimming() {

@@ -381,6 +381,7 @@ pub struct HostInputTasks {
     pub uni_task: JoinHandle<()>,
     pub dg_task: JoinHandle<()>,
     pub view_only: Arc<AtomicBool>,
+    input_tx: std::sync::mpsc::Sender<ReliableInputEvent>,
     shortcut_tx: Option<std::sync::mpsc::Sender<SystemShortcut>>,
     wake_tx: Option<std::sync::mpsc::SyncSender<()>>,
 }
@@ -393,6 +394,7 @@ impl HostInputTasks {
 
     pub fn shortcut_dispatcher(&self) -> Option<HostShortcutDispatcher> {
         Some(HostShortcutDispatcher {
+            input_tx: self.input_tx.clone(),
             shortcut_tx: self.shortcut_tx.clone()?,
             wake_tx: self.wake_tx.clone()?,
         })
@@ -402,6 +404,7 @@ impl HostInputTasks {
 /// Cloneable handle to trigger one-click OS system shortcuts on the dedicated Host input thread.
 #[derive(Clone)]
 pub struct HostShortcutDispatcher {
+    input_tx: std::sync::mpsc::Sender<ReliableInputEvent>,
     shortcut_tx: std::sync::mpsc::Sender<SystemShortcut>,
     wake_tx: std::sync::mpsc::SyncSender<()>,
 }
@@ -445,9 +448,10 @@ pub fn spawn_host_input_tasks_with_guard(
                 let mut injector = aether_platform::linux::LinuxInputInjector::default();
 
                 while wake_rx.recv().is_ok() {
-                    let blocked = vo_thread.load(Ordering::Relaxed);
                     while let Ok(ev) = rel_rx.try_recv() {
-                        if blocked && !matches!(ev, ReliableInputEvent::ReleaseAllKeys) {
+                        if vo_thread.load(Ordering::Acquire)
+                            && !matches!(ev, ReliableInputEvent::ReleaseAllKeys)
+                        {
                             continue;
                         }
                         if let Err(e) = injector.inject_reliable(ev) {
@@ -455,7 +459,7 @@ pub fn spawn_host_input_tasks_with_guard(
                         }
                     }
                     while let Ok(sc) = sc_rx.try_recv() {
-                        if blocked {
+                        if vo_thread.load(Ordering::Acquire) {
                             continue;
                         }
                         if let Err(e) = execute_system_shortcut(sc, &mut injector) {
@@ -463,7 +467,7 @@ pub fn spawn_host_input_tasks_with_guard(
                         }
                     }
                     let maybe_ptr = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
-                    if !blocked {
+                    if !vo_thread.load(Ordering::Acquire) {
                         if let Some(ptr) = maybe_ptr {
                             let _ = injector.inject_pointer(ptr);
                         }
@@ -539,6 +543,7 @@ pub fn spawn_host_input_tasks_with_guard(
         uni_task,
         dg_task,
         view_only,
+        input_tx: input_reliable_tx,
         shortcut_tx: Some(shortcut_tx),
         wake_tx: Some(input_wake_tx),
     }
@@ -619,6 +624,21 @@ pub struct HostSessionPolicy {
     /// server when `PathMode != DirectP2p`. Defaults to `false` (Relay carries signaling/control
     /// only; media starts automatically once P2P direct link is established).
     pub allow_relay_media: bool,
+}
+
+impl HostSessionPolicy {
+    fn set_view_only(&self, requested: bool) {
+        let blocked = requested || !self.peer_permissions.input_control;
+        let was_blocked = self.view_only_flag.swap(blocked, Ordering::AcqRel);
+        if blocked && !was_blocked {
+            // The control stream may overtake the reliable input stream.
+            // Release on the injection thread even if the viewer never sends its reset.
+            if let Some(dispatch) = &self.shortcut_dispatcher {
+                let _ = dispatch.input_tx.send(ReliableInputEvent::ReleaseAllKeys);
+                let _ = dispatch.wake_tx.try_send(());
+            }
+        }
+    }
 }
 
 impl Default for HostSessionPolicy {
@@ -1898,11 +1918,7 @@ fn spawn_host_control_loop(
                     }
                 }
                 ControlMessage::SetInputMode { view_only, .. } => {
-                    // Never allow a view-only peer to escalate to write control.
-                    let effective_view_only = view_only || !policy.peer_permissions.input_control;
-                    policy
-                        .view_only_flag
-                        .store(effective_view_only, Ordering::Relaxed);
+                    policy.set_view_only(view_only);
                 }
                 ControlMessage::ViewerViewportResize {
                     width,
@@ -2139,6 +2155,40 @@ mod tests {
     use crate::config::{HostConfig, ViewerConfig};
     use crate::negotiation::HostMediaCapabilities;
     use crate::session::{host_perform_handshake, viewer_perform_handshake};
+
+    #[test]
+    fn control_first_releases_held_inputs_and_preserves_host_permissions() {
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        let (shortcut_tx, _) = std::sync::mpsc::channel();
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
+        let mut policy = HostSessionPolicy {
+            shortcut_dispatcher: Some(HostShortcutDispatcher {
+                input_tx,
+                shortcut_tx,
+                wake_tx,
+            }),
+            ..HostSessionPolicy::default()
+        };
+        policy.peer_permissions.input_control = true;
+        policy.set_view_only(true);
+        wake_rx.try_recv().unwrap();
+        assert!(policy.view_only_flag.load(Ordering::Acquire));
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            ReliableInputEvent::ReleaseAllKeys
+        );
+        policy.set_view_only(true);
+        assert!(input_rx.try_recv().is_err());
+        policy.set_view_only(false);
+        assert!(!policy.view_only_flag.load(Ordering::Acquire));
+        policy.peer_permissions.input_control = false;
+        policy.set_view_only(false);
+        assert!(policy.view_only_flag.load(Ordering::Acquire));
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            ReliableInputEvent::ReleaseAllKeys
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn desktop_direct_upgrade_offer_promotes_both_ends_and_requests_keyframe() {

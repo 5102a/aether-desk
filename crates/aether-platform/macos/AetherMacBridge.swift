@@ -879,8 +879,7 @@ private final class MacInputState {
     let source = CGEventSource(stateID: .hidSystemState)
     var pressedKeys: Set<CGKeyCode> = []
     var activeFlags: CGEventFlags = []
-    var leftDown = false
-    var rightDown = false
+    var pressedButtons: Set<UInt8> = []
 
     func flagForKeyCode(_ code: CGKeyCode) -> CGEventFlags? {
         switch code {
@@ -909,10 +908,10 @@ public func aether_mac_inject_pointer(displayId: UInt32, nx: Float, ny: Float) {
     globalInputState.lock.lock()
     let eventType: CGEventType
     let button: CGMouseButton
-    if globalInputState.leftDown {
+    if globalInputState.pressedButtons.contains(0) {
         eventType = .leftMouseDragged
         button = .left
-    } else if globalInputState.rightDown {
+    } else if globalInputState.pressedButtons.contains(1) {
         eventType = .rightMouseDragged
         button = .right
     } else {
@@ -939,8 +938,11 @@ public func aether_mac_inject_mouse_button(
     let isDown = pressed != 0
 
     globalInputState.lock.lock()
-    if buttonCode == 0 { globalInputState.leftDown = isDown }
-    if buttonCode == 1 { globalInputState.rightDown = isDown }
+    if isDown {
+        globalInputState.pressedButtons.insert(buttonCode)
+    } else {
+        globalInputState.pressedButtons.remove(buttonCode)
+    }
     let src = globalInputState.source
     let flags = globalInputState.activeFlags
     globalInputState.lock.unlock()
@@ -1013,11 +1015,21 @@ public func aether_mac_release_all_keys() {
     let keys = Array(globalInputState.pressedKeys)
     globalInputState.pressedKeys.removeAll()
     globalInputState.activeFlags = []
-    globalInputState.leftDown = false
-    globalInputState.rightDown = false
+    let buttons = globalInputState.pressedButtons
+    globalInputState.pressedButtons.removeAll()
     let src = globalInputState.source
     globalInputState.lock.unlock()
 
+    if !buttons.isEmpty, let point = CGEvent(source: nil)?.location {
+        for code in buttons {
+            let type: CGEventType = code == 0 ? .leftMouseUp : (code == 1 ? .rightMouseUp : .otherMouseUp)
+            let button: CGMouseButton = code == 0 ? .left : (code == 1 ? .right : .center)
+            if let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: point, mouseButton: button) {
+                ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(code))
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
     for code in keys {
         if let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
             ev.flags = []
