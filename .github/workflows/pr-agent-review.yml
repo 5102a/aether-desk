@@ -18,7 +18,7 @@ permissions:
   pull-requests: read
   issues: read
   actions: read
-  checks: read
+  checks: write
 
 concurrency:
   group: agent-review-complete-${{ fromJSON(inputs.evidence).head }}
@@ -222,19 +222,11 @@ jobs:
                                      for r in rows]) == e["review_history"], "review history changed")
 
 
-          prior = {"id":150969854418,"run":49079090859,"source":"fc8df0f64814e103526e1cffb310ebf6ac469648","external":"local-v1:16:3ab66dbbadc6215671d7537d579106105b4790f0:8d749102f54531893c7b35eb9857278b9c17edbe:49079090859:1"}
-
-
           def check_runs():
               runs = items("actions/runs?head_sha=" + head, "workflow_runs")
               statuses = items(f"commits/{head}/status", "statuses")
               require(not statuses, "unexpected legacy status")
               check_rows = items(f"commits/{head}/check-runs", "check_runs")
-              earlier = [row for row in check_rows if row["name"] == name]
-              require(len(earlier) == 1 and earlier[0]["id"] == prior["id"] and earlier[0]["external_id"] == prior["external"]
-                      and earlier[0]["app"]["id"] == 15368 and earlier[0]["conclusion"] == "success"
-                      and earlier[0]["head_sha"] == head, "prior receipt")
-              check_rows = [row for row in check_rows if row["name"] != name]
               actual = {r["name"]: r for r in check_rows}
               gates = ["screen", "review", "PR agent publish (bot-v1)", "PR Review Gate"]
               require(len(actual) == len(check_rows) and sorted(actual) == sorted(business + gates),
@@ -255,11 +247,6 @@ jobs:
                           and [(p["number"], p["base"]["sha"], p["head"]["sha"]) for p in r["pull_requests"]] == [(n, base, head)],
                           "wrong revision, actor, run or attempt")
                   executed = items(f"actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs", "jobs")
-                  attached = [j for j in executed if j["name"] == name]
-                  require(len(attached) <= 1 and all(j["id"] == prior["id"] and j["run_id"] == r["id"]
-                          and j["head_sha"] == head and j["run_attempt"] == r["run_attempt"]
-                          and j["conclusion"] == "success" for j in attached), "unexpected summary association")
-                  executed = [j for j in executed if j["name"] != name]
                   require(sorted(j["name"] for j in executed) == sorted(jobs), "unexpected workflow jobs")
                   for job in executed:
                       row = actual[job["name"]]
@@ -322,21 +309,12 @@ jobs:
           text = "\n\n".join(summary)
           with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
               print(text, file=f)
-          only = items(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete&filter=all", "check_runs")
-          require(len(only) == 1 and only[0]["id"] == prior["id"], "receipt conflict")
-          previous = get("actions/runs/" + str(prior["run"]))
-          require(previous["id"] == prior["run"] and previous["head_sha"] == prior["source"] and previous["run_attempt"] == 1
-                  and previous["event"] == "workflow_dispatch" and previous["actor"]["login"] == "5102a"
-                  and previous["triggering_actor"]["login"] == "5102a" and previous["head_branch"] == "ci/independent-review"
-                  and previous["conclusion"] == "failure" and previous["display_title"] == f"local-review-v1-{n}-{head}-{base}"
-                  and prior["external"] == f"local-v1:{n}:{head}:{base}:{prior['run']}:1", "original verification")
-          external = prior["external"]
-          url = f"https://github.com/{repo}/actions/runs/{prior['run']}/attempts/1"
+          require(not items(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete&filter=all", "check_runs"),
+                  "an aggregate already exists")
           record = {"name": name, "head_sha": head, "external_id": external,
                     "details_url": url, "status": "completed", "conclusion": "success",
                     "output": {"title": "Two independent reviews verified", "summary": text}}
-          saved = get("check-runs/" + str(prior["id"]))
-          require(saved["id"] == prior["id"], "wrong check")
+          saved = api(prefix + "check-runs", record)
           for row in (saved, get("check-runs/" + str(saved["id"]))):
               require(row["app"]["id"] == 15368 and row["id"] == saved["id"]
                       and row["details_url"] in (url, f"https://github.com/{repo}/runs/{row['id']}")
