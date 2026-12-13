@@ -165,11 +165,10 @@ pub fn start_tunnel_workspace(
             .with_context(|| format!("直连地址格式无效：{clean_direct}"))?;
         target_addr = target_addr.with_ip_addr(sock);
     }
-    let clean_relay = cfg.relay_url.trim();
-    if !clean_relay.is_empty() {
-        let relay: RelayUrl = clean_relay
+    for relay_s in cfg.all_relay_urls() {
+        let relay: RelayUrl = relay_s
             .parse()
-            .with_context(|| format!("中继 URL 格式无效：{clean_relay}"))?;
+            .with_context(|| format!("中继 URL 格式无效：{relay_s}"))?;
         target_addr = target_addr.with_relay_url(relay);
     }
 
