@@ -20,6 +20,10 @@ public final class AetherMultiWindowClient: @unchecked Sendable {
         self.shortLocalId = core.shortLocalId()
     }
 
+    deinit {
+        closeAll()
+    }
+
     public func setDeviceName(_ name: String) {
         core.setDeviceName(name: name)
     }

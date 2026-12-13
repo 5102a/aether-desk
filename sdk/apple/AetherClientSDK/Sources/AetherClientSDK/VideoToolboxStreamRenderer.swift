@@ -12,6 +12,7 @@ public final class VideoToolboxStreamRenderer: @unchecked Sendable {
     public let displayLayer = AVSampleBufferDisplayLayer()
 
     private let lock = NSLock()
+    private var renderGen: UInt64 = 0
     private var formatDescription: CMVideoFormatDescription?
     private var activeCodec: String = ""
     private var vps: Data?
@@ -25,16 +26,24 @@ public final class VideoToolboxStreamRenderer: @unchecked Sendable {
 
     public func reset() {
         lock.lock()
+        renderGen &+= 1
         formatDescription = nil
         activeCodec = ""
         vps = nil
         sps = nil
         pps = nil
-        lock.unlock()
-
+        // Enqueue flush while holding `lock` so main-queue FIFO ordering strictly precedes any
+        // frame produced by a subsequent connection generation.
         DispatchQueue.main.async { [weak self] in
             self?.displayLayer.flushAndRemoveImage()
         }
+        lock.unlock()
+    }
+
+    private func isCurrentRenderGen(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return renderGen == gen
     }
 
     public func enqueueAnnexBFrame(codec: String, isKeyframe: Bool, timestampUs: UInt64, data: Data) {
@@ -91,8 +100,10 @@ public final class VideoToolboxStreamRenderer: @unchecked Sendable {
             isKeyframe: isKeyframe
         ) else { return }
 
+        let gen = renderGen
         DispatchQueue.main.async { [weak self] in
-            guard let layer = self?.displayLayer else { return }
+            guard let self, self.isCurrentRenderGen(gen) else { return }
+            let layer = self.displayLayer
             if layer.status == .failed {
                 layer.flush()
             }
@@ -195,7 +206,7 @@ public final class VideoToolboxStreamRenderer: @unchecked Sendable {
 
         var timing = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMTime(value: CMTimeValue(timestampUs), timescale: 1_000_000),
+            presentationTimeStamp: CMTime(value: CMTimeValue(clamping: timestampUs), timescale: 1_000_000),
             decodeTimeStamp: .invalid
         )
         var sampleSize = count

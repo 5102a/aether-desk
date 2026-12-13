@@ -74,37 +74,58 @@ public struct AetherConnectTarget: Sendable, Equatable {
         self.privacyScreenOverride = privacyScreenOverride
     }
 
-    /// Encode primary + backup relay URLs in strict priority order for the Rust transport engine.
-    public func effectiveRelayUrlSpec() -> String {
-        var seen = Set<String>()
-        var ordered: [String] = []
+    private func resolvedRelayPairs() -> [(url: String, token: String)] {
         let separators = CharacterSet(charactersIn: ",;\n\r")
-        for raw in relayUrl.components(separatedBy: separators) + backupRelayUrls {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let key = trimmed.lowercased()
+        let rawPrimaryUrls = relayUrl
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let rawPrimaryTokens = relayToken
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let defaultPrimaryTok = rawPrimaryTokens.first ?? ""
+
+        var candidates: [(String, String)] = []
+        for (idx, url) in rawPrimaryUrls.enumerated() {
+            let tok = (idx < rawPrimaryTokens.count && !rawPrimaryTokens[idx].isEmpty)
+                ? rawPrimaryTokens[idx]
+                : defaultPrimaryTok
+            candidates.append((url, tok))
+        }
+        for (idx, rawUrl) in backupRelayUrls.enumerated() {
+            let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !url.isEmpty else { continue }
+            let candTok = idx < backupRelayTokens.count
+                ? backupRelayTokens[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            candidates.append((url, candTok.isEmpty ? defaultPrimaryTok : candTok))
+        }
+
+        var seen = Set<String>()
+        var ordered: [(url: String, token: String)] = []
+        for (url, tok) in candidates {
+            let key = url.lowercased()
             if seen.insert(key).inserted {
-                ordered.append(trimmed)
+                ordered.append((url: url, token: tok))
             }
         }
-        return ordered.joined(separator: ",")
+        return ordered
+    }
+
+    /// Encode primary + backup relay URLs in strict priority order for the Rust transport engine.
+    public func effectiveRelayUrlSpec() -> String {
+        resolvedRelayPairs().map { $0.url }.joined(separator: ",")
     }
 
     /// Encode shared or per-relay auth tokens aligned with `effectiveRelayUrlSpec()`.
     public func effectiveRelayTokenSpec() -> String {
-        let primaryTok = relayToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasDistinctBackup = backupRelayTokens.contains {
-            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let pairs = resolvedRelayPairs()
+        guard !pairs.isEmpty else {
+            return relayToken.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if !hasDistinctBackup {
-            return primaryTok
-        }
-        var tokens = [primaryTok]
-        for idx in backupRelayUrls.indices {
-            let candidate = idx < backupRelayTokens.count
-                ? backupRelayTokens[idx].trimmingCharacters(in: .whitespacesAndNewlines)
-                : ""
-            tokens.append(candidate.isEmpty ? primaryTok : candidate)
+        let tokens = pairs.map { $0.token }
+        if Set(tokens).count <= 1 {
+            return tokens[0]
         }
         return tokens.joined(separator: ",")
     }
@@ -112,7 +133,7 @@ public struct AetherConnectTarget: Sendable, Equatable {
 
 /// Pure-Swift immutable snapshot of a single remote-desktop stream slot (works identically in
 /// SwiftUI, UIKit, AppKit, and visionOS RealityKit windows).
-public struct AetherStreamState: Sendable, Equatable {
+public struct AetherStreamState: @unchecked Sendable, Equatable {
     public let slotId: String
     public var hostId: String
     public var connectionState: AetherConnectionState

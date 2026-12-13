@@ -113,9 +113,12 @@ public enum AppleKeyToHidMapper {
         macKeyCodeToHid[keyCode]
     }
 
-    /// Map a printable US-QWERTY ASCII character (plus `\n`, `\t`) to `(hidUsage, shiftRequired)`.
+    /// Map a printable US-QWERTY ASCII character (plus `\n`, `\r`, `\r\n`, `\t`) to `(hidUsage, shiftRequired)`.
     /// Returns `nil` for non-ASCII characters (callers should sync those via remote clipboard).
     public static func fromAsciiChar(_ ch: Character) -> (hidUsage: UInt16, shift: Bool)? {
+        if ch == "\r\n" {
+            return (0x28, false)
+        }
         guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return nil }
         switch scalar.value {
         case 0x61...0x7A: return (UInt16(0x04 + (scalar.value - 0x61)), false) // a-z

@@ -2,7 +2,98 @@ import AVFoundation
 import Foundation
 import AetherClientFFI
 
-/// Independent remote-desktop stream bound to one window/slot on iOS, iPadOS, macOS, or visionOS.
+internal protocol SlotViewerSessionProtocol: AnyObject, Sendable {
+    func disconnect()
+    func sendPointerMove(displayId: UInt32, x: Float, y: Float, dx: Int16, dy: Int16)
+    func sendMouseButton(displayId: UInt32, x: Float, y: Float, button: String, pressed: Bool)
+    func sendMouseWheel(displayId: UInt32, x: Float, y: Float, deltaX: Float, deltaY: Float)
+    func sendKey(hidUsage: UInt16, pressed: Bool)
+    func sendShortcutSequence(hidUsages: [UInt16])
+    func sendSystemShortcut(name: String)
+    func sendClipboardText(text: String)
+    func selectDisplay(displayId: UInt32)
+    func updateQuality(qualityPreset: String, targetFps: UInt16)
+    func setViewOnly(viewOnly: Bool)
+    func setPrivacyScreen(enabled: Bool)
+    func requestKeyframe(displayId: UInt32)
+    func sendPowerAction(action: String)
+}
+
+internal protocol SlotViewerCoreProtocol: Sendable {
+    func connectViewer(
+        hostId: String,
+        directAddr: String,
+        relayUrl: String,
+        relayToken: String,
+        qualityPreset: String,
+        targetFps: UInt16,
+        viewOnly: Bool,
+        callback: MobileViewerCallback
+    ) throws -> SlotViewerSessionProtocol
+}
+
+internal protocol SlotVideoSinkProtocol: AnyObject, Sendable {
+    func reset()
+    func enqueueAnnexBFrame(codec: String, isKeyframe: Bool, timestampUs: UInt64, data: Data)
+}
+
+private final class RealSlotViewerSession: SlotViewerSessionProtocol, @unchecked Sendable {
+    private let inner: MobileViewerSession
+    init(_ inner: MobileViewerSession) { self.inner = inner }
+    func disconnect() { inner.disconnect() }
+    func sendPointerMove(displayId: UInt32, x: Float, y: Float, dx: Int16, dy: Int16) {
+        inner.sendPointerMove(displayId: displayId, x: x, y: y, dx: dx, dy: dy)
+    }
+    func sendMouseButton(displayId: UInt32, x: Float, y: Float, button: String, pressed: Bool) {
+        inner.sendMouseButton(displayId: displayId, x: x, y: y, button: button, pressed: pressed)
+    }
+    func sendMouseWheel(displayId: UInt32, x: Float, y: Float, deltaX: Float, deltaY: Float) {
+        inner.sendMouseWheel(displayId: displayId, x: x, y: y, deltaX: deltaX, deltaY: deltaY)
+    }
+    func sendKey(hidUsage: UInt16, pressed: Bool) { inner.sendKey(hidUsage: hidUsage, pressed: pressed) }
+    func sendShortcutSequence(hidUsages: [UInt16]) { inner.sendShortcutSequence(hidUsages: hidUsages) }
+    func sendSystemShortcut(name: String) { inner.sendSystemShortcut(name: name) }
+    func sendClipboardText(text: String) { inner.sendClipboardText(text: text) }
+    func selectDisplay(displayId: UInt32) { inner.selectDisplay(displayId: displayId) }
+    func updateQuality(qualityPreset: String, targetFps: UInt16) {
+        inner.updateQuality(qualityPreset: qualityPreset, targetFps: targetFps)
+    }
+    func setViewOnly(viewOnly: Bool) { inner.setViewOnly(viewOnly: viewOnly) }
+    func setPrivacyScreen(enabled: Bool) { inner.setPrivacyScreen(enabled: enabled) }
+    func requestKeyframe(displayId: UInt32) { inner.requestKeyframe(displayId: displayId) }
+    func sendPowerAction(action: String) { inner.sendPowerAction(action: action) }
+}
+
+private final class RealSlotViewerCore: SlotViewerCoreProtocol, @unchecked Sendable {
+    private let core: AetherMobileCore
+    init(_ core: AetherMobileCore) { self.core = core }
+    func connectViewer(
+        hostId: String,
+        directAddr: String,
+        relayUrl: String,
+        relayToken: String,
+        qualityPreset: String,
+        targetFps: UInt16,
+        viewOnly: Bool,
+        callback: MobileViewerCallback
+    ) throws -> SlotViewerSessionProtocol {
+        let sess = try core.connectViewer(
+            hostId: hostId,
+            directAddr: directAddr,
+            relayUrl: relayUrl,
+            relayToken: relayToken,
+            qualityPreset: qualityPreset,
+            targetFps: targetFps,
+            viewOnly: viewOnly,
+            callback: callback
+        )
+        return RealSlotViewerSession(sess)
+    }
+}
+
+extension VideoToolboxStreamRenderer: SlotVideoSinkProtocol {}
+
+/// Independent remote-desktop stream bound to one window/slot on iOS, iPadOS, or macOS.
 ///
 /// Owns its own `VideoToolboxStreamRenderer` and `MobileViewerSession`, allowing multiple PC/Mac
 /// displays to stream concurrently into distinct windows and hot-swapping output layers cleanly.
@@ -10,18 +101,44 @@ public final class AetherStreamSlot: @unchecked Sendable {
     public let slotId: String
     public let renderer = VideoToolboxStreamRenderer()
 
-    private let core: AetherMobileCore
+    private let core: SlotViewerCoreProtocol
+    private let videoSink: SlotVideoSinkProtocol
+    private let dialSyncForTests: Bool
     private let lock = NSLock()
-    private var session: MobileViewerSession?
+    private var session: SlotViewerSessionProtocol?
     private var connectGen: UInt64 = 0
+    private var connectedGen: UInt64 = 0
+    private var pendingInitialDisplayId: UInt32?
+    private var pendingSelectDisplay: Bool = false
+    private var pendingPrivacyOverride: Bool?
+    private var released: Bool = false
     private var currentState: AetherStreamState
     private var stateContinuations: [UUID: AsyncStream<AetherStreamState>.Continuation] = [:]
     private var clipboardContinuations: [UUID: AsyncStream<String>.Continuation] = [:]
 
     public init(slotId: String, core: AetherMobileCore) {
         self.slotId = slotId
-        self.core = core
+        self.core = RealSlotViewerCore(core)
+        self.videoSink = self.renderer
+        self.dialSyncForTests = false
         self.currentState = AetherStreamState(slotId: slotId)
+    }
+
+    internal init(
+        slotId: String,
+        core: SlotViewerCoreProtocol,
+        videoSink: SlotVideoSinkProtocol,
+        dialSyncForTests: Bool = true
+    ) {
+        self.slotId = slotId
+        self.core = core
+        self.videoSink = videoSink
+        self.dialSyncForTests = dialSyncForTests
+        self.currentState = AetherStreamState(slotId: slotId)
+    }
+
+    deinit {
+        release()
     }
 
     public var stateSnapshot: AetherStreamState {
@@ -40,10 +157,17 @@ public final class AetherStreamSlot: @unchecked Sendable {
         return AsyncStream { continuation in
             lock.lock()
             let initial = currentState
-            stateContinuations[id] = continuation
+            let isReleased = released
+            if !isReleased {
+                stateContinuations[id] = continuation
+            }
             lock.unlock()
 
             continuation.yield(initial)
+            if isReleased {
+                continuation.finish()
+                return
+            }
             continuation.onTermination = { [weak self] _ in
                 self?.removeStateContinuation(id)
             }
@@ -55,9 +179,16 @@ public final class AetherStreamSlot: @unchecked Sendable {
         let id = UUID()
         return AsyncStream { continuation in
             lock.lock()
-            clipboardContinuations[id] = continuation
+            let isReleased = released
+            if !isReleased {
+                clipboardContinuations[id] = continuation
+            }
             lock.unlock()
 
+            if isReleased {
+                continuation.finish()
+                return
+            }
             continuation.onTermination = { [weak self] _ in
                 self?.removeClipboardContinuation(id)
             }
@@ -65,25 +196,44 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     public func connect(target: AetherConnectTarget) {
-        disconnectInternal(nextState: .connecting)
+        let oldSession: SlotViewerSessionProtocol?
+        let gen: UInt64
+        let snapshot: AetherStreamState
+        let conts: [AsyncStream<AetherStreamState>.Continuation]
+
         lock.lock()
+        guard !released else {
+            lock.unlock()
+            return
+        }
+        oldSession = session
+        session = nil
         connectGen &+= 1
-        let gen = connectGen
+        gen = connectGen
+        connectedGen = 0
+        pendingInitialDisplayId = nil
+        pendingSelectDisplay = false
+        pendingPrivacyOverride = target.privacyScreenOverride
+        videoSink.reset()
+        currentState = AetherStreamState(
+            slotId: slotId,
+            hostId: target.hostId,
+            connectionState: .connecting,
+            qualityPreset: target.qualityPreset,
+            targetFps: target.targetFps,
+            viewOnly: target.viewOnly
+        )
+        snapshot = currentState
+        conts = Array(stateContinuations.values)
         lock.unlock()
 
-        updateState { st in
-            st.hostId = target.hostId
-            st.connectionState = .connecting
-            st.qualityPreset = target.qualityPreset
-            st.targetFps = target.targetFps
-            st.viewOnly = target.viewOnly
-            st.lastError = nil
-            st.hostNotice = nil
-        }
+        oldSession?.disconnect()
+        conts.forEach { $0.yield(snapshot) }
 
         let bridge = CallbackBridge(slot: self, gen: gen, target: target)
         let coreRef = core
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let performDial: @Sendable () -> Void = { [weak self] in
+            guard let self, self.isCurrentActiveGen(gen) else { return }
             do {
                 let opened = try coreRef.connectViewer(
                     hostId: target.hostId,
@@ -95,40 +245,54 @@ public final class AetherStreamSlot: @unchecked Sendable {
                     viewOnly: target.viewOnly,
                     callback: bridge
                 )
-                guard let self else {
+                var stale = false
+                var replayDisplayId: UInt32?
+                var replaySelect = false
+                var replayPrivacy: Bool?
+
+                self.lock.lock()
+                if self.released || self.connectGen != gen {
+                    stale = true
+                } else {
+                    self.session = opened
+                    if self.connectedGen == gen, let pendingDisp = self.pendingInitialDisplayId {
+                        replayDisplayId = pendingDisp
+                        replaySelect = self.pendingSelectDisplay
+                        replayPrivacy = self.pendingPrivacyOverride
+                    }
+                }
+                self.lock.unlock()
+
+                if stale {
                     opened.disconnect()
                     return
                 }
-                self.lock.lock()
-                let stillCurrent = (self.connectGen == gen)
-                if stillCurrent {
-                    self.session = opened
-                }
-                self.lock.unlock()
-                if !stillCurrent {
-                    opened.disconnect()
+                if let dispId = replayDisplayId {
+                    Self.applyInitialSessionCommands(
+                        opened,
+                        initialId: dispId,
+                        shouldSelectDisplay: replaySelect,
+                        privacyOverride: replayPrivacy
+                    )
                 }
             } catch {
-                self?.handleConnectError(gen: gen, message: error.localizedDescription)
+                self.handleConnectError(gen: gen, message: error.localizedDescription)
             }
+        }
+
+        if dialSyncForTests {
+            performDial()
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async(execute: performDial)
         }
     }
 
     public func disconnect() {
-        disconnectInternal(nextState: .disconnected)
+        disconnectInternal(nextState: .disconnected, markReleased: false)
     }
 
     public func release() {
-        disconnectInternal(nextState: .disconnected)
-        renderer.reset()
-        lock.lock()
-        let stateConts = Array(stateContinuations.values)
-        let clipConts = Array(clipboardContinuations.values)
-        stateContinuations.removeAll()
-        clipboardContinuations.removeAll()
-        lock.unlock()
-        stateConts.forEach { $0.finish() }
-        clipConts.forEach { $0.finish() }
+        disconnectInternal(nextState: .disconnected, markReleased: true)
     }
 
     // MARK: - Pointer, Mouse & Keyboard Input
@@ -149,24 +313,38 @@ public final class AetherStreamSlot: @unchecked Sendable {
     public func sendPointerMove(normX: Float, normY: Float, dx: Int16 = 0, dy: Int16 = 0) {
         let clampedX = min(max(normX, 0), 1)
         let clampedY = min(max(normY, 0), 1)
-        updateState {
-            $0.cursorNormX = clampedX
-            $0.cursorNormY = clampedY
+        lock.lock()
+        guard let sess = session else {
+            lock.unlock()
+            return
         }
-        let st = stateSnapshot
-        activeSession()?.sendPointerMove(displayId: st.activeDisplayId, x: clampedX, y: clampedY, dx: dx, dy: dy)
+        currentState.cursorNormX = clampedX
+        currentState.cursorNormY = clampedY
+        let dispId = currentState.activeDisplayId
+        let snapshot = currentState
+        let conts = Array(stateContinuations.values)
+        lock.unlock()
+        conts.forEach { $0.yield(snapshot) }
+        sess.sendPointerMove(displayId: dispId, x: clampedX, y: clampedY, dx: dx, dy: dy)
     }
 
     public func sendMouseButton(normX: Float, normY: Float, button: AetherMouseButton, pressed: Bool) {
         let clampedX = min(max(normX, 0), 1)
         let clampedY = min(max(normY, 0), 1)
-        updateState {
-            $0.cursorNormX = clampedX
-            $0.cursorNormY = clampedY
+        lock.lock()
+        guard let sess = session else {
+            lock.unlock()
+            return
         }
-        let st = stateSnapshot
-        activeSession()?.sendMouseButton(
-            displayId: st.activeDisplayId,
+        currentState.cursorNormX = clampedX
+        currentState.cursorNormY = clampedY
+        let dispId = currentState.activeDisplayId
+        let snapshot = currentState
+        let conts = Array(stateContinuations.values)
+        lock.unlock()
+        conts.forEach { $0.yield(snapshot) }
+        sess.sendMouseButton(
+            displayId: dispId,
             x: clampedX,
             y: clampedY,
             button: button.rawValue,
@@ -180,10 +358,16 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     public func sendMouseScroll(normX: Float? = nil, normY: Float? = nil, deltaX: Float = 0, deltaY: Float = 0) {
-        let st = stateSnapshot
-        let x = min(max(normX ?? st.cursorNormX, 0), 1)
-        let y = min(max(normY ?? st.cursorNormY, 0), 1)
-        activeSession()?.sendMouseWheel(displayId: st.activeDisplayId, x: x, y: y, deltaX: deltaX, deltaY: deltaY)
+        lock.lock()
+        guard let sess = session else {
+            lock.unlock()
+            return
+        }
+        let dispId = currentState.activeDisplayId
+        let x = min(max(normX ?? currentState.cursorNormX, 0), 1)
+        let y = min(max(normY ?? currentState.cursorNormY, 0), 1)
+        lock.unlock()
+        sess.sendMouseWheel(displayId: dispId, x: x, y: y, deltaX: deltaX, deltaY: deltaY)
     }
 
     public func sendHidKey(hidUsage: UInt16, pressed: Bool) {
@@ -193,18 +377,24 @@ public final class AetherStreamSlot: @unchecked Sendable {
     @discardableResult
     public func sendMacKeyCode(_ keyCode: UInt16, pressed: Bool) -> Bool {
         guard let hid = AppleKeyToHidMapper.fromMacKeyCode(keyCode) else { return false }
-        activeSession()?.sendKey(hidUsage: hid, pressed: pressed)
+        guard let sess = activeSession() else { return false }
+        sess.sendKey(hidUsage: hid, pressed: pressed)
         return true
     }
 
     /// Type ASCII text as HID keystrokes, or sync via remote clipboard if non-ASCII characters exist.
     @discardableResult
     public func sendText(_ text: String) -> Bool {
-        guard let sess = activeSession() else { return false }
+        lock.lock()
+        let sess = session
+        let isViewOnly = currentState.viewOnly
+        lock.unlock()
+        guard let sess, !isViewOnly else { return false }
         guard !text.isEmpty else { return true }
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
         var mapped: [(UInt16, Bool)] = []
-        mapped.reserveCapacity(text.count)
-        for ch in text {
+        mapped.reserveCapacity(normalized.count)
+        for ch in normalized {
             guard let pair = AppleKeyToHidMapper.fromAsciiChar(ch) else {
                 sess.sendClipboardText(text: text)
                 return false
@@ -221,9 +411,10 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     public func sendVirtualShortcut(_ name: String) {
+        guard let sess = activeSession() else { return }
         let seq = virtualShortcutHidSequence(shortcutName: name)
         if !seq.isEmpty {
-            activeSession()?.sendShortcutSequence(hidUsages: seq)
+            sess.sendShortcutSequence(hidUsages: seq)
         }
     }
 
@@ -239,28 +430,42 @@ public final class AetherStreamSlot: @unchecked Sendable {
     // MARK: - Session Controls
 
     public func selectDisplay(_ displayId: UInt32) {
-        updateState { st in
-            st.activeDisplayId = displayId
-            if let d = st.displays.first(where: { $0.displayId == displayId }) {
-                st.displayWidth = max(Int(d.width), 320)
-                st.displayHeight = max(Int(d.height), 240)
-            }
+        lock.lock()
+        currentState.activeDisplayId = displayId
+        if let d = currentState.displays.first(where: { $0.displayId == displayId }) {
+            currentState.displayWidth = max(Int(d.width), 320)
+            currentState.displayHeight = max(Int(d.height), 240)
         }
-        activeSession()?.selectDisplay(displayId: displayId)
+        let snapshot = currentState
+        let conts = Array(stateContinuations.values)
+        let sess = session
+        lock.unlock()
+        conts.forEach { $0.yield(snapshot) }
+        sess?.selectDisplay(displayId: displayId)
     }
 
     public func updateQuality(qualityPreset: String, targetFps: Int) {
         let clamped = min(max(targetFps, 1), 240)
-        updateState {
-            $0.qualityPreset = qualityPreset
-            $0.targetFps = clamped
-        }
-        activeSession()?.updateQuality(qualityPreset: qualityPreset, targetFps: UInt16(clamped))
+        lock.lock()
+        currentState.qualityPreset = qualityPreset
+        currentState.targetFps = clamped
+        let snapshot = currentState
+        let conts = Array(stateContinuations.values)
+        let sess = session
+        lock.unlock()
+        conts.forEach { $0.yield(snapshot) }
+        sess?.updateQuality(qualityPreset: qualityPreset, targetFps: UInt16(clamped))
     }
 
     public func setViewOnly(_ viewOnly: Bool) {
-        updateState { $0.viewOnly = viewOnly }
-        activeSession()?.setViewOnly(viewOnly: viewOnly)
+        lock.lock()
+        currentState.viewOnly = viewOnly
+        let snapshot = currentState
+        let conts = Array(stateContinuations.values)
+        let sess = session
+        lock.unlock()
+        conts.forEach { $0.yield(snapshot) }
+        sess?.setViewOnly(viewOnly: viewOnly)
     }
 
     public func setPrivacyScreen(_ enabled: Bool) {
@@ -268,7 +473,11 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     public func requestKeyframe() {
-        activeSession()?.requestKeyframe(displayId: stateSnapshot.activeDisplayId)
+        lock.lock()
+        let sess = session
+        let dispId = currentState.activeDisplayId
+        lock.unlock()
+        sess?.requestKeyframe(displayId: dispId)
     }
 
     public func sendPowerAction(_ action: String) {
@@ -277,20 +486,39 @@ public final class AetherStreamSlot: @unchecked Sendable {
 
     // MARK: - Internal Helpers
 
-    private func activeSession() -> MobileViewerSession? {
+    private static func applyInitialSessionCommands(
+        _ sess: SlotViewerSessionProtocol,
+        initialId: UInt32,
+        shouldSelectDisplay: Bool,
+        privacyOverride: Bool?
+    ) {
+        if shouldSelectDisplay {
+            sess.selectDisplay(displayId: initialId)
+        }
+        if let privacy = privacyOverride {
+            sess.setPrivacyScreen(enabled: privacy)
+        }
+        sess.requestKeyframe(displayId: initialId)
+    }
+
+    private func activeSession() -> SlotViewerSessionProtocol? {
         lock.lock()
         defer { lock.unlock() }
         return session
     }
 
-    private func isCurrentGen(_ gen: UInt64) -> Bool {
+    private func isCurrentActiveGen(_ gen: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return connectGen == gen
+        return !released && connectGen == gen
     }
 
-    private func updateState(_ mutate: (inout AetherStreamState) -> Void) {
+    private func updateStateIfCurrent(gen: UInt64, _ mutate: (inout AetherStreamState) -> Void) {
         lock.lock()
+        guard !released, connectGen == gen else {
+            lock.unlock()
+            return
+        }
         mutate(&currentState)
         let snapshot = currentState
         let conts = Array(stateContinuations.values)
@@ -298,8 +526,12 @@ public final class AetherStreamSlot: @unchecked Sendable {
         conts.forEach { $0.yield(snapshot) }
     }
 
-    private func emitClipboard(_ text: String) {
+    private func emitClipboardIfCurrent(gen: UInt64, text: String) {
         lock.lock()
+        guard !released, connectGen == gen else {
+            lock.unlock()
+            return
+        }
         let conts = Array(clipboardContinuations.values)
         lock.unlock()
         conts.forEach { $0.yield(text) }
@@ -318,24 +550,55 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     private func handleConnectError(gen: UInt64, message: String) {
-        guard isCurrentGen(gen) else { return }
-        updateState {
-            $0.connectionState = .error
-            $0.lastError = message
+        lock.lock()
+        guard !released, connectGen == gen else {
+            lock.unlock()
+            return
         }
+        connectGen &+= 1
+        session = nil
+        connectedGen = 0
+        pendingInitialDisplayId = nil
+        currentState.connectionState = .error
+        currentState.telemetry = nil
+        currentState.lastError = message
+        let snapshot = currentState
+        let conts = Array(stateContinuations.values)
+        lock.unlock()
+        conts.forEach { $0.yield(snapshot) }
     }
 
-    private func disconnectInternal(nextState: AetherConnectionState) {
+    private func disconnectInternal(nextState: AetherConnectionState, markReleased: Bool) {
         lock.lock()
+        if markReleased {
+            released = true
+        }
         connectGen &+= 1
+        connectedGen = 0
+        pendingInitialDisplayId = nil
         let old = session
         session = nil
+        videoSink.reset()
+        currentState.connectionState = nextState
+        currentState.telemetry = nil
+        let snapshot = currentState
+        let stateConts = Array(stateContinuations.values)
+        let clipConts: [AsyncStream<String>.Continuation]
+        if markReleased {
+            clipConts = Array(clipboardContinuations.values)
+            stateContinuations.removeAll()
+            clipboardContinuations.removeAll()
+        } else {
+            clipConts = []
+        }
         lock.unlock()
+
         old?.disconnect()
-        renderer.reset()
-        updateState {
-            $0.connectionState = nextState
-            $0.telemetry = nil
+        if markReleased {
+            stateConts.forEach { $0.finish() }
+            clipConts.forEach { $0.finish() }
+        } else {
+            stateConts.forEach { $0.yield(snapshot) }
         }
     }
 
@@ -351,7 +614,7 @@ public final class AetherStreamSlot: @unchecked Sendable {
         }
 
         func onConnected(info: MobileViewerConnectInfo) {
-            guard let slot, slot.isCurrentGen(gen) else { return }
+            guard let slot else { return }
             let initialId: UInt32
             if let wanted = target.initialDisplayId, info.displays.contains(where: { $0.displayId == wanted }) {
                 initialId = wanted
@@ -361,80 +624,137 @@ public final class AetherStreamSlot: @unchecked Sendable {
                     ?? 0
             }
             let activeDisp = info.displays.first(where: { $0.displayId == initialId })
+            let shouldSelect = (target.initialDisplayId != nil && activeDisp != nil)
             let width = max(Int(activeDisp?.width ?? info.displayWidth), 320)
             let height = max(Int(activeDisp?.height ?? info.displayHeight), 240)
 
-            slot.updateState { st in
-                st.connectionState = .connected
-                st.hostName = info.hostName
-                st.hostOs = info.hostOs
-                st.codec = info.codec
-                st.displayWidth = width
-                st.displayHeight = height
-                st.activeDisplayId = initialId
-                st.displays = info.displays
-                st.connectedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-                st.lastError = nil
+            let activeSess: SlotViewerSessionProtocol?
+            let snapshot: AetherStreamState
+            let conts: [AsyncStream<AetherStreamState>.Continuation]
+
+            slot.lock.lock()
+            guard !slot.released, slot.connectGen == gen else {
+                slot.lock.unlock()
+                return
             }
-            if target.initialDisplayId != nil && activeDisp != nil {
-                slot.activeSession()?.selectDisplay(displayId: initialId)
+            slot.currentState.connectionState = .connected
+            slot.currentState.hostName = info.hostName
+            slot.currentState.hostOs = info.hostOs
+            slot.currentState.codec = info.codec
+            slot.currentState.displayWidth = width
+            slot.currentState.displayHeight = height
+            slot.currentState.activeDisplayId = initialId
+            slot.currentState.displays = info.displays
+            slot.currentState.connectedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            slot.currentState.lastError = nil
+            slot.connectedGen = gen
+            slot.pendingInitialDisplayId = initialId
+            slot.pendingSelectDisplay = shouldSelect
+            activeSess = slot.session
+            snapshot = slot.currentState
+            conts = Array(slot.stateContinuations.values)
+            slot.lock.unlock()
+
+            if let activeSess {
+                AetherStreamSlot.applyInitialSessionCommands(
+                    activeSess,
+                    initialId: initialId,
+                    shouldSelectDisplay: shouldSelect,
+                    privacyOverride: target.privacyScreenOverride
+                )
             }
-            if let privacy = target.privacyScreenOverride {
-                slot.activeSession()?.setPrivacyScreen(enabled: privacy)
-            }
-            slot.activeSession()?.requestKeyframe(displayId: initialId)
+            conts.forEach { $0.yield(snapshot) }
         }
 
         func onVideoFrame(frame: MobileEncodedFrame) {
-            guard let slot, slot.isCurrentGen(gen) else { return }
-            slot.renderer.enqueueAnnexBFrame(
+            guard let slot else { return }
+            slot.lock.lock()
+            guard !slot.released, slot.connectGen == gen else {
+                slot.lock.unlock()
+                return
+            }
+            slot.videoSink.enqueueAnnexBFrame(
                 codec: frame.codec,
                 isKeyframe: frame.isKeyframe,
                 timestampUs: frame.timestampUs,
                 data: frame.payload
             )
+            slot.lock.unlock()
         }
 
         func onDisplaysUpdated(displays: [MobileDisplayInfo]) {
-            guard let slot, slot.isCurrentGen(gen) else { return }
-            slot.updateState { st in
-                st.displays = displays
-                if let active = displays.first(where: { $0.displayId == st.activeDisplayId }) ?? displays.first {
-                    st.displayWidth = max(Int(active.width), 320)
-                    st.displayHeight = max(Int(active.height), 240)
+            guard let slot else { return }
+            var keyframeSess: SlotViewerSessionProtocol?
+            var keyframeDispId: UInt32 = 0
+            let snapshot: AetherStreamState
+            let conts: [AsyncStream<AetherStreamState>.Continuation]
+
+            slot.lock.lock()
+            guard !slot.released, slot.connectGen == gen else {
+                slot.lock.unlock()
+                return
+            }
+            let prevDispId = slot.currentState.activeDisplayId
+            let prevW = slot.currentState.displayWidth
+            let prevH = slot.currentState.displayHeight
+            slot.currentState.displays = displays
+            if let active = displays.first(where: { $0.displayId == prevDispId }) ?? displays.first {
+                slot.currentState.activeDisplayId = active.displayId
+                slot.currentState.displayWidth = max(Int(active.width), 320)
+                slot.currentState.displayHeight = max(Int(active.height), 240)
+                if active.displayId != prevDispId
+                    || slot.currentState.displayWidth != prevW
+                    || slot.currentState.displayHeight != prevH
+                {
+                    keyframeSess = slot.session
+                    keyframeDispId = active.displayId
                 }
             }
+            snapshot = slot.currentState
+            conts = Array(slot.stateContinuations.values)
+            slot.lock.unlock()
+
+            keyframeSess?.requestKeyframe(displayId: keyframeDispId)
+            conts.forEach { $0.yield(snapshot) }
         }
 
         func onTelemetry(telemetry: MobileTelemetry) {
-            guard let slot, slot.isCurrentGen(gen) else { return }
-            slot.updateState { $0.telemetry = telemetry }
+            slot?.updateStateIfCurrent(gen: gen) { $0.telemetry = telemetry }
         }
 
         func onClipboardText(text: String) {
-            guard let slot, slot.isCurrentGen(gen) else { return }
-            slot.emitClipboard(text)
+            slot?.emitClipboardIfCurrent(gen: gen, text: text)
         }
 
         func onPrivacyState(active: Bool) {
-            guard let slot, slot.isCurrentGen(gen) else { return }
-            slot.updateState { $0.privacyActive = active }
+            slot?.updateStateIfCurrent(gen: gen) { $0.privacyActive = active }
         }
 
         func onHostNotice(level: UInt8, message: String) {
-            guard let slot, slot.isCurrentGen(gen) else { return }
-            slot.updateState { $0.hostNotice = message.isEmpty ? nil : message }
+            slot?.updateStateIfCurrent(gen: gen) { $0.hostNotice = message.isEmpty ? nil : message }
         }
 
         func onDisconnected(reason: String) {
-            guard let slot, slot.isCurrentGen(gen) else { return }
+            guard let slot else { return }
+            let snapshot: AetherStreamState
+            let conts: [AsyncStream<AetherStreamState>.Continuation]
             slot.lock.lock()
-            slot.session = nil
-            slot.lock.unlock()
-            slot.updateState {
-                $0.connectionState = .disconnected
-                $0.lastError = reason.isEmpty ? nil : reason
+            guard !slot.released, slot.connectGen == gen else {
+                slot.lock.unlock()
+                return
             }
+            slot.connectGen &+= 1
+            slot.session = nil
+            slot.connectedGen = 0
+            slot.pendingInitialDisplayId = nil
+            slot.videoSink.reset()
+            slot.currentState.connectionState = .disconnected
+            slot.currentState.telemetry = nil
+            slot.currentState.lastError = reason.isEmpty ? nil : reason
+            snapshot = slot.currentState
+            conts = Array(slot.stateContinuations.values)
+            slot.lock.unlock()
+            conts.forEach { $0.yield(snapshot) }
         }
     }
 }

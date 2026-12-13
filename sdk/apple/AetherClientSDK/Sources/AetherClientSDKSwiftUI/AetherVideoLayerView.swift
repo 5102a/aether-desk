@@ -29,18 +29,26 @@ public struct AetherVideoLayerView: UIViewRepresentable {
         private weak var attachedLayer: AVSampleBufferDisplayLayer?
 
         public func attach(layer: AVSampleBufferDisplayLayer) {
-            if attachedLayer !== layer {
-                attachedLayer?.removeFromSuperlayer()
-                layer.removeFromSuperlayer()
-                self.layer.addSublayer(layer)
+            if attachedLayer !== layer || layer.superlayer !== self.layer {
+                if let prev = attachedLayer, prev !== layer, prev.superlayer === self.layer {
+                    prev.removeFromSuperlayer()
+                }
+                if layer.superlayer !== self.layer {
+                    layer.removeFromSuperlayer()
+                    self.layer.addSublayer(layer)
+                }
                 attachedLayer = layer
             }
-            layer.frame = bounds
+            if layer.superlayer === self.layer {
+                layer.frame = bounds
+            }
         }
 
         public override func layoutSubviews() {
             super.layoutSubviews()
-            attachedLayer?.frame = bounds
+            if let attached = attachedLayer, attached.superlayer === self.layer {
+                attached.frame = bounds
+            }
         }
     }
 }
@@ -81,18 +89,27 @@ public struct AetherVideoLayerView: NSViewRepresentable {
 
         public func attach(layer: AVSampleBufferDisplayLayer) {
             wantsLayer = true
-            if attachedLayer !== layer {
-                attachedLayer?.removeFromSuperlayer()
-                layer.removeFromSuperlayer()
-                self.layer?.addSublayer(layer)
+            guard let hostLayer = self.layer else { return }
+            if attachedLayer !== layer || layer.superlayer !== hostLayer {
+                if let prev = attachedLayer, prev !== layer, prev.superlayer === hostLayer {
+                    prev.removeFromSuperlayer()
+                }
+                if layer.superlayer !== hostLayer {
+                    layer.removeFromSuperlayer()
+                    hostLayer.addSublayer(layer)
+                }
                 attachedLayer = layer
             }
-            layer.frame = bounds
+            if layer.superlayer === hostLayer {
+                layer.frame = bounds
+            }
         }
 
         public override func layout() {
             super.layout()
-            attachedLayer?.frame = bounds
+            if let hostLayer = self.layer, let attached = attachedLayer, attached.superlayer === hostLayer {
+                attached.frame = bounds
+            }
         }
     }
 }
