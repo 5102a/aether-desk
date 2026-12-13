@@ -78,5 +78,5 @@ try {
 $aarPath = Join-Path $sdkModuleDir 'build\outputs\aar\aether-client-sdk-release.aar'
 Write-Host "==> SDK AAR ready: $aarPath"
 if ($PublishLocal) {
-    Write-Host "==> Published to MavenLocal: com.aetherdesk:aether-client-sdk:0.6.0"
+    Write-Host "==> Published to MavenLocal: com.aetherdesk:aether-client-sdk:0.6.1"
 }
