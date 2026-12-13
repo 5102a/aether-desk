@@ -2,6 +2,8 @@ package com.aetherdesk.sdk
 
 import com.aetherdesk.ffi.MobileDisplayInfo
 import com.aetherdesk.ffi.MobileTelemetry
+import java.net.URI
+import java.net.URISyntaxException
 
 enum class AetherConnectionState {
     IDLE,
@@ -44,7 +46,25 @@ data class AetherConnectTarget(
     override fun toString() = "AetherConnectTarget(qualityPreset=$qualityPreset, targetFps=$targetFps, viewOnly=$viewOnly)"
 
     private fun fields(spec: String) = spec.replace("\r\n", "\n")
-        .split(',', ';', '\n', '\r').map { it.trim() }
+        .split(',', ';', '\n', '\r').map { field ->
+            // Match Rust str::trim: include NEL but exclude the JVM's four extra separators.
+            field.trim { it == '\u0085' || (it.isWhitespace() && it !in '\u001c'..'\u001f') }
+        }
+
+    private fun relayKey(url: String): String {
+        val uri = try {
+            URI(url)
+        } catch (_: URISyntaxException) {
+            return url
+        }
+        // Leave ambiguous authorities and further URL normalization to Rust's RelayUrl.
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return url
+        val authority = uri.rawAuthority ?: return url
+        if (uri.host == null || uri.rawUserInfo != null || '%' in authority) return url
+        val end = scheme.length + 3 + authority.length
+        return url.take(end).lowercase() + url.drop(end)
+    }
 
     internal fun relaySpecs(): Pair<String, String> {
         val primaryUrls = fields(relayUrl)
@@ -56,21 +76,20 @@ data class AetherConnectTarget(
         val relays = linkedMapOf<String, Pair<String, String>>()
 
         fun add(url: String, token: String) {
-            if (url.isBlank()) return
-            // Match Rust's eq_ignore_ascii_case, preserving the original spelling.
-            val key = url.map { if (it in 'A'..'Z') it.lowercaseChar() else it }.joinToString("")
-            relays.putIfAbsent(key, url to token)
+            if (url.isEmpty()) return
+            relays.putIfAbsent(relayKey(url), url to token)
         }
         primaryUrls.forEachIndexed { i, url ->
             add(url, sharedPrimary ?: primaryTokens.getOrNull(i).orEmpty())
         }
         val shared = sharedPrimary?.takeIf { relays.isNotEmpty() && backupRelayTokens.isEmpty() }
         backupRelayUrls.forEachIndexed { i, raw ->
-            val token = backupRelayTokens.getOrNull(i).orEmpty()
-            require(fields(raw).size == 1 && fields(token).size == 1) {
+            val urls = fields(raw)
+            val tokens = fields(backupRelayTokens.getOrNull(i).orEmpty())
+            require(urls.size == 1 && tokens.size == 1) {
                 "Each backup entry must contain a single URL or token"
             }
-            add(raw.trim(), shared ?: token.trim())
+            add(urls.single(), shared ?: tokens.single())
         }
 
         // Only a bare primary value can be shared. Preserve empty positions in explicit lists.

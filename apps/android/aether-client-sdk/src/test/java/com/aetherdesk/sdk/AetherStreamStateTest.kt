@@ -275,6 +275,49 @@ class AetherStreamStateTest {
     }
 
     @Test
+    fun caseSensitiveRelayPathsAndQueriesKeepTheirOwnCredentials() {
+        val target = AetherConnectTarget(
+            hostId = "host",
+            relayUrl = "HTTPS://Relay.example:8443/A,https://relay.example:8443/A,https://relay.example:8443/a",
+            relayToken = "upper,duplicate,lower",
+            backupRelayUrls = listOf("https://relay.example?route=A", "https://RELAY.example?route=a"),
+            backupRelayTokens = listOf("first", "second"),
+        )
+        val urls = "HTTPS://Relay.example:8443/A,https://relay.example:8443/a," +
+            "https://relay.example?route=A,https://RELAY.example?route=a"
+        assertEquals(urls, target.effectiveRelayUrlSpec())
+        assertEquals("upper,lower,first,second", target.effectiveRelayTokenSpec())
+    }
+
+    @Test
+    fun caseDistinctBackupsPreserveSharedPrimariesAndEmptySlots() {
+        val target = AetherConnectTarget(
+            "host", relayUrl = "https://a/A,https://a/a", relayToken = "p",
+            backupRelayUrls = listOf("https://A/a", "https://a/B", "https://a/b"),
+            backupRelayTokens = listOf("duplicate", "b"),
+        )
+        assertEquals("https://a/A,https://a/a,https://a/B,https://a/b", target.effectiveRelayUrlSpec())
+        assertEquals("p,p,b,", target.effectiveRelayTokenSpec())
+    }
+
+    @Test
+    fun rustWhitespaceCannotBindOrForwardAnOrphanCredential() {
+        val empty = AetherConnectTarget(
+            "host", relayUrl = " \u0085\u00a0", relayToken = "private",
+            backupRelayUrls = listOf("\u0085https://backup\u0085"),
+        )
+        assertEquals("https://backup", empty.effectiveRelayUrlSpec())
+        assertEquals("", empty.effectiveRelayTokenSpec())
+        val bound = empty.copy(
+            relayUrl = "\u0085https://primary\u0085", relayToken = "\u0085p\u0085",
+            backupRelayTokens = listOf("\u0085b\u0085"),
+        )
+        assertEquals("https://primary,https://backup", bound.effectiveRelayUrlSpec())
+        assertEquals("p,b", bound.effectiveRelayTokenSpec())
+        assertEquals("\u001cp,b", bound.copy(relayToken = "\u001cp").effectiveRelayTokenSpec())
+    }
+
+    @Test
     fun unboundTokensDoNotFollowBackupOrEmptyUrlSlots() {
         val target = AetherConnectTarget(
             "host", relayToken = "unbound", backupRelayUrls = listOf("https://b"),
