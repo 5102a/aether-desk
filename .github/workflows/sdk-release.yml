@@ -1,0 +1,448 @@
+name: SDK Release
+
+on:
+  push:
+    tags:
+      - "sdk-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "SDK release tag to publish (e.g. sdk-v0.6.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: sdk-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate SDK release tag, source commit, and versions
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib, re, tomllib
+
+          tag = os.environ["TAG"]
+          if not re.fullmatch(r"sdk-v\d+\.\d+\.\d+", tag):
+              raise SystemExit(f"Invalid SDK tag '{tag}' (expected sdk-vMAJOR.MINOR.PATCH)")
+          version = tag[len("sdk-v"):]
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          if cargo["workspace"]["package"]["version"] != version:
+              raise SystemExit(f"Cargo.toml version mismatch: expected {version}")
+
+          gradle = pathlib.Path("apps/android/aether-client-sdk/build.gradle.kts").read_text(encoding="utf-8")
+          if f'val sdkVersion = "{version}"' not in gradle:
+              raise SystemExit(f"Android SDK sdkVersion mismatch: expected {version}")
+
+          py = tomllib.loads(pathlib.Path("sdk/python/aether-client/pyproject.toml").read_text(encoding="utf-8"))
+          if py["project"]["version"] != version:
+              raise SystemExit(f"Python SDK pyproject.toml version mismatch: expected {version}")
+
+          pc = pathlib.Path("sdk/linux/aether-client.pc.in").read_text(encoding="utf-8")
+          if f"Version: {version}" not in pc:
+              raise SystemExit(f"Linux pkg-config Version mismatch: expected {version}")
+          PY
+
+          ref="refs/tags/$TAG"
+          git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" > "$RUNNER_TEMP/sdk-release-ref"
+          test "$(awk -v ref="$ref" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : tag }' "$RUNNER_TEMP/sdk-release-ref")" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .behind_by)" = 0
+          echo "version=${TAG#sdk-v}" >> "$GITHUB_OUTPUT"
+
+  build-android-sdk:
+    needs: source
+    name: Build Android SDK AAR (arm64-v8a · 16 KB)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Install Linux host dependencies for uniffi-bindgen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+      - name: Set up Android SDK & NDK r27
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+          "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+      - name: Install Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk-release-android-arm64
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Install the Rust license reporter
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+          fallback: none
+      - name: Cross-compile aether-mobile-ffi (arm64-v8a, 16 KB page-aligned)
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+        run: |
+          set -euo pipefail
+          ANDROID_FFI_MAIN="apps/android/aether-client-sdk/src/main"
+          mkdir -p "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a"
+          cargo ndk -t arm64-v8a build --release --locked -p aether-mobile-ffi
+          rm -f "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/"*.so
+          cp target/aarch64-linux-android/release/libaether_mobile_ffi.so \
+             "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/libaether_mobile_ffi.so"
+      - name: Regenerate UniFFI Kotlin bindings
+        run: |
+          set -euo pipefail
+          cargo build --locked -p aether-mobile-ffi
+          cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libaether_mobile_ffi.so \
+            --language kotlin \
+            --out-dir apps/android/aether-client-sdk/src/main/java \
+            --no-format
+      - name: Test and assemble Android Client SDK AAR
+        working-directory: apps/android
+        run: gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleRelease --no-daemon
+      - name: Verify 16 KB ELF alignment and stage Android SDK AAR
+        run: |
+          set -euo pipefail
+          AAR_SRC="apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar"
+          test -s "$AAR_SRC"
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          TMP_UNZIP="$(mktemp -d)"
+          trap 'rm -rf "$TMP_UNZIP"' EXIT
+          unzip -q "$AAR_SRC" "jni/arm64-v8a/*.so" -d "$TMP_UNZIP"
+          test -s "$TMP_UNZIP/jni/arm64-v8a/libaether_mobile_ffi.so"
+          for so in "$TMP_UNZIP"/jni/arm64-v8a/*.so; do
+            "${READELF}" -l "${so}" | grep -E "LOAD"
+            "${READELF}" -l "${so}" | awk '$1=="LOAD" { align=$NF; if (align != "0x4000" && align != "0x10000") exit 1 }'
+          done
+
+          mkdir -p dist
+          python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/aetherdesk-notices.txt"
+          cp "$RUNNER_TEMP/aetherdesk-notices.txt" "dist/AetherClientSDK-${TAG}-android-arm64-third-party-notices.txt"
+          cp "$AAR_SRC" "dist/AetherClientSDK-${TAG}-android-arm64.aar"
+          ls -lh dist/
+      - name: Upload Android SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-android-arm64
+          path: |
+            dist/AetherClientSDK-*.aar
+            dist/AetherClientSDK-*-third-party-notices.txt
+          if-no-files-found: error
+
+  build-apple-sdk:
+    needs: source
+    name: Build Apple Unified Swift SDK (iOS + Simulator + macOS Universal)
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Rust Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk-release-apple
+      - name: Install the Rust license reporter
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+          fallback: none
+      - name: Build Apple Unified XCFramework and Swift bindings
+        run: bash ./scripts/apple-build-sdk.sh --universal
+      - name: Run Swift tests and macOS release build
+        run: |
+          set -euo pipefail
+          swift test --package-path sdk/apple/AetherClientSDK
+          swift build -c release --package-path sdk/apple/AetherClientSDK
+      - name: Verify iOS and iOS Simulator Swift compilation
+        run: |
+          set -euo pipefail
+          ROOT="$PWD/sdk/apple/AetherClientSDK"
+          TMP_OUT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OUT"' EXIT
+          verify_slice() {
+            local sdk_name="$1"
+            local target="$2"
+            local fw_slice="$3"
+            local sdk_path
+            sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path)"
+            local out="$TMP_OUT/$sdk_name"
+            mkdir -p "$out"
+            xcrun --sdk "$sdk_name" swiftc -target "$target" -sdk "$sdk_path" \
+              -whole-module-optimization \
+              -I "$ROOT/Frameworks/AetherMobileFFI.xcframework/$fw_slice/Headers" \
+              -module-name AetherClientFFI -emit-module -emit-module-path "$out/AetherClientFFI.swiftmodule" \
+              -emit-object -o "$out/AetherClientFFI.o" -parse-as-library \
+              "$ROOT/Sources/AetherClientFFI/"*.swift
+            xcrun --sdk "$sdk_name" swiftc -target "$target" -sdk "$sdk_path" \
+              -whole-module-optimization \
+              -I "$ROOT/Frameworks/AetherMobileFFI.xcframework/$fw_slice/Headers" -I "$out" \
+              -module-name AetherClientSDK -emit-module -emit-module-path "$out/AetherClientSDK.swiftmodule" \
+              -emit-object -o "$out/AetherClientSDK.o" -parse-as-library \
+              "$ROOT/Sources/AetherClientSDK/"*.swift
+            xcrun --sdk "$sdk_name" swiftc -target "$target" -sdk "$sdk_path" \
+              -whole-module-optimization \
+              -I "$ROOT/Frameworks/AetherMobileFFI.xcframework/$fw_slice/Headers" -I "$out" \
+              -module-name AetherClientSDKSwiftUI -emit-module -emit-module-path "$out/AetherClientSDKSwiftUI.swiftmodule" \
+              -emit-object -o "$out/AetherClientSDKSwiftUI.o" -parse-as-library \
+              "$ROOT/Sources/AetherClientSDKSwiftUI/"*.swift
+          }
+          verify_slice iphoneos arm64-apple-ios16.0 ios-arm64
+          verify_slice iphonesimulator arm64-apple-ios16.0-simulator ios-arm64-simulator
+      - name: Stage Apple SDK archive and third-party notices
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python packaging/licenses/generate.py aarch64-apple-darwin > "$RUNNER_TEMP/aetherdesk-notices.txt"
+          cp "$RUNNER_TEMP/aetherdesk-notices.txt" "dist/AetherClientSDK-${TAG}-apple-third-party-notices.txt"
+
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          PKG_DIR="$STAGE/AetherClientSDK"
+          mkdir -p "$PKG_DIR"
+          cp sdk/apple/AetherClientSDK/Package.swift sdk/apple/AetherClientSDK/README.md "$PKG_DIR/"
+          cp -R sdk/apple/AetherClientSDK/Sources sdk/apple/AetherClientSDK/Tests sdk/apple/AetherClientSDK/Frameworks "$PKG_DIR/"
+          cp LICENSE-MIT LICENSE-APACHE "$PKG_DIR/"
+          cp "$RUNNER_TEMP/aetherdesk-notices.txt" "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
+          ditto -c -k --keepParent "$PKG_DIR" "dist/AetherClientSDK-${TAG}-apple-xcframework.zip"
+          ls -lh dist/
+      - name: Upload Apple SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-apple
+          path: |
+            dist/AetherClientSDK-*-apple-xcframework.zip
+            dist/AetherClientSDK-*-third-party-notices.txt
+          if-no-files-found: error
+
+  build-desktop-sdk:
+    needs: source
+    name: Build Desktop C99 + Python SDK (${{ matrix.artifact_target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact_target: windows-x86_64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+          - artifact_target: linux-x86_64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libwayland-dev libvulkan-dev
+      - name: Install Rust toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk-release-${{ matrix.artifact_target }}
+      - name: Install the Rust license reporter
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+          fallback: none
+      - name: Build and verify Windows C99 + Python SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/windows-build-sdk.ps1 -Release
+          if ($LASTEXITCODE -ne 0) { throw "windows-build-sdk.ps1 failed ($LASTEXITCODE)" }
+      - name: Build and verify Linux C99 + Python SDK
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash ./scripts/linux-build-sdk.sh --release
+      - name: Generate third-party notices
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          ARTIFACT_TARGET: ${{ matrix.artifact_target }}
+        run: |
+          set -euo pipefail
+          python packaging/licenses/generate.py "$RUST_TARGET" > "$RUNNER_TEMP/aetherdesk-notices.txt"
+          mkdir -p dist/out
+          cp "$RUNNER_TEMP/aetherdesk-notices.txt" "dist/out/AetherClientSDK-${TAG}-${ARTIFACT_TARGET}-third-party-notices.txt"
+      - name: Package Windows Desktop C99 + Python SDK (.zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP "sdk-stage-windows"
+          $bundle = Join-Path $stage "AetherClientSDK-$env:TAG-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $bundle, (Join-Path $bundle "python") | Out-Null
+          Copy-Item -Recurse -Force "dist/sdk/windows-x86_64/*" $bundle
+          Copy-Item -Force "sdk/python/aether-client/pyproject.toml", "sdk/python/aether-client/README.md" (Join-Path $bundle "python")
+          Copy-Item -Recurse -Force "sdk/python/aether-client/src" (Join-Path $bundle "python/src")
+          Copy-Item -Force "LICENSE-MIT", "LICENSE-APACHE" $bundle
+          Copy-Item -Force "dist/out/AetherClientSDK-$env:TAG-windows-x86_64-third-party-notices.txt" (Join-Path $bundle "THIRD_PARTY_NOTICES.txt")
+          $outZip = "dist/out/AetherClientSDK-$env:TAG-windows-x86_64.zip"
+          Compress-Archive -Path $bundle -DestinationPath $outZip -Force
+          Get-Item $outZip | Select-Object Name, Length
+      - name: Package Linux Desktop C99 + Python SDK (.tar.gz)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          BUNDLE="$STAGE/AetherClientSDK-${TAG}-linux-x86_64"
+          mkdir -p "$BUNDLE/python"
+          cp -R dist/sdk/linux-*/* "$BUNDLE/"
+          cp sdk/python/aether-client/pyproject.toml sdk/python/aether-client/README.md "$BUNDLE/python/"
+          cp -R sdk/python/aether-client/src "$BUNDLE/python/src"
+          cp LICENSE-MIT LICENSE-APACHE "$BUNDLE/"
+          cp "dist/out/AetherClientSDK-${TAG}-linux-x86_64-third-party-notices.txt" "$BUNDLE/THIRD_PARTY_NOTICES.txt"
+          tar -czf "dist/out/AetherClientSDK-${TAG}-linux-x86_64.tar.gz" -C "$STAGE" "AetherClientSDK-${TAG}-linux-x86_64"
+          ls -lh dist/out/
+      - name: Upload Desktop SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ matrix.artifact_target }}
+          path: |
+            dist/out/AetherClientSDK-*.zip
+            dist/out/AetherClientSDK-*.tar.gz
+            dist/out/AetherClientSDK-*-third-party-notices.txt
+          if-no-files-found: error
+
+  publish-sdk-release:
+    name: Publish Independent SDK GitHub Release
+    needs: [source, build-android-sdk, build-apple-sdk, build-desktop-sdk]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download SDK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-*
+          path: incoming
+          merge-multiple: true
+      - name: Assemble release assets and SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp incoming/* release-assets/
+          cp LICENSE-MIT LICENSE-APACHE release-assets/
+          (
+            cd release-assets
+            LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | xargs sha256sum > SHA256SUMS.txt
+            sha256sum --strict -c SHA256SUMS.txt
+          )
+          ls -lh release-assets/
+      - name: Attest all SDK deliverables and checksums
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+      - name: Publish independent SDK GitHub Release (without hijacking app Latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$TAG"
+          git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" > "$RUNNER_TEMP/sdk-release-ref"
+          test "$(awk -v ref="$ref" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : tag }' "$RUNNER_TEMP/sdk-release-ref")" = "$GITHUB_SHA"
+          (cd release-assets && sha256sum --strict -c SHA256SUMS.txt)
+          cat > release-notes.md <<EOF
+          AetherDesk Client SDKs $TAG ($GITHUB_SHA)
+
+          Included SDK packages:
+          - Android / XR (arm64-v8a, 16 KB ELF aligned): \`AetherClientSDK-${TAG}-android-arm64.aar\`
+          - Apple Swift Package (iOS 16+ / iPadOS 16+ / macOS 13+ Universal XCFramework): \`AetherClientSDK-${TAG}-apple-xcframework.zip\`
+          - Windows x86_64 C99 ABI + Python SDK: \`AetherClientSDK-${TAG}-windows-x86_64.zip\`
+          - Linux x86_64 C99 ABI + Python SDK: \`AetherClientSDK-${TAG}-linux-x86_64.tar.gz\`
+
+          See \`SHA256SUMS.txt\`, \`LICENSE-MIT\`, \`LICENSE-APACHE\`, and the platform third-party notice files.
+          EOF
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > "$RUNNER_TEMP/release-tags"
+          if grep -Fxq "$TAG" "$RUNNER_TEMP/release-tags"; then
+            echo "Refusing to replace an existing SDK release or draft." >&2
+            exit 1
+          fi
+          gh release create "$TAG" release-assets/* --verify-tag --latest=false \
+            --title "AetherDesk SDK $TAG" --notes-file release-notes.md
