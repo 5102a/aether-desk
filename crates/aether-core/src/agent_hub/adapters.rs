@@ -325,23 +325,23 @@ pub async fn execute_cli_agent(
         .ok_or_else(|| CoreError::Tunnel("agent child stderr unavailable".into()))?;
 
     let stderr_task = tokio::spawn(async move {
+        const MAX_STDERR_LINES: usize = 256;
         let mut reader = BufReader::new(stderr).lines();
-        let mut buf = String::new();
+        let mut lines = std::collections::VecDeque::with_capacity(64);
         while let Ok(Some(line)) = reader.next_line().await {
-            if buf.len() < 16 * 1024 {
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                buf.push_str(&line);
+            if lines.len() >= MAX_STDERR_LINES {
+                lines.pop_front();
             }
+            lines.push_back(line);
         }
-        buf
+        lines.into_iter().collect::<Vec<String>>()
     });
 
     let adapter = cfg.adapter;
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut accumulated = String::new();
     let mut final_override: Option<String> = None;
+    let mut json_errors: Vec<String> = Vec::new();
 
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
@@ -379,6 +379,12 @@ pub async fn execute_cli_agent(
                                 final_override = Some(final_msg);
                             }
                         }
+                        if let Some(err_msg) = parsed.error_text {
+                            let trimmed = err_msg.trim();
+                            if !trimmed.is_empty() && !json_errors.iter().any(|e| e == trimmed) {
+                                json_errors.push(trimmed.to_string());
+                            }
+                        }
                     }
                     Ok(None) => break,
                     Err(_) => break,
@@ -388,7 +394,7 @@ pub async fn execute_cli_agent(
     }
 
     let status = child.wait().await.ok();
-    let stderr_summary = stderr_task.await.unwrap_or_default();
+    let stderr_lines = stderr_task.await.unwrap_or_default();
 
     if canceled {
         return Err(CoreError::Tunnel("task canceled".into()));
@@ -406,9 +412,15 @@ pub async fn execute_cli_agent(
         Some(f) if !f.trim().is_empty() => f,
         _ => accumulated,
     };
+    let final_trimmed = final_text.trim().to_string();
+    let stderr_summary = if exit_code != 0 {
+        summarize_cli_failure(&stderr_lines, &json_errors, &final_trimmed)
+    } else {
+        stderr_lines.join("\n")
+    };
 
     Ok(AdapterExecResult {
-        final_text: final_text.trim().to_string(),
+        final_text: final_trimmed,
         exit_code,
         stderr_summary,
     })
@@ -428,6 +440,7 @@ pub async fn proxy_http_a2a(
             cfg.id
         )));
     }
+    // reason: rustls 0.23 default_provider helper is needed because reqwest uses rustls-no-provider
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
@@ -540,21 +553,29 @@ fn build_adapter_args(
             (args, true)
         }
         LocalAgentAdapter::AgyCli => {
-            args.push("--print".to_string());
+            // agy treats `-p`/`--print` as taking the next token as prompt text, so read prompt
+            // cleanly from stdin instead (also avoids Windows argv length/quoting limits).
             args.push("--output-format".to_string());
             args.push("stream-json".to_string());
             if !cfg.model.trim().is_empty() {
                 args.push("--model".to_string());
                 args.push(cfg.model.trim().to_string());
             }
-            if cfg.auto_approve && !cfg.extra_args.iter().any(|a| a == "--mode") {
-                args.push("--mode".to_string());
-                args.push("auto".to_string());
+            if cfg.auto_approve {
+                if !cfg.extra_args.iter().any(|a| a == "--mode") {
+                    args.push("--mode".to_string());
+                    args.push("auto".to_string());
+                }
+                if !cfg
+                    .extra_args
+                    .iter()
+                    .any(|a| a == "--dangerously-skip-permissions")
+                {
+                    args.push("--dangerously-skip-permissions".to_string());
+                }
             }
             args.extend(cfg.extra_args.iter().cloned());
-            // Pass prompt directly as argument (works uniformly on agy.exe / Unix agy).
-            args.push(prompt.to_string());
-            (args, false)
+            (args, true)
         }
         LocalAgentAdapter::CustomCli => {
             let mut substituted = false;
@@ -575,6 +596,7 @@ fn build_adapter_args(
 struct ParsedLine {
     delta: Option<String>,
     final_text: Option<String>,
+    error_text: Option<String>,
 }
 
 fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLine {
@@ -583,6 +605,7 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
         return ParsedLine {
             delta: None,
             final_text: None,
+            error_text: None,
         };
     }
 
@@ -590,6 +613,7 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
         return ParsedLine {
             delta: Some(format!("{raw_line}\n")),
             final_text: None,
+            error_text: None,
         };
     }
 
@@ -598,6 +622,7 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
         return ParsedLine {
             delta: Some(format!("{raw_line}\n")),
             final_text: None,
+            error_text: None,
         };
     };
 
@@ -606,7 +631,17 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
         LocalAgentAdapter::CodexCli => {
             // Codex `--json` emits events like:
             // {"type":"item.completed","item":{"type":"agent_message","text":"..."}}
-            // or delta events {"type":"item.delta","delta":"..."} / {"type":"agent_message","text":"..."}
+            // {"type":"error","message":"..."}
+            // {"type":"turn.failed","error":{"message":"..."}}
+            if matches!(ev_type, "error" | "turn.failed" | "response.failed") {
+                if let Some(err) = extract_error_from_value(&val) {
+                    return ParsedLine {
+                        delta: None,
+                        final_text: None,
+                        error_text: Some(err),
+                    };
+                }
+            }
             if let Some(item) = val.get("item") {
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                 if matches!(item_type, "agent_message" | "message" | "assistant_message") {
@@ -614,6 +649,7 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
                         return ParsedLine {
                             delta: Some(format!("{t}\n")),
                             final_text: Some(t),
+                            error_text: None,
                         };
                     }
                 }
@@ -622,6 +658,7 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
                 return ParsedLine {
                     delta: Some(delta.to_string()),
                     final_text: None,
+                    error_text: None,
                 };
             }
             if matches!(ev_type, "agent_message" | "message" | "result") {
@@ -629,15 +666,73 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
                     return ParsedLine {
                         delta: Some(format!("{t}\n")),
                         final_text: Some(t),
+                        error_text: None,
                     };
                 }
             }
             ParsedLine {
                 delta: None,
                 final_text: None,
+                error_text: None,
             }
         }
         LocalAgentAdapter::ClaudeCli | LocalAgentAdapter::AgyCli => {
+            // Native Agy `stream-json` emits:
+            // - {"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"..."}}
+            // - {"event":"result","result":{"status":"SUCCESS","response":"..."}}
+            if let Some(ev_name) = val.get("event").and_then(Value::as_str) {
+                if ev_name == "error" {
+                    if let Some(err) = extract_error_from_value(&val) {
+                        return ParsedLine {
+                            delta: None,
+                            final_text: None,
+                            error_text: Some(err),
+                        };
+                    }
+                }
+                if ev_name == "result" {
+                    if let Some(resp) = val
+                        .get("result")
+                        .and_then(|r| r.get("response"))
+                        .and_then(Value::as_str)
+                    {
+                        if !resp.is_empty() {
+                            return ParsedLine {
+                                delta: None,
+                                final_text: Some(resp.to_string()),
+                                error_text: None,
+                            };
+                        }
+                    }
+                }
+                if ev_name == "step_update" {
+                    if let Some(td) = val
+                        .get("step_update")
+                        .and_then(|s| s.get("text_delta"))
+                        .and_then(Value::as_str)
+                    {
+                        if !td.is_empty() {
+                            return ParsedLine {
+                                delta: Some(td.to_string()),
+                                final_text: None,
+                                error_text: None,
+                            };
+                        }
+                    }
+                }
+            }
+            // Claude / Agy `stream-json` error records:
+            // - {"type":"error","error":{"message":"..."}}
+            // - {"type":"result","is_error":true,"result":"..."}
+            if ev_type == "error" || val.get("is_error").and_then(Value::as_bool) == Some(true) {
+                if let Some(err) = extract_error_from_value(&val) {
+                    return ParsedLine {
+                        delta: None,
+                        final_text: None,
+                        error_text: Some(err),
+                    };
+                }
+            }
             // Claude / Agy `stream-json` emits:
             // - {"type":"result","result":"..."}
             // - {"type":"assistant","message":{"content":[{"type":"text","text":"..."}]}}
@@ -648,12 +743,14 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
                     return ParsedLine {
                         delta: None,
                         final_text: Some(r.to_string()),
+                        error_text: None,
                     };
                 }
                 if let Some(t) = extract_text_from_value(&val) {
                     return ParsedLine {
                         delta: None,
                         final_text: Some(t),
+                        error_text: None,
                     };
                 }
             }
@@ -666,6 +763,7 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
                     return ParsedLine {
                         delta: Some(t.to_string()),
                         final_text: None,
+                        error_text: None,
                     };
                 }
             }
@@ -674,19 +772,131 @@ fn parse_cli_output_line(adapter: LocalAgentAdapter, raw_line: &str) -> ParsedLi
                     return ParsedLine {
                         delta: Some(format!("{t}\n")),
                         final_text: None,
+                        error_text: None,
                     };
                 }
             }
             ParsedLine {
                 delta: None,
                 final_text: None,
+                error_text: None,
             }
         }
         _ => ParsedLine {
             delta: Some(format!("{raw_line}\n")),
             final_text: None,
+            error_text: None,
         },
     }
+}
+
+fn extract_error_from_value(val: &Value) -> Option<String> {
+    if let Some(err) = val.get("error") {
+        if let Some(s) = err.as_str() {
+            if !s.trim().is_empty() {
+                return Some(s.trim().to_string());
+            }
+        }
+        if let Some(m) = err.get("message").and_then(Value::as_str) {
+            if !m.trim().is_empty() {
+                return Some(m.trim().to_string());
+            }
+        }
+    }
+    if let Some(m) = val.get("message").and_then(Value::as_str) {
+        if !m.trim().is_empty() {
+            return Some(m.trim().to_string());
+        }
+    }
+    if let Some(r) = val.get("result").and_then(Value::as_str) {
+        if !r.trim().is_empty() {
+            return Some(r.trim().to_string());
+        }
+    }
+    None
+}
+
+fn is_high_signal_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Skip pure startup warnings (e.g. `WARN codex_mcp_startup: ...`) unless they also report fatal error.
+    if lower.contains(" warn ") || lower.starts_with("warn:") || lower.starts_with("warning:") {
+        return false;
+    }
+    lower.starts_with("error")
+        || lower.contains("error:")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+        || lower.contains("not supported")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("authentication")
+        || lower.contains("failed")
+}
+
+/// Build a concise root-cause failure summary prioritizing structured JSON errors and tail `ERROR:`
+/// stderr lines over noisy startup `WARN` lines.
+pub(crate) fn summarize_cli_failure(
+    stderr_lines: &[String],
+    json_errors: &[String],
+    final_text: &str,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for err in json_errors.iter().rev().take(3).rev() {
+        let t = err.trim();
+        if !t.is_empty() && !parts.iter().any(|p| p == t) {
+            parts.push(t.to_string());
+        }
+    }
+
+    let mut stderr_errors: Vec<String> = Vec::new();
+    for line in stderr_lines.iter().rev() {
+        let t = line.trim();
+        if is_high_signal_error_line(t) && !stderr_errors.iter().any(|e| e == t) {
+            stderr_errors.push(t.to_string());
+            if stderr_errors.len() >= 3 {
+                break;
+            }
+        }
+    }
+    stderr_errors.reverse();
+    for err in stderr_errors {
+        if !parts.iter().any(|p| p.contains(&err) || err.contains(p)) {
+            parts.push(err);
+        }
+    }
+
+    if !parts.is_empty() {
+        return truncate_chars(&parts.join(" | "), 600);
+    }
+
+    let tail: Vec<&str> = stderr_lines
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if !tail.is_empty() {
+        return truncate_chars(&tail.join("\n"), 600);
+    }
+    truncate_chars(final_text.trim(), 600)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push('…');
+    out
 }
 
 fn extract_text_from_value(val: &Value) -> Option<String> {
@@ -747,6 +957,15 @@ mod tests {
             r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Agy chunk"}}"#;
         let p4 = parse_cli_output_line(LocalAgentAdapter::AgyCli, agy_delta);
         assert_eq!(p4.delta.as_deref(), Some("Agy chunk"));
+
+        let agy_native_delta = r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Hello "}}"#;
+        let p5 = parse_cli_output_line(LocalAgentAdapter::AgyCli, agy_native_delta);
+        assert_eq!(p5.delta.as_deref(), Some("Hello "));
+
+        let agy_native_result =
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Hello world"}}"#;
+        let p6 = parse_cli_output_line(LocalAgentAdapter::AgyCli, agy_native_result);
+        assert_eq!(p6.final_text.as_deref(), Some("Hello world"));
     }
 
     #[test]
@@ -767,8 +986,45 @@ mod tests {
 
         let agy = LocalAgentConfig::preset_agy();
         let (aargs, astdin) = build_adapter_args(&agy, "summarize", None);
-        assert!(!astdin);
-        assert!(aargs.contains(&"--print".to_string()));
-        assert_eq!(aargs.last().map(String::as_str), Some("summarize"));
+        assert!(astdin);
+        assert!(!aargs.contains(&"--print".to_string()));
+        assert!(aargs.contains(&"--output-format".to_string()));
+        assert!(aargs.contains(&"stream-json".to_string()));
+        assert!(aargs.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn parses_structured_cli_errors_and_summarizes_stderr_tail() {
+        let codex_err =
+            r#"{"type":"error","message":"The 'gpt-6.3-astra' model is not supported"}"#;
+        let p1 = parse_cli_output_line(LocalAgentAdapter::CodexCli, codex_err);
+        assert_eq!(
+            p1.error_text.as_deref(),
+            Some("The 'gpt-6.3-astra' model is not supported")
+        );
+
+        let codex_turn_failed = r#"{"type":"turn.failed","error":{"message":"Quota exceeded"}}"#;
+        let p2 = parse_cli_output_line(LocalAgentAdapter::CodexCli, codex_turn_failed);
+        assert_eq!(p2.error_text.as_deref(), Some("Quota exceeded"));
+
+        let claude_err = r#"{"type":"result","is_error":true,"result":"API key invalid"}"#;
+        let p3 = parse_cli_output_line(LocalAgentAdapter::ClaudeCli, claude_err);
+        assert_eq!(p3.error_text.as_deref(), Some("API key invalid"));
+
+        let stderr_lines = vec![
+            "2026-12-13T14:44:49Z WARN codex_mcp_startup: startup still pending".to_string(),
+            "hook: SessionStart".to_string(),
+            "ERROR: The 'gpt-6.3-astra' model is not supported with this account.".to_string(),
+        ];
+        let summary = summarize_cli_failure(&stderr_lines, &[], "");
+        assert!(summary.contains("not supported"));
+        assert!(!summary.contains("codex_mcp_startup"));
+
+        let json_summary = summarize_cli_failure(
+            &[stderr_lines[0].clone()],
+            &["The 'gpt-6.3-astra' model is not supported".to_string()],
+            "",
+        );
+        assert_eq!(json_summary, "The 'gpt-6.3-astra' model is not supported");
     }
 }

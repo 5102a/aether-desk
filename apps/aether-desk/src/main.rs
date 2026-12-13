@@ -1565,7 +1565,7 @@ impl AetherDeskApp {
                     let p_stream = proxy.clone();
                     let pump = tokio::spawn(async move {
                         while let Some(ev) = rx.recv().await {
-                            if let Some(txt) = extract_a2a_text(&ev) {
+                            if let Some(txt) = extract_a2a_stream_delta(&ev) {
                                 let _ = p_stream.send_event(AppEvent::AgentTaskStreamDelta(txt));
                             }
                         }
@@ -1615,9 +1615,11 @@ impl AetherDeskApp {
                         match frame {
                             aether_core::protocol::agent::AgentStreamFrame::Event { data_json } => {
                                 if let Some(txt) = extract_a2a_text(&data_json) {
-                                    collected = txt.clone();
+                                    collected = txt;
+                                }
+                                if let Some(delta) = extract_a2a_stream_delta(&data_json) {
                                     let _ =
-                                        p_stream.send_event(AppEvent::AgentTaskStreamDelta(txt));
+                                        p_stream.send_event(AppEvent::AgentTaskStreamDelta(delta));
                                 }
                             }
                             aether_core::protocol::agent::AgentStreamFrame::End => break,
@@ -4361,6 +4363,18 @@ pub(crate) struct UiActions {
     pub request_mac_perm: Option<u8>,
     #[cfg(target_os = "macos")]
     pub open_mac_privacy_url: Option<&'static str>,
+}
+
+fn extract_a2a_stream_delta(raw_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let res = val.get("result")?;
+    if res.get("kind").and_then(|k| k.as_str()) != Some("status-update") {
+        return None;
+    }
+    if res.get("final").and_then(|f| f.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    extract_a2a_text(raw_json)
 }
 
 fn extract_a2a_text(raw_json: &str) -> Option<String> {

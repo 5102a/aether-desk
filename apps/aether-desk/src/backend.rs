@@ -341,6 +341,7 @@ impl ViewerSessionHandle {
     }
 }
 
+// reason: host service startup wires explicit runtime handles and controllers cleanly from main
 #[allow(clippy::too_many_arguments)]
 pub fn start_host_service(
     rt: &Handle,

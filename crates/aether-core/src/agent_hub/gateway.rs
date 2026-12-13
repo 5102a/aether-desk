@@ -783,6 +783,7 @@ fn build_hub_root_card(svc: &AgentHubService, base_url: &str) -> AgentCard {
 // Lightweight HTTP Client helpers for calling the running local A2A Hub Gateway
 // ============================================================================
 
+// reason: rustls 0.23 default_provider helper is needed because reqwest uses rustls-no-provider
 #[allow(deprecated)]
 fn build_loopback_http_client(timeout: Duration) -> Result<reqwest::Client, CoreError> {
     let _ = rustls::crypto::ring::default_provider().install_default();

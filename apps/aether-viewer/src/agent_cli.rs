@@ -468,6 +468,9 @@ async fn cmd_send(args: &[String]) -> anyhow::Result<i32> {
         };
 
         if stream_mode {
+            use std::io::Write as _;
+            let mut streamed_body = String::new();
+            let mut ended_with_newline = true;
             let last = gateway_post_sse(
                 &desc,
                 &route,
@@ -477,17 +480,38 @@ async fn cmd_send(args: &[String]) -> anyhow::Result<i32> {
                 |ev| {
                     if as_json {
                         println!("{ev}");
-                    } else if let Some(text) = extract_display_text_from_rpc(ev) {
-                        print!("{text}");
+                        return;
+                    }
+                    let parsed = classify_stream_event(ev);
+                    if parsed.is_live_delta {
+                        if let Some(text) = parsed.text {
+                            if !text.starts_with("Waking ") {
+                                streamed_body.push_str(&text);
+                            }
+                            ended_with_newline = text.ends_with('\n');
+                            print!("{text}");
+                            let _ = std::io::stdout().flush();
+                        }
                     }
                 },
             )
             .await?;
             if !as_json {
-                println!();
-                if let Some(final_text) = extract_display_text_from_rpc(&last) {
-                    if !final_text.trim().is_empty() {
-                        println!("--- final ---\n{final_text}");
+                let final_ev = classify_stream_event(&last);
+                if !ended_with_newline {
+                    println!();
+                }
+                if let Some(final_text) = final_ev.text.as_deref() {
+                    if should_print_final_summary(&streamed_body, final_text) {
+                        if let Some(state) = final_ev.state.as_deref() {
+                            if state != "completed" {
+                                println!("--- {state} ---\n{final_text}");
+                            } else {
+                                println!("--- final ---\n{final_text}");
+                            }
+                        } else {
+                            println!("--- final ---\n{final_text}");
+                        }
                     }
                 }
             }
@@ -642,6 +666,67 @@ async fn cmd_cancel(args: &[String]) -> anyhow::Result<i32> {
     .await?;
     println!("{resp}");
     Ok(0)
+}
+
+struct StreamEventView {
+    is_live_delta: bool,
+    state: Option<String>,
+    text: Option<String>,
+}
+
+fn classify_stream_event(raw: &str) -> StreamEventView {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return StreamEventView {
+            is_live_delta: false,
+            state: None,
+            text: None,
+        };
+    };
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown A2A error");
+        return StreamEventView {
+            is_live_delta: false,
+            state: Some("error".to_string()),
+            text: Some(format!("A2A Error ({}): {msg}", err["code"])),
+        };
+    }
+    let Some(res) = val.get("result") else {
+        return StreamEventView {
+            is_live_delta: false,
+            state: None,
+            text: None,
+        };
+    };
+    let kind = res.get("kind").and_then(Value::as_str);
+    let is_final = res.get("final").and_then(Value::as_bool).unwrap_or(false);
+    let state = res
+        .get("status")
+        .and_then(|s| s.get("state"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let text = extract_display_text_from_rpc(raw);
+    let is_live_delta = kind == Some("status-update") && !is_final;
+    StreamEventView {
+        is_live_delta,
+        state,
+        text,
+    }
+}
+
+fn should_print_final_summary(streamed_body: &str, final_text: &str) -> bool {
+    let ft = final_text.trim();
+    if ft.is_empty() {
+        return false;
+    }
+    let sb = streamed_body.trim();
+    if sb.is_empty() {
+        return true;
+    }
+    // Suppress redundant `--- final ---` echo when the exact final answer was already streamed.
+    !(sb == ft || sb.ends_with(ft))
 }
 
 fn extract_display_text_from_rpc(raw: &str) -> Option<String> {
@@ -1070,5 +1155,34 @@ async fn execute_mcp_tool(name: &str, args: Value) -> anyhow::Result<String> {
             }
         }
         other => bail!("unknown MCP tool '{other}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_events_deduplicate_final_status_and_task_payloads() {
+        let delta_ev = r#"{"jsonrpc":"2.0","id":"1","result":{"kind":"status-update","final":false,"status":{"state":"working","message":{"parts":[{"kind":"text","text":"Hello world\n"}]}}}}"#;
+        let v1 = classify_stream_event(delta_ev);
+        assert!(v1.is_live_delta);
+        assert_eq!(v1.text.as_deref(), Some("Hello world\n"));
+
+        let final_status_ev = r#"{"jsonrpc":"2.0","id":"1","result":{"kind":"status-update","final":true,"status":{"state":"completed","message":{"parts":[{"kind":"text","text":"Hello world"}]}}}}"#;
+        let v2 = classify_stream_event(final_status_ev);
+        assert!(!v2.is_live_delta);
+        assert_eq!(v2.state.as_deref(), Some("completed"));
+        assert_eq!(v2.text.as_deref(), Some("Hello world"));
+
+        let final_task_ev = r#"{"jsonrpc":"2.0","id":"1","result":{"id":"task_1","status":{"state":"completed","message":{"parts":[{"kind":"text","text":"Hello world"}]}}}}"#;
+        let v3 = classify_stream_event(final_task_ev);
+        assert!(!v3.is_live_delta);
+        assert!(!should_print_final_summary("Hello world\n", "Hello world"));
+        assert!(should_print_final_summary("", "Hello world"));
+        assert!(should_print_final_summary(
+            "Working step 1\n",
+            "Final overridden summary"
+        ));
     }
 }

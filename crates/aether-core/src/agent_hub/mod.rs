@@ -469,6 +469,7 @@ impl AgentHubService {
 
     /// Execute a local A2A JSON-RPC 2.0 request (invoked either from local HTTP gateway or from
     /// an authorized remote peer over `TunnelStreamKind::AgentRpc` / `AgentRpcStream`).
+    // reason: RPC dispatch carries caller identity, tracing, hop guard, and optional stream channel
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_local_a2a_rpc(
         self: &Arc<Self>,
@@ -692,6 +693,7 @@ impl AgentHubService {
         }
     }
 
+    // reason: internal task executor receives parsed request, agent/hub configs, audit metadata, and stream sink
     #[allow(clippy::too_many_arguments)]
     async fn execute_message_task(
         self: &Arc<Self>,
@@ -772,7 +774,7 @@ impl AgentHubService {
             status: TaskStatus {
                 state: TaskState::Working,
                 message: Some(A2aMessage::agent_text(format!(
-                    "Waking {} on {}...",
+                    "Waking {} on {}...\n",
                     agent_cfg.name,
                     self.device_name()
                 ))),
@@ -992,6 +994,7 @@ impl AgentHubService {
     }
 
     /// Record a cross-device outbound task summary locally so it appears in the UI timeline.
+    // reason: flat task metadata fields avoid allocating a transient wrapper struct at call sites
     #[allow(clippy::too_many_arguments)]
     pub fn record_outbound_task_summary(
         &self,
@@ -1243,6 +1246,7 @@ impl AgentHubService {
 
     /// Forward a streaming A2A JSON-RPC 2.0 request (`message/stream` / `tasks/resubscribe`) to a
     /// remote peer, pushing each received SSE JSON event payload into `event_tx`.
+    // reason: streaming RPC forwarding mirrors local dispatch signature plus remote stream sink
     #[allow(clippy::too_many_arguments)]
     pub async fn call_remote_agent_stream(
         &self,
