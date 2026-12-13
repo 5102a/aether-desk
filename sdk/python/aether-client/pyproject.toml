@@ -12,3 +12,6 @@ license = { text = "MIT OR Apache-2.0" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+aether_client = ["_ffi/*.dll", "_ffi/*.so", "_ffi/*.dylib"]

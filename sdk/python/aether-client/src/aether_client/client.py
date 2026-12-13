@@ -28,12 +28,28 @@ class AetherStreamSlot:
         self._core = core
         self._ffi = ffi
         self._lock = threading.Lock()
+        self._cb_lock = threading.Lock()
         self._session: Any = None
         self._gen = 0
+        self._connected_gen = 0
+        self._pending_initial_display: int | None = None
+        self._pending_privacy_override: bool | None = None
         self._state = AetherStreamState(slot_id=slot_id)
         self._on_frame: Callable[[Any], None] | None = None
         self._on_state: Callable[[AetherStreamState], None] | None = None
         self._on_clipboard: Callable[[str], None] | None = None
+
+    def __del__(self) -> None:
+        try:
+            self.disconnect()
+        except Exception:
+            pass
+
+    def __enter__(self) -> AetherStreamSlot:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.disconnect()
 
     @property
     def state(self) -> AetherStreamState:
@@ -56,10 +72,14 @@ class AetherStreamSlot:
             self._on_clipboard = handler
 
     def connect(self, target: AetherConnectTarget) -> None:
-        self.disconnect()
         with self._lock:
+            old = self._session
+            self._session = None
             self._gen += 1
             gen = self._gen
+            self._connected_gen = 0
+            self._pending_initial_display = None
+            self._pending_privacy_override = target.privacy_screen_override
             self._state = AetherStreamState(
                 slot_id=self.slot_id,
                 host_id=target.host_id.strip(),
@@ -70,61 +90,81 @@ class AetherStreamSlot:
             )
             cb_state = self._on_state
             snap = replace(self._state)
+        if old is not None:
+            old.disconnect()
         if cb_state is not None:
-            cb_state(snap)
+            with self._cb_lock:
+                if self._is_current_gen(gen):
+                    cb_state(snap)
 
         slot = self
 
         class _Callback(self._ffi.MobileViewerCallback):
             def on_connected(self, info: Any) -> None:
-                with slot._lock:
-                    if slot._gen != gen:
-                        return
-                    displays = list(info.displays)
-                    initial_id = target.initial_display_id
-                    if initial_id is None or not any(d.display_id == initial_id for d in displays):
-                        primary = next((d for d in displays if d.is_primary), None)
-                        initial_id = (
-                            primary.display_id
-                            if primary is not None
-                            else (displays[0].display_id if displays else 0)
+                with slot._cb_lock:
+                    with slot._lock:
+                        if slot._gen != gen:
+                            return
+                        displays = list(info.displays)
+                        initial_id = target.initial_display_id
+                        if initial_id is None or not any(d.display_id == initial_id for d in displays):
+                            primary = next((d for d in displays if d.is_primary), None)
+                            initial_id = (
+                                primary.display_id
+                                if primary is not None
+                                else (displays[0].display_id if displays else 0)
+                            )
+                        selected_disp = next((d for d in displays if d.display_id == initial_id), None)
+                        disp_w = selected_disp.width if selected_disp is not None else info.display_width
+                        disp_h = selected_disp.height if selected_disp is not None else info.display_height
+                        slot._state.connection_state = AetherConnectionState.CONNECTED
+                        slot._state.host_name = info.host_name
+                        slot._state.host_os = info.host_os
+                        slot._state.codec = info.codec
+                        slot._state.display_width = max(int(disp_w), 320)
+                        slot._state.display_height = max(int(disp_h), 240)
+                        slot._state.active_display_id = initial_id
+                        slot._state.displays = displays
+                        slot._state.last_error = None
+                        slot._connected_gen = gen
+                        slot._pending_initial_display = initial_id
+                        sess = slot._session
+                        cb = slot._on_state
+                        cur = replace(slot._state)
+                    if sess is not None:
+                        slot._apply_initial_session_commands(
+                            sess, initial_id, target.privacy_screen_override
                         )
-                    slot._state.connection_state = AetherConnectionState.CONNECTED
-                    slot._state.host_name = info.host_name
-                    slot._state.host_os = info.host_os
-                    slot._state.codec = info.codec
-                    slot._state.display_width = max(int(info.display_width), 320)
-                    slot._state.display_height = max(int(info.display_height), 240)
-                    slot._state.active_display_id = initial_id
-                    slot._state.displays = displays
-                    slot._state.last_error = None
-                    sess = slot._session
-                    cb = slot._on_state
-                    cur = replace(slot._state)
-                if sess is not None:
-                    if target.privacy_screen_override is not None:
-                        sess.set_privacy_screen(target.privacy_screen_override)
-                    sess.request_keyframe(initial_id)
-                if cb is not None:
-                    cb(cur)
+                    if cb is not None and slot._is_current_gen(gen):
+                        cb(cur)
 
             def on_video_frame(self, frame: Any) -> None:
-                with slot._lock:
-                    if slot._gen != gen:
-                        return
-                    fn = slot._on_frame
-                if fn is not None:
-                    fn(frame)
+                with slot._cb_lock:
+                    with slot._lock:
+                        if slot._gen != gen:
+                            return
+                        fn = slot._on_frame
+                    if fn is not None:
+                        fn(frame)
 
             def on_displays_updated(self, displays: list[Any]) -> None:
-                with slot._lock:
-                    if slot._gen != gen:
-                        return
-                    slot._state.displays = list(displays)
-                    cb = slot._on_state
-                    cur = replace(slot._state)
-                if cb is not None:
-                    cb(cur)
+                with slot._cb_lock:
+                    with slot._lock:
+                        if slot._gen != gen:
+                            return
+                        disp_list = list(displays)
+                        slot._state.displays = disp_list
+                        if disp_list and not any(
+                            d.display_id == slot._state.active_display_id for d in disp_list
+                        ):
+                            first = disp_list[0]
+                            slot._state.active_display_id = first.display_id
+                            slot._state.display_width = max(int(first.width), 320)
+                            slot._state.display_height = max(int(first.height), 240)
+                        cb = slot._on_state
+                        cur = replace(slot._state)
+                    if cb is not None and slot._is_current_gen(gen):
+                        cb(cur)
 
             def on_telemetry(self, telemetry: Any) -> None:
                 with slot._lock:
@@ -133,12 +173,13 @@ class AetherStreamSlot:
                     slot._state.telemetry = telemetry
 
             def on_clipboard_text(self, text: str) -> None:
-                with slot._lock:
-                    if slot._gen != gen:
-                        return
-                    fn = slot._on_clipboard
-                if fn is not None:
-                    fn(text)
+                with slot._cb_lock:
+                    with slot._lock:
+                        if slot._gen != gen:
+                            return
+                        fn = slot._on_clipboard
+                    if fn is not None:
+                        fn(text)
 
             def on_privacy_state(self, active: bool) -> None:
                 with slot._lock:
@@ -153,42 +194,96 @@ class AetherStreamSlot:
                     slot._state.host_notice = message or None
 
             def on_disconnected(self, reason: str) -> None:
-                with slot._lock:
-                    if slot._gen != gen:
-                        return
-                    slot._session = None
-                    slot._state.connection_state = AetherConnectionState.DISCONNECTED
-                    slot._state.last_error = reason or None
-                    cb = slot._on_state
-                    cur = replace(slot._state)
-                if cb is not None:
-                    cb(cur)
+                with slot._cb_lock:
+                    with slot._lock:
+                        if slot._gen != gen:
+                            return
+                        slot._gen += 1
+                        slot._session = None
+                        slot._state.connection_state = AetherConnectionState.DISCONNECTED
+                        slot._state.telemetry = None
+                        slot._state.last_error = reason or None
+                        cb = slot._on_state
+                        cur = replace(slot._state)
+                    if cb is not None:
+                        cb(cur)
 
-        opened = self._core.connect_viewer(
-            target.host_id.strip(),
-            target.direct_addr.strip(),
-            target.effective_relay_url_spec(),
-            target.effective_relay_token_spec(),
-            target.quality_preset,
-            target.target_fps,
-            target.view_only,
-            _Callback(),
-        )
+        try:
+            opened = self._core.connect_viewer(
+                target.host_id.strip(),
+                target.direct_addr.strip(),
+                target.effective_relay_url_spec(),
+                target.effective_relay_token_spec(),
+                target.quality_preset,
+                target.target_fps,
+                target.view_only,
+                _Callback(),
+            )
+        except Exception as exc:
+            with self._lock:
+                cb_err = None
+                snap_err = None
+                if self._gen == gen:
+                    self._gen += 1
+                    self._session = None
+                    self._state.connection_state = AetherConnectionState.ERROR
+                    self._state.last_error = str(exc)
+                    cb_err = self._on_state
+                    snap_err = replace(self._state)
+            if cb_err is not None and snap_err is not None:
+                with self._cb_lock:
+                    cb_err(snap_err)
+            raise
+
+        replay_display: int | None = None
+        replay_privacy: bool | None = None
         with self._lock:
             if self._gen != gen:
-                opened.disconnect()
-                return
-            self._session = opened
+                stale_session = opened
+                opened = None
+            else:
+                stale_session = None
+                self._session = opened
+                if self._connected_gen == gen and self._pending_initial_display is not None:
+                    replay_display = self._pending_initial_display
+                    replay_privacy = self._pending_privacy_override
+        if stale_session is not None:
+            stale_session.disconnect()
+            return
+        if opened is not None and replay_display is not None:
+            self._apply_initial_session_commands(opened, replay_display, replay_privacy)
+
+    def _is_current_gen(self, gen: int) -> bool:
+        with self._lock:
+            return self._gen == gen
+
+    @staticmethod
+    def _apply_initial_session_commands(
+        sess: Any, initial_id: int, privacy_override: bool | None
+    ) -> None:
+        if hasattr(sess, "select_display"):
+            sess.select_display(initial_id)
+        if privacy_override is not None and hasattr(sess, "set_privacy_screen"):
+            sess.set_privacy_screen(privacy_override)
+        if hasattr(sess, "request_keyframe"):
+            sess.request_keyframe(initial_id)
 
     def disconnect(self) -> None:
         with self._lock:
             self._gen += 1
             old = self._session
             self._session = None
+            self._connected_gen = 0
+            self._pending_initial_display = None
+            was_active = self._state.connection_state != AetherConnectionState.DISCONNECTED
             self._state.connection_state = AetherConnectionState.DISCONNECTED
             self._state.telemetry = None
+            cb = self._on_state if was_active else None
+            snap = replace(self._state) if was_active else None
         if old is not None:
             old.disconnect()
+        if cb is not None and snap is not None:
+            cb(snap)
 
     def map_viewport_point(
         self, x: float, y: float, viewport_w: float, viewport_h: float
@@ -236,11 +331,13 @@ class AetherStreamSlot:
     def send_text(self, text: str) -> bool:
         with self._lock:
             sess = self._session
-        if sess is None:
+            view_only = self._state.view_only
+        if sess is None or view_only:
             return False
         if not text:
             return True
-        mapped = [AsciiKeyToHidMapper.from_ascii_char(c) for c in text]
+        normalized = text.replace("\r\n", "\n")
+        mapped = [AsciiKeyToHidMapper.from_ascii_char(c) for c in normalized]
         if any(m is None for m in mapped):
             sess.send_clipboard_text(text)
             return False
@@ -280,6 +377,18 @@ class AetherTunnelClient:
 
     def disconnect(self) -> None:
         self._session.disconnect()
+
+    def __del__(self) -> None:
+        try:
+            self.disconnect()
+        except Exception:
+            pass
+
+    def __enter__(self) -> AetherTunnelClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.disconnect()
 
 
 class AetherMultiWindowClient:
@@ -354,3 +463,15 @@ class AetherMultiWindowClient:
             self._slots.clear()
         for slot in all_slots:
             slot.disconnect()
+
+    def __del__(self) -> None:
+        try:
+            self.close_all()
+        except Exception:
+            pass
+
+    def __enter__(self) -> AetherMultiWindowClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close_all()

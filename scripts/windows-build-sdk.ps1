@@ -34,9 +34,13 @@ try {
 
     Write-Host "==> 3. Staging Windows SDK distribution bundle..."
     $distDir = Join-Path $root 'dist\sdk\windows-x86_64'
-    New-Item -ItemType Directory -Force -Path (Join-Path $distDir 'bin'), (Join-Path $distDir 'include') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $distDir 'bin'), (Join-Path $distDir 'lib'), (Join-Path $distDir 'include') | Out-Null
     Copy-Item -Force $cAbiDll (Join-Path $distDir 'bin\aether_c_abi.dll')
     Copy-Item -Force $ffiDll (Join-Path $distDir 'bin\aether_mobile_ffi.dll')
+    $cAbiLib = Join-Path $targetDir 'aether_c_abi.dll.lib'
+    if (Test-Path $cAbiLib) {
+        Copy-Item -Force $cAbiLib (Join-Path $distDir 'lib\aether_c_abi.dll.lib')
+    }
     Copy-Item -Force (Join-Path $root 'sdk\c\include\aether_client.h') (Join-Path $distDir 'include\aether_client.h')
 
     if (-not $SkipTests) {

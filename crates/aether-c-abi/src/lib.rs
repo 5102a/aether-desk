@@ -5,16 +5,97 @@
 //! return heap-allocated UTF-8 strings that callers free with [`aether_string_free`], and return
 //! opaque handles freed with their matching `*_destroy` / `*_disconnect` function.
 
+use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
+
+thread_local! {
+    static IN_VIEWER_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
 
 use aether_mobile_ffi::{
     map_touch_to_remote_point, parse_pair_uri, protocol_version, sdk_version, AetherMobileCore,
     MobileDisplayInfo, MobileEncodedFrame, MobileTelemetry, MobileTunnelSession,
     MobileViewerCallback, MobileViewerConnectInfo, MobileViewerSession,
 };
+
+/// Synchronizes C callback invocations with [`aether_viewer_disconnect`] so callers can safely
+/// free `user_data` immediately after `aether_viewer_disconnect` returns without use-after-free
+/// or late stale callbacks from the previous connection.
+struct CallbackGateState {
+    closed: bool,
+    active_threads: Vec<ThreadId>,
+}
+
+struct CallbackGate {
+    state: Mutex<CallbackGateState>,
+    cvar: Condvar,
+}
+
+impl CallbackGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CallbackGateState {
+                closed: false,
+                active_threads: Vec::new(),
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> Option<CallbackGateGuard<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return None;
+        }
+        st.active_threads.push(std::thread::current().id());
+        let prev_in_cb = IN_VIEWER_CALLBACK.with(|flag| flag.replace(true));
+        Some(CallbackGateGuard {
+            gate: self,
+            prev_in_cb,
+        })
+    }
+
+    fn close_and_drain(&self) {
+        let me = std::thread::current().id();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        while st.active_threads.iter().any(|&tid| tid != me) {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct CallbackGateGuard<'a> {
+    gate: &'a CallbackGate,
+    prev_in_cb: bool,
+}
+
+impl Drop for CallbackGateGuard<'_> {
+    fn drop(&mut self) {
+        IN_VIEWER_CALLBACK.with(|flag| flag.set(self.prev_in_cb));
+        let me = std::thread::current().id();
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = st.active_threads.iter().position(|&tid| tid == me) {
+            st.active_threads.swap_remove(pos);
+        }
+        self.gate.cvar.notify_all();
+    }
+}
+
+/// Drop a handle that may own an `Arc<tokio::runtime::Runtime>` off-thread when invoked
+/// reentrantly from a C callback running on a Tokio worker thread, avoiding Tokio's
+/// drop-in-async-context panic across FFI.
+fn drop_runtime_safe<T: Send + 'static>(val: T) {
+    if IN_VIEWER_CALLBACK.with(Cell::get) {
+        let _ = std::thread::spawn(move || drop(val));
+    } else {
+        drop(val);
+    }
+}
 
 /// Opaque handle to a shared [`AetherMobileCore`] runtime + Ed25519 identity.
 pub struct AetherCoreHandle {
@@ -24,6 +105,7 @@ pub struct AetherCoreHandle {
 /// Opaque handle to an active remote-desktop viewer session.
 pub struct AetherViewerHandle {
     inner: Arc<MobileViewerSession>,
+    gate: Arc<CallbackGate>,
 }
 
 /// Opaque handle to an active headless tunnel session (exec / PTY / forwards / files).
@@ -69,10 +151,19 @@ unsafe impl Sync for AetherViewerCallbacks {}
 
 struct CViewerCallbackBridge {
     cbs: AetherViewerCallbacks,
+    gate: Arc<CallbackGate>,
+}
+
+fn sanitized_cstring(s: &str) -> CString {
+    let clean = s.replace('\0', " ");
+    CString::new(clean).unwrap_or_else(|_| CString::new("").expect("empty cstring"))
 }
 
 impl MobileViewerCallback for CViewerCallbackBridge {
     fn on_connected(&self, info: MobileViewerConnectInfo) {
+        let Some(_guard) = self.gate.enter() else {
+            return;
+        };
         if let Some(cb) = self.cbs.on_connected_json {
             let displays: Vec<serde_json::Value> = info
                 .displays
@@ -100,29 +191,30 @@ impl MobileViewerCallback for CViewerCallbackBridge {
                 "displays": displays,
             })
             .to_string();
-            if let Ok(cstr) = CString::new(payload) {
-                // SAFETY: `cb` and `user_data` are provided by C caller with valid lifetime.
-                unsafe { cb(self.cbs.user_data, cstr.as_ptr()) };
-            }
+            let cstr = sanitized_cstring(&payload);
+            // SAFETY: `cb` and `user_data` are guarded by `self.gate` until `aether_viewer_disconnect`.
+            unsafe { cb(self.cbs.user_data, cstr.as_ptr()) };
         }
     }
 
     fn on_video_frame(&self, frame: MobileEncodedFrame) {
+        let Some(_guard) = self.gate.enter() else {
+            return;
+        };
         if let Some(cb) = self.cbs.on_video_frame {
-            if let Ok(codec) = CString::new(frame.codec) {
-                // SAFETY: `frame.payload` pointer & length are valid for the duration of `cb`.
-                unsafe {
-                    cb(
-                        self.cbs.user_data,
-                        u64::from(frame.frame_id),
-                        frame.display_id,
-                        codec.as_ptr(),
-                        frame.is_keyframe,
-                        frame.timestamp_us,
-                        frame.payload.as_ptr(),
-                        frame.payload.len(),
-                    );
-                }
+            let codec = sanitized_cstring(&frame.codec);
+            // SAFETY: `frame.payload` pointer & length are valid for the duration of `cb`.
+            unsafe {
+                cb(
+                    self.cbs.user_data,
+                    u64::from(frame.frame_id),
+                    frame.display_id,
+                    codec.as_ptr(),
+                    frame.is_keyframe,
+                    frame.timestamp_us,
+                    frame.payload.as_ptr(),
+                    frame.payload.len(),
+                );
             }
         }
     }
@@ -130,6 +222,9 @@ impl MobileViewerCallback for CViewerCallbackBridge {
     fn on_displays_updated(&self, _displays: Vec<MobileDisplayInfo>) {}
 
     fn on_telemetry(&self, telemetry: MobileTelemetry) {
+        let Some(_guard) = self.gate.enter() else {
+            return;
+        };
         if let Some(cb) = self.cbs.on_telemetry_json {
             let payload = serde_json::json!({
                 "path_mode": telemetry.path_mode,
@@ -141,39 +236,44 @@ impl MobileViewerCallback for CViewerCallbackBridge {
                 "fec_recoveries": telemetry.fec_recoveries,
             })
             .to_string();
-            if let Ok(cstr) = CString::new(payload) {
-                // SAFETY: `cb` and `user_data` are provided by C caller with valid lifetime.
-                unsafe { cb(self.cbs.user_data, cstr.as_ptr()) };
-            }
+            let cstr = sanitized_cstring(&payload);
+            // SAFETY: `cb` and `user_data` are guarded by `self.gate` until `aether_viewer_disconnect`.
+            unsafe { cb(self.cbs.user_data, cstr.as_ptr()) };
         }
     }
 
     fn on_clipboard_text(&self, text: String) {
+        let Some(_guard) = self.gate.enter() else {
+            return;
+        };
         if let Some(cb) = self.cbs.on_clipboard_text {
-            if let Ok(cstr) = CString::new(text) {
-                // SAFETY: `cb` and `user_data` are provided by C caller with valid lifetime.
-                unsafe { cb(self.cbs.user_data, cstr.as_ptr()) };
-            }
+            let cstr = sanitized_cstring(&text);
+            // SAFETY: `cb` and `user_data` are guarded by `self.gate` until `aether_viewer_disconnect`.
+            unsafe { cb(self.cbs.user_data, cstr.as_ptr()) };
         }
     }
 
     fn on_privacy_state(&self, _active: bool) {}
 
     fn on_host_notice(&self, level: u8, message: String) {
+        let Some(_guard) = self.gate.enter() else {
+            return;
+        };
         if let Some(cb) = self.cbs.on_host_notice {
-            if let Ok(cstr) = CString::new(message) {
-                // SAFETY: `cb` and `user_data` are provided by C caller with valid lifetime.
-                unsafe { cb(self.cbs.user_data, level, cstr.as_ptr()) };
-            }
+            let cstr = sanitized_cstring(&message);
+            // SAFETY: `cb` and `user_data` are guarded by `self.gate` until `aether_viewer_disconnect`.
+            unsafe { cb(self.cbs.user_data, level, cstr.as_ptr()) };
         }
     }
 
     fn on_disconnected(&self, reason: String) {
+        let Some(_guard) = self.gate.enter() else {
+            return;
+        };
         if let Some(cb) = self.cbs.on_disconnected {
-            if let Ok(cstr) = CString::new(reason) {
-                // SAFETY: `cb` and `user_data` are provided by C caller with valid lifetime.
-                unsafe { cb(self.cbs.user_data, cstr.as_ptr()) };
-            }
+            let cstr = sanitized_cstring(&reason);
+            // SAFETY: `cb` and `user_data` are guarded by `self.gate` until `aether_viewer_disconnect`.
+            unsafe { cb(self.cbs.user_data, cstr.as_ptr()) };
         }
     }
 }
@@ -195,6 +295,15 @@ fn string_to_cptr(s: String) -> *mut c_char {
         .unwrap_or(ptr::null_mut())
 }
 
+fn clear_err(err_out: *mut *mut c_char) {
+    if !err_out.is_null() {
+        // SAFETY: Caller passed a valid writable pointer (or NULL).
+        unsafe {
+            *err_out = ptr::null_mut();
+        }
+    }
+}
+
 fn write_err(err_out: *mut *mut c_char, msg: impl Into<String>) {
     if !err_out.is_null() {
         // SAFETY: Caller passed a valid writable pointer (or NULL).
@@ -210,24 +319,26 @@ fn write_err(err_out: *mut *mut c_char, msg: impl Into<String>) {
 /// `ptr` must be `NULL` or a pointer returned by an `aether_*` function in this library.
 #[no_mangle]
 pub unsafe extern "C" fn aether_string_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        // SAFETY: `ptr` was allocated by `CString::into_raw` in this library.
-        unsafe {
-            let _ = CString::from_raw(ptr);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated by `CString::into_raw` in this library.
+            unsafe {
+                let _ = CString::from_raw(ptr);
+            }
         }
-    }
+    }));
 }
 
 /// Return the protocol version compiled into this library.
 #[no_mangle]
 pub extern "C" fn aether_protocol_version() -> u16 {
-    protocol_version()
+    catch_unwind(protocol_version).unwrap_or(0)
 }
 
 /// Return a newly allocated UTF-8 string containing the SDK version (free via [`aether_string_free`]).
 #[no_mangle]
 pub extern "C" fn aether_sdk_version() -> *mut c_char {
-    string_to_cptr(sdk_version())
+    catch_unwind(|| string_to_cptr(sdk_version())).unwrap_or(ptr::null_mut())
 }
 
 /// Map a local viewport coordinate `(touch_x, touch_y)` to clamped `[0.0, 1.0]` remote screen
@@ -246,15 +357,18 @@ pub unsafe extern "C" fn aether_map_viewport_point(
     out_x: *mut f32,
     out_y: *mut f32,
 ) {
-    let pt = map_touch_to_remote_point(touch_x, touch_y, viewport_w, viewport_h, video_w, video_h);
-    if !out_x.is_null() {
-        // SAFETY: Caller provided valid writable output pointers.
-        unsafe { *out_x = pt.x };
-    }
-    if !out_y.is_null() {
-        // SAFETY: Caller provided valid writable output pointers.
-        unsafe { *out_y = pt.y };
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let pt =
+            map_touch_to_remote_point(touch_x, touch_y, viewport_w, viewport_h, video_w, video_h);
+        if !out_x.is_null() {
+            // SAFETY: Caller provided valid writable output pointers.
+            unsafe { *out_x = pt.x };
+        }
+        if !out_y.is_null() {
+            // SAFETY: Caller provided valid writable output pointers.
+            unsafe { *out_y = pt.y };
+        }
+    }));
 }
 
 /// Parse an `aether://connect?...`, `aether://pair?...`, or share URL into a JSON object string,
@@ -296,6 +410,7 @@ pub unsafe extern "C" fn aether_core_create(
     device_name: *const c_char,
     err_out: *mut *mut c_char,
 ) -> *mut AetherCoreHandle {
+    clear_err(err_out);
     catch_unwind(AssertUnwindSafe(|| {
         let dir = cstr_to_string(data_dir);
         let name = cstr_to_string(device_name);
@@ -319,12 +434,13 @@ pub unsafe extern "C" fn aether_core_create(
 /// `core` must be `NULL` or a live handle returned by [`aether_core_create`].
 #[no_mangle]
 pub unsafe extern "C" fn aether_core_destroy(core: *mut AetherCoreHandle) {
-    if !core.is_null() {
-        // SAFETY: `core` was allocated via `Box::into_raw` in `aether_core_create`.
-        unsafe {
-            let _ = Box::from_raw(core);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !core.is_null() {
+            // SAFETY: `core` was allocated via `Box::into_raw` in `aether_core_create`.
+            let handle = unsafe { Box::from_raw(core) };
+            drop_runtime_safe(handle);
         }
-    }
+    }));
 }
 
 /// Return the local Ed25519 EndpointId string (free via [`aether_string_free`]).
@@ -338,9 +454,12 @@ pub unsafe extern "C" fn aether_core_local_endpoint_id(
     if core.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: Caller passes a valid non-null handle.
-    let handle = unsafe { &*core };
-    string_to_cptr(handle.inner.local_endpoint_id())
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller passes a valid non-null handle.
+        let handle = unsafe { &*core };
+        string_to_cptr(handle.inner.local_endpoint_id())
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Probe a remote Host over lightweight tunnel ping, returning a JSON snapshot string.
@@ -403,6 +522,7 @@ pub unsafe extern "C" fn aether_viewer_connect(
     callbacks: AetherViewerCallbacks,
     err_out: *mut *mut c_char,
 ) -> *mut AetherViewerHandle {
+    clear_err(err_out);
     if core.is_null() {
         write_err(err_out, "core handle is null");
         return ptr::null_mut();
@@ -410,8 +530,11 @@ pub unsafe extern "C" fn aether_viewer_connect(
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller passes a valid non-null core handle.
         let handle = unsafe { &*core };
-        let bridge: Box<dyn MobileViewerCallback> =
-            Box::new(CViewerCallbackBridge { cbs: callbacks });
+        let gate = Arc::new(CallbackGate::new());
+        let bridge: Box<dyn MobileViewerCallback> = Box::new(CViewerCallbackBridge {
+            cbs: callbacks,
+            gate: Arc::clone(&gate),
+        });
         match handle.inner.connect_viewer(
             cstr_to_string(host_id),
             cstr_to_string(direct_addr),
@@ -422,8 +545,9 @@ pub unsafe extern "C" fn aether_viewer_connect(
             view_only,
             bridge,
         ) {
-            Ok(inner) => Box::into_raw(Box::new(AetherViewerHandle { inner })),
+            Ok(inner) => Box::into_raw(Box::new(AetherViewerHandle { inner, gate })),
             Err(e) => {
+                gate.close_and_drain();
                 write_err(err_out, e.to_string());
                 ptr::null_mut()
             }
@@ -446,12 +570,14 @@ pub unsafe extern "C" fn aether_viewer_send_pointer_move(
     dx: i16,
     dy: i16,
 ) {
-    if viewer.is_null() {
-        return;
-    }
-    // SAFETY: Caller passes a valid handle.
-    let handle = unsafe { &*viewer };
-    handle.inner.send_pointer_move(display_id, x, y, dx, dy);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if viewer.is_null() {
+            return;
+        }
+        // SAFETY: Caller passes a valid handle.
+        let handle = unsafe { &*viewer };
+        handle.inner.send_pointer_move(display_id, x, y, dx, dy);
+    }));
 }
 
 /// # Safety
@@ -465,14 +591,16 @@ pub unsafe extern "C" fn aether_viewer_send_mouse_button(
     button: *const c_char,
     pressed: bool,
 ) {
-    if viewer.is_null() {
-        return;
-    }
-    // SAFETY: Caller passes a valid handle.
-    let handle = unsafe { &*viewer };
-    handle
-        .inner
-        .send_mouse_button(display_id, x, y, cstr_to_string(button), pressed);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if viewer.is_null() {
+            return;
+        }
+        // SAFETY: Caller passes a valid handle.
+        let handle = unsafe { &*viewer };
+        handle
+            .inner
+            .send_mouse_button(display_id, x, y, cstr_to_string(button), pressed);
+    }));
 }
 
 /// # Safety
@@ -486,14 +614,16 @@ pub unsafe extern "C" fn aether_viewer_send_mouse_wheel(
     delta_x: f32,
     delta_y: f32,
 ) {
-    if viewer.is_null() {
-        return;
-    }
-    // SAFETY: Caller passes a valid handle.
-    let handle = unsafe { &*viewer };
-    handle
-        .inner
-        .send_mouse_wheel(display_id, x, y, delta_x, delta_y);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if viewer.is_null() {
+            return;
+        }
+        // SAFETY: Caller passes a valid handle.
+        let handle = unsafe { &*viewer };
+        handle
+            .inner
+            .send_mouse_wheel(display_id, x, y, delta_x, delta_y);
+    }));
 }
 
 /// # Safety
@@ -504,12 +634,14 @@ pub unsafe extern "C" fn aether_viewer_send_key(
     hid_usage: u16,
     pressed: bool,
 ) {
-    if viewer.is_null() {
-        return;
-    }
-    // SAFETY: Caller passes a valid handle.
-    let handle = unsafe { &*viewer };
-    handle.inner.send_key(hid_usage, pressed);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if viewer.is_null() {
+            return;
+        }
+        // SAFETY: Caller passes a valid handle.
+        let handle = unsafe { &*viewer };
+        handle.inner.send_key(hid_usage, pressed);
+    }));
 }
 
 /// # Safety
@@ -519,12 +651,14 @@ pub unsafe extern "C" fn aether_viewer_select_display(
     viewer: *const AetherViewerHandle,
     display_id: u32,
 ) {
-    if viewer.is_null() {
-        return;
-    }
-    // SAFETY: Caller passes a valid handle.
-    let handle = unsafe { &*viewer };
-    handle.inner.select_display(display_id);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if viewer.is_null() {
+            return;
+        }
+        // SAFETY: Caller passes a valid handle.
+        let handle = unsafe { &*viewer };
+        handle.inner.select_display(display_id);
+    }));
 }
 
 /// # Safety
@@ -534,24 +668,30 @@ pub unsafe extern "C" fn aether_viewer_request_keyframe(
     viewer: *const AetherViewerHandle,
     display_id: u32,
 ) {
-    if viewer.is_null() {
-        return;
-    }
-    // SAFETY: Caller passes a valid handle.
-    let handle = unsafe { &*viewer };
-    handle.inner.request_keyframe(display_id);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if viewer.is_null() {
+            return;
+        }
+        // SAFETY: Caller passes a valid handle.
+        let handle = unsafe { &*viewer };
+        handle.inner.request_keyframe(display_id);
+    }));
 }
 
 /// # Safety
 /// `viewer` must be `NULL` or a live handle returned by [`aether_viewer_connect`] and not freed yet.
 #[no_mangle]
 pub unsafe extern "C" fn aether_viewer_disconnect(viewer: *mut AetherViewerHandle) {
-    if viewer.is_null() {
-        return;
-    }
-    // SAFETY: `viewer` was allocated via `Box::into_raw` in `aether_viewer_connect`.
-    let handle = unsafe { Box::from_raw(viewer) };
-    handle.inner.disconnect();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if viewer.is_null() {
+            return;
+        }
+        // SAFETY: `viewer` was allocated via `Box::into_raw` in `aether_viewer_connect`.
+        let handle = unsafe { Box::from_raw(viewer) };
+        handle.gate.close_and_drain();
+        handle.inner.disconnect();
+        drop_runtime_safe(handle);
+    }));
 }
 
 /// Open a multiplexed headless tunnel session (exec / PTY / forwards / files).
@@ -567,6 +707,7 @@ pub unsafe extern "C" fn aether_tunnel_connect(
     relay_token: *const c_char,
     err_out: *mut *mut c_char,
 ) -> *mut AetherTunnelHandle {
+    clear_err(err_out);
     if core.is_null() {
         write_err(err_out, "core handle is null");
         return ptr::null_mut();
@@ -603,6 +744,7 @@ pub unsafe extern "C" fn aether_tunnel_run_exec(
     command: *const c_char,
     err_out: *mut *mut c_char,
 ) -> *mut c_char {
+    clear_err(err_out);
     if tunnel.is_null() {
         write_err(err_out, "tunnel handle is null");
         return ptr::null_mut();
@@ -634,6 +776,7 @@ pub unsafe extern "C" fn aether_tunnel_fs_list_json(
     path: *const c_char,
     err_out: *mut *mut c_char,
 ) -> *mut c_char {
+    clear_err(err_out);
     if tunnel.is_null() {
         write_err(err_out, "tunnel handle is null");
         return ptr::null_mut();
@@ -680,12 +823,15 @@ pub unsafe extern "C" fn aether_tunnel_fs_list_json(
 /// `tunnel` must be `NULL` or a live handle returned by [`aether_tunnel_connect`] and not freed yet.
 #[no_mangle]
 pub unsafe extern "C" fn aether_tunnel_disconnect(tunnel: *mut AetherTunnelHandle) {
-    if tunnel.is_null() {
-        return;
-    }
-    // SAFETY: `tunnel` was allocated via `Box::into_raw` in `aether_tunnel_connect`.
-    let handle = unsafe { Box::from_raw(tunnel) };
-    handle.inner.disconnect();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if tunnel.is_null() {
+            return;
+        }
+        // SAFETY: `tunnel` was allocated via `Box::into_raw` in `aether_tunnel_connect`.
+        let handle = unsafe { Box::from_raw(tunnel) };
+        handle.inner.disconnect();
+        drop_runtime_safe(handle);
+    }));
 }
 
 #[cfg(test)]
@@ -915,11 +1061,13 @@ mod tests {
         struct CallbackState {
             connected: AtomicBool,
             frame_count: AtomicUsize,
+            disconnected_count: AtomicUsize,
             last_payload: Mutex<Vec<u8>>,
         }
         let cb_state = Box::new(CallbackState {
             connected: AtomicBool::new(false),
             frame_count: AtomicUsize::new(0),
+            disconnected_count: AtomicUsize::new(0),
             last_payload: Mutex::new(Vec::new()),
         });
         let cb_ptr = Box::into_raw(cb_state);
@@ -930,6 +1078,10 @@ mod tests {
             if s.contains("Loopback-Test-Host") {
                 st.connected.store(true, Ordering::SeqCst);
             }
+        }
+        unsafe extern "C" fn on_disc(ud: *mut c_void, _reason: *const c_char) {
+            let st = unsafe { &*(ud as *const CallbackState) };
+            st.disconnected_count.fetch_add(1, Ordering::SeqCst);
         }
         unsafe extern "C" fn on_frame(
             ud: *mut c_void,
@@ -958,10 +1110,10 @@ mod tests {
             on_telemetry_json: None,
             on_clipboard_text: None,
             on_host_notice: None,
-            on_disconnected: None,
+            on_disconnected: Some(on_disc),
         };
         let c_preset = CString::new("smooth").unwrap();
-        let mut viewer_err: *mut c_char = ptr::null_mut();
+        let mut stale_err = string_to_cptr("stale".to_string());
         let viewer = unsafe {
             aether_viewer_connect(
                 core,
@@ -973,10 +1125,13 @@ mod tests {
                 60,
                 false,
                 callbacks,
-                &mut viewer_err,
+                &mut stale_err,
             )
         };
-        assert!(viewer_err.is_null());
+        assert!(
+            stale_err.is_null(),
+            "err_out must be cleared to NULL on success"
+        );
         assert!(!viewer.is_null());
 
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -1002,22 +1157,71 @@ mod tests {
             expected_payload.as_slice()
         );
 
-        // Exercise pointer + keyboard C ABI calls on the live connection.
+        // Exercise pointer + keyboard C ABI calls on the live connection, then disconnect and
+        // IMMEDIATELY free `cb_ptr` (verifying `CallbackGate` prevents post-disconnect UAF).
         unsafe {
             aether_viewer_send_pointer_move(viewer, 0, 0.5, 0.5, 4, -2);
             aether_viewer_send_key(viewer, 0x04, true);
             aether_viewer_send_key(viewer, 0x04, false);
             aether_viewer_disconnect(viewer);
+            let freed = Box::from_raw(cb_ptr);
+            assert_eq!(
+                freed.disconnected_count.load(Ordering::SeqCst),
+                0,
+                "on_disconnected must not fire after explicit aether_viewer_disconnect"
+            );
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(120));
 
         host_task.abort();
         rt.block_on(host_ep.close());
         drop(rt);
         unsafe {
-            let _ = Box::from_raw(cb_ptr);
             aether_core_destroy(core);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c_abi_callback_gate_suppresses_late_callbacks_and_sanitizes_interior_nuls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Arc::new(CallbackGate::new());
+        let seen = Box::into_raw(Box::new((AtomicUsize::new(0), Mutex::new(String::new()))));
+
+        unsafe extern "C" fn on_clip(ud: *mut c_void, text: *const c_char) {
+            let (count, last) = unsafe { &*(ud as *const (AtomicUsize, Mutex<String>)) };
+            count.fetch_add(1, Ordering::SeqCst);
+            *last.lock().unwrap() = cstr_to_string(text);
+        }
+
+        let bridge = CViewerCallbackBridge {
+            cbs: AetherViewerCallbacks {
+                user_data: seen as *mut c_void,
+                on_connected_json: None,
+                on_video_frame: None,
+                on_telemetry_json: None,
+                on_clipboard_text: Some(on_clip),
+                on_host_notice: None,
+                on_disconnected: None,
+            },
+            gate: Arc::clone(&gate),
+        };
+
+        // Interior NUL bytes must be sanitized instead of silently dropping the callback.
+        bridge.on_clipboard_text("hello\0world".to_string());
+        {
+            let (count, last) = unsafe { &*seen };
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert_eq!(*last.lock().unwrap(), "hello world");
+        }
+
+        // Closing the gate must suppress all subsequent stale callbacks.
+        gate.close_and_drain();
+        bridge.on_clipboard_text("stale after disconnect".to_string());
+        unsafe {
+            let boxed = Box::from_raw(seen);
+            assert_eq!(boxed.0.load(Ordering::SeqCst), 1);
+        }
     }
 }
