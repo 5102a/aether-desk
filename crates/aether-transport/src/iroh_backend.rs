@@ -659,14 +659,17 @@ impl AetherEndpoint {
                 .add_endpoint_info(EndpointInfo::new(peer_id).with_relay_url(active_url));
         }
         let peers_ref = Arc::clone(&self.active_peers);
-        let watched = conn.clone();
+        // Tracking must not keep an abandoned session alive after its last owner drops it.
+        let closed = conn.weak_handle().closed();
+        let lookup = self.memory_lookup.clone();
         tokio::spawn(async move {
-            let _ = watched.closed().await;
+            let _ = closed.await;
             if let Ok(mut guard) = peers_ref.write() {
                 if let Some(count) = guard.get_mut(&peer_id) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
                         guard.remove(&peer_id);
+                        lookup.remove_endpoint_info(peer_id);
                     }
                 }
             }
@@ -2061,6 +2064,37 @@ mod tests {
 
         v_conn.close(0, b"done");
         h_conn.close(0, b"done");
+        viewer.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn peer_tracking_does_not_keep_a_dropped_connection_alive() {
+        let host = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+        let addr = host.endpoint_addr();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (incoming, outgoing) =
+                tokio::join!(host.accept_once(), viewer.connect_tunnel(addr));
+            let incoming = incoming.unwrap();
+            let outgoing = outgoing.unwrap();
+            assert_eq!(
+                viewer.active_peers.read().unwrap().get(&host.endpoint_id()),
+                Some(&1)
+            );
+            drop(outgoing);
+            incoming.closed().await;
+            while !viewer.active_peers.read().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("tracking must release the last connection");
         viewer.close().await;
         host.close().await;
     }

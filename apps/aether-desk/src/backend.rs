@@ -1946,10 +1946,9 @@ async fn run_viewer_single_connection(
     if let Some(outcome) = cycle_outcome {
         return Ok(outcome);
     }
-    if !had_handover_in_flight {
-        if let Some(intentional_reason) = is_intentional_remote_close(&conn) {
-            return Ok(ViewerCycleOutcome::Finished(intentional_reason));
-        }
+    // A failed handover can leave a completed task handle. It must not override a remote stop.
+    if let Some(intentional_reason) = is_intentional_remote_close(&conn) {
+        return Ok(ViewerCycleOutcome::Finished(intentional_reason));
     }
     if multi_relay_enabled && !*stop_rx.borrow() {
         return Ok(ViewerCycleOutcome::AutoReconnect {

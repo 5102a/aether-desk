@@ -109,7 +109,9 @@ pub fn parse_relay_token_list(raw: &str) -> Vec<Option<String>> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    raw.split([',', ';', '\n', '\r'])
+    // Count Windows CRLF once. Empty fields are significant for positional credentials.
+    raw.replace("\r\n", "\n")
+        .split([',', ';', '\n', '\r'])
         .map(|s| {
             let t = s.trim();
             if t.is_empty() {
@@ -186,12 +188,8 @@ impl TransportConfig {
     /// 2. Any additional URLs present in [`Self::relay_urls`] (supporting comma/newline-separated
     ///    multi-URL strings for CLI/FFI ergonomics), deduplicated case-insensitively.
     pub fn effective_relay_servers(&self) -> Vec<RelayServerConfig> {
-        let default_token = self
-            .relay_auth_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(ToOwned::to_owned);
+        // Host and viewer CLI callers can supply the delimited token list directly.
+        let tokens = parse_relay_token_list(self.relay_auth_token.as_deref().unwrap_or_default());
 
         let mut out: Vec<RelayServerConfig> = Vec::new();
         let mut push_unique = |url: &str, token: Option<String>| {
@@ -206,11 +204,8 @@ impl TransportConfig {
                 return;
             }
             let effective_token = token
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| default_token.clone());
+                .or_else(|| tokens.get(out.len()).cloned().flatten())
+                .or_else(|| tokens.first().cloned().flatten());
             out.push(RelayServerConfig {
                 url: clean.to_string(),
                 auth_token: effective_token,
@@ -218,8 +213,10 @@ impl TransportConfig {
         };
 
         for entry in &self.relay_servers {
-            for u in parse_relay_url_list(&entry.url) {
-                push_unique(&u, entry.auth_token.clone());
+            let local = parse_relay_token_list(entry.auth_token.as_deref().unwrap_or_default());
+            for (i, u) in parse_relay_url_list(&entry.url).into_iter().enumerate() {
+                let token = local.get(i).or_else(|| local.first()).cloned().flatten();
+                push_unique(&u, token);
             }
         }
         for raw in &self.relay_urls {
@@ -288,6 +285,50 @@ pub fn verify_peer_allowed(config: &TransportConfig, peer_id: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_token_slots_preserve_empty_fields_and_windows_newlines() {
+        assert_eq!(
+            parse_relay_token_list("alpha\r\nbeta\r\n\r\ndelta"),
+            [
+                Some("alpha".into()),
+                Some("beta".into()),
+                None,
+                Some("delta".into())
+            ]
+        );
+        let cfg = TransportConfig {
+            relay_urls: vec![
+                "https://one.example,https://two.example,https://three.example".into(),
+            ],
+            relay_auth_token: Some(",beta,gamma".into()),
+            ..Default::default()
+        };
+        let servers = cfg.effective_relay_servers();
+        assert_eq!(servers[0].auth_token, None);
+        assert_eq!(servers[1].auth_token.as_deref(), Some("beta"));
+        assert_eq!(servers[2].auth_token.as_deref(), Some("gamma"));
+    }
+
+    #[test]
+    fn single_relay_never_receives_a_list_of_credentials() {
+        let mut cfg = TransportConfig {
+            relay_urls: vec!["https://one.example".into()],
+            relay_auth_token: Some("alpha,beta".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_relay_servers()[0].auth_token.as_deref(),
+            Some("alpha")
+        );
+        cfg.relay_servers.push(RelayServerConfig::new(
+            "https://one.example",
+            Some("first;second".into()),
+        ));
+        let servers = cfg.effective_relay_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].auth_token.as_deref(), Some("first"));
+    }
 
     #[test]
     fn empty_allowlist_always_rejects() {

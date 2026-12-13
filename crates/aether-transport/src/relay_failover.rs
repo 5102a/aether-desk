@@ -241,6 +241,8 @@ pub(crate) struct RelayPriorityTracker {
     policy: RelayFailoverPolicy,
     active_failures: u8,
     recovery_hits: Vec<u8>,
+    // A reachable TCP port can still reject authentication. Try other healthy candidates first.
+    rejected: Vec<bool>,
     last_switch_at: Option<Instant>,
 }
 
@@ -261,6 +263,7 @@ impl RelayPriorityTracker {
             policy,
             active_failures: 0,
             recovery_hits: vec![0; relay_count],
+            rejected: vec![false; relay_count],
             last_switch_at: None,
         }
     }
@@ -314,10 +317,15 @@ impl RelayPriorityTracker {
         let fail_thresh = self.policy.failover_threshold.max(1);
         if self.active_failures >= fail_thresh {
             // Pick highest-priority healthy alternative (prefer higher priority first, then backups).
-            if let Some(target_index) = (0..self.relay_count)
-                .filter(|&i| i != self.active_index)
-                .find(|&i| probe_results.get(i).copied().flatten() == Some(true))
-            {
+            let mut available = (0..self.relay_count).filter(|&i| {
+                i != self.active_index && probe_results.get(i).copied().flatten() == Some(true)
+            });
+            let target = available.clone().find(|&i| !self.rejected[i]).or_else(|| {
+                // All reachable alternatives failed. Start a new pass in priority order.
+                self.rejected.fill(false);
+                available.next()
+            });
+            if let Some(target_index) = target {
                 let reason = if target_index < self.active_index {
                     RelaySwitchReason::Failback
                 } else {
@@ -358,6 +366,7 @@ impl RelayPriorityTracker {
             self.active_index = new_index;
             self.active_failures = 0;
             self.recovery_hits.fill(0);
+            self.rejected.fill(false);
             self.last_switch_at = Some(now);
         }
     }
@@ -367,6 +376,7 @@ impl RelayPriorityTracker {
     pub(crate) fn abort_switch(&mut self, target_index: usize, now: Instant) {
         if target_index < self.recovery_hits.len() {
             self.recovery_hits[target_index] = 0;
+            self.rejected[target_index] = true;
         }
         self.last_switch_at = Some(now);
     }
@@ -407,13 +417,12 @@ fn advertise_relay_to_memory_lookup(
     active_peers: &Arc<RwLock<HashMap<EndpointId, usize>>>,
     relay_url: &RelayUrl,
 ) {
-    let peers: Vec<EndpointId> = active_peers
-        .read()
-        .map(|g| g.keys().copied().collect())
-        .unwrap_or_default();
-    for peer_id in peers {
-        memory_lookup
-            .add_endpoint_info(EndpointInfo::new(peer_id).with_relay_url(relay_url.clone()));
+    // Serialize with last-connection cleanup so a switch cannot recreate a stale entry.
+    if let Ok(peers) = active_peers.read() {
+        for &peer_id in peers.keys() {
+            memory_lookup
+                .add_endpoint_info(EndpointInfo::new(peer_id).with_relay_url(relay_url.clone()));
+        }
     }
 }
 
@@ -740,6 +749,29 @@ mod tests {
         );
         tracker.commit_switch(0, t0 + Duration::from_secs(20));
         assert_eq!(tracker.active_index(), 0);
+    }
+
+    #[test]
+    fn failed_authentication_does_not_starve_the_next_backup() {
+        let policy = RelayFailoverPolicy {
+            failover_threshold: 1,
+            ..Default::default()
+        };
+        let mut tracker = RelayPriorityTracker::new(3, 0, policy);
+        let now = Instant::now();
+        let probes = [Some(false), Some(true), Some(true)];
+        for expected in [1, 2, 1] {
+            assert_eq!(
+                tracker.evaluate(now, false, &probes),
+                SwitchDecision::Switch {
+                    target_index: expected,
+                    reason: RelaySwitchReason::Failover,
+                }
+            );
+            tracker.abort_switch(expected, now);
+        }
+        tracker.commit_switch(2, now);
+        assert_eq!(tracker.active_index(), 2);
     }
 
     #[test]
