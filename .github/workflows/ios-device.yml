@@ -10,6 +10,10 @@ on:
         description: Xcode/Rust build configuration (Debug for fast PR CI, Release for main/release)
         type: string
         default: Release
+      skip_if_unchanged:
+        description: Skip iOS build when no iOS/FFI files changed (used by PR/push CI)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,24 +24,51 @@ jobs:
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+          fetch-depth: ${{ inputs.skip_if_unchanged && 2 || 1 }}
           persist-credentials: false
 
+      - name: Detect relevant iOS changes
+        id: changes
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.skip_if_unchanged }}" != "true" ]; then
+            echo "run_ios=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            echo "run_ios=false" >> "$GITHUB_OUTPUT"
+            echo "Push to main already verified by strict PR CI; skipping duplicate iOS build."
+          elif [ "${{ github.event_name }}" = "pull_request" ] && git rev-parse --verify -q HEAD^1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD^1 HEAD || true)"
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(crates/(aether-protocol|aether-media|aether-platform|aether-transport|aether-core|aether-mobile-ffi)/|apps/ios/|scripts/ios-build-xcframework\.sh$|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.github/workflows/ios-device\.yml$)'; then
+              echo "run_ios=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_ios=false" >> "$GITHUB_OUTPUT"
+              echo "Skipping iOS build: no iOS or core Rust FFI files changed in this PR."
+            fi
+          else
+            echo "run_ios=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install stable Rust toolchain
+        if: steps.changes.outputs.run_ios == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
 
       - name: Cache Cargo artifacts
+        if: steps.changes.outputs.run_ios == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          key: ios-device-arm64
+          key: ios-device-arm64-${{ inputs.configuration }}-v2
 
       - name: Install XcodeGen
+        if: steps.changes.outputs.run_ios == 'true'
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o xcodegen.zip \
@@ -47,6 +78,7 @@ jobs:
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Build unsigned ${{ inputs.configuration }} app for iPhone and iPad
+        if: steps.changes.outputs.run_ios == 'true'
         env:
           BUILD_CONFIG: ${{ inputs.configuration }}
         run: |
@@ -80,6 +112,7 @@ jobs:
             ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 
       - name: Verify and archive the iOS device build
+        if: steps.changes.outputs.run_ios == 'true'
         env:
           BUILD_CONFIG: ${{ inputs.configuration }}
         run: |
@@ -96,6 +129,7 @@ jobs:
           ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/AetherDesk-ios-arm64-unsigned-app.zip"
 
       - name: Upload iOS build for verification
+        if: steps.changes.outputs.run_ios == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ios-arm64-unsigned-app
