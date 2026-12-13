@@ -175,7 +175,7 @@ func formatDuration(_ seconds: Int) -> String {
 @MainActor
 final class AetherAppState: ObservableObject {
     let core: AetherMobileCore
-    let videoRenderer = VideoToolboxStreamRenderer()
+    nonisolated let videoRenderer = VideoToolboxStreamRenderer()
 
     @Published var localEndpointId: String = ""
     @Published var shortLocalId: String = ""
@@ -353,9 +353,10 @@ final class AetherAppState: ObservableObject {
                 relayUrl: relayUrl,
                 relayToken: relayToken
             )
+            let state = self
             await MainActor.run {
-                guard let self else { return }
-                self.probeStates[key] = DeviceProbeSnapshot(
+                guard let state else { return }
+                state.probeStates[key] = DeviceProbeSnapshot(
                     probing: false,
                     online: res.online,
                     deviceName: res.deviceName,
@@ -366,10 +367,10 @@ final class AetherAppState: ObservableObject {
                     lastError: res.error
                 )
                 if res.online && !res.os.isEmpty,
-                   let idx = self.devices.firstIndex(where: { $0.id.caseInsensitiveCompare(dev.id) == .orderedSame }) {
-                    var next = self.devices
+                   let idx = state.devices.firstIndex(where: { $0.id.caseInsensitiveCompare(dev.id) == .orderedSame }) {
+                    var next = state.devices
                     next[idx].osHint = res.os
-                    if self.saveStore(nextDevices: next) { self.devices = next }
+                    if state.saveStore(nextDevices: next) { state.devices = next }
                 }
             }
         }
@@ -410,11 +411,13 @@ final class AetherAppState: ObservableObject {
                     viewOnly: false,
                     callback: bridge
                 )
-                await MainActor.run { self?.viewerSession = sess }
+                let state = self
+                await MainActor.run { state?.viewerSession = sess }
             } catch {
+                let state = self
                 await MainActor.run {
-                    self?.activeViewer = nil
-                    self?.showToast("连接失败：\(error.localizedDescription)", tone: .error)
+                    state?.activeViewer = nil
+                    state?.showToast("连接失败：\(error.localizedDescription)", tone: .error)
                 }
             }
         }
@@ -533,10 +536,11 @@ final class AetherAppState: ObservableObject {
                     relayToken: relayToken
                 )
                 let info = sess.info()
+                let state = self
                 await MainActor.run {
-                    guard let self else { return }
-                    self.tunnelSession = sess
-                    self.tunnelState = TunnelWorkspaceState(
+                    guard let state else { return }
+                    state.tunnelSession = sess
+                    state.tunnelState = TunnelWorkspaceState(
                         device: device,
                         connecting: false,
                         connected: true,
@@ -547,13 +551,14 @@ final class AetherAppState: ObservableObject {
                         homeDir: info.homeDir,
                         remotePath: info.homeDir
                     )
-                    self.showToast("工作台已连接 \(info.deviceName)", tone: .success)
-                    if autoLoadFiles { self.refreshRemoteFiles("") }
+                    state.showToast("工作台已连接 \(info.deviceName)", tone: .success)
+                    if autoLoadFiles { state.refreshRemoteFiles("") }
                 }
             } catch {
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState = TunnelWorkspaceState(device: device)
-                    self?.showToast("隧道连接失败：\(error.localizedDescription)", tone: .error)
+                    state?.tunnelState = TunnelWorkspaceState(device: device)
+                    state?.showToast("隧道连接失败：\(error.localizedDescription)", tone: .error)
                 }
             }
         }
@@ -581,20 +586,24 @@ final class AetherAppState: ObservableObject {
         Task.detached { [weak self] in
             do {
                 try sess.openPty(ptyId: id, cols: 90, rows: 28, cwd: nil, callback: cb)
+                let state = self
                 await MainActor.run {
-                    if let idx = self?.tunnelState.terminals.firstIndex(where: { $0.id == id }) {
-                        if self?.tunnelState.terminals[idx].output.hasPrefix("正在打开") == true {
-                            self?.tunnelState.terminals[idx].output = ""
+                    guard let state else { return }
+                    if let idx = state.tunnelState.terminals.firstIndex(where: { $0.id == id }) {
+                        if state.tunnelState.terminals[idx].output.hasPrefix("正在打开") {
+                            state.tunnelState.terminals[idx].output = ""
                         }
                     }
                 }
             } catch {
+                let state = self
                 await MainActor.run {
-                    if let idx = self?.tunnelState.terminals.firstIndex(where: { $0.id == id }) {
-                        self?.tunnelState.terminals[idx].closed = true
-                        self?.tunnelState.terminals[idx].exitMessage = error.localizedDescription
+                    guard let state else { return }
+                    if let idx = state.tunnelState.terminals.firstIndex(where: { $0.id == id }) {
+                        state.tunnelState.terminals[idx].closed = true
+                        state.tunnelState.terminals[idx].exitMessage = error.localizedDescription
                     }
-                    self?.showToast("打开终端失败：\(error.localizedDescription)", tone: .error)
+                    state.showToast("打开终端失败：\(error.localizedDescription)", tone: .error)
                 }
             }
         }
@@ -618,13 +627,15 @@ final class AetherAppState: ObservableObject {
         Task.detached { [weak self] in
             do {
                 let stats = try sess.addLocalForward(ruleId: id, listenPort: listenPort, targetHost: targetHost, targetPort: targetPort)
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState.forwards.append(stats)
-                    self?.tunnelState.selectedForwardId = id
-                    self?.showToast("已启动正向映射", tone: .success)
+                    state?.tunnelState.forwards.append(stats)
+                    state?.tunnelState.selectedForwardId = id
+                    state?.showToast("已启动正向映射", tone: .success)
                 }
             } catch {
-                await MainActor.run { self?.showToast("添加失败：\(error.localizedDescription)", tone: .error) }
+                let state = self
+                await MainActor.run { state?.showToast("添加失败：\(error.localizedDescription)", tone: .error) }
             }
         }
     }
@@ -636,13 +647,15 @@ final class AetherAppState: ObservableObject {
         Task.detached { [weak self] in
             do {
                 let stats = try sess.addReverseForward(ruleId: id, remotePort: remotePort, localHost: localHost, localPort: localPort)
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState.forwards.append(stats)
-                    self?.tunnelState.selectedForwardId = id
-                    self?.showToast("已启动反向映射", tone: .success)
+                    state?.tunnelState.forwards.append(stats)
+                    state?.tunnelState.selectedForwardId = id
+                    state?.showToast("已启动反向映射", tone: .success)
                 }
             } catch {
-                await MainActor.run { self?.showToast("添加失败：\(error.localizedDescription)", tone: .error) }
+                let state = self
+                await MainActor.run { state?.showToast("添加失败：\(error.localizedDescription)", tone: .error) }
             }
         }
     }
@@ -651,7 +664,8 @@ final class AetherAppState: ObservableObject {
         guard let sess = tunnelSession else { return }
         Task.detached { [weak self] in
             let list = sess.listForwards()
-            await MainActor.run { self?.tunnelState.forwards = list }
+            let state = self
+            await MainActor.run { state?.tunnelState.forwards = list }
         }
     }
 
@@ -668,16 +682,18 @@ final class AetherAppState: ObservableObject {
         Task.detached { [weak self] in
             do {
                 let res = try sess.fsList(path: path)
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState.remotePath = res.resolvedPath
-                    self?.tunnelState.remoteParentPath = res.parentPath
-                    self?.tunnelState.remoteEntries = res.entries
-                    self?.tunnelState.fsLoading = false
+                    state?.tunnelState.remotePath = res.resolvedPath
+                    state?.tunnelState.remoteParentPath = res.parentPath
+                    state?.tunnelState.remoteEntries = res.entries
+                    state?.tunnelState.fsLoading = false
                 }
             } catch {
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState.fsLoading = false
-                    self?.showToast("读取目录失败：\(error.localizedDescription)", tone: .error)
+                    state?.tunnelState.fsLoading = false
+                    state?.showToast("读取目录失败：\(error.localizedDescription)", tone: .error)
                 }
             }
         }
@@ -692,12 +708,14 @@ final class AetherAppState: ObservableObject {
         Task.detached { [weak self] in
             do {
                 try sess.fsMkdir(path: target)
+                let state = self
                 await MainActor.run {
-                    self?.showToast("已新建文件夹 \(clean)", tone: .success)
-                    self?.refreshRemoteFiles(self?.tunnelState.remotePath ?? "")
+                    state?.showToast("已新建文件夹 \(clean)", tone: .success)
+                    state?.refreshRemoteFiles(state?.tunnelState.remotePath ?? "")
                 }
             } catch {
-                await MainActor.run { self?.showToast("新建失败：\(error.localizedDescription)", tone: .error) }
+                let state = self
+                await MainActor.run { state?.showToast("新建失败：\(error.localizedDescription)", tone: .error) }
             }
         }
     }
@@ -707,12 +725,14 @@ final class AetherAppState: ObservableObject {
         Task.detached { [weak self] in
             do {
                 try sess.fsRemove(path: entry.path, recursive: entry.isDir)
+                let state = self
                 await MainActor.run {
-                    self?.showToast("已删除 \(entry.name)", tone: .info)
-                    self?.refreshRemoteFiles(self?.tunnelState.remotePath ?? "")
+                    state?.showToast("已删除 \(entry.name)", tone: .info)
+                    state?.refreshRemoteFiles(state?.tunnelState.remotePath ?? "")
                 }
             } catch {
-                await MainActor.run { self?.showToast("删除失败：\(error.localizedDescription)", tone: .error) }
+                let state = self
+                await MainActor.run { state?.showToast("删除失败：\(error.localizedDescription)", tone: .error) }
             }
         }
     }
@@ -732,17 +752,19 @@ final class AetherAppState: ObservableObject {
             defer { if access { fileURL.stopAccessingSecurityScopedResource() } }
             do {
                 _ = try sess.pushFile(localPath: fileURL.path, remotePath: remoteTarget, overwrite: true, callback: cb)
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState.transferLabel = ""
-                    self?.tunnelState.transferTotal = 0
-                    self?.showToast("已上传 \(fileName)", tone: .success)
-                    self?.refreshRemoteFiles(self?.tunnelState.remotePath ?? "")
+                    state?.tunnelState.transferLabel = ""
+                    state?.tunnelState.transferTotal = 0
+                    state?.showToast("已上传 \(fileName)", tone: .success)
+                    state?.refreshRemoteFiles(state?.tunnelState.remotePath ?? "")
                 }
             } catch {
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState.transferLabel = ""
-                    self?.tunnelState.transferTotal = 0
-                    self?.showToast("上传失败：\(error.localizedDescription)", tone: .error)
+                    state?.tunnelState.transferLabel = ""
+                    state?.tunnelState.transferTotal = 0
+                    state?.showToast("上传失败：\(error.localizedDescription)", tone: .error)
                 }
             }
         }
@@ -762,16 +784,18 @@ final class AetherAppState: ObservableObject {
         Task.detached { [weak self] in
             do {
                 _ = try sess.pullFile(remotePath: entry.path, localPath: localFile.path, callback: cb)
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState.transferLabel = ""
-                    self?.tunnelState.transferTotal = 0
-                    self?.showToast("已下载到「文件 / AetherDesk」", tone: .success)
+                    state?.tunnelState.transferLabel = ""
+                    state?.tunnelState.transferTotal = 0
+                    state?.showToast("已下载到「文件 / AetherDesk」", tone: .success)
                 }
             } catch {
+                let state = self
                 await MainActor.run {
-                    self?.tunnelState.transferLabel = ""
-                    self?.tunnelState.transferTotal = 0
-                    self?.showToast("下载失败：\(error.localizedDescription)", tone: .error)
+                    state?.tunnelState.transferLabel = ""
+                    state?.tunnelState.transferTotal = 0
+                    state?.showToast("下载失败：\(error.localizedDescription)", tone: .error)
                 }
             }
         }

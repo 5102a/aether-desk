@@ -5,6 +5,18 @@ All notable changes to AetherDesk will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- Priority multi-relay failover and Make-Before-Break automatic failback across desktop, mobile, and client SDKs (#15).
+- Zero-Compose Android client SDK (`aether-client-sdk`) with multi-window concurrent streaming and cross-platform SDK spec (#18).
+- Unified Apple Swift Package SDK (`AetherClientSDK` + `AetherClientSDKSwiftUI`) for iOS 16+, iPadOS 16+, and macOS 13+ with multi-platform XCFramework packaging (#19).
+- Desktop/headless C99 ABI shared library (`aether-c-abi`) and Python SDK (`aether-client-sdk`) for Windows and Linux (#20).
+
+### Fixed
+- Removed deprecated `--config` override arguments for per-crate `uniffi.toml` across UniFFI 0.33 build scripts.
+- Cleaned up Swift 6 concurrency isolation and `Sendable` closure-capture warnings in the iOS app (`AetherAppState` and `VideoToolboxStreamRenderer`).
+
 ## [0.5.1] - 2026-12-11
 
 ### Added
