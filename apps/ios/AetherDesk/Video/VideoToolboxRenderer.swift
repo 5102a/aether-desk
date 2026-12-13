@@ -7,7 +7,7 @@ import UIKit
 /// `AVSampleBufferDisplayLayer`. Automatically extracts SPS/PPS (H.264) or VPS/SPS/PPS (HEVC),
 /// converts Annex-B start codes to 4-byte length-prefixed AVCC/HVCC NALUs, and displays frames
 /// immediately with zero CPU copy.
-final class VideoToolboxStreamRenderer {
+final class VideoToolboxStreamRenderer: @unchecked Sendable {
     let displayLayer = AVSampleBufferDisplayLayer()
 
     private let lock = NSLock()

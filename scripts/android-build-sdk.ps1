@@ -44,7 +44,6 @@ if (-not $SkipRust) {
         cargo run -p aether-mobile-ffi --bin uniffi-bindgen -- generate `
             --library $metaLib `
             --language kotlin `
-            --config (Join-Path $root 'crates\aether-mobile-ffi\uniffi.toml') `
             --out-dir (Join-Path $sdkModuleDir 'src\main\java')
         if ($LASTEXITCODE -ne 0) { throw "uniffi-bindgen failed ($LASTEXITCODE)" }
     } finally {
@@ -79,5 +78,5 @@ try {
 $aarPath = Join-Path $sdkModuleDir 'build\outputs\aar\aether-client-sdk-release.aar'
 Write-Host "==> SDK AAR ready: $aarPath"
 if ($PublishLocal) {
-    Write-Host "==> Published to MavenLocal: com.aetherdesk:aether-client-sdk:0.5.1"
+    Write-Host "==> Published to MavenLocal: com.aetherdesk:aether-client-sdk:0.6.0"
 }
