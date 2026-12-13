@@ -59,6 +59,8 @@ python scripts/verify.py --static-only
 
 Mobile development uses JDK 17, Android SDK 35, NDK r27 and `cargo-ndk` for Android, or macOS, Xcode and XcodeGen for iOS. The [Android](apps/android/README.md) and [iOS](apps/ios/README.md) build notes are in Chinese.
 
+Before Android validation, optionally [prioritize SDK regression tests offline](docs/sdk-regression.md). Keep the full build and test plan.
+
 ## How it works
 
 - **Transport.** `DirectP2p` uses QUIC datagrams, adaptive SIMD forward error correction and one-way delay feedback. Where relay media is enabled, `RelayFallback` uses cancellable per-frame streams without that FEC layer. See the [private relay guide](deploy/relay/README.md) for a relay-only probe.

@@ -12,6 +12,8 @@
 
 ## 本地开发构建
 
+确认 SDK 变更后、安排补测前，可在仓库根目录运行 `python -I -B scripts/sdk_regression_advisory.py INPUT.json`。按[输入与回放说明](../../docs/sdk-regression.md)复核测试顺序和缺口。已有全量任务时直接查看其结果，避免重复排队。
+
 需要 Android SDK Build Tools 35.0.0。脚本通过签名验证后才会调用 ADB。验证成功仅表示签名有效，不能确认发行者身份。未配置签名时，`-Release` 仅生成供检查的未签名构建。
 
 ```powershell
