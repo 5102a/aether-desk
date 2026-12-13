@@ -134,6 +134,8 @@ pub struct LinuxInputInjector {
     screen_w: u32,
     screen_h: u32,
     has_xdotool: bool,
+    keys: crate::input_map::HeldKeyTracker,
+    buttons: std::collections::BTreeSet<&'static str>,
 }
 
 impl Default for LinuxInputInjector {
@@ -153,6 +155,8 @@ impl Default for LinuxInputInjector {
             screen_w: w.max(1),
             screen_h: h.max(1),
             has_xdotool,
+            keys: Default::default(),
+            buttons: Default::default(),
         }
     }
 }
@@ -197,8 +201,10 @@ impl InputInjector for LinuxInputInjector {
                     MouseButton::Forward => "9",
                 };
                 let cmd = if state == KeyState::Pressed {
+                    self.buttons.insert(btn);
                     "mousedown"
                 } else {
+                    self.buttons.remove(btn);
                     "mouseup"
                 };
                 let _ = Command::new("xdotool")
@@ -217,6 +223,7 @@ impl InputInjector for LinuxInputInjector {
             }
             ReliableInputEvent::Key { hid_usage, state } => {
                 if let Some(sym) = hid_to_x11_keysym(hid_usage) {
+                    self.keys.record(hid_usage, state);
                     let cmd = if state == KeyState::Pressed {
                         "keydown"
                     } else {
@@ -240,9 +247,14 @@ impl InputInjector for LinuxInputInjector {
         if !self.has_xdotool {
             return Ok(());
         }
-        for sym in ["Control_L", "Shift_L", "Alt_L", "Super_L"] {
+        for event in self.keys.drain_release_events() {
+            if matches!(event, ReliableInputEvent::Key { .. }) {
+                self.inject_reliable(event)?;
+            }
+        }
+        for btn in std::mem::take(&mut self.buttons) {
             let _ = Command::new("xdotool")
-                .args(["keyup", sym])
+                .args(["mouseup", btn])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();

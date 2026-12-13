@@ -9,7 +9,7 @@ use aether_protocol::input::ModifierMapMode;
 use aether_protocol::media::QualityPreset;
 use aether_protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_transport::identity::load_or_generate_secret_key;
-use aether_transport::session::TransportConfig;
+use aether_transport::session::{parse_relay_url_list, TransportConfig};
 use aether_transport::SecretKey;
 use serde::{Deserialize, Serialize};
 
@@ -210,8 +210,17 @@ pub struct DeskAppConfig {
     pub schema_version: u32,
     pub device_name: String,
     pub relay_url: String,
+    /// Optional backup private `iroh-relay` URLs in strict priority order (used automatically when
+    /// primary `relay_url` is unreachable, with Make-Before-Break auto-failback once primary recovers).
+    #[serde(default)]
+    pub backup_relay_urls: Vec<String>,
+    /// Imported groups must not inherit ambient credentials after a save and reload.
+    #[serde(default)]
+    pub relay_from_invite: bool,
     /// Relay authentication token loaded from legacy configs or runtime environment
     /// (`AETHER_RELAY_TOKEN`), never re-serialized in plaintext to `app-config.json`.
+    /// Supports either a single shared token across primary + backup relays, or comma/newline
+    /// aligned per-relay tokens matching `[relay_url, backup_relay_urls...]`.
     #[serde(default, skip_serializing)]
     pub relay_token: String,
     /// Enable Relay for lightweight signaling, P2P NAT traversal, control, and remote terminal.
@@ -293,6 +302,8 @@ impl Default for DeskAppConfig {
             schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
             device_name: default_device_name(),
             relay_url: String::new(),
+            backup_relay_urls: Vec::new(),
+            relay_from_invite: false,
             relay_token: String::new(),
             allow_relay_fallback: true,
             allow_relay_media: false,
@@ -416,29 +427,67 @@ impl DeskAppConfig {
         Ok(load_or_generate_secret_key(path)?)
     }
 
+    fn relay_fields(&self) -> Vec<String> {
+        std::iter::once(&self.relay_url)
+            .chain(&self.backup_relay_urls)
+            .cloned()
+            .collect()
+    }
+
+    /// Preserve the editor's positions until URLs have been matched to their credentials.
+    pub fn set_backup_relay_draft(&mut self, raw: &str) {
+        self.backup_relay_urls.clear();
+        if !raw.trim().is_empty() {
+            self.backup_relay_urls.push(raw.to_owned());
+        }
+    }
+
+    pub fn all_relay_urls(&self) -> Vec<String> {
+        parse_relay_url_list(&self.relay_fields().join(","))
+    }
+
+    /// A link can initialize an empty relay group, never extend an existing one.
+    pub fn adopt_invite_relays(&mut self, invite: &crate::audit::PairInvite) -> bool {
+        let preset = std::env::var_os("AETHER_RELAY_TOKEN").is_some_and(|v| !v.is_empty());
+        self.adopt_invite_group(invite, preset)
+    }
+
+    fn adopt_invite_group(&mut self, invite: &crate::audit::PairInvite, preset: bool) -> bool {
+        if preset
+            || !self.relay_url.trim().is_empty()
+            || self.backup_relay_urls.iter().any(|s| !s.trim().is_empty())
+            || !self.relay_token.trim().is_empty()
+            || invite.relay_url.trim().is_empty()
+        {
+            return false;
+        }
+        let mut urls = std::iter::once(&invite.relay_url).chain(&invite.backup_relays);
+        if urls.any(|s| s.trim().parse::<aether_transport::RelayUrl>().is_err()) {
+            return false;
+        }
+        self.relay_url.clone_from(&invite.relay_url);
+        self.backup_relay_urls.clone_from(&invite.backup_relays);
+        self.relay_token.clone_from(&invite.relay_token);
+        self.relay_from_invite = true;
+        true
+    }
+
+    fn relay_credentials(&self, environment: Option<String>) -> String {
+        if !self.relay_token.trim().is_empty() || self.relay_from_invite {
+            self.relay_token.clone()
+        } else {
+            environment.unwrap_or_default()
+        }
+    }
+
     pub fn build_transport_config(&self, include_allowlist: bool) -> TransportConfig {
         let mut transport = TransportConfig {
             allow_relay_fallback: self.allow_relay_fallback,
+            use_default_public_relays: self.allow_relay_fallback,
             ..Default::default()
         };
-
-        let trimmed_relay = self.relay_url.trim();
-        if !trimmed_relay.is_empty() {
-            transport.relay_urls = vec![trimmed_relay.to_string()];
-            transport.use_default_public_relays = false;
-        } else {
-            transport.use_default_public_relays = self.allow_relay_fallback;
-        }
-
-        let trimmed_token = self.relay_token.trim();
-        if !trimmed_token.is_empty() {
-            transport.relay_auth_token = Some(trimmed_token.to_string());
-        } else if let Ok(env_token) = std::env::var("AETHER_RELAY_TOKEN") {
-            let trimmed_env = env_token.trim();
-            if !trimmed_env.is_empty() {
-                transport.relay_auth_token = Some(trimmed_env.to_string());
-            }
-        }
+        let raw_token = self.relay_credentials(std::env::var("AETHER_RELAY_TOKEN").ok());
+        transport.configure_relays(self.relay_fields(), &raw_token);
 
         if include_allowlist {
             transport.allowed_peer_ids = self
@@ -783,5 +832,99 @@ mod tests {
         assert_eq!(restored.target_fps, 120);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_relays_preserve_priority_order_and_token_inheritance() {
+        let mut cfg = DeskAppConfig {
+            relay_url: "https://primary.example.com/".to_string(),
+            backup_relay_urls: vec![
+                "https://backup1.example.com/".to_string(),
+                "https://primary.example.com/".to_string(), // duplicate ignored
+                "https://backup2.example.com/".to_string(),
+            ],
+            relay_token: "shared-tok".to_string(),
+            ..Default::default()
+        };
+
+        let transport = cfg.build_transport_config(false);
+        let servers = transport.effective_relay_servers();
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers[0].url, "https://primary.example.com/");
+        assert_eq!(servers[1].url, "https://backup1.example.com/");
+        assert_eq!(servers[2].url, "https://backup2.example.com/");
+        assert_eq!(servers[0].auth_token.as_deref(), Some("shared-tok"));
+        assert_eq!(servers[1].auth_token.as_deref(), Some("shared-tok"));
+
+        // Per-relay comma-separated tokens align by priority index.
+        cfg.relay_token = "tok-primary,tok-backup1".to_string();
+        let transport2 = cfg.build_transport_config(false);
+        let servers2 = transport2.effective_relay_servers();
+        assert_eq!(servers2[0].auth_token.as_deref(), Some("tok-primary"));
+        assert_eq!(servers2[1].auth_token.as_deref(), Some("tok-backup1"));
+        assert_eq!(servers2[2].auth_token, None);
+    }
+
+    #[test]
+    fn backup_draft_roundtrip_preserves_slots_until_pairing() {
+        let mut cfg = DeskAppConfig {
+            relay_url: "https://a.example".into(),
+            ..Default::default()
+        };
+        let draft = "https://b.example,https://b.example/,,https://c.example";
+        cfg.set_backup_relay_draft(draft);
+        let mut saved: DeskAppConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.backup_relay_urls.join(", "), draft);
+        saved.relay_token = "a,b,alias,empty,c".into();
+        let servers = saved
+            .build_transport_config(false)
+            .effective_relay_servers();
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers[1].auth_token.as_deref(), Some("b"));
+        assert_eq!(servers[2].url, "https://c.example");
+        assert_eq!(servers[2].auth_token.as_deref(), Some("c"));
+        saved.set_backup_relay_draft("  ");
+        assert!(saved.backup_relay_urls.is_empty());
+    }
+
+    #[test]
+    fn relay_invitation_preserves_existing_group_and_environment_boundary() {
+        let invite = crate::audit::PairInvite {
+            relay_url: "https://one.example".into(),
+            backup_relays: vec!["https://two.example/".into()],
+            relay_token: "\r\nsecond".into(),
+            ..Default::default()
+        };
+        for mut cfg in [
+            DeskAppConfig {
+                relay_url: "https://local.example".into(),
+                ..Default::default()
+            },
+            DeskAppConfig {
+                backup_relay_urls: vec!["https://local.example".into()],
+                ..Default::default()
+            },
+            DeskAppConfig {
+                relay_token: "preset".into(),
+                ..Default::default()
+            },
+        ] {
+            let before = (cfg.all_relay_urls(), cfg.relay_token.clone());
+            assert!(!cfg.adopt_invite_group(&invite, false));
+            assert_eq!((cfg.all_relay_urls(), cfg.relay_token), before);
+        }
+        let mut cfg = DeskAppConfig::default();
+        assert!(!cfg.adopt_invite_group(&invite, true));
+        assert!(cfg.all_relay_urls().is_empty());
+        assert!(cfg.adopt_invite_group(&invite, false));
+        let servers = cfg.build_transport_config(false).effective_relay_servers();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].auth_token, None);
+        assert_eq!(servers[1].auth_token.as_deref(), Some("second"));
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let reloaded: DeskAppConfig = serde_json::from_str(&saved).unwrap();
+        assert!(reloaded.relay_credentials(Some("later".into())).is_empty());
+        assert_eq!(reloaded.all_relay_urls(), cfg.all_relay_urls());
     }
 }

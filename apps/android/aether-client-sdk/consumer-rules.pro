@@ -1,0 +1,4 @@
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class com.aetherdesk.ffi.** { *; }
+-keep class com.aetherdesk.sdk.** { *; }

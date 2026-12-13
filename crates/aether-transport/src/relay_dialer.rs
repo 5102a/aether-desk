@@ -25,7 +25,7 @@
 //!        its `Url` to `iroh::EndpointBuilder::proxy_url`.
 //!      - System/env HTTP proxy wins -> hands that `Url` directly to `iroh::EndpointBuilder::proxy_url`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -316,7 +316,11 @@ fn discover_http_proxies_sync() -> Vec<(Url, String)> {
     proxies
 }
 
-async fn probe_http_connect_proxy(proxy_url: &Url, target_host: &str, target_port: u16) -> bool {
+pub(crate) async fn probe_http_connect_proxy(
+    proxy_url: &Url,
+    target_host: &str,
+    target_port: u16,
+) -> bool {
     let Some(proxy_host) = proxy_url.host_str() else {
         return false;
     };
@@ -644,20 +648,23 @@ pub(crate) async fn prepare_relay_proxy_if_needed(relay_urls: &[String]) -> Rela
             })
         }
         Some(RaceWinner::Interface(iface, connect_ms)) => {
-            let mut allowed_hosts = HashSet::new();
-            allowed_hosts.insert(target.host.to_ascii_lowercase());
-            allowed_hosts.insert(target.addr.ip().to_string());
+            let mut allowed_targets: HashMap<(String, u16), SocketAddr> = HashMap::new();
+            allowed_targets.insert((target.host.to_ascii_lowercase(), target.port), target.addr);
+            allowed_targets.insert((target.addr.ip().to_string(), target.port), target.addr);
             for extra in relay_urls.iter().skip(1) {
-                if let Ok(u) = Url::parse(extra) {
-                    if let Some(h) = u.host_str() {
-                        allowed_hosts.insert(h.trim_matches(['[', ']']).to_ascii_lowercase());
-                    }
+                if let Some(extra_target) = resolve_relay_target(extra).await {
+                    allowed_targets.insert(
+                        (extra_target.host.to_ascii_lowercase(), extra_target.port),
+                        extra_target.addr,
+                    );
+                    allowed_targets.insert(
+                        (extra_target.addr.ip().to_string(), extra_target.port),
+                        extra_target.addr,
+                    );
                 }
             }
 
-            match spawn_scoped_connect_proxy(iface.clone(), target.addr, target.port, allowed_hosts)
-                .await
-            {
+            match spawn_scoped_connect_proxy(iface.clone(), allowed_targets).await {
                 Ok((proxy_url, guard)) => {
                     info!(
                         relay = %target.raw_url,
@@ -709,16 +716,14 @@ pub(crate) fn parse_connect_request_target(header_bytes: &[u8]) -> Option<(Strin
 
 async fn spawn_scoped_connect_proxy(
     iface: CandidateInterface,
-    upstream_addr: SocketAddr,
-    allowed_port: u16,
-    allowed_hosts: HashSet<String>,
+    allowed_targets: HashMap<(String, u16), SocketAddr>,
 ) -> io::Result<(Url, RelayProxyGuard)> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     let bind_addr = listener.local_addr()?;
     let proxy_url = Url::parse(&format!("http://127.0.0.1:{}", bind_addr.port()))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-    let allowed_hosts = Arc::new(allowed_hosts);
+    let allowed_targets = Arc::new(allowed_targets);
     let accept_task = tokio::spawn(async move {
         loop {
             let Ok((mut client, _peer)) = listener.accept().await else {
@@ -726,7 +731,7 @@ async fn spawn_scoped_connect_proxy(
             };
             let _ = client.set_nodelay(true);
             let iface_c = iface.clone();
-            let allowed_c = Arc::clone(&allowed_hosts);
+            let allowed_c = Arc::clone(&allowed_targets);
             tokio::spawn(async move {
                 let mut buf = Vec::with_capacity(512);
                 let mut tmp = [0u8; 1024];
@@ -759,14 +764,14 @@ async fn spawn_scoped_connect_proxy(
                     return;
                 };
 
-                if req_port != allowed_port || !allowed_c.contains(&req_host) {
+                let Some(&upstream_addr) = allowed_c.get(&(req_host.clone(), req_port)) else {
                     warn!(
                         req_host,
                         req_port, "rejected non-relay CONNECT request on scoped loopback bridge"
                     );
                     let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
                     return;
-                }
+                };
 
                 let Ok(Ok(mut upstream)) = tokio::time::timeout(
                     UPSTREAM_CONNECT_TIMEOUT,
@@ -865,22 +870,24 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[tokio::test]
     async fn scoped_connect_proxy_rejects_disallowed_targets() {
-        let mut allowed = HashSet::new();
-        allowed.insert("relay.example.com".to_string());
+        let mut allowed = HashMap::new();
+        allowed.insert(
+            ("relay.example.com".to_string(), 443),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        );
+        allowed.insert(
+            ("backup.example.com".to_string(), 8443),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 8443)),
+        );
         let dummy_iface = CandidateInterface {
             name: "lo0".to_string(),
             index: 1,
             ipv4: Ipv4Addr::LOCALHOST,
             is_vpn_like: false,
         };
-        let (proxy_url, _guard) = spawn_scoped_connect_proxy(
-            dummy_iface,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
-            443,
-            allowed,
-        )
-        .await
-        .unwrap();
+        let (proxy_url, _guard) = spawn_scoped_connect_proxy(dummy_iface, allowed)
+            .await
+            .unwrap();
 
         let mut client = TcpStream::connect(("127.0.0.1", proxy_url.port().unwrap()))
             .await
@@ -893,5 +900,22 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let n = client.read(&mut buf).await.unwrap();
         let reply = String::from_utf8_lossy(&buf[..n]);
         assert!(reply.contains("403 Forbidden"), "unexpected reply: {reply}");
+
+        // Wrong port for an allowed host must also be rejected.
+        let mut client2 = TcpStream::connect(("127.0.0.1", proxy_url.port().unwrap()))
+            .await
+            .unwrap();
+        client2
+            .write_all(
+                b"CONNECT relay.example.com:8443 HTTP/1.1\r\nHost: relay.example.com\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let n2 = client2.read(&mut buf).await.unwrap();
+        let reply2 = String::from_utf8_lossy(&buf[..n2]);
+        assert!(
+            reply2.contains("403 Forbidden"),
+            "unexpected wrong-port reply: {reply2}"
+        );
     }
 }

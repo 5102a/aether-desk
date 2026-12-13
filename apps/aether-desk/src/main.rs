@@ -360,6 +360,7 @@ pub(crate) struct AetherDeskApp {
     pub(crate) system_is_dark: bool,
     pub(crate) palette: AetherPalette,
     pub(crate) show_relay_token: bool,
+    pub(crate) backup_relays_draft: String,
     pub(crate) show_add_device_drawer: bool,
     pub(crate) show_add_peer_drawer: bool,
     pub(crate) show_share_qr_modal: bool,
@@ -531,6 +532,7 @@ impl AetherDeskApp {
         }
         let initial_local_dir = default_local_fs_dir();
         let initial_local_input = initial_local_dir.to_string_lossy().to_string();
+        let backup_relays_draft = config.backup_relay_urls.join(", ");
         let mut app = Self {
             rt_handle,
             proxy,
@@ -564,6 +566,7 @@ impl AetherDeskApp {
             system_is_dark: true,
             palette,
             show_relay_token: false,
+            backup_relays_draft,
             show_add_device_drawer: false,
             show_add_peer_drawer: false,
             show_share_qr_modal: false,
@@ -2250,7 +2253,7 @@ impl AetherDeskApp {
                 let transport = self.config.build_transport_config(false);
                 let secret = self.secret_key.clone();
                 let proxy = self.proxy.clone();
-                let relay_url = self.config.relay_url.clone();
+                let all_relays = self.config.all_relay_urls();
                 let host_label_bg = host_label.clone();
                 self.rt_handle.spawn(async move {
                     let res: anyhow::Result<String> = async {
@@ -2262,10 +2265,8 @@ impl AetherDeskApp {
                                 addr = addr.with_ip_addr(sa);
                             }
                         }
-                        if !relay_url.trim().is_empty() {
-                            if let Ok(ru) =
-                                relay_url.trim().parse::<aether_core::transport::RelayUrl>()
-                            {
+                        for relay_s in &all_relays {
+                            if let Ok(ru) = relay_s.parse::<aether_core::transport::RelayUrl>() {
                                 addr = addr.with_relay_url(ru);
                             }
                         }
@@ -4281,12 +4282,6 @@ impl AetherDeskApp {
             }
             if !inv.direct_addr.is_empty() {
                 self.connect_direct_addr = inv.direct_addr.clone();
-            }
-            if !inv.relay_url.is_empty() && self.config.relay_url.trim().is_empty() {
-                self.config.relay_url = inv.relay_url;
-            }
-            if !inv.relay_token.is_empty() && self.config.relay_token.trim().is_empty() {
-                self.config.relay_token = inv.relay_token;
             }
             self.show_add_device_drawer = true;
             let disp = if inv.device_name.is_empty() {

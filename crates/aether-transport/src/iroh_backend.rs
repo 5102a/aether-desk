@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -17,6 +18,7 @@ use aether_protocol::wire::{
 };
 use aether_protocol::{ALPN_AETHER_TUNNEL_V1, ALPN_AETHER_V1, ALPN_AETHER_V2};
 use bytes::{BufMut, Bytes, BytesMut};
+use iroh::address_lookup::MemoryLookup;
 use iroh::dns::{
     BoxIter, DnsError, DnsResolver, NameserverConfig, Resolver, TxtRecordData, DNS_TIMEOUT,
 };
@@ -25,16 +27,21 @@ use iroh::endpoint::{
     presets, Connection, IdleTimeout, QuicTransportConfig, ReadError, ReadExactError,
     RecvStream as IrohRecvStream, SendStream as IrohSendStream,
 };
-use iroh::endpoint_info::AddrFilter;
+use iroh::endpoint_info::{AddrFilter, EndpointInfo};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr, Watcher,
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
+    Watcher,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{broadcast, oneshot, Notify};
 use tracing::{debug, info, warn};
 
 use crate::direct_p2p::DirectQuicLink;
+use crate::relay_failover::{
+    build_relay_config, select_initial_relay_index, spawn_relay_failover_supervisor,
+    ActiveRelayStatus, RelaySwitchEvent, RelaySwitchReason,
+};
 
 /// RFC 2544 benchmark range (`198.18.0.0/15`) used by Clash / Mihomo / Surge TUN Fake-IP.
 pub(crate) fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
@@ -238,6 +245,41 @@ use crate::TransportError;
 /// QUIC application error code sent when Host rejects a peer not in `allowed_peer_ids`.
 pub const CLOSE_CODE_UNAUTHORIZED: u32 = 403;
 
+/// A replacement only authorizes an already prepared handover, never a fresh reconnect.
+pub const CLOSE_CODE_REPLACED: u32 = 0xAE02;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DesktopSessionState {
+    #[default]
+    Running,
+    Replaced,
+    Stopped,
+}
+
+impl DesktopSessionState {
+    pub fn replace_if_running(&mut self) -> bool {
+        if *self != Self::Running {
+            return false;
+        }
+        *self = Self::Replaced;
+        true
+    }
+
+    pub fn close_code(self) -> u32 {
+        if self == Self::Replaced {
+            CLOSE_CODE_REPLACED
+        } else {
+            0
+        }
+    }
+}
+
+pub fn is_terminal_peer_close(code: u32, replacement_ready: bool) -> bool {
+    code == 0
+        || code == CLOSE_CODE_UNAUTHORIZED
+        || (code == CLOSE_CODE_REPLACED && !replacement_ready)
+}
+
 /// QUIC stream reset code used on `RelayFallback` when a newer frame cancels an obsolete frame.
 pub const STREAM_RESET_SUPERSEDED_FRAME: u32 = 0xAE01;
 
@@ -409,7 +451,40 @@ pub struct AetherEndpoint {
     secret_key: SecretKey,
     config: TransportConfig,
     allowed_peer_ids: Arc<RwLock<Vec<String>>>,
+    active_relay_status: Arc<RwLock<Option<ActiveRelayStatus>>>,
+    relay_switch_tx: broadcast::Sender<RelaySwitchEvent>,
+    memory_lookup: MemoryLookup,
+    active_peers: Arc<RwLock<HashMap<EndpointId, usize>>>,
+    _relay_supervisor: Option<Arc<crate::relay_failover::RelaySupervisor>>,
     _relay_proxy: Option<Arc<crate::relay_dialer::RelayProxyGuard>>,
+}
+
+/// In environment proxy mode iroh owns route selection and needs every candidate.
+fn initial_relay_map(
+    servers: &[crate::session::RelayServerConfig],
+    selected: usize,
+    respect_env_proxy: bool,
+) -> Result<(RelayMap, Option<ActiveRelayStatus>), TransportError> {
+    let relay_map = RelayMap::empty();
+    let native_selection = respect_env_proxy && servers.len() > 1;
+    let mut status = None;
+    for (idx, server) in servers.iter().enumerate() {
+        let (url, relay) = build_relay_config(server)?;
+        if native_selection {
+            relay_map.insert(url, relay);
+        } else if idx == selected {
+            status = Some(ActiveRelayStatus {
+                active_index: idx,
+                total_relays: servers.len(),
+                active_url: url.to_string(),
+                is_primary: idx == 0,
+                switch_count: 0,
+                last_switch_reason: RelaySwitchReason::InitialSelection,
+            });
+            relay_map.insert(url, relay);
+        }
+    }
+    Ok((relay_map, status))
 }
 
 impl AetherEndpoint {
@@ -419,7 +494,8 @@ impl AetherEndpoint {
         secret_key: Option<SecretKey>,
     ) -> Result<Self, TransportError> {
         let secret_key = secret_key.unwrap_or_else(SecretKey::generate);
-        let mut builder = if config.relay_urls.is_empty()
+        let effective_relays = config.effective_relay_servers();
+        let mut builder = if effective_relays.is_empty()
             && config.allow_relay_fallback
             && config.use_default_public_relays
         {
@@ -436,14 +512,45 @@ impl AetherEndpoint {
         alpns.push(ALPN_AETHER_TUNNEL_V1.to_vec());
         builder = builder.alpns(alpns);
 
+        // When multiple relays are configured in priority order, probe concurrently to start on
+        // the highest-priority reachable relay (e.g. primary GCP SG, falling back immediately to
+        // SG VPS if primary is down).
+        let supervise = config.can_probe_relays(effective_relays.len());
+        let initial_relay_idx = if supervise {
+            let probe_timeout =
+                Duration::from_millis(config.relay_failover.probe_timeout_ms.clamp(500, 2_000));
+            let idx = select_initial_relay_index(&effective_relays, probe_timeout).await;
+            if idx > 0 {
+                warn!(
+                    primary = %effective_relays[0].url,
+                    selected = %effective_relays[idx].url,
+                    selected_index = idx,
+                    "primary relay unreachable at startup; starting on healthy backup relay"
+                );
+            }
+            idx
+        } else {
+            0
+        };
+
         let mut relay_proxy_guard: Option<Arc<crate::relay_dialer::RelayProxyGuard>> = None;
+        let mut selected_proxy_url: Option<url::Url> = None;
         if config.respect_env_proxy {
             builder = builder.proxy_from_env();
         } else if config.allow_relay_fallback
             && !config.bind_loopback_only
-            && !config.relay_urls.is_empty()
+            && !effective_relays.is_empty()
         {
-            match crate::relay_dialer::prepare_relay_proxy_if_needed(&config.relay_urls).await {
+            // Order relay URLs with the chosen active relay first so proxy/VPN probing tests the
+            // active relay while still allowlisting all backup relay hosts in any scoped proxy.
+            let mut ordered_urls = Vec::with_capacity(effective_relays.len());
+            ordered_urls.push(effective_relays[initial_relay_idx].url.clone());
+            for (idx, srv) in effective_relays.iter().enumerate() {
+                if idx != initial_relay_idx {
+                    ordered_urls.push(srv.url.clone());
+                }
+            }
+            match crate::relay_dialer::prepare_relay_proxy_if_needed(&ordered_urls).await {
                 crate::relay_dialer::RelayProxyOutcome::DirectOk
                 | crate::relay_dialer::RelayProxyOutcome::Unreachable => {}
                 crate::relay_dialer::RelayProxyOutcome::ViaProxy(binding) => {
@@ -452,6 +559,7 @@ impl AetherEndpoint {
                         proxy = %binding.proxy_url,
                         "attaching optimal relay signaling proxy to iroh endpoint"
                     );
+                    selected_proxy_url = Some(binding.proxy_url.clone());
                     builder = builder.proxy_url(binding.proxy_url);
                     relay_proxy_guard = binding.guard;
                 }
@@ -478,19 +586,22 @@ impl AetherEndpoint {
                 }));
         }
 
-        builder = builder.secret_key(secret_key.clone());
+        let memory_lookup = MemoryLookup::with_provenance("aether-relay-failover");
+        builder = builder
+            .secret_key(secret_key.clone())
+            .address_lookup(memory_lookup.clone());
 
+        let mut initial_active_status: Option<ActiveRelayStatus> = None;
         if !config.allow_relay_fallback {
             builder = builder.relay_mode(RelayMode::Disabled);
-        } else if !config.relay_urls.is_empty() {
-            let mut relay_map = RelayMap::try_from_iter(
-                config.relay_urls.iter().map(String::as_str),
-            )
-            .map_err(|e| TransportError::InvalidConfig(format!("invalid relay URL: {e}")))?;
-            if let Some(token) = &config.relay_auth_token {
-                relay_map = relay_map.with_auth_token(token.clone());
-            }
+        } else if !effective_relays.is_empty() {
+            let (relay_map, status) = initial_relay_map(
+                &effective_relays,
+                initial_relay_idx,
+                config.respect_env_proxy,
+            )?;
             builder = builder.relay_mode(RelayMode::Custom(relay_map));
+            initial_active_status = status;
         }
 
         if config.bind_loopback_only {
@@ -523,13 +634,100 @@ impl AetherEndpoint {
         })?;
 
         let allowed_peer_ids = Arc::new(RwLock::new(config.allowed_peer_ids.clone()));
+        let active_relay_status = Arc::new(RwLock::new(initial_active_status));
+        let (relay_switch_tx, _) = broadcast::channel(16);
+        let active_peers = Arc::new(RwLock::new(HashMap::new()));
+
+        let relay_supervisor = if supervise {
+            spawn_relay_failover_supervisor(
+                endpoint.clone(),
+                effective_relays,
+                initial_relay_idx,
+                config.relay_failover.clone(),
+                Arc::clone(&active_relay_status),
+                relay_switch_tx.clone(),
+                memory_lookup.clone(),
+                Arc::clone(&active_peers),
+                selected_proxy_url,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             endpoint,
             secret_key,
             config,
             allowed_peer_ids,
+            active_relay_status,
+            relay_switch_tx,
+            memory_lookup,
+            active_peers,
+            _relay_supervisor: relay_supervisor,
             _relay_proxy: relay_proxy_guard,
         })
+    }
+
+    /// Snapshot of the currently active priority relay (index, URL, primary/backup state).
+    pub fn active_relay_status(&self) -> Option<ActiveRelayStatus> {
+        self.active_relay_status.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Currently active home [`RelayUrl`] selected by the priority relay supervisor (if any).
+    pub fn active_relay_url(&self) -> Option<RelayUrl> {
+        self.active_relay_status()
+            .and_then(|s| s.active_url.parse::<RelayUrl>().ok())
+    }
+
+    /// Subscribe to live Make-Before-Break priority relay switch events (failover & auto-failback).
+    pub fn subscribe_relay_switches(&self) -> broadcast::Receiver<RelaySwitchEvent> {
+        self.relay_switch_tx.subscribe()
+    }
+
+    /// All configured private relay URLs in strict priority order.
+    pub fn configured_relay_urls(&self) -> Vec<RelayUrl> {
+        self.config
+            .effective_relay_servers()
+            .into_iter()
+            .filter_map(|s| s.url.parse::<RelayUrl>().ok())
+            .collect()
+    }
+
+    /// Build a peer [`EndpointAddr`] preserving direct IP hints while pinning `relay_url`
+    /// (typically [`Self::active_relay_url`]) so Make-Before-Break handover dials the active relay.
+    pub fn peer_addr_with_relay(&self, base: &EndpointAddr, relay_url: &RelayUrl) -> EndpointAddr {
+        let mut next = EndpointAddr::new(base.id).with_relay_url(relay_url.clone());
+        for ip in base.ip_addrs() {
+            next = next.with_ip_addr(*ip);
+        }
+        next
+    }
+
+    fn track_active_peer(&self, conn: &Connection) {
+        let peer_id = conn.remote_id();
+        if let Ok(mut guard) = self.active_peers.write() {
+            *guard.entry(peer_id).or_insert(0) += 1;
+        }
+        if let Some(active_url) = self.active_relay_url() {
+            self.memory_lookup
+                .add_endpoint_info(EndpointInfo::new(peer_id).with_relay_url(active_url));
+        }
+        let peers_ref = Arc::clone(&self.active_peers);
+        // Tracking must not keep an abandoned session alive after its last owner drops it.
+        let closed = conn.weak_handle().closed();
+        let lookup = self.memory_lookup.clone();
+        tokio::spawn(async move {
+            let _ = closed.await;
+            if let Ok(mut guard) = peers_ref.write() {
+                if let Some(count) = guard.get_mut(&peer_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        guard.remove(&peer_id);
+                        lookup.remove_endpoint_info(peer_id);
+                    }
+                }
+            }
+        });
     }
 
     pub fn secret_key(&self) -> &SecretKey {
@@ -633,6 +831,7 @@ impl AetherEndpoint {
         }
 
         debug!(peer = %peer_id, "accepted authorized peer connection");
+        self.track_active_peer(&conn);
         Ok(AetherConnection::new(
             conn,
             self.secret_key.clone(),
@@ -663,15 +862,20 @@ impl AetherEndpoint {
         if self.config.legacy_v1_alpn_only {
             return self.connect_with_alpn(addr, ALPN_AETHER_V1).await;
         }
+        let mut target: EndpointAddr = addr.into();
+        if let Some(active_url) = self.active_relay_url() {
+            target = self.peer_addr_with_relay(&target, &active_url);
+        }
         let opts = iroh::endpoint::ConnectOptions::new()
             .with_additional_alpns(vec![ALPN_AETHER_V1.to_vec()]);
         let conn = self
             .endpoint
-            .connect_with_opts(addr, ALPN_AETHER_V2, opts)
+            .connect_with_opts(target, ALPN_AETHER_V2, opts)
             .await
             .map_err(|e| TransportError::Connection(format!("connect failed: {e}")))?
             .await
             .map_err(|e| TransportError::Connection(format!("connect handshake failed: {e}")))?;
+        self.track_active_peer(&conn);
         Ok(AetherConnection::new(
             conn,
             self.secret_key.clone(),
@@ -693,11 +897,16 @@ impl AetherEndpoint {
         addr: impl Into<EndpointAddr>,
         alpn: &[u8],
     ) -> Result<AetherConnection, TransportError> {
+        let mut target: EndpointAddr = addr.into();
+        if let Some(active_url) = self.active_relay_url() {
+            target = self.peer_addr_with_relay(&target, &active_url);
+        }
         let conn = self
             .endpoint
-            .connect(addr, alpn)
+            .connect(target, alpn)
             .await
             .map_err(|e| TransportError::Connection(format!("connect failed: {e}")))?;
+        self.track_active_peer(&conn);
         Ok(AetherConnection::new(
             conn,
             self.secret_key.clone(),
@@ -935,6 +1144,19 @@ impl AetherConnection {
 
     pub async fn closed(&self) {
         let _ = self.conn.closed().await;
+    }
+
+    /// If the remote peer explicitly closed the QUIC connection at the application layer
+    /// (e.g. Host "Force Disconnect" with code `0` or `CLOSE_CODE_UNAUTHORIZED`), returns
+    /// `Some((error_code, reason_utf8))`. Transport timeouts and network drops return `None`.
+    pub fn application_close_reason(&self) -> Option<(u32, String)> {
+        match self.conn.close_reason()? {
+            iroh::endpoint::ConnectionError::ApplicationClosed(app) => Some((
+                app.error_code.into_inner() as u32,
+                String::from_utf8_lossy(&app.reason).into_owned(),
+            )),
+            _ => None,
+        }
     }
 
     /// Snapshot live path mode (DirectP2p vs RelayFallback), RTT, recommended delivery mode, and MTU.
@@ -1896,6 +2118,73 @@ mod tests {
 
         v_conn.close(0, b"done");
         h_conn.close(0, b"done");
+        viewer.close().await;
+        host.close().await;
+    }
+
+    #[test]
+    fn environment_proxy_keeps_all_relays_without_pinning_a_home() {
+        let mut cfg = TransportConfig {
+            respect_env_proxy: true,
+            ..Default::default()
+        };
+        cfg.configure_relays(
+            vec!["https://one.example,https://two.example".into()],
+            "a,b",
+        );
+        let servers = cfg.effective_relay_servers();
+        assert!(!cfg.can_probe_relays(servers.len()));
+        let (map, status) = initial_relay_map(&servers, 0, cfg.respect_env_proxy).unwrap();
+        assert_eq!(map.len(), 2);
+        assert!(status.is_none());
+        for server in &servers {
+            assert!(map.contains(&server.url.parse().unwrap()));
+        }
+        let (managed, status) = initial_relay_map(&servers, 1, false).unwrap();
+        assert_eq!(managed.len(), 1);
+        assert_eq!(status.unwrap().active_index, 1);
+    }
+
+    #[test]
+    fn an_explicit_stop_takes_precedence_over_replacement() {
+        let mut state = DesktopSessionState::Running;
+        assert!(state.replace_if_running());
+        assert_eq!(state.close_code(), CLOSE_CODE_REPLACED);
+        assert!(!is_terminal_peer_close(state.close_code(), true));
+        assert!(is_terminal_peer_close(state.close_code(), false));
+        state = DesktopSessionState::Stopped;
+        assert!(!state.replace_if_running());
+        assert!(is_terminal_peer_close(state.close_code(), true));
+        assert!(is_terminal_peer_close(CLOSE_CODE_UNAUTHORIZED, true));
+    }
+
+    #[tokio::test]
+    async fn peer_tracking_does_not_keep_a_dropped_connection_alive() {
+        let host = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+        let addr = host.endpoint_addr();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (incoming, outgoing) =
+                tokio::join!(host.accept_once(), viewer.connect_tunnel(addr));
+            let incoming = incoming.unwrap();
+            let outgoing = outgoing.unwrap();
+            assert_eq!(
+                viewer.active_peers.read().unwrap().get(&host.endpoint_id()),
+                Some(&1)
+            );
+            drop(outgoing);
+            incoming.closed().await;
+            while !viewer.active_peers.read().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("tracking must release the last connection");
         viewer.close().await;
         host.close().await;
     }
