@@ -1210,6 +1210,30 @@ async fn run_mobile_host_loop(
     Ok(())
 }
 
+// Keep the viewer's preference separate from the phone owner's input permission.
+// Serialize mode changes and callback delivery across both QUIC input paths.
+#[derive(Default)]
+struct MobileHostInput {
+    view_only: bool,
+    keys: aether_core::platform::input_map::HeldKeyTracker,
+}
+
+impl MobileHostInput {
+    fn allowed(&self, enabled: &AtomicBool) -> bool {
+        !self.view_only && enabled.load(Ordering::Acquire)
+    }
+
+    fn reset(&mut self, cb: &dyn MobileHostCallback) {
+        for event in self.keys.drain_release_events() {
+            if let ReliableInputEvent::Key { hid_usage, .. } = event {
+                cb.on_key_event(hid_usage, false);
+            }
+        }
+        // A regular button-up commits a tap, swipe or Back action on Android.
+        cb.on_pointer_event("cancel".into(), 0.0, 0.0, String::new(), false, 0.0);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_mobile_desktop_host_session(
     conn: AetherConnection,
@@ -1301,6 +1325,8 @@ async fn run_mobile_desktop_host_session(
     // 2. Datagram handler (PingProbe reply + PointerMove).
     let conn_dg = conn.clone();
     let cb_dg = Arc::clone(&cb);
+    let host_input = Arc::new(Mutex::new(MobileHostInput::default()));
+    let gate_dg = Arc::clone(&host_input);
     let input_dg = Arc::clone(&input_enabled);
     let dg_task = tokio::spawn(async move {
         let mut reply_seq = 0u32;
@@ -1326,7 +1352,11 @@ async fn run_mobile_desktop_host_session(
                         }
                     }
                 }
-                DatagramKind::PointerMove if input_dg.load(Ordering::Relaxed) => {
+                DatagramKind::PointerMove => {
+                    let Ok(gate) = gate_dg.lock() else { continue };
+                    if !gate.allowed(&input_dg) {
+                        continue;
+                    }
                     if let Ok((_, ptr)) = decode_datagram_payload::<PointerMoveDatagram>(raw) {
                         cb_dg.on_pointer_event(
                             "move".to_string(),
@@ -1346,15 +1376,20 @@ async fn run_mobile_desktop_host_session(
     // 3. Reliable input stream handler (mouse buttons, wheel, keyboard).
     let conn_uni = conn.clone();
     let cb_uni = Arc::clone(&cb);
+    let gate_uni = Arc::clone(&host_input);
     let input_uni = Arc::clone(&input_enabled);
     let uni_task = tokio::spawn(async move {
         while let Ok(ch) = conn_uni.accept_uni_channel().await {
             if let IncomingUniChannel::ReliableInput(mut rx) = ch {
                 let cb_in = Arc::clone(&cb_uni);
+                let gate_in = Arc::clone(&gate_uni);
                 let input_in = Arc::clone(&input_uni);
                 tokio::spawn(async move {
                     while let Ok(Some(ev)) = rx.recv().await {
-                        if !input_in.load(Ordering::Relaxed) {
+                        let Ok(mut gate) = gate_in.lock() else { break };
+                        if !gate.allowed(&input_in)
+                            && !matches!(ev, ReliableInputEvent::ReleaseAllKeys)
+                        {
                             continue;
                         }
                         match ev {
@@ -1388,9 +1423,10 @@ async fn run_mobile_desktop_host_session(
                                 );
                             }
                             ReliableInputEvent::Key { hid_usage, state } => {
+                                gate.keys.record(hid_usage, state);
                                 cb_in.on_key_event(hid_usage, state == KeyState::Pressed);
                             }
-                            ReliableInputEvent::ReleaseAllKeys => {}
+                            ReliableInputEvent::ReleaseAllKeys => gate.reset(cb_in.as_ref()),
                         }
                     }
                 });
@@ -1410,6 +1446,7 @@ async fn run_mobile_desktop_host_session(
     });
 
     let conn_ctrl = conn.clone();
+    let gate_ctrl = Arc::clone(&host_input);
     let cb_ctrl = Arc::clone(&cb);
     let ctrl_recv_task = tokio::spawn(async move {
         while let Ok(Some(msg)) = ctrl_rx.recv().await {
@@ -1438,7 +1475,20 @@ async fn run_mobile_desktop_host_session(
                         }
                     });
                 }
+                ControlMessage::SetInputMode { view_only, .. } => {
+                    let Ok(mut gate) = gate_ctrl.lock() else {
+                        break;
+                    };
+                    gate.view_only = view_only;
+                    if view_only {
+                        gate.reset(cb_ctrl.as_ref());
+                    }
+                }
                 ControlMessage::SendSystemShortcut(sc) => {
+                    let Ok(gate) = gate_ctrl.lock() else { break };
+                    if !gate.allowed(&input_enabled) {
+                        continue;
+                    }
                     let code = match sc {
                         SystemShortcut::ShowDesktop => 0xE3,  // Home
                         SystemShortcut::SwitchWindow => 0x2B, // Recents
@@ -1581,13 +1631,11 @@ impl MobileViewerSession {
             return;
         }
         let tx = self.reliable_tx.clone();
+        // Queue presses before returning, so a later mode reset cannot overtake them.
+        for &code in &hid_usages {
+            self.send_key(code, true);
+        }
         self.rt.spawn(async move {
-            for &code in &hid_usages {
-                let _ = tx.send(ReliableInputEvent::Key {
-                    hid_usage: code,
-                    state: KeyState::Pressed,
-                });
-            }
             tokio::time::sleep(Duration::from_millis(16)).await;
             for &code in hid_usages.iter().rev() {
                 let _ = tx.send(ReliableInputEvent::Key {
@@ -1649,7 +1697,11 @@ impl MobileViewerSession {
     }
 
     pub fn set_view_only(&self, view_only: bool) {
-        self.view_only.store(view_only, Ordering::Relaxed);
+        let was_view_only = self.view_only.swap(view_only, Ordering::AcqRel);
+        if view_only && !was_view_only {
+            // Ordered after the last press, even if the control stream arrives first.
+            let _ = self.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
+        }
         let _ = self.ctrl_cmd_tx.send(ControlMessage::SetInputMode {
             relative_mouse: false,
             view_only,
@@ -2958,6 +3010,81 @@ impl MobileTunnelSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_host_requires_both_local_permission_and_viewer_input_mode() {
+        let enabled = AtomicBool::new(true);
+        let mut gate = MobileHostInput::default();
+        assert!(gate.allowed(&enabled));
+        gate.view_only = true;
+        assert!(!gate.allowed(&enabled));
+        enabled.store(false, Ordering::Release);
+        gate.view_only = false;
+        assert!(!gate.allowed(&enabled));
+    }
+
+    #[test]
+    fn entering_view_only_resets_keyboard_and_mouse_before_blocking_more_input() {
+        let (reliable_tx, mut reliable_rx) = mpsc::unbounded_channel();
+        let (pointer_tx, mut pointer_rx) = mpsc::unbounded_channel();
+        let (ctrl_cmd_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (stop_tx, _) = watch::channel(false);
+        let session = MobileViewerSession {
+            rt: Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            ),
+            reliable_tx,
+            pointer_tx,
+            ctrl_cmd_tx,
+            view_only: Arc::new(AtomicBool::new(false)),
+            stop_tx,
+        };
+        session.send_key(0xe0, true);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
+        session.set_view_only(true);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(ControlMessage::SetInputMode {
+                view_only: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            reliable_rx.try_recv(),
+            Ok(ReliableInputEvent::Key {
+                state: KeyState::Pressed,
+                ..
+            })
+        ));
+        assert!(matches!(
+            reliable_rx.try_recv(),
+            Ok(ReliableInputEvent::MouseButton {
+                state: KeyState::Pressed,
+                ..
+            })
+        ));
+        assert_eq!(
+            reliable_rx.try_recv().unwrap(),
+            ReliableInputEvent::ReleaseAllKeys
+        );
+        session.send_key(0xe0, false);
+        session.send_key(4, true);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), false);
+        session.send_mouse_button(0, 0.5, 0.5, "right".into(), true);
+        session.send_pointer_move(0, 0.5, 0.5, 0, 0);
+        session.send_system_shortcut("lock".into());
+        assert!(reliable_rx.try_recv().is_err());
+        assert!(pointer_rx.try_recv().is_err());
+        assert!(ctrl_rx.try_recv().is_err());
+        session.set_view_only(false);
+        session.send_key(4, true);
+        assert!(matches!(
+            reliable_rx.try_recv(),
+            Ok(ReliableInputEvent::Key { hid_usage: 4, .. })
+        ));
+    }
 
     #[test]
     fn mobile_relay_slots_are_preserved_before_trimming() {
