@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -286,7 +287,6 @@ fun DevicesScreen(
     if (showAddDialog) {
         AddDeviceDialog(
             defaultRelayUrl = state.prefs.defaultRelayUrl,
-            defaultRelayToken = state.prefs.defaultRelayToken,
             onDismiss = { showAddDialog = false },
             onRequestScan = {
                 showAddDialog = false
@@ -301,9 +301,10 @@ fun DevicesScreen(
                 }
             },
             onSaveManual = { dev ->
-                state.upsertDevice(dev)
-                state.showToast("已添加设备 ${dev.name}", ToastTone.SUCCESS)
-                showAddDialog = false
+                if (state.upsertDevice(dev)) {
+                    state.showToast("已添加设备 ${dev.name}", ToastTone.SUCCESS)
+                    showAddDialog = false
+                }
             },
         )
     }
@@ -773,7 +774,6 @@ private fun DeviceDetailScreen(
         AddDeviceDialog(
             existing = device,
             defaultRelayUrl = state.prefs.defaultRelayUrl,
-            defaultRelayToken = state.prefs.defaultRelayToken,
             onDismiss = { showEditDialog = false },
             onRequestScan = null,
             onPasteClipboard = { state.readClipboardText() },
@@ -781,9 +781,10 @@ private fun DeviceDetailScreen(
                 if (state.importPairUri(uri, connectImmediately = false) != null) showEditDialog = false
             },
             onSaveManual = { updated ->
-                state.upsertDevice(updated)
-                state.showToast("已保存设备信息", ToastTone.SUCCESS)
-                showEditDialog = false
+                if (state.upsertDevice(updated)) {
+                    state.showToast("已保存设备信息", ToastTone.SUCCESS)
+                    showEditDialog = false
+                }
             },
         )
     }
@@ -834,7 +835,6 @@ private fun BentoActionTile(
 private fun AddDeviceDialog(
     existing: SavedDevice? = null,
     defaultRelayUrl: String,
-    defaultRelayToken: String,
     onDismiss: () -> Unit,
     onRequestScan: (() -> Unit)? = null,
     onPasteClipboard: () -> String? = { null },
@@ -848,7 +848,7 @@ private fun AddDeviceDialog(
     var directAddr by remember { mutableStateOf(existing?.directAddr ?: "") }
     var macAddress by remember { mutableStateOf(existing?.macAddress ?: "") }
     var relayUrl by remember { mutableStateOf(existing?.relayUrl ?: defaultRelayUrl) }
-    var relayToken by remember { mutableStateOf(existing?.relayToken ?: defaultRelayToken) }
+    var relayToken by remember { mutableStateOf(existing?.relayToken.orEmpty()) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = c.accent,
@@ -871,7 +871,7 @@ private fun AddDeviceDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (existing == null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -941,8 +941,17 @@ private fun AddDeviceDialog(
                 )
                 OutlinedTextField(
                     value = relayUrl,
-                    onValueChange = { relayUrl = it },
+                    onValueChange = { relayUrl = it; relayToken = "" },
                     label = { Text("自定义中继地址（可选）", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = relayToken,
+                    onValueChange = { relayToken = it },
+                    label = { Text("中继令牌（重启后需重输）", fontSize = 12.sp) },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     singleLine = true,
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),

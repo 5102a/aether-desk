@@ -17,6 +17,12 @@ open AetherDesk.xcodeproj
 
 > 提示：已预生成 UniFFI Swift 绑定与 C 桥接头至 `apps/ios/Generated/`，并内置 `Phosphor.ttf` 图标字体与 `project.yml` XcodeGen 工程描述文件。
 
+## 中继令牌与备份
+
+默认令牌和设备专属令牌仅用于当前应用进程。重启后如需认证，请在设置中重新输入默认中继令牌并保存网络设置。专属令牌请在设备详情中重新填写并选择“应用本次令牌”。不要把凭据嵌入中继 URL。设备名称、地址和偏好仍会保存在本机。
+
+保存设置时会省略原有明文令牌字段。应用请求系统将移动配置和 core 目录排除在备份外。已有备份和分享链接可能仍含敏感信息，泄漏后应轮换令牌。
+
 ## 核心功能模块
 - **设备管理（`DevicesView.swift`）**：支持全部 / 连接中 / 在线 / 历史筛选、实时延迟探测、`aether://pair?...` 深度链接导入与独立设备详情控制页。
 - **远程桌面（`RemoteDesktopView.swift` + `VideoToolboxRenderer.swift`）**：Annex-B H.264/HEVC 零拷贝解析送入 `AVSampleBufferDisplayLayer` 硬解，支持触控板/直触双模式、多屏切换、控制中心抽屉、快捷操作栏与右下角半透明遥测浮窗。

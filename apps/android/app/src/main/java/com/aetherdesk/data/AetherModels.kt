@@ -6,6 +6,7 @@ import com.aetherdesk.ffi.MobileFsEntry
 import com.aetherdesk.ffi.MobileTelemetry
 import com.aetherdesk.theme.ThemeMode
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /**
  * Per-device Viewer-side session overrides saved locally on this mobile controller.
@@ -32,7 +33,7 @@ data class SavedDevice(
     val directAddr: String = "",
     val macAddress: String = "",
     val relayUrl: String = "",
-    val relayToken: String = "",
+    @Transient val relayToken: String = "",
     val osHint: String = "Desktop",
     val lastConnectedAtMs: Long = 0L,
     val viewerOverrides: PerDeviceViewerOverrides = PerDeviceViewerOverrides(),
@@ -71,7 +72,7 @@ enum class QualityOption(val key: String, val label: String) {
 data class AppPrefs(
     val deviceName: String = "Android 手机",
     val defaultRelayUrl: String = "",
-    val defaultRelayToken: String = "",
+    @Transient val defaultRelayToken: String = "",
     val defaultQuality: String = "smooth",
     val defaultFps: Int = 60,
     val touchMode: String = "trackpad",
@@ -81,6 +82,11 @@ data class AppPrefs(
     val showHostFloatingOrb: Boolean = true,
     val extraAllowedPeerIds: List<String> = emptyList(),
 ) {
+    fun tokenFor(device: SavedDevice): String =
+        device.relayToken.ifBlank {
+            if (device.relayUrl.isBlank() || device.relayUrl == defaultRelayUrl) defaultRelayToken else ""
+        }
+
     fun resolvedTheme(): ThemeMode = when (themeMode.uppercase()) {
         "LIGHT" -> ThemeMode.LIGHT
         "SYSTEM" -> ThemeMode.SYSTEM
