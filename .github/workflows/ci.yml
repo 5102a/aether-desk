@@ -108,6 +108,15 @@ jobs:
       - name: Run core protocol, core, and transport tests (locked)
         run: cargo test --locked -p aether-protocol -p aether-core -p aether-transport
 
+      - name: Build and test TypeScript/Node.js SDK (@aetherdesk/sdk)
+        if: hashFiles('sdk/js/aether-agent-sdk/package.json') != ''
+        working-directory: sdk/js/aether-agent-sdk
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test
+
   check-and-test:
     name: Build & Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -174,6 +183,8 @@ jobs:
   build-ios:
     name: iOS device build
     uses: ./.github/workflows/ios-device.yml
+    with:
+      configuration: ${{ github.event_name == 'pull_request' && 'Debug' || 'Release' }}
 
   build-android-apk:
     name: Build & Verify Android APK (arm64-v8a · 16 KB)
@@ -228,7 +239,7 @@ jobs:
         with:
           tool: cargo-ndk
 
-      - name: Cross-compile aether-mobile-ffi (arm64-v8a, 16 KB page-aligned)
+      - name: Cross-compile aether-mobile-ffi (arm64-v8a, 16 KB page-aligned, Debug)
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
         run: |
@@ -239,9 +250,9 @@ jobs:
             ANDROID_FFI_MAIN="apps/android/app/src/main"
           fi
           mkdir -p "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a"
-          cargo ndk -t arm64-v8a build --release --locked -p aether-mobile-ffi
+          cargo ndk -t arm64-v8a build --locked -p aether-mobile-ffi
           rm -f "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/"*.so
-          cp target/aarch64-linux-android/release/libaether_mobile_ffi.so \
+          cp target/aarch64-linux-android/debug/libaether_mobile_ffi.so \
              "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/libaether_mobile_ffi.so"
 
       - name: Regenerate UniFFI Kotlin bindings
@@ -264,7 +275,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -d "aether-client-sdk" ]; then
-            gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleRelease :app:assembleDebug --no-daemon
+            gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleDebug :app:assembleDebug --no-daemon
           else
             gradle assembleDebug --no-daemon
           fi
@@ -277,7 +288,7 @@ jobs:
           unzip -q apps/android/app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/*.so" -d "${TMP_UNZIP}"
           test -s "${TMP_UNZIP}/lib/arm64-v8a/libaether_mobile_ffi.so"
           if [ -d "apps/android/aether-client-sdk" ]; then
-            AAR_SRC="apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar"
+            AAR_SRC="apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-debug.aar"
             test -s "$AAR_SRC"
             unzip -q "$AAR_SRC" "jni/arm64-v8a/libaether_mobile_ffi.so" -d "${TMP_UNZIP}"
             test -s "${TMP_UNZIP}/jni/arm64-v8a/libaether_mobile_ffi.so"
@@ -294,11 +305,13 @@ jobs:
           done
           rm -rf "${TMP_UNZIP}"
 
-      - name: Upload CI Android Debug APK
+      - name: Upload CI Android Debug APK & SDK AAR
         uses: actions/upload-artifact@v4
         with:
           name: aether-desk-android-arm64-debug-apk
-          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            apps/android/app/build/outputs/apk/debug/app-debug.apk
+            apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-debug.aar
           if-no-files-found: error
 
   ci-complete:

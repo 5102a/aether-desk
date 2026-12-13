@@ -34,7 +34,7 @@ class AndroidPackageRegression(unittest.TestCase):
                 module = android / "aether-client-sdk"
                 module.mkdir()
                 if not omit_aar:
-                    aar = module / "build/outputs/aar/aether-client-sdk-release.aar"
+                    aar = module / f"build/outputs/aar/aether-client-sdk-{variant}.aar"
                     aar.parent.mkdir(parents=True)
                     with ZipFile(aar, "w") as package:
                         package.writestr("AndroidManifest.xml", b"<manifest/>")

@@ -4,12 +4,31 @@ on:
   push:
     tags:
       - "sdk-v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "SDK release tag to publish (e.g. sdk-v0.7.0 or sdk-v0.7.0-canary.42)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease and publish npm under @canary dist-tag"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      NPM_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
         description: "SDK release tag to publish (e.g. sdk-v0.6.0)"
         required: true
         type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease and publish npm under @canary dist-tag"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: sdk-release-${{ inputs.tag || github.ref_name }}
@@ -27,6 +46,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.source.outputs.version }}
+      npm_version: ${{ steps.source.outputs.npm_version }}
+      prerelease: ${{ steps.source.outputs.prerelease }}
     steps:
       - name: Checkout release source
         uses: actions/checkout@v4
@@ -41,38 +62,55 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           python - <<'PY'
-          import os, pathlib, re, tomllib
+          import json, os, pathlib, re, tomllib
 
           tag = os.environ["TAG"]
-          if not re.fullmatch(r"sdk-v\d+\.\d+\.\d+", tag):
-              raise SystemExit(f"Invalid SDK tag '{tag}' (expected sdk-vMAJOR.MINOR.PATCH)")
-          version = tag[len("sdk-v"):]
+          m = re.fullmatch(r"sdk-v(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?", tag)
+          if not m:
+              raise SystemExit(f"Invalid SDK tag '{tag}' (expected sdk-vMAJOR.MINOR.PATCH[-prerelease])")
+          base_version = m.group(1)
+          pre = m.group(2)
 
           cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
-          if cargo["workspace"]["package"]["version"] != version:
-              raise SystemExit(f"Cargo.toml version mismatch: expected {version}")
+          if cargo["workspace"]["package"]["version"] != base_version:
+              raise SystemExit(f"Cargo.toml version mismatch: expected {base_version}")
 
           gradle = pathlib.Path("apps/android/aether-client-sdk/build.gradle.kts").read_text(encoding="utf-8")
-          if f'val sdkVersion = "{version}"' not in gradle:
-              raise SystemExit(f"Android SDK sdkVersion mismatch: expected {version}")
+          if f'val sdkVersion = "{base_version}"' not in gradle:
+              raise SystemExit(f"Android SDK sdkVersion mismatch: expected {base_version}")
 
           py = tomllib.loads(pathlib.Path("sdk/python/aether-client/pyproject.toml").read_text(encoding="utf-8"))
-          if py["project"]["version"] != version:
-              raise SystemExit(f"Python SDK pyproject.toml version mismatch: expected {version}")
+          if py["project"]["version"] != base_version:
+              raise SystemExit(f"Python SDK pyproject.toml version mismatch: expected {base_version}")
 
           pc = pathlib.Path("sdk/linux/aether-client.pc.in").read_text(encoding="utf-8")
-          if f"Version: {version}" not in pc:
-              raise SystemExit(f"Linux pkg-config Version mismatch: expected {version}")
+          if f"Version: {base_version}" not in pc:
+              raise SystemExit(f"Linux pkg-config Version mismatch: expected {base_version}")
+
+          npm_pkg = pathlib.Path("sdk/js/aether-agent-sdk/package.json")
+          if npm_pkg.is_file():
+              pkg = json.loads(npm_pkg.read_text(encoding="utf-8"))
+              if pkg.get("version") != base_version:
+                  raise SystemExit(f"npm SDK package.json version mismatch: expected {base_version}")
           PY
 
           ref="refs/tags/$TAG"
           git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" > "$RUNNER_TEMP/sdk-release-ref"
           test "$(awk -v ref="$ref" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : tag }' "$RUNNER_TEMP/sdk-release-ref")" = "$GITHUB_SHA"
           test "$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .behind_by)" = 0
-          echo "version=${TAG#sdk-v}" >> "$GITHUB_OUTPUT"
+          NPM_VER="${TAG#sdk-v}"
+          BASE_VER="${NPM_VER%%-*}"
+          IS_PRE="false"
+          if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$NPM_VER" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "version=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "npm_version=${NPM_VER}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
 
   build-android-sdk:
     needs: source
@@ -383,9 +421,67 @@ jobs:
             dist/out/AetherClientSDK-*-third-party-notices.txt
           if-no-files-found: error
 
+  build-npm-sdk:
+    needs: source
+    name: Build & Publish npm SDK (@aetherdesk/sdk)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Build, test, pack, and optionally publish @aetherdesk/sdk to npm
+        env:
+          NPM_VERSION: ${{ needs.source.outputs.npm_version }}
+          IS_PRERELEASE: ${{ needs.source.outputs.prerelease }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/npm
+          if [ ! -f "sdk/js/aether-agent-sdk/package.json" ]; then
+            echo "sdk/js/aether-agent-sdk not present on this commit; skipping npm SDK packaging."
+            exit 0
+          fi
+          cp LICENSE-MIT LICENSE-APACHE sdk/js/aether-agent-sdk/
+          pushd sdk/js/aether-agent-sdk
+          npm ci --no-audit --no-fund
+          if [ "$(node -p "require('./package.json').version")" != "$NPM_VERSION" ]; then
+            npm version "$NPM_VERSION" --no-git-tag-version --allow-same-version
+          fi
+          npm run build
+          npm test
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          cp "$TARBALL" "../../../dist/npm/AetherClientSDK-${TAG}-npm.tgz"
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            DIST_TAG="latest"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              DIST_TAG="canary"
+            fi
+            npm publish --access public --provenance --tag "$DIST_TAG"
+            echo "Published @aetherdesk/sdk@${NPM_VERSION} to npm (dist-tag: ${DIST_TAG})." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "NPM_TOKEN secret not configured; packaged AetherClientSDK-${TAG}-npm.tgz for GitHub Release and skipped npmjs.com registry push." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          popd
+      - name: Upload npm SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-npm
+          path: dist/npm/AetherClientSDK-*-npm.tgz
+          if-no-files-found: ignore
+
   publish-sdk-release:
     name: Publish Independent SDK GitHub Release
-    needs: [source, build-android-sdk, build-apple-sdk, build-desktop-sdk]
+    needs: [source, build-android-sdk, build-apple-sdk, build-desktop-sdk, build-npm-sdk]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -436,6 +532,7 @@ jobs:
           - Apple Swift Package (iOS 16+ / iPadOS 16+ / macOS 13+ Universal XCFramework): \`AetherClientSDK-${TAG}-apple-xcframework.zip\`
           - Windows x86_64 C99 ABI + Python SDK: \`AetherClientSDK-${TAG}-windows-x86_64.zip\`
           - Linux x86_64 C99 ABI + Python SDK: \`AetherClientSDK-${TAG}-linux-x86_64.tar.gz\`
+          - TypeScript / Node.js SDK + CLI/MCP (\`@aetherdesk/sdk\`): \`AetherClientSDK-${TAG}-npm.tgz\` (published to npmjs.com when \`NPM_TOKEN\` is configured)
 
           See \`SHA256SUMS.txt\`, \`LICENSE-MIT\`, \`LICENSE-APACHE\`, and the platform third-party notice files.
           EOF
@@ -444,5 +541,9 @@ jobs:
             echo "Refusing to replace an existing SDK release or draft." >&2
             exit 1
           fi
-          gh release create "$TAG" release-assets/* --verify-tag --latest=false \
+          EXTRA_FLAGS=()
+          if [ "${{ needs.source.outputs.prerelease }}" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          gh release create "$TAG" release-assets/* --verify-tag --latest=false "${EXTRA_FLAGS[@]}" \
             --title "AetherDesk SDK $TAG" --notes-file release-notes.md
