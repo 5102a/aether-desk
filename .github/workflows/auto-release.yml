@@ -141,4 +141,5 @@ jobs:
     with:
       tag: ${{ needs.prepare.outputs.sdk_tag }}
       prerelease: ${{ needs.prepare.outputs.sdk_prerelease == 'true' }}
+      publish_npm: ${{ vars.ENABLE_NPM_PUBLISH == 'true' }}
     secrets: inherit
