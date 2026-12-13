@@ -57,6 +57,17 @@ final class AetherClientSDKTests: XCTestCase {
         XCTAssertEqual(multiPrimary.effectiveRelayTokenSpec(), "tok-p,tok-p,tok-b2")
     }
 
+    func testEmptyRelaySlotsAndCRLFDoNotShiftTokens() throws {
+        let target = try AetherConnectTarget(
+            hostId: "peer",
+            relayUrl: "https://first.example.com,,https://second.example.com\r\nhttps://third.example.com",
+            relayToken: "one,unused,two;three"
+        )
+        XCTAssertEqual(target.effectiveRelayUrlSpec(),
+                       "https://first.example.com,https://second.example.com,https://third.example.com")
+        XCTAssertEqual(target.effectiveRelayTokenSpec(), "one,two,three")
+    }
+
     func testConnectTargetRejectsBlankHostOrInvalidFps() {
         XCTAssertThrowsError(try AetherConnectTarget(hostId: "   "))
         XCTAssertThrowsError(try AetherConnectTarget(hostId: "peer-123", targetFps: 0))
@@ -100,6 +111,7 @@ final class AetherClientSDKTests: XCTestCase {
         var disconnected = false
         var keys: [(UInt16, Bool)] = []
         var clipboard: [String] = []
+        var power: [String] = []
         var selectedDisplays: [UInt32] = []
         var keyframes: [UInt32] = []
         var privacyCalls: [Bool] = []
@@ -117,7 +129,7 @@ final class AetherClientSDKTests: XCTestCase {
         func setViewOnly(viewOnly: Bool) {}
         func setPrivacyScreen(enabled: Bool) { privacyCalls.append(enabled) }
         func requestKeyframe(displayId: UInt32) { keyframes.append(displayId) }
-        func sendPowerAction(action: String) {}
+        func sendPowerAction(action: String) { power.append(action) }
     }
 
     private final class FakeVideoSink: SlotVideoSinkProtocol, @unchecked Sendable {
@@ -260,6 +272,17 @@ final class AetherClientSDKTests: XCTestCase {
         let slotVo = AetherStreamSlot(slotId: "win-vo", core: coreVo, videoSink: FakeVideoSink(), dialSyncForTests: true)
         slotVo.connect(target: try AetherConnectTarget(hostId: "host-vo", viewOnly: true))
         XCTAssertFalse(slotVo.sendText("中文"))
+        slotVo.sendClipboardText("private")
+        slotVo.sendPowerAction("lock")
+        XCTAssertFalse(slotVo.sendMacKeyCode(0x00, pressed: true))
         XCTAssertTrue(coreVo.sessions[0].clipboard.isEmpty)
+        XCTAssertTrue(coreVo.sessions[0].power.isEmpty)
+        XCTAssertTrue(coreVo.sessions[0].keys.isEmpty)
+
+        slotVo.setViewOnly(false)
+        slotVo.sendClipboardText("allowed")
+        XCTAssertEqual(coreVo.sessions[0].clipboard, ["allowed"])
+        XCTAssertTrue(slotVo.sendMacKeyCode(0x00, pressed: true))
+        XCTAssertEqual(coreVo.sessions[0].keys.count, 1)
     }
 }

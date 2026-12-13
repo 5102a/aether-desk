@@ -76,17 +76,19 @@ public struct AetherConnectTarget: Sendable, Equatable {
 
     private func resolvedRelayPairs() -> [(url: String, token: String)] {
         let separators = CharacterSet(charactersIn: ",;\n\r")
+        // Keep empty positions until each URL has been paired with its own token.
         let rawPrimaryUrls = relayUrl
+            .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: separators)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
         let rawPrimaryTokens = relayToken
+            .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: separators)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let defaultPrimaryTok = rawPrimaryTokens.first ?? ""
 
         var candidates: [(String, String)] = []
-        for (idx, url) in rawPrimaryUrls.enumerated() {
+        for (idx, url) in rawPrimaryUrls.enumerated() where !url.isEmpty {
             let tok = (idx < rawPrimaryTokens.count && !rawPrimaryTokens[idx].isEmpty)
                 ? rawPrimaryTokens[idx]
                 : defaultPrimaryTok
@@ -132,7 +134,7 @@ public struct AetherConnectTarget: Sendable, Equatable {
 }
 
 /// Pure-Swift immutable snapshot of a single remote-desktop stream slot (works identically in
-/// SwiftUI, UIKit, AppKit, and visionOS RealityKit windows).
+/// SwiftUI, UIKit, and AppKit windows).
 public struct AetherStreamState: @unchecked Sendable, Equatable {
     public let slotId: String
     public var hostId: String

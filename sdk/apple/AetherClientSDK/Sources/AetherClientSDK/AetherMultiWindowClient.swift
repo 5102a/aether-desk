@@ -1,7 +1,7 @@
 import Foundation
 import AetherClientFFI
 
-/// Multi-window AetherDesk client facade for iOS, iPadOS, macOS, and visionOS.
+/// Multi-window AetherDesk client facade for iOS, iPadOS, and macOS.
 ///
 /// Shares a single persistent Ed25519 identity and QUIC runtime while managing multiple named
 /// `AetherStreamSlot` instances (one per window, scene, or spatial panel).

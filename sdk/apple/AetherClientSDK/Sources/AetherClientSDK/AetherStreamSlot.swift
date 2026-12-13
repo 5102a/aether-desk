@@ -314,7 +314,7 @@ public final class AetherStreamSlot: @unchecked Sendable {
         let clampedX = min(max(normX, 0), 1)
         let clampedY = min(max(normY, 0), 1)
         lock.lock()
-        guard let sess = session else {
+        guard !currentState.viewOnly, let sess = session else {
             lock.unlock()
             return
         }
@@ -332,7 +332,7 @@ public final class AetherStreamSlot: @unchecked Sendable {
         let clampedX = min(max(normX, 0), 1)
         let clampedY = min(max(normY, 0), 1)
         lock.lock()
-        guard let sess = session else {
+        guard !currentState.viewOnly, let sess = session else {
             lock.unlock()
             return
         }
@@ -359,7 +359,7 @@ public final class AetherStreamSlot: @unchecked Sendable {
 
     public func sendMouseScroll(normX: Float? = nil, normY: Float? = nil, deltaX: Float = 0, deltaY: Float = 0) {
         lock.lock()
-        guard let sess = session else {
+        guard !currentState.viewOnly, let sess = session else {
             lock.unlock()
             return
         }
@@ -371,13 +371,13 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     public func sendHidKey(hidUsage: UInt16, pressed: Bool) {
-        activeSession()?.sendKey(hidUsage: hidUsage, pressed: pressed)
+        inputSession()?.sendKey(hidUsage: hidUsage, pressed: pressed)
     }
 
     @discardableResult
     public func sendMacKeyCode(_ keyCode: UInt16, pressed: Bool) -> Bool {
         guard let hid = AppleKeyToHidMapper.fromMacKeyCode(keyCode) else { return false }
-        guard let sess = activeSession() else { return false }
+        guard let sess = inputSession() else { return false }
         sess.sendKey(hidUsage: hid, pressed: pressed)
         return true
     }
@@ -385,11 +385,7 @@ public final class AetherStreamSlot: @unchecked Sendable {
     /// Type ASCII text as HID keystrokes, or sync via remote clipboard if non-ASCII characters exist.
     @discardableResult
     public func sendText(_ text: String) -> Bool {
-        lock.lock()
-        let sess = session
-        let isViewOnly = currentState.viewOnly
-        lock.unlock()
-        guard let sess, !isViewOnly else { return false }
+        guard let sess = inputSession() else { return false }
         guard !text.isEmpty else { return true }
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
         var mapped: [(UInt16, Bool)] = []
@@ -411,7 +407,7 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     public func sendVirtualShortcut(_ name: String) {
-        guard let sess = activeSession() else { return }
+        guard let sess = inputSession() else { return }
         let seq = virtualShortcutHidSequence(shortcutName: name)
         if !seq.isEmpty {
             sess.sendShortcutSequence(hidUsages: seq)
@@ -419,12 +415,12 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     public func sendSystemShortcut(_ name: String) {
-        activeSession()?.sendSystemShortcut(name: name)
+        inputSession()?.sendSystemShortcut(name: name)
     }
 
     public func sendClipboardText(_ text: String) {
         guard !text.isEmpty else { return }
-        activeSession()?.sendClipboardText(text: text)
+        inputSession()?.sendClipboardText(text: text)
     }
 
     // MARK: - Session Controls
@@ -481,7 +477,7 @@ public final class AetherStreamSlot: @unchecked Sendable {
     }
 
     public func sendPowerAction(_ action: String) {
-        activeSession()?.sendPowerAction(action: action)
+        inputSession()?.sendPowerAction(action: action)
     }
 
     // MARK: - Internal Helpers
@@ -499,6 +495,12 @@ public final class AetherStreamSlot: @unchecked Sendable {
             sess.setPrivacyScreen(enabled: privacy)
         }
         sess.requestKeyframe(displayId: initialId)
+    }
+
+    private func inputSession() -> SlotViewerSessionProtocol? {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentState.viewOnly ? nil : session
     }
 
     private func activeSession() -> SlotViewerSessionProtocol? {

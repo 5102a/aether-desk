@@ -50,7 +50,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AetherClientSDKTests",
-            dependencies: ["AetherClientSDK"],
+            dependencies: ["AetherClientSDK", "AetherClientFFI"],
             path: "Tests/AetherClientSDKTests"
         ),
     ]

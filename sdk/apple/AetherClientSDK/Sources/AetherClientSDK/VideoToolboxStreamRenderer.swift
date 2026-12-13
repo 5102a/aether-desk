@@ -3,7 +3,7 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 
-/// Cross-Apple (iOS 16+, iPadOS 16+, macOS 13+, visionOS 1+) zero-copy hardware-accelerated
+/// Cross-Apple (iOS 16+, iPadOS 16+, macOS 13+) hardware-accelerated
 /// H.264 / HEVC Annex-B decoder backed by `AVSampleBufferDisplayLayer`.
 ///
 /// Intentionally has ZERO UIKit / AppKit / SwiftUI dependencies so it can be embedded in any
