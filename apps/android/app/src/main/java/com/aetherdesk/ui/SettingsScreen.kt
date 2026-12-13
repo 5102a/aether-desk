@@ -243,7 +243,6 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SecondaryGlassButton("保存名称", PhIcon.CHECK_CIRCLE, modifier = Modifier.weight(1f)) {
                         state.updatePrefs { it.copy(deviceName = deviceNameDraft.trim().ifEmpty { "Android 手机" }) }
-                        state.showToast("已更新设备名称", ToastTone.SUCCESS)
                     }
                     SecondaryGlassButton("复制共享链接", PhIcon.LINK, modifier = Modifier.weight(1f)) {
                         val uri = state.core.buildShareUri(prefs.defaultRelayUrl, prefs.defaultRelayToken, true)
@@ -326,7 +325,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = relayUrlDraft,
-                    onValueChange = { relayUrlDraft = it },
+                    onValueChange = { relayUrlDraft = it; relayTokenDraft = "" },
                     label = { Text("默认中继 URL（可选）", fontSize = 12.sp) },
                     singleLine = true,
                     colors = fieldColors,
@@ -336,7 +335,8 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = relayTokenDraft,
                     onValueChange = { relayTokenDraft = it },
-                    label = { Text("中继访问令牌（可选）", fontSize = 12.sp) },
+                    label = { Text("中继令牌（重启后需重输）", fontSize = 12.sp) },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     singleLine = true,
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
@@ -353,7 +353,6 @@ fun SettingsScreen(
                                 defaultRelayToken = relayTokenDraft.trim(),
                             )
                         }
-                        state.showToast("已保存网络设置", ToastTone.SUCCESS)
                     },
                 )
             }

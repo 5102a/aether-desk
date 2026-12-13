@@ -4,7 +4,15 @@
 
 遵循项目官方设计系统 **`AetherDesk Fusion · Spatial Bento Glass`**（`AGENTS.md` & `design/DESIGN.md`，含 Spatial Dark / Porcelain Light 双模式、Phosphor Icons Regular v2.1.1、悬浮玻璃底部胶囊 Dock、悬浮 Toast）。
 
-## 一键构建与安装
+## 安装与恢复
+
+首次安装前，请确认发行说明明确列出 Android，包名为 `com.aetherdesk`。比对该版本 SHA256SUMS.txt 中的摘要，再运行 Android SDK 的 `apksigner verify --verbose --print-certs <APK>`。只有退出码为零且签名证书 SHA-256 与独立可信来源公布的发行指纹一致时才可继续。仅凭文件名或摘要无法确认发行者身份。
+
+验证失败或没有可信指纹时，请停止安装。更新中断时保留原应用和数据，重新打开并检查设备列表。不要卸载、清除数据、重新签名或用 Debug 包覆盖正式安装。
+
+## 本地开发构建
+
+需要 Android SDK Build Tools 35.0.0。脚本通过签名验证后才会调用 ADB。验证成功仅表示签名有效，不能确认发行者身份。未配置签名时，`-Release` 仅生成供检查的未签名构建。
 
 ```powershell
 # 编译 Rust arm64-v8a JNI 动态库 + 生成 Kotlin 绑定 + 打包 Debug APK
@@ -13,6 +21,12 @@
 # 打包并自动安装启动到已连接的 ADB 真机（支持 USB 或 Wi-Fi 无线调试）
 .\scripts\android-build-apk.ps1 -Install
 ```
+
+## 中继令牌与备份
+
+默认令牌和设备专属令牌仅用于当前应用进程。重启后如需认证，请在设置中重新输入默认中继令牌并保存网络设置。专属令牌请在设备编辑页重新填写。不要把凭据嵌入中继 URL。设备名称、地址和偏好仍会保存在本机。
+
+保存设置时会省略原有明文令牌字段。Android 备份规则排除移动配置和 core 目录。已有备份和分享链接可能仍含敏感信息，泄漏后应轮换令牌。
 
 ## 核心功能模块
 - **设备（`DevicesScreen.kt`）**：全部 / 连接中 / 在线 / 历史筛选，实时 RTT/P2P 探测，支持 `aether://pair?...` 配对链接导入与手动添加，点击设备卡进入独立控制详情页。
