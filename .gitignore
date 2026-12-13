@@ -18,9 +18,12 @@ apps/android/build/
 apps/android/**/build/
 apps/android/local.properties
 apps/android/app/src/main/jniLibs/
+apps/android/aether-client-sdk/src/main/jniLibs/
 apps/ios/Frameworks/
 sdk/apple/AetherClientSDK/Frameworks/
 sdk/apple/AetherClientSDK/Sources/AetherClientFFI/AetherMobileFFI.swift
+sdk/python/aether-client/src/aether_client/_ffi/
+**/__pycache__/
 *.apk
 *.aab
 

@@ -66,6 +66,11 @@ class AetherAccessibilityService : AccessibilityService() {
         pressed: Boolean,
         deltaY: Float,
     ) {
+        // A mode switch cancels a pending drag without dispatching a tap, swipe or Back.
+        if (kind == "cancel") {
+            dragging = false
+            return
+        }
         val dm = resources.displayMetrics
         val px = (normX.coerceIn(0f, 1f) * dm.widthPixels).coerceIn(1f, (dm.widthPixels - 1).toFloat())
         val py = (normY.coerceIn(0f, 1f) * dm.heightPixels).coerceIn(1f, (dm.heightPixels - 1).toFloat())

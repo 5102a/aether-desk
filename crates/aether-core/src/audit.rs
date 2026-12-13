@@ -205,6 +205,7 @@ pub struct PairInvite {
     pub endpoint_id: String,
     pub device_name: String,
     pub relay_url: String,
+    pub backup_relays: Vec<String>,
     pub relay_token: String,
     pub direct_addr: String,
     pub mac_address: String,
@@ -224,19 +225,54 @@ impl PairInvite {
         self.encode_with_prefix("aether://connect?")
     }
 
+    fn normalize_relays(&mut self) {
+        let mut config = aether_transport::session::TransportConfig::default();
+        let urls = std::iter::once(self.relay_url.clone())
+            .chain(self.backup_relays.iter().cloned())
+            .collect();
+        config.configure_relays(urls, &self.relay_token);
+        let mut relays = config.relay_urls.into_iter();
+        self.relay_url = relays.next().unwrap_or_default();
+        self.backup_relays = relays.collect();
+        self.relay_token = if self.relay_url.is_empty() {
+            String::new()
+        } else if let Some(shared) = config.relay_auth_token {
+            shared
+        } else {
+            config
+                .relay_servers
+                .iter()
+                .map(|server| server.auth_token.as_deref().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if self.relay_token.chars().all(|c| c == ',') {
+            self.relay_token.clear();
+        }
+    }
+
     fn encode_with_prefix(&self, prefix: &str) -> String {
+        let mut invite = self.clone();
+        invite.normalize_relays();
         let mut out = format!(
             "{prefix}id={}&name={}",
             self.endpoint_id.trim(),
             url_encode_simple(self.device_name.trim())
         );
-        if !self.relay_url.trim().is_empty() {
+        if !invite.relay_url.trim().is_empty() {
             out.push_str("&relay=");
-            out.push_str(&url_encode_simple(self.relay_url.trim()));
+            out.push_str(&url_encode_simple(invite.relay_url.trim()));
         }
-        if !self.relay_token.trim().is_empty() {
+        for backup in &invite.backup_relays {
+            let trimmed = backup.trim();
+            if !trimmed.is_empty() {
+                out.push_str("&backup_relay=");
+                out.push_str(&url_encode_simple(trimmed));
+            }
+        }
+        if !invite.relay_token.trim().is_empty() {
             out.push_str("&token=");
-            out.push_str(&url_encode_simple(self.relay_token.trim()));
+            out.push_str(&url_encode_simple(invite.relay_token.trim()));
         }
         if !self.direct_addr.trim().is_empty() {
             out.push_str("&direct=");
@@ -291,6 +327,7 @@ impl PairInvite {
                     "id" => invite.endpoint_id = val,
                     "name" => invite.device_name = val,
                     "relay" => invite.relay_url = val,
+                    "backup_relay" => invite.backup_relays.push(val),
                     "token" => invite.relay_token = val,
                     "direct" => invite.direct_addr = val,
                     "mac" => invite.mac_address = val,
@@ -309,6 +346,7 @@ impl PairInvite {
                 "共享链接缺少有效的设备 EndpointId".into(),
             ));
         }
+        invite.normalize_relays();
         Ok(invite)
     }
 }
@@ -538,6 +576,20 @@ mod tests {
     }
 
     #[test]
+    fn invite_roundtrip_keeps_credentials_with_their_original_relay() {
+        let invite = PairInvite {
+            endpoint_id: "a".repeat(64),
+            relay_url: "https://one.example".into(),
+            backup_relays: vec!["https://one.example/".into(), "https://two.example".into()],
+            relay_token: "\r\nunused\r\nsecond".into(),
+            ..Default::default()
+        };
+        let parsed = PairInvite::parse_uri(&invite.to_share_uri()).unwrap();
+        assert_eq!(parsed.backup_relays, ["https://two.example"]);
+        assert_eq!(parsed.relay_token, ",second");
+    }
+
+    #[test]
     fn pair_invite_and_mac_parse_roundtrip() {
         let invite = PairInvite {
             endpoint_id: "2aa03c1148292f7d871a7e962138e24ffe91de450293f4a31d3258437608a98a".into(),
@@ -553,6 +605,7 @@ mod tests {
             endpoint_id: "5dbe9a124c39b5b8a92bd46754ef1de70f8ccd1f93f66f155bde86af0b89fb5e".into(),
             device_name: "Pixel 8a".into(),
             relay_url: "https://relay.example.com".into(),
+            backup_relays: vec!["https://backup.example.com".into()],
             relay_token: "tok123".into(),
             direct_addr: "192.0.2.10:4100".into(),
             mac_address: "AA:BB:CC:DD:EE:FF".into(),

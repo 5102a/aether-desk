@@ -20,4 +20,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "AetherDesk"
+include(":aether-client-sdk")
 include(":app")

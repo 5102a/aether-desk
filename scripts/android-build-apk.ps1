@@ -17,7 +17,7 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:JAVA_HOME\bin;$androidRoot\platfor
 Write-Host "==> 1. Cross-compiling Rust aether-mobile-ffi for Android arm64-v8a (16 KB page-aligned)..."
 Push-Location $root
 try {
-    $jniDir = Join-Path $root 'apps\android\app\src\main\jniLibs'
+    $jniDir = Join-Path $root 'apps\android\aether-client-sdk\src\main\jniLibs'
     $arm64Dir = Join-Path $jniDir 'arm64-v8a'
     New-Item -ItemType Directory -Force -Path $arm64Dir | Out-Null
     $prevRustFlags = $env:RUSTFLAGS
@@ -31,6 +31,11 @@ try {
     }
     # Copy ONLY libaether_mobile_ffi.so (avoid packaging unused transitive cdylib artifacts like libiroh.so).
     Remove-Item (Join-Path $arm64Dir '*.so') -Force -ErrorAction SilentlyContinue
+    # Clean legacy pre-SDK jniLibs path so migrating developer machines avoid duplicate .so merge conflicts.
+    $legacyAppJni = Join-Path $root 'apps\android\app\src\main\jniLibs\arm64-v8a\libaether_mobile_ffi.so'
+    if (Test-Path $legacyAppJni) {
+        Remove-Item $legacyAppJni -Force -ErrorAction SilentlyContinue
+    }
     Copy-Item -Force (Join-Path $root 'target\aarch64-linux-android\release\libaether_mobile_ffi.so') (Join-Path $arm64Dir 'libaether_mobile_ffi.so')
 
     Write-Host "==> 2. Generating UniFFI Kotlin bindings..."
@@ -41,7 +46,7 @@ try {
         --library $metaLib `
         --language kotlin `
         --config (Join-Path $root 'crates\aether-mobile-ffi\uniffi.toml') `
-        --out-dir (Join-Path $root 'apps\android\app\src\main\java')
+        --out-dir (Join-Path $root 'apps\android\aether-client-sdk\src\main\java')
     if ($LASTEXITCODE -ne 0) { throw "uniffi-bindgen failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location
