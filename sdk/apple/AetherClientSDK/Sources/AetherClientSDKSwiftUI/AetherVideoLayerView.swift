@@ -5,8 +5,8 @@ import AetherClientSDK
 #if canImport(UIKit)
 import UIKit
 
-/// Cross-platform SwiftUI video view hosting a slot's `AVSampleBufferDisplayLayer` on iOS, iPadOS,
-/// and visionOS. Moving the same `AetherStreamSlot` into another window cleanly re-parents its layer.
+/// Cross-platform SwiftUI video view hosting a slot's `AVSampleBufferDisplayLayer` on iOS and
+/// iPadOS. Moving the same `AetherStreamSlot` into another window cleanly re-parents its layer.
 public struct AetherVideoLayerView: UIViewRepresentable {
     public let slot: AetherStreamSlot
 
