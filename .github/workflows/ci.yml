@@ -276,6 +276,13 @@ jobs:
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           TMP_UNZIP="$(mktemp -d)"
           unzip -q apps/android/app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/*.so" -d "${TMP_UNZIP}"
+          test -s "${TMP_UNZIP}/lib/arm64-v8a/libaether_mobile_ffi.so"
+          if [ -d "apps/android/aether-client-sdk" ]; then
+            AAR_SRC="apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar"
+            test -s "$AAR_SRC"
+            unzip -q "$AAR_SRC" "jni/arm64-v8a/libaether_mobile_ffi.so" -d "${TMP_UNZIP}"
+            test -s "${TMP_UNZIP}/jni/arm64-v8a/libaether_mobile_ffi.so"
+          fi
           for so in "${TMP_UNZIP}"/lib/arm64-v8a/*.so; do
             echo "==> Checking ELF LOAD alignment: $(basename "${so}")"
             "${READELF}" -l "${so}" | grep -E "LOAD"
