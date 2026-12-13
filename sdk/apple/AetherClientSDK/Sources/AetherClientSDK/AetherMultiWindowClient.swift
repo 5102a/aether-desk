@@ -52,8 +52,9 @@ public final class AetherMultiWindowClient: @unchecked Sendable {
                 let res = coreRef.probeHost(
                     hostId: hostId.trimmingCharacters(in: .whitespacesAndNewlines),
                     directAddr: directAddr.trimmingCharacters(in: .whitespacesAndNewlines),
-                    relayUrl: relayUrl.trimmingCharacters(in: .whitespacesAndNewlines),
-                    relayToken: relayToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // The transport trims individual fields after splitting, including leading CRLF slots.
+                    relayUrl: relayUrl,
+                    relayToken: relayToken
                 )
                 continuation.resume(returning: res)
             }

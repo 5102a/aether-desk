@@ -19,12 +19,14 @@ public enum AetherClientError: Error, LocalizedError, Sendable {
     case blankHostId
     case invalidTargetFps(Int)
     case blankSlotId
+    case invalidBackupRelayField
 
     public var errorDescription: String? {
         switch self {
         case .blankHostId: return "hostId must not be blank"
         case .invalidTargetFps(let fps): return "targetFps (\(fps)) must be within 1...240"
         case .blankSlotId: return "slotId must not be blank"
+        case .invalidBackupRelayField: return "Each backup entry must contain a single relay URL or token"
         }
     }
 }
@@ -61,6 +63,12 @@ public struct AetherConnectTarget: Sendable, Equatable {
         guard !cleanHost.isEmpty else { throw AetherClientError.blankHostId }
         guard (1...240).contains(targetFps) else { throw AetherClientError.invalidTargetFps(targetFps) }
 
+        for field in backupRelayUrls + backupRelayTokens {
+            guard field.rangeOfCharacter(from: Self.relaySeparators) == nil else {
+                throw AetherClientError.invalidBackupRelayField
+            }
+        }
+
         self.hostId = cleanHost
         self.directAddr = directAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         self.relayUrl = relayUrl
@@ -74,44 +82,46 @@ public struct AetherConnectTarget: Sendable, Equatable {
         self.privacyScreenOverride = privacyScreenOverride
     }
 
-    private func resolvedRelayPairs() -> [(url: String, token: String)] {
-        let separators = CharacterSet(charactersIn: ",;\n\r")
-        // Keep empty positions until each URL has been paired with its own token.
-        let rawPrimaryUrls = relayUrl
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let rawPrimaryTokens = relayToken
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let defaultPrimaryTok = rawPrimaryTokens.first ?? ""
+    private static let relaySeparators = CharacterSet(charactersIn: ",;\n\r")
 
-        var candidates: [(String, String)] = []
+    private static func relayFields(_ spec: String) -> [String] {
+        spec.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: relaySeparators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    private static func relayKey(_ url: String) -> String {
+        // The scheme and host are case-insensitive. Paths and queries are not.
+        guard var parts = URLComponents(string: url), let host = parts.host else { return url }
+        parts.scheme = parts.scheme?.lowercased()
+        parts.host = host.lowercased()
+        if parts.path.isEmpty { parts.path = "/" }
+        return parts.string ?? url
+    }
+
+    private func resolvedRelayPairs() -> [(url: String, token: String)] {
+        let rawPrimaryUrls = Self.relayFields(relayUrl)
+        let rawPrimaryTokens = Self.relayFields(relayToken)
+        let shared = rawPrimaryTokens.count == 1 ? rawPrimaryTokens[0] : ""
+
+        // Pair by the original index before discarding blank or duplicate addresses.
+        var candidates: [(url: String, token: String)] = []
         for (idx, url) in rawPrimaryUrls.enumerated() where !url.isEmpty {
-            let tok = (idx < rawPrimaryTokens.count && !rawPrimaryTokens[idx].isEmpty)
-                ? rawPrimaryTokens[idx]
-                : defaultPrimaryTok
-            candidates.append((url, tok))
+            let token = idx < rawPrimaryTokens.count ? rawPrimaryTokens[idx] : shared
+            candidates.append((url, token))
         }
+        let backupDefault = !candidates.isEmpty && backupRelayTokens.isEmpty ? shared : ""
         for (idx, rawUrl) in backupRelayUrls.enumerated() {
             let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !url.isEmpty else { continue }
-            let candTok = idx < backupRelayTokens.count
+            let token = idx < backupRelayTokens.count
                 ? backupRelayTokens[idx].trimmingCharacters(in: .whitespacesAndNewlines)
-                : ""
-            candidates.append((url, candTok.isEmpty ? defaultPrimaryTok : candTok))
+                : backupDefault
+            candidates.append((url, token))
         }
 
         var seen = Set<String>()
-        var ordered: [(url: String, token: String)] = []
-        for (url, tok) in candidates {
-            let key = url.lowercased()
-            if seen.insert(key).inserted {
-                ordered.append((url: url, token: tok))
-            }
-        }
-        return ordered
+        return candidates.filter { seen.insert(Self.relayKey($0.url)).inserted }
     }
 
     /// Encode primary + backup relay URLs in strict priority order for the Rust transport engine.
@@ -121,13 +131,10 @@ public struct AetherConnectTarget: Sendable, Equatable {
 
     /// Encode shared or per-relay auth tokens aligned with `effectiveRelayUrlSpec()`.
     public func effectiveRelayTokenSpec() -> String {
-        let pairs = resolvedRelayPairs()
-        guard !pairs.isEmpty else {
-            return relayToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let tokens = pairs.map { $0.token }
-        if Set(tokens).count <= 1 {
-            return tokens[0]
+        let tokens = resolvedRelayPairs().map { $0.token }
+        guard let first = tokens.first else { return "" }
+        if backupRelayTokens.isEmpty && relayToken.rangeOfCharacter(from: Self.relaySeparators) == nil {
+            return first
         }
         return tokens.joined(separator: ",")
     }

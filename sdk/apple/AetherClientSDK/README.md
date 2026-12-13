@@ -18,3 +18,11 @@ Build the XCFramework before opening the package or running `swift test --packag
 
 - `AetherClientSDK`: Pure Swift client facade (`AetherMultiWindowClient`, `AetherStreamSlot`, `AetherConnectTarget` with primary + backup relay failover, `VideoToolboxStreamRenderer` using `AVSampleBufferDisplayLayer`, and `AppleKeyToHidMapper`) with zero UIKit / AppKit / SwiftUI dependencies.
 - `AetherClientSDKSwiftUI`: Optional thin `AetherVideoLayerView` adapter supporting both UIKit (iOS/iPadOS) and AppKit (macOS).
+
+## Relay credentials
+
+Use a single `relayToken` to share a credential across primary URLs. It also applies to backups if a primary URL exists and `backupRelayTokens` is empty. Supplying a backup token array makes each backup slot independent, including empty or missing slots.
+
+For positional credentials, separate URLs and tokens with commas, semicolons, or line breaks. A CRLF pair counts as one separator. For example, `relayUrl: "https://a,https://b,https://c"` with `relayToken: "first,,third"` leaves the second relay unauthenticated. Missing entries also stay empty. The SDK pairs entries before dropping blank addresses and duplicates, keeping the first address and its credential. Each backup array element must hold a single field.
+
+Build the XCFramework with the Rust transport that supports positional relay credentials. Rebuild it when updating the transport.

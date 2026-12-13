@@ -20,7 +20,7 @@ final class AetherClientSDKTests: XCTestCase {
             backupRelayUrls: ["https://backup1.example.com", "https://backup2.example.com"],
             backupRelayTokens: ["tok-backup1", ""]
         )
-        XCTAssertEqual(distinct.effectiveRelayTokenSpec(), "tok-primary,tok-backup1,tok-primary")
+        XCTAssertEqual(distinct.effectiveRelayTokenSpec(), "tok-primary,tok-backup1,")
 
         // Duplicate, case-variant, blank, blank-primary, and multi-URL primary alignment.
         let dupAndBlank = try AetherConnectTarget(
@@ -66,6 +66,64 @@ final class AetherClientSDKTests: XCTestCase {
         XCTAssertEqual(target.effectiveRelayUrlSpec(),
                        "https://first.example.com,https://second.example.com,https://third.example.com")
         XCTAssertEqual(target.effectiveRelayTokenSpec(), "one,two,three")
+    }
+
+    func testRelayListsPreserveEmptyAndMissingTokens() throws {
+        let urls = "https://a,https://b,https://c,https://d"
+        for (input, expected) in [
+            ("first,,third", "first,,third,"),
+            ("\r\nsecond\r\n\r\nfourth", ",second,,fourth"),
+            ("first;\r\nthird;", "first,,third,"),
+            ("first,", "first,,,"),
+            ("first", "first"),
+            ("same,same,same,same", "same,same,same,same")
+        ] {
+            let target = try AetherConnectTarget(hostId: "peer", relayUrl: urls, relayToken: input)
+            XCTAssertEqual(target.effectiveRelayTokenSpec(), expected)
+        }
+
+        let explicit = try AetherConnectTarget(
+            hostId: "peer", relayUrl: "https://a", relayToken: "primary",
+            backupRelayUrls: ["https://b", "https://c", "https://d"],
+            backupRelayTokens: ["backup", ""]
+        )
+        XCTAssertEqual(explicit.effectiveRelayTokenSpec(), "primary,backup,,")
+
+        let list = try AetherConnectTarget(
+            hostId: "peer", relayUrl: "https://a,https://b", relayToken: "first,second",
+            backupRelayUrls: ["https://c"]
+        )
+        XCTAssertEqual(list.effectiveRelayTokenSpec(), "first,second,")
+
+        let noPrimary = try AetherConnectTarget(
+            hostId: "peer", relayToken: "unbound",
+            backupRelayUrls: ["https://b", "https://c"], backupRelayTokens: ["backup"]
+        )
+        XCTAssertEqual(noPrimary.effectiveRelayTokenSpec(), "backup,")
+        let unbound = try AetherConnectTarget(
+            hostId: "peer", relayToken: "unbound", backupRelayUrls: ["https://b"]
+        )
+        XCTAssertEqual(unbound.effectiveRelayTokenSpec(), "")
+        XCTAssertEqual(try AetherConnectTarget(hostId: "peer", relayToken: "unbound").effectiveRelayTokenSpec(), "")
+    }
+
+    func testBackupFieldsCannotInsertAnotherRelaySlot() {
+        for value in ["a,b", "a;b", "\r\nb", "a\n", "a\rb"] {
+            XCTAssertThrowsError(try AetherConnectTarget(hostId: "peer", backupRelayUrls: [value]))
+            XCTAssertThrowsError(try AetherConnectTarget(hostId: "peer", backupRelayTokens: [value]))
+        }
+    }
+
+    func testViewerReceivesPairedRelayFields() throws {
+        let target = try AetherConnectTarget(
+            hostId: "peer", relayUrl: "\r\nhttps://a/Path,https://A/Path,https://a/path,https://b",
+            relayToken: "skip,first,duplicate,,last", backupRelayUrls: ["https://c"]
+        )
+        let core = FakeCore()
+        let slot = AetherStreamSlot(slotId: "relay", core: core, videoSink: FakeVideoSink(), dialSyncForTests: true)
+        slot.connect(target: target)
+        XCTAssertEqual(core.lastRelayURLs, "https://a/Path,https://a/path,https://b,https://c")
+        XCTAssertEqual(core.lastRelayTokens, "first,,last,")
     }
 
     func testConnectTargetRejectsBlankHostOrInvalidFps() {
@@ -144,6 +202,8 @@ final class AetherClientSDKTests: XCTestCase {
     private final class FakeCore: SlotViewerCoreProtocol, @unchecked Sendable {
         var callbacks: [MobileViewerCallback] = []
         var sessions: [FakeSession] = []
+        var lastRelayURLs: String?
+        var lastRelayTokens: String?
         let onDial: ((MobileViewerCallback, FakeSession) -> Void)?
 
         init(onDial: ((MobileViewerCallback, FakeSession) -> Void)? = nil) {
@@ -160,6 +220,8 @@ final class AetherClientSDKTests: XCTestCase {
             viewOnly: Bool,
             callback: MobileViewerCallback
         ) throws -> SlotViewerSessionProtocol {
+            lastRelayURLs = relayUrl
+            lastRelayTokens = relayToken
             let s = FakeSession()
             callbacks.append(callback)
             sessions.append(s)
