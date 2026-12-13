@@ -65,6 +65,11 @@ AetherCoreHandle *aether_core_create(
 void aether_core_destroy(AetherCoreHandle *core);
 char *aether_core_local_endpoint_id(const AetherCoreHandle *core);
 
+/* For probe, viewer and tunnel calls with multi-relay runtimes, pass relay
+ * URLs in priority order. Only a token without separators is shared. A token
+ * list is positional: empty and missing slots have no credential. Commas,
+ * semicolons, CR, LF and CRLF separate slots. Preserve leading and trailing
+ * separators, including line breaks. CRLF counts as one separator. */
 char *aether_core_probe_host_json(
     const AetherCoreHandle *core,
     const char *host_id,

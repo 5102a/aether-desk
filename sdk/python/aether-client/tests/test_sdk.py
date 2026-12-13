@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock
 
 SDK_SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SDK_SRC) not in sys.path:
@@ -44,7 +45,7 @@ class ModelAndHidTests(unittest.TestCase):
             backup_relay_urls=("https://backup1.example.com", "https://backup2.example.com"),
             backup_relay_tokens=("tok-backup1", ""),
         )
-        self.assertEqual(distinct.effective_relay_token_spec(), "tok-primary,tok-backup1,tok-primary")
+        self.assertEqual(distinct.effective_relay_token_spec(), "tok-primary,tok-backup1,")
 
         # Duplicate / blank / case-variant / multi-URL relay alignment edge cases.
         dup_backup = AetherConnectTarget(
@@ -93,19 +94,68 @@ class ModelAndHidTests(unittest.TestCase):
             relay_token="main,unused,,duplicate\r\nthird",
         )
         self.assertEqual(target.effective_relay_url_spec(), "p,b,c")
-        self.assertEqual(target.effective_relay_token_spec(), "main,main,third")
+        self.assertEqual(target.effective_relay_token_spec(), "main,,third")
         sole = AetherConnectTarget(host_id="peer-1", relay_url=",b", relay_token="skip,second")
         self.assertEqual(sole.effective_relay_token_spec(), "second")
-        fallback = AetherConnectTarget(host_id="peer-1", relay_url=",b,c", relay_token="skip,second,")
-        self.assertEqual(fallback.effective_relay_token_spec(), "second")
+        trailing = AetherConnectTarget(host_id="peer-1", relay_url=",b,c", relay_token="skip,second,")
+        self.assertEqual(trailing.effective_relay_token_spec(), "second,")
         empty = AetherConnectTarget(host_id="peer-1", relay_url="", relay_token="skip,second")
         self.assertEqual(empty.effective_relay_token_spec(), "")
+
+    def test_only_a_bare_token_is_shared(self) -> None:
+        for raw, expected in (
+            (" shared ", "shared"),
+            ("first,second", "first,second,"),
+            ("first,,third", "first,,third"),
+            ("\r\nsecond\r\n", ",second,"),
+            ("first\r\n", "first,,"),
+            ("same;same;same", "same,same,same"),
+        ):
+            with self.subTest(raw=raw):
+                target = AetherConnectTarget("peer", relay_url="a,b,c", relay_token=raw)
+                self.assertEqual(target.effective_relay_token_spec(), expected)
+
+    def test_backup_token_lists_do_not_inherit_missing_credentials(self) -> None:
+        for primary, backups, expected in (
+            ("shared", (), "shared"),
+            ("main", ("first",), "main,first,"),
+            ("main", ("", "second"), "main,,second"),
+            ("main,", (), "main,,"),
+        ):
+            with self.subTest(primary=primary, backups=backups):
+                target = AetherConnectTarget(
+                    "peer", relay_url="a", relay_token=primary,
+                    backup_relay_urls=("b", "c"), backup_relay_tokens=backups,
+                )
+                self.assertEqual(target.effective_relay_token_spec(), expected)
+
+    def test_orphaned_primary_credential_is_not_shared_with_backups(self) -> None:
+        for raw in ("", "  ", ",;"):
+            with self.subTest(raw=raw):
+                target = AetherConnectTarget(
+                    "peer", relay_url=raw, relay_token="orphan", backup_relay_urls=("b", "c")
+                )
+                self.assertEqual(target.effective_relay_url_spec(), "b,c")
+                self.assertEqual(target.effective_relay_token_spec(), "")
+
+    def test_ffi_calls_preserve_leading_and_trailing_empty_token_slots(self) -> None:
+        client = Mock()
+        urls, tokens = "a,b,c", "\r\nsecond\r\n"
+        AetherMultiWindowClient.probe_host(client, "peer", "", urls, tokens)
+        client.core.probe_host.assert_called_once_with("peer", "", urls, tokens)
+        with AetherMultiWindowClient.connect_tunnel(client, "peer", "", urls, tokens):
+            client.core.connect_tunnel.assert_called_once_with("peer", "", urls, tokens)
+        with AetherStreamSlot("slot", client.core, _FakeFfi()) as slot:
+            slot.connect(AetherConnectTarget("peer", relay_url=urls, relay_token=tokens))
+            self.assertEqual(client.core.connect_viewer.call_args.args[2:4], (urls, ",second,"))
 
     def test_backup_slots_are_single_values(self) -> None:
         with self.assertRaises(ValueError):
             AetherConnectTarget(host_id="peer-1", backup_relay_urls=("b,c",))
         with self.assertRaises(ValueError):
             AetherConnectTarget(host_id="peer-1", backup_relay_tokens=("b;c",))
+        with self.assertRaises(ValueError):
+            AetherConnectTarget(host_id="peer-1", backup_relay_tokens=("\r\nb",))
 
     def test_connect_target_validation(self) -> None:
         with self.assertRaises(ValueError):

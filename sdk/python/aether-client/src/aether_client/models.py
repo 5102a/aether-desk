@@ -5,6 +5,7 @@ from enum import Enum
 import re
 from typing import Any
 
+_RELAY_SEPARATOR = re.compile(r"\r\n|[,;\r\n]")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -43,35 +44,31 @@ class AetherConnectTarget:
             raise ValueError(f"target_fps ({self.target_fps}) must be within 1..240")
 
         for value in (*self.backup_relay_urls, *self.backup_relay_tokens):
-            if re.search(r"[,;\r\n]", value.strip()):
+            if _RELAY_SEPARATOR.search(value):
                 raise ValueError("each backup relay slot must contain a single URL or token")
 
     def _resolved_relay_pairs(self) -> list[tuple[str, str]]:
         # Pair before filtering: empty fields occupy a slot and CRLF is one separator.
-        urls = re.split(r"\r\n|[,;\r\n]", self.relay_url)
-        tokens = re.split(r"\r\n|[,;\r\n]", self.relay_token)
-        candidates: list[tuple[str, str]] = []
-        for group_urls, group_tokens in (
-            (urls, tokens),
-            (self.backup_relay_urls, self.backup_relay_tokens),
+        urls = _RELAY_SEPARATOR.split(self.relay_url)
+        tokens = _RELAY_SEPARATOR.split(self.relay_token)
+        has_primary = any(url.strip() for url in urls)
+        shared = tokens[0].strip() if has_primary and len(tokens) == 1 else ""
+        # Explicit backup tokens are positional, even a one-element tuple.
+        backup_default = "" if self.backup_relay_tokens else shared
+        seen: set[str] = set()
+        ordered: list[tuple[str, str]] = []
+        for group_urls, group_tokens, default in (
+            (urls, tokens, shared),
+            (self.backup_relay_urls, self.backup_relay_tokens, backup_default),
         ):
             for idx, raw_url in enumerate(group_urls):
                 url = raw_url.strip()
-                if url:
-                    token = group_tokens[idx].strip() if idx < len(group_tokens) else ""
-                    candidates.append((url, token))
-
-        # An explicitly shared credential also applies to backup-only configurations.
-        default = tokens[0].strip() if len(tokens) == 1 else ""
-        if candidates:
-            default = candidates[0][1] or default
-        seen: set[str] = set()
-        ordered: list[tuple[str, str]] = []
-        for url, tok in candidates:
-            key = url.translate(_ASCII_LOWER)
-            if key not in seen:
+                key = url.translate(_ASCII_LOWER)
+                if not url or key in seen:
+                    continue
                 seen.add(key)
-                ordered.append((url, tok or default))
+                token = group_tokens[idx].strip() if idx < len(group_tokens) else default
+                ordered.append((url, token))
         return ordered
 
     def effective_relay_url_spec(self) -> str:
@@ -81,10 +78,9 @@ class AetherConnectTarget:
         pairs = self._resolved_relay_pairs()
         if not pairs:
             return ""
-        tokens = [tok for _, tok in pairs]
-        if len(set(tokens)) <= 1:
-            return tokens[0]
-        return ",".join(tokens)
+        if not self.backup_relay_tokens and not _RELAY_SEPARATOR.search(self.relay_token):
+            return pairs[0][1]
+        return ",".join(token for _, token in pairs)
 
 
 @dataclass

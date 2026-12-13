@@ -427,8 +427,8 @@ class AetherMultiWindowClient:
         return self.core.probe_host(
             host_id.strip(),
             direct_addr.strip(),
-            relay_url.strip(),
-            relay_token.strip(),
+            relay_url,
+            relay_token,
         )
 
     def connect_tunnel(
@@ -441,8 +441,8 @@ class AetherMultiWindowClient:
         sess = self.core.connect_tunnel(
             host_id.strip(),
             direct_addr.strip(),
-            relay_url.strip(),
-            relay_token.strip(),
+            relay_url,
+            relay_token,
         )
         return AetherTunnelClient(sess)
 
