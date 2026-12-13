@@ -8,6 +8,7 @@ members = [
     "crates/aether-renderer",
     "crates/aether-core",
     "crates/aether-mobile-ffi",
+    "crates/aether-c-abi",
     "apps/aether-desk",
     "apps/aether-host",
     "apps/aether-viewer",

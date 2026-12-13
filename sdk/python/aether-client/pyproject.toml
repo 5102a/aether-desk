@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aether-client-sdk"
+version = "0.5.1"
+description = "Cross-platform Python SDK for AetherDesk remote desktop streaming and headless tunnels (Windows / Linux / macOS)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+aether_client = ["_ffi/*.dll", "_ffi/*.so", "_ffi/*.dylib"]

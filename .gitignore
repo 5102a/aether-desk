@@ -20,6 +20,8 @@ apps/android/local.properties
 apps/android/app/src/main/jniLibs/
 apps/android/aether-client-sdk/src/main/jniLibs/
 apps/ios/Frameworks/
+sdk/python/aether-client/src/aether_client/_ffi/
+**/__pycache__/
 *.apk
 *.aab
 
