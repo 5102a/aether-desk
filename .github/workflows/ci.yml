@@ -108,12 +108,13 @@ jobs:
       - name: Run core protocol, core, and transport tests (locked)
         run: cargo test --locked -p aether-protocol -p aether-core -p aether-transport
 
-      - name: Build and test TypeScript/Node.js SDK (@aetherdesk/sdk)
+      - name: Build and test TypeScript/Node.js SDK (@5102a/aetherdesk-sdk)
         if: hashFiles('sdk/js/aether-agent-sdk/package.json') != ''
         working-directory: sdk/js/aether-agent-sdk
         run: |
           set -euo pipefail
           npm ci --no-audit --no-fund
+          npm run typecheck
           npm run build
           npm test
 

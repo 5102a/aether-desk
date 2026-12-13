@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish_npm:
+        description: "Attempt npm registry publish (OIDC Trusted Publishing or NPM_TOKEN)"
+        required: false
+        type: boolean
+        default: false
     secrets:
       NPM_TOKEN:
         required: false
@@ -26,6 +31,11 @@ on:
         type: string
       prerelease:
         description: "Mark GitHub Release as prerelease and publish npm under @canary dist-tag"
+        required: false
+        type: boolean
+        default: false
+      publish_npm:
+        description: "Attempt npm registry publish (OIDC Trusted Publishing or NPM_TOKEN)"
         required: false
         type: boolean
         default: false
@@ -423,32 +433,31 @@ jobs:
 
   build-npm-sdk:
     needs: source
-    name: Build & Publish npm SDK (@aetherdesk/sdk)
+    name: Build & Verify npm SDK (@5102a/aetherdesk-sdk)
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      id-token: write
+    outputs:
+      has_npm: ${{ steps.pack.outputs.has_npm }}
+      tarball: ${{ steps.pack.outputs.tarball }}
     steps:
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-      - name: Build, test, pack, and optionally publish @aetherdesk/sdk to npm
+          node-version: "24"
+      - name: Build, test, pack, and verify clean consumer installation
+        id: pack
         env:
           NPM_VERSION: ${{ needs.source.outputs.npm_version }}
-          IS_PRERELEASE: ${{ needs.source.outputs.prerelease }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p dist/npm
           if [ ! -f "sdk/js/aether-agent-sdk/package.json" ]; then
             echo "sdk/js/aether-agent-sdk not present on this commit; skipping npm SDK packaging."
+            echo "has_npm=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           cp LICENSE-MIT LICENSE-APACHE sdk/js/aether-agent-sdk/
@@ -457,27 +466,33 @@ jobs:
           if [ "$(node -p "require('./package.json').version")" != "$NPM_VERSION" ]; then
             npm version "$NPM_VERSION" --no-git-tag-version --allow-same-version
           fi
+          npm run typecheck
           npm run build
           npm test
-          TARBALL="$(npm pack --silent | tail -n 1)"
-          cp "$TARBALL" "../../../dist/npm/AetherClientSDK-${TAG}-npm.tgz"
-          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-            DIST_TAG="latest"
-            if [ "$IS_PRERELEASE" = "true" ]; then
-              DIST_TAG="canary"
-            fi
-            npm publish --access public --provenance --tag "$DIST_TAG"
-            echo "Published @aetherdesk/sdk@${NPM_VERSION} to npm (dist-tag: ${DIST_TAG})." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "NPM_TOKEN secret not configured; packaged AetherClientSDK-${TAG}-npm.tgz for GitHub Release and skipped npmjs.com registry push." >> "$GITHUB_STEP_SUMMARY"
-          fi
+          PACKED="$(npm pack --silent | tail -n 1)"
+          OUT_NAME="AetherClientSDK-${TAG}-npm.tgz"
+          cp "$PACKED" "../../../dist/npm/${OUT_NAME}"
           popd
+
+          # Verify clean consumer installation from the exact packed tarball.
+          TMP_CONSUMER="$(mktemp -d)"
+          trap 'rm -rf "$TMP_CONSUMER"' EXIT
+          npm init -y --prefix "$TMP_CONSUMER" >/dev/null 2>&1
+          npm install --prefix "$TMP_CONSUMER" --no-audit --no-fund "$PWD/dist/npm/${OUT_NAME}"
+          node --input-type=module -e "import('${TMP_CONSUMER}/node_modules/@5102a/aetherdesk-sdk/dist/index.js').then(m => { if (typeof m.AetherAgentHubClient !== 'function') process.exit(1); console.log('Consumer import OK'); })"
+
+          (cd dist/npm && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
+          echo "has_npm=true" >> "$GITHUB_OUTPUT"
+          echo "tarball=${OUT_NAME}" >> "$GITHUB_OUTPUT"
       - name: Upload npm SDK artifact
+        if: steps.pack.outputs.has_npm == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: sdk-npm
-          path: dist/npm/AetherClientSDK-*-npm.tgz
-          if-no-files-found: ignore
+          path: |
+            dist/npm/AetherClientSDK-*-npm.tgz
+            dist/npm/AetherClientSDK-*-npm.tgz.sha256
+          if-no-files-found: error
 
   publish-sdk-release:
     name: Publish Independent SDK GitHub Release
@@ -532,7 +547,7 @@ jobs:
           - Apple Swift Package (iOS 16+ / iPadOS 16+ / macOS 13+ Universal XCFramework): \`AetherClientSDK-${TAG}-apple-xcframework.zip\`
           - Windows x86_64 C99 ABI + Python SDK: \`AetherClientSDK-${TAG}-windows-x86_64.zip\`
           - Linux x86_64 C99 ABI + Python SDK: \`AetherClientSDK-${TAG}-linux-x86_64.tar.gz\`
-          - TypeScript / Node.js SDK + CLI/MCP (\`@aetherdesk/sdk\`): \`AetherClientSDK-${TAG}-npm.tgz\` (published to npmjs.com when \`NPM_TOKEN\` is configured)
+          - TypeScript / Node.js SDK + CLI/MCP (\`@5102a/aetherdesk-sdk\`): \`AetherClientSDK-${TAG}-npm.tgz\` (published to npmjs.com via OIDC Trusted Publishing or \`NPM_TOKEN\` when \`ENABLE_NPM_PUBLISH=true\`)
 
           See \`SHA256SUMS.txt\`, \`LICENSE-MIT\`, \`LICENSE-APACHE\`, and the platform third-party notice files.
           EOF
@@ -547,3 +562,53 @@ jobs:
           fi
           gh release create "$TAG" release-assets/* --verify-tag --latest=false "${EXTRA_FLAGS[@]}" \
             --title "AetherDesk SDK $TAG" --notes-file release-notes.md
+
+  publish-npm:
+    name: Publish @5102a/aetherdesk-sdk to npm (OIDC or Token)
+    needs: [source, build-npm-sdk, publish-sdk-release]
+    if: >-
+      needs.build-npm-sdk.outputs.has_npm == 'true' &&
+      (vars.ENABLE_NPM_PUBLISH == 'true' || inputs.publish_npm == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Download verified npm SDK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-npm
+          path: dist/npm
+      - name: Verify tarball SHA256 checksum
+        env:
+          TARBALL: ${{ needs.build-npm-sdk.outputs.tarball }}
+        run: (cd dist/npm && sha256sum -c "${TARBALL}.sha256")
+      - name: Publish tarball to npm registry (OIDC Trusted Publishing or NPM_TOKEN)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+          IS_PRERELEASE: ${{ needs.source.outputs.prerelease }}
+          NPM_VERSION: ${{ needs.source.outputs.npm_version }}
+          TARBALL: ${{ needs.build-npm-sdk.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${NPM_TRUSTED_PUBLISHING:-}" != "true" ]; then
+            echo "Neither NPM_TOKEN secret nor NPM_TRUSTED_PUBLISHING=true is configured; skipping npm publish." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${NPM_TRUSTED_PUBLISHING:-}" = "true" ]; then
+            unset NPM_CONFIG_USERCONFIG
+          fi
+          DIST_TAG="latest"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            DIST_TAG="canary"
+          fi
+          npm --version
+          npm publish "./dist/npm/${TARBALL}" --registry https://registry.npmjs.org --access public --provenance --tag "$DIST_TAG"
+          echo "Published @5102a/aetherdesk-sdk@${NPM_VERSION} to npmjs.com (dist-tag: ${DIST_TAG})." >> "$GITHUB_STEP_SUMMARY"
