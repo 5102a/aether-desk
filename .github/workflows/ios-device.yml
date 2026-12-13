@@ -6,6 +6,10 @@ on:
       ref:
         description: Source ref to build (defaults to the caller's ref)
         type: string
+      configuration:
+        description: Xcode/Rust build configuration (Debug for fast PR CI, Release for main/release)
+        type: string
+        default: Release
 
 permissions:
   contents: read
@@ -42,19 +46,44 @@ jobs:
           unzip -q xcodegen.zip
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
-      - name: Build unsigned Release app for iPhone and iPad
+      - name: Build unsigned ${{ inputs.configuration }} app for iPhone and iPad
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration }}
         run: |
+          set -euo pipefail
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          bash scripts/ios-build-xcframework.sh --device-only
+          if [ "$BUILD_CONFIG" = "Debug" ]; then
+            export IPHONEOS_DEPLOYMENT_TARGET=16.0
+            cargo build --locked -p aether-mobile-ffi --target aarch64-apple-ios
+            mkdir -p apps/ios/Generated apps/ios/Frameworks
+            cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+              --library target/aarch64-apple-ios/debug/libaether_mobile_ffi.a \
+              --language swift \
+              --out-dir apps/ios/Generated
+            HEADERS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aether-ios-headers.XXXXXX")"
+            trap 'rm -rf "$HEADERS_DIR"' EXIT
+            rm -rf apps/ios/Generated/headers apps/ios/Frameworks/AetherMobileFFI.xcframework
+            cp apps/ios/Generated/*.h "$HEADERS_DIR/"
+            cp apps/ios/Generated/*.modulemap "$HEADERS_DIR/module.modulemap"
+            xcodebuild -create-xcframework \
+              -library target/aarch64-apple-ios/debug/libaether_mobile_ffi.a \
+              -headers "$HEADERS_DIR" \
+              -output apps/ios/Frameworks/AetherMobileFFI.xcframework
+            (cd apps/ios && xcodegen generate)
+          else
+            bash scripts/ios-build-xcframework.sh --device-only
+          fi
           xcodebuild -project apps/ios/AetherDesk.xcodeproj -scheme AetherDesk \
-            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -configuration "$BUILD_CONFIG" -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/aether-ios" \
             ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 
       - name: Verify and archive the iOS device build
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration }}
         run: |
-          APP="$RUNNER_TEMP/aether-ios/Build/Products/Release-iphoneos/AetherDesk.app"
+          APP="$RUNNER_TEMP/aether-ios/Build/Products/${BUILD_CONFIG}-iphoneos/AetherDesk.app"
           test -x "$APP/AetherDesk"
           test "$(xcrun lipo -archs "$APP/AetherDesk")" = arm64
           xcrun vtool -show-build "$APP/AetherDesk" | tee "$RUNNER_TEMP/aether-build-version.txt"

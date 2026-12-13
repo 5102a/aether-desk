@@ -1,0 +1,144 @@
+name: Auto Release on Main
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_canary:
+        description: "Publish a canary SDK/npm pre-release even if an official tag already exists"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: auto-release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  prepare:
+    name: Determine Release Tags for Main Commit
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      publish_app: ${{ steps.plan.outputs.publish_app }}
+      app_tag: ${{ steps.plan.outputs.app_tag }}
+      app_desktop_only: ${{ steps.plan.outputs.app_desktop_only }}
+      publish_sdk: ${{ steps.plan.outputs.publish_sdk }}
+      sdk_tag: ${{ steps.plan.outputs.sdk_tag }}
+      sdk_prerelease: ${{ steps.plan.outputs.sdk_prerelease }}
+    steps:
+      - name: Checkout tested main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Plan and create release tags on main
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          VERSION="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
+
+          # Only auto-release if this commit is still the tip of main (skip superseded runs).
+          MAIN_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          if [ "$SHA" != "$MAIN_SHA" ]; then
+            echo "Commit $SHA is behind main ($MAIN_SHA); skipping superseded auto-release."
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "publish_app=false" >> "$GITHUB_OUTPUT"
+            echo "publish_sdk=false" >> "$GITHUB_OUTPUT"
+            echo "app_desktop_only=true" >> "$GITHUB_OUTPUT"
+            echo "sdk_prerelease=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          APP_TAG="v${VERSION}"
+          SDK_TAG="sdk-v${VERSION}"
+          HAS_APP_TAG=false
+          HAS_SDK_TAG=false
+          if git ls-remote --exit-code --tags origin "refs/tags/${APP_TAG}" >/dev/null 2>&1; then
+            HAS_APP_TAG=true
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${SDK_TAG}" >/dev/null 2>&1; then
+            HAS_SDK_TAG=true
+          fi
+
+          DESKTOP_ONLY=true
+          if [ -n "${ANDROID_PREVIOUS_VERSION_CODE:-}" ] && [ -n "${ANDROID_CERT_SHA256:-}" ]; then
+            DESKTOP_ONLY=false
+          fi
+
+          PUBLISH_APP=false
+          PUBLISH_SDK=false
+          SDK_PRE=false
+
+          if [ "$HAS_APP_TAG" = false ]; then
+            git tag -a "$APP_TAG" "$SHA" -m "AetherDesk ${APP_TAG}"
+            git push origin "refs/tags/${APP_TAG}"
+            PUBLISH_APP=true
+          fi
+
+          if [ "$HAS_SDK_TAG" = false ]; then
+            git tag -a "$SDK_TAG" "$SHA" -m "AetherDesk SDK ${SDK_TAG}"
+            git push origin "refs/tags/${SDK_TAG}"
+            PUBLISH_SDK=true
+            SDK_PRE=false
+          else
+            # Every subsequent merge to main without a SemVer bump still publishes
+            # full cross-platform SDKs + @aetherdesk/sdk@canary under a canary pre-release tag.
+            SDK_TAG="sdk-v${VERSION}-canary.${RUN_NUMBER}"
+            git tag -a "$SDK_TAG" "$SHA" -m "AetherDesk SDK ${SDK_TAG}"
+            git push origin "refs/tags/${SDK_TAG}"
+            PUBLISH_SDK=true
+            SDK_PRE=true
+          fi
+
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "publish_app=${PUBLISH_APP}" >> "$GITHUB_OUTPUT"
+          echo "app_tag=${APP_TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_desktop_only=${DESKTOP_ONLY}" >> "$GITHUB_OUTPUT"
+          echo "publish_sdk=${PUBLISH_SDK}" >> "$GITHUB_OUTPUT"
+          echo "sdk_tag=${SDK_TAG}" >> "$GITHUB_OUTPUT"
+          echo "sdk_prerelease=${SDK_PRE}" >> "$GITHUB_OUTPUT"
+
+  publish-app:
+    name: Auto-Publish App Release (${{ needs.prepare.outputs.app_tag }})
+    needs: prepare
+    if: needs.prepare.outputs.publish_app == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.prepare.outputs.app_tag }}
+      desktop_only: ${{ needs.prepare.outputs.app_desktop_only == 'true' }}
+    secrets: inherit
+
+  publish-sdk:
+    name: Auto-Publish All SDKs + npm (${{ needs.prepare.outputs.sdk_tag }})
+    needs: prepare
+    if: needs.prepare.outputs.publish_sdk == 'true'
+    uses: ./.github/workflows/sdk-release.yml
+    with:
+      tag: ${{ needs.prepare.outputs.sdk_tag }}
+      prerelease: ${{ needs.prepare.outputs.sdk_prerelease == 'true' }}
+    secrets: inherit
