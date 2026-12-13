@@ -59,6 +59,8 @@ python scripts/verify.py --static-only
 
 开发 [Android](apps/android/README.md) 需要 JDK 17、Android SDK 35、NDK r27 和 `cargo-ndk`。开发 [iOS](apps/ios/README.md) 需要 macOS、Xcode 和 XcodeGen。
 
+验证 Android 前，可先[离线安排 SDK 补测顺序](docs/sdk-regression.md)。保留完整构建和测试计划。
+
 ## 核心特性
 
 - **传输**。`DirectP2p` 使用 QUIC 数据报、SIMD 自适应前向纠错和单程时延反馈。启用中继媒体时，`RelayFallback` 使用可逐帧取消的流，不再叠加这层前向纠错。强制中继探测见[自建中继指南](deploy/relay/README.md)。
