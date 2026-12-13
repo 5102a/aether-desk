@@ -22,6 +22,8 @@ use serde::Deserialize;
 #[serde(default)]
 struct DeskConfigPreview {
     relay_url: String,
+    backup_relay_urls: Vec<String>,
+    relay_from_invite: bool,
     relay_token: String,
     allow_relay_fallback: Option<bool>,
     saved_hosts: Vec<DeskHostEntry>,
@@ -1015,6 +1017,34 @@ async fn stop_conflicting_mux_daemon(opts: &TunnelCommonOpts) {
     }
 }
 
+fn tunnel_transport(opts: &TunnelCommonOpts, desk: Option<&DeskConfigPreview>) -> TransportConfig {
+    if opts.loopback {
+        return TransportConfig::loopback();
+    }
+    let mut transport = TransportConfig::default();
+    if let Some(cfg) = desk.filter(|_| !opts.no_auto_config) {
+        transport.allow_relay_fallback = cfg.allow_relay_fallback.unwrap_or(true);
+        if opts.relay_urls.is_empty() {
+            let urls = std::iter::once(cfg.relay_url.clone())
+                .chain(cfg.backup_relay_urls.iter().cloned())
+                .collect();
+            // An override for a locally configured group must not be sent to an imported group.
+            let token = if cfg.relay_from_invite {
+                cfg.relay_token.as_str()
+            } else {
+                opts.relay_token.as_deref().unwrap_or(&cfg.relay_token)
+            };
+            transport.configure_relays(urls, token);
+            return transport;
+        }
+    }
+    transport.configure_relays(
+        opts.relay_urls.clone(),
+        opts.relay_token.as_deref().unwrap_or_default(),
+    );
+    transport
+}
+
 pub(crate) async fn resolve_and_bind_client(
     opts: &TunnelCommonOpts,
 ) -> anyhow::Result<(AetherEndpoint, EndpointAddr)> {
@@ -1051,35 +1081,7 @@ pub(crate) async fn resolve_and_bind_client(
         None
     };
 
-    // Resolve relay configuration
-    let mut transport = if opts.loopback {
-        TransportConfig::loopback()
-    } else {
-        TransportConfig::default()
-    };
-
-    let mut relay_urls = opts.relay_urls.clone();
-    let mut relay_token = opts.relay_token.clone();
-
-    if !opts.loopback {
-        if let Some(cfg) = &desk_cfg {
-            if let Some(allow_fb) = cfg.allow_relay_fallback {
-                transport.allow_relay_fallback = allow_fb;
-            }
-            if relay_urls.is_empty() && !cfg.relay_url.trim().is_empty() {
-                relay_urls.push(cfg.relay_url.trim().to_string());
-                if relay_token.is_none() && !cfg.relay_token.trim().is_empty() {
-                    relay_token = Some(cfg.relay_token.clone());
-                }
-            }
-        }
-    }
-
-    if !relay_urls.is_empty() {
-        transport.relay_urls = relay_urls.clone();
-        transport.use_default_public_relays = false;
-    }
-    transport.relay_auth_token = relay_token;
+    let transport = tunnel_transport(opts, desk_cfg.as_ref());
 
     // Resolve target EndpointId (raw ID or AetherDesk saved_hosts / allowed_peers label)
     let mut target_id_str = opts.target.trim().to_string();
@@ -1119,7 +1121,7 @@ pub(crate) async fn resolve_and_bind_client(
     for ip in direct_addrs {
         target_addr = target_addr.with_ip_addr(ip);
     }
-    for url_str in &relay_urls {
+    for url_str in &transport.relay_urls {
         let relay_url: RelayUrl = url_str
             .parse()
             .with_context(|| format!("invalid relay url: {url_str}"))?;
@@ -2018,6 +2020,38 @@ fn encode_key_event(key: KeyEvent) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_resolves_the_saved_group_unless_urls_are_explicit() {
+        let mut desk = DeskConfigPreview {
+            relay_url: "https://primary.example".into(),
+            backup_relay_urls: vec!["https://backup.example,,https://last.example".into()],
+            relay_token: "one,two,,four".into(),
+            ..Default::default()
+        };
+        let mut opts = TunnelCommonOpts::default();
+        let transport = tunnel_transport(&opts, Some(&desk));
+        assert_eq!(transport.relay_urls.len(), 3);
+        assert_eq!(transport.relay_urls[2], "https://last.example");
+        assert_eq!(
+            transport.relay_servers[2].auth_token.as_deref(),
+            Some("four")
+        );
+        opts.relay_urls.push("https://explicit.example".into());
+        let override_cfg = tunnel_transport(&opts, Some(&desk));
+        assert_eq!(override_cfg.relay_urls.len(), 1);
+        assert!(override_cfg.relay_servers[0].auth_token.is_none());
+        opts.relay_urls.clear();
+        desk.relay_from_invite = true;
+        desk.relay_token.clear();
+        opts.relay_token = Some("local".into());
+        assert!(tunnel_transport(&opts, Some(&desk))
+            .relay_servers
+            .iter()
+            .all(|s| s.auth_token.is_none()));
+        opts.no_auto_config = true;
+        assert!(tunnel_transport(&opts, Some(&desk)).relay_urls.is_empty());
+    }
 
     #[test]
     fn forward_spec_parsers_support_shorthand_and_full_forms() {

@@ -6167,10 +6167,7 @@ impl AetherDeskApp {
                         )
                         .changed()
                     {
-                        self.config.backup_relay_urls =
-                            aether_core::transport::session::parse_relay_url_list(
-                                &self.backup_relays_draft,
-                            );
+                        self.config.set_backup_relay_draft(&self.backup_relays_draft);
                         changed = true;
                     }
                     ui.end_row();

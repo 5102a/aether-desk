@@ -459,6 +459,34 @@ pub struct AetherEndpoint {
     _relay_proxy: Option<Arc<crate::relay_dialer::RelayProxyGuard>>,
 }
 
+/// In environment proxy mode iroh owns route selection and needs every candidate.
+fn initial_relay_map(
+    servers: &[crate::session::RelayServerConfig],
+    selected: usize,
+    respect_env_proxy: bool,
+) -> Result<(RelayMap, Option<ActiveRelayStatus>), TransportError> {
+    let relay_map = RelayMap::empty();
+    let native_selection = respect_env_proxy && servers.len() > 1;
+    let mut status = None;
+    for (idx, server) in servers.iter().enumerate() {
+        let (url, relay) = build_relay_config(server)?;
+        if native_selection {
+            relay_map.insert(url, relay);
+        } else if idx == selected {
+            status = Some(ActiveRelayStatus {
+                active_index: idx,
+                total_relays: servers.len(),
+                active_url: url.to_string(),
+                is_primary: idx == 0,
+                switch_count: 0,
+                last_switch_reason: RelaySwitchReason::InitialSelection,
+            });
+            relay_map.insert(url, relay);
+        }
+    }
+    Ok((relay_map, status))
+}
+
 impl AetherEndpoint {
     /// Bind a new AetherDesk QUIC endpoint with the supplied config and optional persisted key.
     pub async fn bind(
@@ -567,23 +595,13 @@ impl AetherEndpoint {
         if !config.allow_relay_fallback {
             builder = builder.relay_mode(RelayMode::Disabled);
         } else if !effective_relays.is_empty() {
-            // Validate every configured relay URL up front so typos fail fast.
-            let mut validated = Vec::with_capacity(effective_relays.len());
-            for srv in &effective_relays {
-                validated.push(build_relay_config(srv)?);
-            }
-            let (init_url, init_cfg) = validated[initial_relay_idx].clone();
-            let relay_map = RelayMap::empty();
-            relay_map.insert(init_url.clone(), init_cfg);
+            let (relay_map, status) = initial_relay_map(
+                &effective_relays,
+                initial_relay_idx,
+                config.respect_env_proxy,
+            )?;
             builder = builder.relay_mode(RelayMode::Custom(relay_map));
-            initial_active_status = Some(ActiveRelayStatus {
-                active_index: initial_relay_idx,
-                total_relays: effective_relays.len(),
-                active_url: init_url.to_string(),
-                is_primary: initial_relay_idx == 0,
-                switch_count: 0,
-                last_switch_reason: RelaySwitchReason::InitialSelection,
-            });
+            initial_active_status = status;
         }
 
         if config.bind_loopback_only {
@@ -2102,6 +2120,29 @@ mod tests {
         h_conn.close(0, b"done");
         viewer.close().await;
         host.close().await;
+    }
+
+    #[test]
+    fn environment_proxy_keeps_all_relays_without_pinning_a_home() {
+        let mut cfg = TransportConfig {
+            respect_env_proxy: true,
+            ..Default::default()
+        };
+        cfg.configure_relays(
+            vec!["https://one.example,https://two.example".into()],
+            "a,b",
+        );
+        let servers = cfg.effective_relay_servers();
+        assert!(!cfg.can_probe_relays(servers.len()));
+        let (map, status) = initial_relay_map(&servers, 0, cfg.respect_env_proxy).unwrap();
+        assert_eq!(map.len(), 2);
+        assert!(status.is_none());
+        for server in &servers {
+            assert!(map.contains(&server.url.parse().unwrap()));
+        }
+        let (managed, status) = initial_relay_map(&servers, 1, false).unwrap();
+        assert_eq!(managed.len(), 1);
+        assert_eq!(status.unwrap().active_index, 1);
     }
 
     #[test]

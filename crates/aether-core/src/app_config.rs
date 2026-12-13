@@ -434,6 +434,14 @@ impl DeskAppConfig {
             .collect()
     }
 
+    /// Preserve the editor's positions until URLs have been matched to their credentials.
+    pub fn set_backup_relay_draft(&mut self, raw: &str) {
+        self.backup_relay_urls.clear();
+        if !raw.trim().is_empty() {
+            self.backup_relay_urls.push(raw.to_owned());
+        }
+    }
+
     pub fn all_relay_urls(&self) -> Vec<String> {
         parse_relay_url_list(&self.relay_fields().join(","))
     }
@@ -855,6 +863,29 @@ mod tests {
         assert_eq!(servers2[0].auth_token.as_deref(), Some("tok-primary"));
         assert_eq!(servers2[1].auth_token.as_deref(), Some("tok-backup1"));
         assert_eq!(servers2[2].auth_token, None);
+    }
+
+    #[test]
+    fn backup_draft_roundtrip_preserves_slots_until_pairing() {
+        let mut cfg = DeskAppConfig {
+            relay_url: "https://a.example".into(),
+            ..Default::default()
+        };
+        let draft = "https://b.example,https://b.example/,,https://c.example";
+        cfg.set_backup_relay_draft(draft);
+        let mut saved: DeskAppConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.backup_relay_urls.join(", "), draft);
+        saved.relay_token = "a,b,alias,empty,c".into();
+        let servers = saved
+            .build_transport_config(false)
+            .effective_relay_servers();
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers[1].auth_token.as_deref(), Some("b"));
+        assert_eq!(servers[2].url, "https://c.example");
+        assert_eq!(servers[2].auth_token.as_deref(), Some("c"));
+        saved.set_backup_relay_draft("  ");
+        assert!(saved.backup_relay_urls.is_empty());
     }
 
     #[test]

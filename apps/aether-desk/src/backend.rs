@@ -1187,6 +1187,9 @@ async fn run_viewer_single_connection(
         res = viewer_perform_handshake(&conn, viewer_cfg, caps, None) => match res {
             Ok(s) => s,
             Err(e) => {
+                if let Some(reason) = is_intentional_remote_close(&conn, false) {
+                    return Ok(ViewerCycleOutcome::Finished(reason));
+                }
                 conn.close(1, b"handshake error");
                 return Err(e.into());
             }
@@ -1196,6 +1199,17 @@ async fn run_viewer_single_connection(
         conn.close(0, b"user disconnect");
         return Ok(ViewerCycleOutcome::Finished("已主动断开连接".to_string()));
     }
+
+    // Publish input routes only after stream setup succeeds.
+    let input_tx = match conn.open_reliable_input_stream().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            if let Some(reason) = is_intentional_remote_close(&conn, false) {
+                return Ok(ViewerCycleOutcome::Finished(reason));
+            }
+            return Err(err.into());
+        }
+    };
 
     let negotiated = session.negotiated;
     let disp_w = session.displays.first().map(|d| d.width).unwrap_or(1920);
@@ -1229,7 +1243,6 @@ async fn run_viewer_single_connection(
         *g = Some(cycle_ptr_tx);
     }
 
-    let input_tx = conn.open_reliable_input_stream().await?;
     let input_task = spawn_reliable_input_sender(conn.clone(), input_tx, cycle_rel_rx);
 
     let ptr_task = spawn_pointer_coalescer(conn.clone(), cycle_ptr_rx);
