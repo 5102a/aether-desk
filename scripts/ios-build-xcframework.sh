@@ -19,12 +19,12 @@ echo "==> Building aether-mobile-ffi staticlibs..."
 # Match the iOS deployment target in apps/ios/project.yml.
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
 for target in "${targets[@]}"; do
-  cargo build --release -p aether-mobile-ffi --target "$target"
+  cargo rustc --release -p aether-mobile-ffi --lib --target "$target" --crate-type staticlib
 done
 
 echo "==> Generating UniFFI Swift bindings into apps/ios/Generated..."
 mkdir -p "$IOS_DIR/Generated" "$IOS_DIR/Frameworks"
-cargo run -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+cargo run -p aether-uniffi-bindgen --bin uniffi-bindgen -- generate \
   --library "$ROOT_DIR/target/aarch64-apple-ios/release/libaether_mobile_ffi.a" \
   --language swift \
   --out-dir "$IOS_DIR/Generated"

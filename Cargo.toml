@@ -12,6 +12,7 @@ members = [
     "apps/aether-desk",
     "apps/aether-host",
     "apps/aether-viewer",
+    "tools/uniffi-bindgen",
 ]
 
 [workspace.package]
@@ -53,7 +54,8 @@ libc = "0.2"
 uniffi = "0.33"
 
 # Unified cross-platform GPU rendering & native windowing (Route A2)
-wgpu = "30.0"
+# Enable only native desktop GPU backends (drop unused GLES/WebGL/WebGPU/naga-GLSL).
+wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", "parking_lot", "metal", "dx12", "vulkan"] }
 winit = "0.30"
 egui = "0.37"
 egui-wgpu = "0.37"
@@ -96,3 +98,9 @@ lto = "thin"
 codegen-units = 16
 opt-level = 3
 strip = "symbols"
+
+# Optimized release build retaining UniFFI metadata sections so Linux/Android SDK builds
+# can extract bindings directly from the release artifact without a second Debug compile.
+[profile.release-unstripped]
+inherits = "release"
+strip = false

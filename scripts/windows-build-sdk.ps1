@@ -24,7 +24,7 @@ try {
     Write-Host "==> 2. Generating UniFFI Python bindings..."
     $pyFfiDir = Join-Path $root 'sdk\python\aether-client\src\aether_client\_ffi'
     New-Item -ItemType Directory -Force -Path $pyFfiDir | Out-Null
-    & cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate `
+    & cargo run --locked -p aether-uniffi-bindgen --bin uniffi-bindgen -- generate `
         --library $ffiDll `
         --language python `
         --out-dir $pyFfiDir
