@@ -305,20 +305,21 @@ class AetherStreamSlot:
 
     def send_pointer_move(self, norm_x: float, norm_y: float, dx: int = 0, dy: int = 0) -> None:
         with self._lock:
-            sess = self._session
+            sess = None if self._state.view_only else self._session
+            if sess is None:
+                return
             disp = self._state.active_display_id
             x = min(max(float(norm_x), 0.0), 1.0)
             y = min(max(float(norm_y), 0.0), 1.0)
             self._state.cursor_norm_x = x
             self._state.cursor_norm_y = y
-        if sess is not None:
-            sess.send_pointer_move(disp, x, y, max(-32768, min(32767, dx)), max(-32768, min(32767, dy)))
+        sess.send_pointer_move(disp, x, y, max(-32768, min(32767, dx)), max(-32768, min(32767, dy)))
 
     def send_mouse_click(
         self, norm_x: float, norm_y: float, button: AetherMouseButton = AetherMouseButton.LEFT
     ) -> None:
         with self._lock:
-            sess = self._session
+            sess = None if self._state.view_only else self._session
             disp = self._state.active_display_id
         if sess is not None:
             x = min(max(float(norm_x), 0.0), 1.0)
@@ -328,7 +329,7 @@ class AetherStreamSlot:
 
     def send_hid_key(self, hid_usage: int, pressed: bool) -> None:
         with self._lock:
-            sess = self._session
+            sess = None if self._state.view_only else self._session
         if sess is not None:
             sess.send_key(int(hid_usage), bool(pressed))
 

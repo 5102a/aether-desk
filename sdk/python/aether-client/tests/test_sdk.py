@@ -360,12 +360,16 @@ class SlotLifecycleAndReconnectTests(unittest.TestCase):
         self.assertEqual(slot_dead.state.connection_state, AetherConnectionState.DISCONNECTED)
         self.assertFalse(slot_dead.send_text("blocked"))
 
-        # 3. view_only blocks clipboard fallback in send_text.
+        # 3. view_only blocks keyboard, pointer, mouse, and clipboard input.
         core_vo = _FakeCore()
         slot_vo = AetherStreamSlot("slot-vo", core_vo, _FakeFfi())
         slot_vo.connect(AetherConnectTarget(host_id="host-vo", view_only=True))
         self.assertFalse(slot_vo.send_text("中文"))
+        slot_vo.send_hid_key(0x04, True)
+        slot_vo.send_pointer_move(0.25, 0.75)
         self.assertEqual(core_vo.sessions[0].clipboard, [])
+        self.assertEqual(core_vo.sessions[0].keys, [])
+        self.assertEqual((slot_vo.state.cursor_norm_x, slot_vo.state.cursor_norm_y), (0.5, 0.5))
 
 
 class LiveFfiSmokeTests(unittest.TestCase):
