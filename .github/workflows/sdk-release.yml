@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish_native:
+        description: "Build and publish native SDKs (Android/Apple/Windows/Linux)"
+        required: false
+        type: boolean
+        default: true
       publish_npm:
         description: "Attempt npm registry publish (OIDC Trusted Publishing or NPM_TOKEN)"
         required: false
@@ -34,6 +39,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish_native:
+        description: "Build and publish native SDKs (Android/Apple/Windows/Linux)"
+        required: false
+        type: boolean
+        default: true
       publish_npm:
         description: "Attempt npm registry publish (OIDC Trusted Publishing or NPM_TOKEN)"
         required: false
@@ -49,6 +59,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
@@ -58,6 +69,7 @@ jobs:
       version: ${{ steps.source.outputs.version }}
       npm_version: ${{ steps.source.outputs.npm_version }}
       prerelease: ${{ steps.source.outputs.prerelease }}
+      publish_native: ${{ steps.source.outputs.publish_native }}
     steps:
       - name: Checkout release source
         uses: actions/checkout@v4
@@ -73,6 +85,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH_NATIVE: ${{ inputs.publish_native }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -118,14 +131,58 @@ jobs:
           if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$NPM_VER" == *-* ]]; then
             IS_PRE="true"
           fi
+          PUB_NATIVE="true"
+          if [ "${INPUT_PUBLISH_NATIVE:-}" = "false" ]; then
+            PUB_NATIVE="false"
+          fi
           echo "version=${BASE_VER}" >> "$GITHUB_OUTPUT"
           echo "npm_version=${NPM_VER}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "publish_native=${PUB_NATIVE}" >> "$GITHUB_OUTPUT"
+
+  notices:
+    needs: source
+    if: needs.source.outputs.publish_native == 'true'
+    name: Generate SDK Third-Party Notices (All Targets)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the Rust license reporter
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+          fallback: none
+      - name: Generate locked Rust notices for Android, Apple, Windows, and Linux SDKs
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          mkdir -p "$RUNNER_TEMP/sdk-notices"
+          python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/sdk-notices/android-arm64.txt"
+          python packaging/licenses/generate.py aarch64-apple-darwin > "$RUNNER_TEMP/sdk-notices/apple.txt"
+          python packaging/licenses/generate.py x86_64-pc-windows-msvc > "$RUNNER_TEMP/sdk-notices/windows-x86_64.txt"
+          python packaging/licenses/generate.py x86_64-unknown-linux-gnu > "$RUNNER_TEMP/sdk-notices/linux-x86_64.txt"
+      - name: Upload pre-generated SDK notices
+        uses: actions/upload-artifact@v4
+        with:
+          name: notices-sdk
+          path: ${{ runner.temp }}/sdk-notices/*.txt
+          if-no-files-found: error
 
   build-android-sdk:
-    needs: source
+    needs: [source, notices]
+    if: needs.source.outputs.publish_native == 'true'
     name: Build Android SDK AAR (arm64-v8a · 16 KB)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout release source
         uses: actions/checkout@v4
@@ -146,16 +203,19 @@ jobs:
           gradle-version: "8.10.2"
       - name: Install Linux host dependencies for uniffi-bindgen
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
       - name: Set up Android SDK & NDK r27
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
-          "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          if [ ! -d "${NDK_DIR}" ] || [ ! -d "${SDK_ROOT}/platforms/android-35" ] || [ ! -d "${SDK_ROOT}/build-tools/35.0.0" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+            "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          fi
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
@@ -166,21 +226,17 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: sdk-release-android-arm64
+          key: sdk-release-android-arm64-v2
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
-      - name: Install the Rust license reporter
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-about@0.9.3
-          fallback: none
       - name: Cross-compile aether-mobile-ffi (arm64-v8a, 16 KB page-aligned)
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
         run: |
           set -euo pipefail
+          export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
           ANDROID_FFI_MAIN="apps/android/aether-client-sdk/src/main"
           mkdir -p "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a"
           cargo ndk -t arm64-v8a build --release --locked -p aether-mobile-ffi
@@ -198,7 +254,12 @@ jobs:
             --no-format
       - name: Test and assemble Android Client SDK AAR
         working-directory: apps/android
-        run: gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleRelease --no-daemon
+        run: gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleRelease --no-daemon --parallel --build-cache
+      - name: Download pre-generated SDK notices
+        uses: actions/download-artifact@v4
+        with:
+          name: notices-sdk
+          path: ${{ runner.temp }}/sdk-notices
       - name: Verify 16 KB ELF alignment and stage Android SDK AAR
         run: |
           set -euo pipefail
@@ -215,8 +276,7 @@ jobs:
           done
 
           mkdir -p dist
-          python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/aetherdesk-notices.txt"
-          cp "$RUNNER_TEMP/aetherdesk-notices.txt" "dist/AetherClientSDK-${TAG}-android-arm64-third-party-notices.txt"
+          cp "$RUNNER_TEMP/sdk-notices/android-arm64.txt" "dist/AetherClientSDK-${TAG}-android-arm64-third-party-notices.txt"
           cp "$AAR_SRC" "dist/AetherClientSDK-${TAG}-android-arm64.aar"
           ls -lh dist/
       - name: Upload Android SDK artifact
@@ -228,36 +288,115 @@ jobs:
             dist/AetherClientSDK-*-third-party-notices.txt
           if-no-files-found: error
 
-  build-apple-sdk:
+  build-apple-slice:
     needs: source
-    name: Build Apple Unified Swift SDK (iOS + Simulator + macOS Universal)
+    if: needs.source.outputs.publish_native == 'true'
+    name: Build Apple FFI Slice (${{ matrix.rust_target }})
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        rust_target:
+          - aarch64-apple-ios
+          - aarch64-apple-ios-sim
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install Rust Apple targets
+      - name: Install Rust Apple target (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.rust_target }}
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: sdk-release-apple
-      - name: Install the Rust license reporter
-        uses: taiki-e/install-action@v2
+          key: sdk-apple-${{ matrix.rust_target }}-v2
+      - name: Compile aether-mobile-ffi staticlib (${{ matrix.rust_target }})
+        run: |
+          set -euo pipefail
+          export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
+          cargo build --release --locked -p aether-mobile-ffi --lib --target "${{ matrix.rust_target }}"
+          ls -lh "target/${{ matrix.rust_target }}/release/libaether_mobile_ffi.a"
+      - name: Upload Apple staticlib slice
+        uses: actions/upload-artifact@v4
         with:
-          tool: cargo-about@0.9.3
-          fallback: none
-      - name: Build Apple Unified XCFramework and Swift bindings
-        run: bash ./scripts/apple-build-sdk.sh --universal
+          name: apple-slice-${{ matrix.rust_target }}
+          path: target/${{ matrix.rust_target }}/release/libaether_mobile_ffi.a
+          if-no-files-found: error
+          retention-days: 1
+
+  build-apple-sdk:
+    needs: [source, notices, build-apple-slice]
+    if: needs.source.outputs.publish_native == 'true'
+    name: Assemble & Verify Apple Unified Swift SDK (XCFramework)
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo artifacts (uniffi-bindgen host)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk-apple-bindgen-v2
+      - name: Download all 4 Apple staticlib slices
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apple-slice-*
+          path: ${{ runner.temp }}/apple-slices
+      - name: Download pre-generated SDK notices
+        uses: actions/download-artifact@v4
+        with:
+          name: notices-sdk
+          path: ${{ runner.temp }}/sdk-notices
+      - name: Generate Swift bindings and package Universal XCFramework
+        run: |
+          set -euo pipefail
+          SDK_DIR="$PWD/sdk/apple/AetherClientSDK"
+          FFI_SRC_DIR="$SDK_DIR/Sources/AetherClientFFI"
+          OUT_FW="$SDK_DIR/Frameworks/AetherMobileFFI.xcframework"
+          IOS_LIB="$RUNNER_TEMP/apple-slices/apple-slice-aarch64-apple-ios/libaether_mobile_ffi.a"
+          SIM_LIB="$RUNNER_TEMP/apple-slices/apple-slice-aarch64-apple-ios-sim/libaether_mobile_ffi.a"
+          MAC_ARM="$RUNNER_TEMP/apple-slices/apple-slice-aarch64-apple-darwin/libaether_mobile_ffi.a"
+          MAC_X64="$RUNNER_TEMP/apple-slices/apple-slice-x86_64-apple-darwin/libaether_mobile_ffi.a"
+
+          TMP_GEN="$(mktemp -d)"
+          trap 'rm -rf "$TMP_GEN"' EXIT
+          mkdir -p "$FFI_SRC_DIR" "$SDK_DIR/Frameworks"
+
+          cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+            --library "$MAC_ARM" \
+            --language swift \
+            --out-dir "$TMP_GEN"
+
+          cp "$TMP_GEN/AetherMobileFFI.swift" "$FFI_SRC_DIR/AetherMobileFFI.swift"
+          HEADERS_DIR="$TMP_GEN/headers"
+          mkdir -p "$HEADERS_DIR"
+          cp "$TMP_GEN/"*.h "$HEADERS_DIR/"
+          cp "$TMP_GEN/"*.modulemap "$HEADERS_DIR/module.modulemap"
+
+          MAC_UNIVERSAL="$TMP_GEN/libaether_mobile_ffi_macos_universal.a"
+          lipo -create "$MAC_ARM" "$MAC_X64" -output "$MAC_UNIVERSAL"
+
+          rm -rf "$OUT_FW"
+          xcodebuild -create-xcframework \
+            -library "$IOS_LIB" -headers "$HEADERS_DIR" \
+            -library "$SIM_LIB" -headers "$HEADERS_DIR" \
+            -library "$MAC_UNIVERSAL" -headers "$HEADERS_DIR" \
+            -output "$OUT_FW"
       - name: Run Swift tests and macOS release build
         run: |
           set -euo pipefail
@@ -302,8 +441,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          python packaging/licenses/generate.py aarch64-apple-darwin > "$RUNNER_TEMP/aetherdesk-notices.txt"
-          cp "$RUNNER_TEMP/aetherdesk-notices.txt" "dist/AetherClientSDK-${TAG}-apple-third-party-notices.txt"
+          cp "$RUNNER_TEMP/sdk-notices/apple.txt" "dist/AetherClientSDK-${TAG}-apple-third-party-notices.txt"
 
           STAGE="$(mktemp -d)"
           trap 'rm -rf "$STAGE"' EXIT
@@ -312,7 +450,7 @@ jobs:
           cp sdk/apple/AetherClientSDK/Package.swift sdk/apple/AetherClientSDK/README.md "$PKG_DIR/"
           cp -R sdk/apple/AetherClientSDK/Sources sdk/apple/AetherClientSDK/Tests sdk/apple/AetherClientSDK/Frameworks "$PKG_DIR/"
           cp LICENSE-MIT LICENSE-APACHE "$PKG_DIR/"
-          cp "$RUNNER_TEMP/aetherdesk-notices.txt" "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
+          cp "$RUNNER_TEMP/sdk-notices/apple.txt" "$PKG_DIR/THIRD_PARTY_NOTICES.txt"
           ditto -c -k --keepParent "$PKG_DIR" "dist/AetherClientSDK-${TAG}-apple-xcframework.zip"
           ls -lh dist/
       - name: Upload Apple SDK artifact
@@ -325,9 +463,12 @@ jobs:
           if-no-files-found: error
 
   build-desktop-sdk:
-    needs: source
+    needs: [source, notices]
+    if: needs.source.outputs.publish_native == 'true'
     name: Build Desktop C99 + Python SDK (${{ matrix.artifact_target }})
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -347,9 +488,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Speed up Windows builds (exclude workspace from Defender)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo"
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
@@ -362,33 +510,34 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: sdk-release-${{ matrix.artifact_target }}
-      - name: Install the Rust license reporter
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-about@0.9.3
-          fallback: none
+          key: sdk-release-${{ matrix.artifact_target }}-v2
       - name: Build and verify Windows C99 + Python SDK
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:AETHER_GIT_SHA = $env:GITHUB_SHA.Substring(0, 7)
           & ./scripts/windows-build-sdk.ps1 -Release
           if ($LASTEXITCODE -ne 0) { throw "windows-build-sdk.ps1 failed ($LASTEXITCODE)" }
       - name: Build and verify Linux C99 + Python SDK
         if: runner.os == 'Linux'
         shell: bash
-        run: bash ./scripts/linux-build-sdk.sh --release
-      - name: Generate third-party notices
+        run: |
+          export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
+          bash ./scripts/linux-build-sdk.sh --release
+      - name: Download pre-generated SDK notices
+        uses: actions/download-artifact@v4
+        with:
+          name: notices-sdk
+          path: ${{ runner.temp }}/sdk-notices
+      - name: Stage third-party notices
         shell: bash
         env:
-          RUST_TARGET: ${{ matrix.rust_target }}
           ARTIFACT_TARGET: ${{ matrix.artifact_target }}
         run: |
           set -euo pipefail
-          python packaging/licenses/generate.py "$RUST_TARGET" > "$RUNNER_TEMP/aetherdesk-notices.txt"
           mkdir -p dist/out
-          cp "$RUNNER_TEMP/aetherdesk-notices.txt" "dist/out/AetherClientSDK-${TAG}-${ARTIFACT_TARGET}-third-party-notices.txt"
+          cp "$RUNNER_TEMP/sdk-notices/${ARTIFACT_TARGET}.txt" "dist/out/AetherClientSDK-${TAG}-${ARTIFACT_TARGET}-third-party-notices.txt"
       - name: Package Windows Desktop C99 + Python SDK (.zip)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -497,6 +646,7 @@ jobs:
   publish-sdk-release:
     name: Publish Independent SDK GitHub Release
     needs: [source, build-android-sdk, build-apple-sdk, build-desktop-sdk, build-npm-sdk]
+    if: needs.source.outputs.publish_native == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -565,7 +715,7 @@ jobs:
 
   publish-npm:
     name: Publish @5102a/aetherdesk-sdk to npm (OIDC or Token)
-    needs: [source, build-npm-sdk, publish-sdk-release]
+    needs: [source, build-npm-sdk]
     if: >-
       needs.build-npm-sdk.outputs.has_npm == 'true' &&
       (vars.ENABLE_NPM_PUBLISH == 'true' || inputs.publish_npm == true)

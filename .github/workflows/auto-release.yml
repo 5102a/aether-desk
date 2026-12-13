@@ -36,6 +36,7 @@ jobs:
       app_tag: ${{ steps.plan.outputs.app_tag }}
       app_desktop_only: ${{ steps.plan.outputs.app_desktop_only }}
       publish_sdk: ${{ steps.plan.outputs.publish_sdk }}
+      publish_native_sdk: ${{ steps.plan.outputs.publish_native_sdk }}
       sdk_tag: ${{ steps.plan.outputs.sdk_tag }}
       sdk_prerelease: ${{ steps.plan.outputs.sdk_prerelease }}
     steps:
@@ -66,6 +67,7 @@ jobs:
             echo "sha=$SHA" >> "$GITHUB_OUTPUT"
             echo "publish_app=false" >> "$GITHUB_OUTPUT"
             echo "publish_sdk=false" >> "$GITHUB_OUTPUT"
+            echo "publish_native_sdk=false" >> "$GITHUB_OUTPUT"
             echo "app_desktop_only=true" >> "$GITHUB_OUTPUT"
             echo "sdk_prerelease=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -92,6 +94,7 @@ jobs:
 
           PUBLISH_APP=false
           PUBLISH_SDK=false
+          PUBLISH_NATIVE_SDK=false
           SDK_PRE=false
 
           if [ "$HAS_APP_TAG" = false ]; then
@@ -104,15 +107,42 @@ jobs:
             git tag -a "$SDK_TAG" "$SHA" -m "AetherDesk SDK ${SDK_TAG}"
             git push origin "refs/tags/${SDK_TAG}"
             PUBLISH_SDK=true
+            PUBLISH_NATIVE_SDK=true
             SDK_PRE=false
           else
-            # Every subsequent merge to main without a SemVer bump still publishes
-            # full cross-platform SDKs + @aetherdesk/sdk@canary under a canary pre-release tag.
-            SDK_TAG="sdk-v${VERSION}-canary.${RUN_NUMBER}"
-            git tag -a "$SDK_TAG" "$SHA" -m "AetherDesk SDK ${SDK_TAG}"
-            git push origin "refs/tags/${SDK_TAG}"
-            PUBLISH_SDK=true
-            SDK_PRE=true
+            # Detect what actually changed since the last sdk-v* tag to avoid rebuilding
+            # 4-platform native SDKs when only docs/CI/desktop-UI or JS SDK changed.
+            LAST_SDK_TAG="$(git tag --list 'sdk-v*' --sort=-creatordate | head -n 1 || true)"
+            if [ -n "$LAST_SDK_TAG" ]; then
+              CHANGED_FILES="$(git diff --name-only "${LAST_SDK_TAG}..HEAD" || true)"
+            else
+              CHANGED_FILES="$(git diff --name-only HEAD~1..HEAD || true)"
+            fi
+            NATIVE_CHANGED=false
+            NPM_CHANGED=false
+            if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|\.cargo/|apps/android/aether-client-sdk/|sdk/(apple|c|linux|python)/|scripts/(apple|android|linux|windows)-build-sdk)'; then
+              NATIVE_CHANGED=true
+            fi
+            if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^sdk/js/'; then
+              NPM_CHANGED=true
+            fi
+
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_canary }}" = "true" ]; then
+              NATIVE_CHANGED=true
+              NPM_CHANGED=true
+            fi
+
+            if [ "$NATIVE_CHANGED" = true ] || [ "$NPM_CHANGED" = true ]; then
+              SDK_TAG="sdk-v${VERSION}-canary.${RUN_NUMBER}"
+              git tag -a "$SDK_TAG" "$SHA" -m "AetherDesk SDK ${SDK_TAG}"
+              git push origin "refs/tags/${SDK_TAG}"
+              PUBLISH_SDK=true
+              PUBLISH_NATIVE_SDK="$NATIVE_CHANGED"
+              SDK_PRE=true
+              echo "Publishing canary SDK ${SDK_TAG} (native=${NATIVE_CHANGED}, npm=${NPM_CHANGED})."
+            else
+              echo "No native SDK or npm SDK files changed since ${LAST_SDK_TAG:-HEAD~1}; skipping canary SDK publish."
+            fi
           fi
 
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
@@ -120,6 +150,7 @@ jobs:
           echo "app_tag=${APP_TAG}" >> "$GITHUB_OUTPUT"
           echo "app_desktop_only=${DESKTOP_ONLY}" >> "$GITHUB_OUTPUT"
           echo "publish_sdk=${PUBLISH_SDK}" >> "$GITHUB_OUTPUT"
+          echo "publish_native_sdk=${PUBLISH_NATIVE_SDK}" >> "$GITHUB_OUTPUT"
           echo "sdk_tag=${SDK_TAG}" >> "$GITHUB_OUTPUT"
           echo "sdk_prerelease=${SDK_PRE}" >> "$GITHUB_OUTPUT"
 
@@ -134,12 +165,13 @@ jobs:
     secrets: inherit
 
   publish-sdk:
-    name: Auto-Publish All SDKs + npm (${{ needs.prepare.outputs.sdk_tag }})
+    name: Auto-Publish SDKs (${{ needs.prepare.outputs.sdk_tag }})
     needs: prepare
     if: needs.prepare.outputs.publish_sdk == 'true'
     uses: ./.github/workflows/sdk-release.yml
     with:
       tag: ${{ needs.prepare.outputs.sdk_tag }}
       prerelease: ${{ needs.prepare.outputs.sdk_prerelease == 'true' }}
+      publish_native: ${{ needs.prepare.outputs.publish_native_sdk == 'true' }}
       publish_npm: ${{ vars.ENABLE_NPM_PUBLISH == 'true' }}
     secrets: inherit

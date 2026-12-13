@@ -7,11 +7,17 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   fast-gate:
@@ -81,8 +87,36 @@ jobs:
       - name: Exercise gate regression fixtures
         run: python3 -I .github/workflows/tests/test_pr_gate.py
 
-      - name: Install Linux desktop/audio build dependencies
+      - name: Detect changed domains for fast-gate
+        id: changes
+        shell: bash
         run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "run_rust=false" >> "$GITHUB_OUTPUT"
+            echo "run_js=false" >> "$GITHUB_OUTPUT"
+            echo "Push to main already verified by strict PR CI; skipping duplicate Rust/JS compilation."
+          elif [ "${{ github.event_name }}" = "pull_request" ] && git rev-parse --verify -q HEAD^1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD^1 HEAD || true)"
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(crates/|apps/aether-|Cargo\.toml$|Cargo\.lock$|\.cargo/|scripts/(verify|windows-build|linux-build|apple-build|ios-build|android-build)|\.github/workflows/ci\.yml$)'; then
+              echo "run_rust=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_rust=false" >> "$GITHUB_OUTPUT"
+            fi
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(sdk/js/|\.github/workflows/ci\.yml$)'; then
+              echo "run_js=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_js=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "run_rust=true" >> "$GITHUB_OUTPUT"
+            echo "run_js=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux desktop/audio build dependencies
+        if: steps.changes.outputs.run_rust == 'true'
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
@@ -90,26 +124,31 @@ jobs:
             libwayland-dev libvulkan-dev mesa-vulkan-drivers
 
       - name: Install stable Rust toolchain (rustfmt + clippy)
+        if: steps.changes.outputs.run_rust == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
+        if: steps.changes.outputs.run_rust == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           key: ci-fast-gate
 
       - name: Check Rust formatting
+        if: steps.changes.outputs.run_rust == 'true'
         run: cargo fmt --all -- --check
 
       - name: Run strict Clippy lints
+        if: steps.changes.outputs.run_rust == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run core protocol, core, and transport tests (locked)
+        if: steps.changes.outputs.run_rust == 'true'
         run: cargo test --locked -p aether-protocol -p aether-core -p aether-transport
 
       - name: Build and test TypeScript/Node.js SDK (@5102a/aetherdesk-sdk)
-        if: hashFiles('sdk/js/aether-agent-sdk/package.json') != ''
+        if: steps.changes.outputs.run_js == 'true' && hashFiles('sdk/js/aether-agent-sdk/package.json') != ''
         working-directory: sdk/js/aether-agent-sdk
         run: |
           set -euo pipefail
@@ -136,29 +175,40 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
 
+      - name: Detect relevant desktop changes
+        id: changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "run_desktop=false" >> "$GITHUB_OUTPUT"
+            echo "Push to main already verified by strict PR CI; skipping duplicate desktop build."
+          elif [ "${{ github.event_name }}" = "pull_request" ] && git rev-parse --verify -q HEAD^1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD^1 HEAD || true)"
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(crates/|apps/aether-|Cargo\.toml$|Cargo\.lock$|\.cargo/|packaging/|\.github/workflows/ci\.yml$)'; then
+              echo "run_desktop=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_desktop=false" >> "$GITHUB_OUTPUT"
+              echo "Skipping desktop build/test: no Rust/desktop files changed in this PR."
+            fi
+          else
+            echo "run_desktop=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Speed up Windows builds (exclude workspace from Defender)
-        if: runner.os == 'Windows'
+        if: steps.changes.outputs.run_desktop == 'true' && runner.os == 'Windows'
         shell: pwsh
         continue-on-error: true
         run: |
           Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo"
 
-      - name: Free disk space on Ubuntu runner
-        if: runner.os == 'Linux'
-        run: |
-          df -h .
-          # Reclaim the same optional SDKs in parallel before restoring the Cargo cache.
-          for sdk in /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android; do
-            sudo rm -rf -- "$sdk" &
-          done
-          wait
-          df -h
-
       - name: Install Linux desktop/audio build dependencies
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.run_desktop == 'true' && runner.os == 'Linux'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
@@ -166,19 +216,21 @@ jobs:
             libwayland-dev libvulkan-dev mesa-vulkan-drivers
 
       - name: Install stable Rust toolchain
+        if: steps.changes.outputs.run_desktop == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo artifacts
+        if: steps.changes.outputs.run_desktop == 'true'
         uses: Swatinem/rust-cache@v2
-
-      - name: Check workspace
-        run: cargo check --workspace --all-targets --locked
+        with:
+          key: ci-desktop-v2
 
       - name: Run workspace test suite
+        if: steps.changes.outputs.run_desktop == 'true'
         run: cargo test --workspace --locked
 
       - name: Build Windows and macOS desktop products
-        if: runner.os == 'Windows' || runner.os == 'macOS'
+        if: steps.changes.outputs.run_desktop == 'true' && (runner.os == 'Windows' || runner.os == 'macOS')
         run: cargo build --locked -p aether-desk -p aether-host -p aether-viewer
 
   build-ios:
@@ -186,6 +238,7 @@ jobs:
     uses: ./.github/workflows/ios-device.yml
     with:
       configuration: ${{ github.event_name == 'pull_request' && 'Debug' || 'Release' }}
+      skip_if_unchanged: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
   build-android-apk:
     name: Build & Verify Android APK (arm64-v8a · 16 KB)
@@ -195,52 +248,84 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
 
+      - name: Detect relevant Android changes
+        id: changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "run_android=false" >> "$GITHUB_OUTPUT"
+            echo "Push to main already verified by strict PR CI; skipping duplicate Android build."
+          elif [ "${{ github.event_name }}" = "pull_request" ] && git rev-parse --verify -q HEAD^1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD^1 HEAD || true)"
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(crates/(aether-protocol|aether-media|aether-platform|aether-transport|aether-core|aether-mobile-ffi)/|apps/android/|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.github/workflows/ci\.yml$)'; then
+              echo "run_android=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_android=false" >> "$GITHUB_OUTPUT"
+              echo "Skipping Android build: no Android or core Rust FFI files changed in this PR."
+            fi
+          else
+            echo "run_android=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up JDK 17
+        if: steps.changes.outputs.run_android == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle 8.10.2
+        if: steps.changes.outputs.run_android == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
 
       - name: Install Linux host dependencies for uniffi-bindgen
+        if: steps.changes.outputs.run_android == 'true'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
 
       - name: Set up Android SDK & NDK r27
+        if: steps.changes.outputs.run_android == 'true'
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
-          "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          if [ ! -d "${NDK_DIR}" ] || [ ! -d "${SDK_ROOT}/platforms/android-35" ] || [ ! -d "${SDK_ROOT}/build-tools/35.0.0" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+            "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          fi
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain (aarch64-linux-android)
+        if: steps.changes.outputs.run_android == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
       - name: Cache Cargo artifacts
+        if: steps.changes.outputs.run_android == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-android-arm64
+          key: ci-android-arm64-debug-v2
 
       - name: Install cargo-ndk
+        if: steps.changes.outputs.run_android == 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
 
       - name: Cross-compile aether-mobile-ffi (arm64-v8a, 16 KB page-aligned, Debug)
+        if: steps.changes.outputs.run_android == 'true'
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
         run: |
@@ -257,6 +342,7 @@ jobs:
              "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/libaether_mobile_ffi.so"
 
       - name: Regenerate UniFFI Kotlin bindings
+        if: steps.changes.outputs.run_android == 'true'
         run: |
           set -euo pipefail
           if [ -d "apps/android/aether-client-sdk" ]; then
@@ -272,16 +358,18 @@ jobs:
             --no-format
 
       - name: Build Android SDK & APK (Debug)
+        if: steps.changes.outputs.run_android == 'true'
         working-directory: apps/android
         run: |
           set -euo pipefail
           if [ -d "aether-client-sdk" ]; then
-            gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleDebug :app:assembleDebug --no-daemon
+            gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleDebug :app:assembleDebug --no-daemon --parallel --build-cache
           else
-            gradle assembleDebug --no-daemon
+            gradle assembleDebug --no-daemon --parallel --build-cache
           fi
 
       - name: Verify 16 KB ELF alignment for all packaged .so libraries
+        if: steps.changes.outputs.run_android == 'true'
         run: |
           set -euo pipefail
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
@@ -307,6 +395,7 @@ jobs:
           rm -rf "${TMP_UNZIP}"
 
       - name: Upload CI Android Debug APK & SDK AAR
+        if: steps.changes.outputs.run_android == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: aether-desk-android-arm64-debug-apk

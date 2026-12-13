@@ -37,6 +37,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE }}
   TAG: ${{ inputs.tag || github.ref_name }}
 
@@ -77,6 +78,35 @@ jobs:
           fi
       - name: Exercise release gate with offline fixtures
         run: python -B .github/workflows/release/test_gate.py
+
+      - name: Install Rust toolchain and cargo-about once for all release targets
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the Rust license reporter
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+          fallback: none
+
+      - name: Generate locked Rust third-party notices once for all platforms
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          mkdir -p "$RUNNER_TEMP/release-notices"
+          python packaging/licenses/generate.py x86_64-pc-windows-msvc > "$RUNNER_TEMP/release-notices/windows-x86_64.txt"
+          python packaging/licenses/generate.py aarch64-apple-darwin > "$RUNNER_TEMP/release-notices/macos-arm64.txt"
+          python packaging/licenses/generate.py x86_64-apple-darwin > "$RUNNER_TEMP/release-notices/macos-x86_64.txt"
+          python packaging/licenses/generate.py x86_64-unknown-linux-gnu > "$RUNNER_TEMP/release-notices/linux-x86_64.txt"
+          if [ "${{ steps.source.outputs.mode }}" = "all" ]; then
+            python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/release-notices/android-arm64.txt"
+          fi
+
+      - name: Upload pre-generated release notices
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notices
+          path: ${{ runner.temp }}/release-notices/*.txt
+          if-no-files-found: error
 
   build:
     needs: source
@@ -123,6 +153,7 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
@@ -137,25 +168,26 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.artifact_target }}
+          key: release-${{ matrix.artifact_target }}-v2
 
       - name: Build release binaries (AetherDesk GUI + CLI tools)
-        run: cargo build --release --locked --target ${{ matrix.rust_target }} -p aether-desk -p aether-host -p aether-viewer
+        shell: bash
+        run: |
+          export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
+          cargo build --release --locked --target ${{ matrix.rust_target }} -p aether-desk -p aether-host -p aether-viewer
 
-      - name: Install the Rust license reporter
-        uses: taiki-e/install-action@v2
+      - name: Download pre-generated third-party notices
+        uses: actions/download-artifact@v4
         with:
-          tool: cargo-about@0.9.3
-          fallback: none
+          name: release-notices
+          path: ${{ runner.temp }}/release-notices
 
       - name: Add locked Rust dependency notices to packages
         shell: bash
         env:
-          RUST_TARGET: ${{ matrix.rust_target }}
           ARTIFACT_TARGET: ${{ matrix.artifact_target }}
         run: |
-          python packaging/licenses/generate.py "$RUST_TARGET" > "$RUNNER_TEMP/aetherdesk-notices.txt"
-          mv "$RUNNER_TEMP/aetherdesk-notices.txt" THIRD_PARTY_NOTICES.txt
+          cp "$RUNNER_TEMP/release-notices/${ARTIFACT_TARGET}.txt" THIRD_PARTY_NOTICES.txt
           mkdir -p dist
           cp THIRD_PARTY_NOTICES.txt "dist/AetherDesk-${TAG}-${ARTIFACT_TARGET}-third-party-notices.txt"
 
@@ -298,6 +330,7 @@ jobs:
 
       - name: Install Linux host dependencies for uniffi-bindgen
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
 
@@ -305,10 +338,12 @@ jobs:
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
-          "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          if [ ! -d "${NDK_DIR}" ] || [ ! -d "${SDK_ROOT}/platforms/android-35" ] || [ ! -d "${SDK_ROOT}/build-tools/35.0.0" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+            "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          fi
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
@@ -321,24 +356,19 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-android-arm64
+          key: release-android-arm64-v2
 
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
 
-      - name: Install the Rust license reporter
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-about@0.9.3
-          fallback: none
-
       - name: Cross-compile aether-mobile-ffi (arm64-v8a, 16 KB page-aligned)
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
         run: |
           set -euo pipefail
+          export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
           if [ -d "apps/android/aether-client-sdk" ]; then
             ANDROID_FFI_MAIN="apps/android/aether-client-sdk/src/main"
           else
@@ -351,6 +381,8 @@ jobs:
              "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/libaether_mobile_ffi.so"
 
       - name: Regenerate UniFFI Kotlin bindings
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           set -euo pipefail
           if [ -d "apps/android/aether-client-sdk" ]; then
@@ -365,10 +397,15 @@ jobs:
             --out-dir "${ANDROID_FFI_JAVA}" \
             --no-format
 
+      - name: Download pre-generated third-party notices
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notices
+          path: ${{ runner.temp }}/release-notices
+
       - name: Add locked Rust dependency notices to the APK
         run: |
-          python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/aetherdesk-notices.txt"
-          mv "$RUNNER_TEMP/aetherdesk-notices.txt" THIRD_PARTY_NOTICES.txt
+          cp "$RUNNER_TEMP/release-notices/android-arm64.txt" THIRD_PARTY_NOTICES.txt
           mkdir -p dist
           cp THIRD_PARTY_NOTICES.txt "dist/AetherDesk-${TAG}-android-arm64-third-party-notices.txt"
 
