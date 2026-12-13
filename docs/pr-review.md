@@ -2,6 +2,8 @@
 
 [简体中文](#如何阅读评审结果)
 
+Cloud review is paused. Arrange independent review for the current revision and check the [required CI jobs](../CONTRIBUTING.md#verification-and-merge). The following describes the optional workflow when enabled.
+
 GitHub Actions keeps a single summary comment up to date on the PR. Two reviewers independently read the visible diff. Each new inline finding names the roles that reported it. Check the commit in the summary before acting.
 
 | Role and configuration key | Scope |
@@ -24,7 +26,7 @@ Repeat the test from zero with the delayed callback first. For A, B, B the count
 
 `main` requires a current pull request, including for administrators. No second approval is required for the sole maintainer's own PR. Every required check must match the latest revision. Resolve every conversation in GitHub.
 
-- **PR Review Gate** waits for both roles and publication of the result. Each push needs a fresh decision. A queued run, a canceled job, missing evidence or a pending result blocks the merge. Closing a thread cannot substitute for verification.
+- **PR Review Gate** waits for both roles and publication of the result. Each push needs a fresh decision. A queued run, a canceled job, missing evidence or a pending result leaves this review incomplete. Closing a thread cannot substitute for verification.
 - **CI Complete** checks the actual business jobs for this run and attempt. Inspect the failing job before retrying. For a transient error, rerun all jobs. If the base changed, update the branch and review the new revision.
 - Large text changes are split at file or line boundaries. Both roles must account for every part. The review budget is 60 files, 8,000 added and deleted lines combined and up to eight parts of 48,000 encoded bytes each. The first limit reached applies. A missing patch, excluded content or incomplete result keeps the gate closed. Split oversized changes by responsibility and verify any omitted material separately.
 - Only eligible, ready PRs from the maintainer in this repository use the credentialed review workflow. Forks never receive those credentials. Contact the maintainer for independent review when the automated workflow cannot cover a contribution. A comment, label or approval cannot turn an incomplete run into a passing check.
@@ -36,6 +38,8 @@ Edit the [role definitions](../.github/scripts/pr-review-roles.json) in a separa
 In the review environment, the correctness reviewer uses `PR_REVIEW_MODEL` and `PR_REVIEW_EFFORT`. The device reviewer and the fix verifier share `PR_REVIEW_SECONDARY_MODEL` and `PR_REVIEW_SECONDARY_EFFORT`. Each missing secondary setting inherits its primary counterpart. Before enabling automatic fixes, verify that the local client accepts the selected models and reasoning levels.
 
 ## 如何阅读评审结果
+
+云端评审已暂停。请对当前版本安排独立复核，并核对[必需的 CI 检查（英文）](../CONTRIBUTING.md#verification-and-merge)。以下说明适用于启用可选评审工作流时。
 
 GitHub Actions 在 PR 下持续更新同一条汇总评论。两名评审各自阅读可见差异，每项新增行内意见会标明报告它的角色。处理前请先核对汇总对应的提交。
 
@@ -59,7 +63,7 @@ GitHub Actions 在 PR 下持续更新同一条汇总评论。两名评审各自�
 
 所有人向 `main` 合入都要经过 PR，管理员同样受约束。单人维护期间，本人提交无需第二人批准。所有必需检查都要对应最新版本，并在 GitHub 上解决全部讨论。
 
-- **PR Review Gate** 等待两路独立评审和结果发布。每次推送都要取得新的结论。排队、取消、证据不全或待复核都会阻断合入。单独关闭讨论不能代替修复复验。
+- **PR Review Gate** 等待两路独立评审和结果发布。每次推送都要取得新的结论。排队、取消、证据不全或待复核时，这项评审尚未完成。单独关闭讨论不能代替修复复验。
 - **CI Complete** 核对这次运行和尝试中实际完成的各项业务检查。先看失败作业。遇到临时故障时重跑全部作业。如果基线已变，请更新分支并重新评审。
 - 大型文本差异按文件或行分片，两路都需覆盖每一片。最多 60 个文件，增删合计最多 8,000 行，最多 8 片，每片编码后不超过 48,000 字节。先触及的限制生效。补丁缺失、内容被排除或结论不完整时，门禁保持关闭。请按职责拆分超限改动，单独核实遗漏材料。
 - 只有维护者在同仓发起且已就绪的合格 PR 才进入带凭据的评审流程。Fork 不会获得这些凭据。自动评审无法覆盖时，请联系维护者安排独立复核。评论、标签和批准都不能将不完整的评审变成通过。

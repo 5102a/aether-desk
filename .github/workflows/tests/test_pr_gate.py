@@ -1,6 +1,7 @@
 """Exercise the actual CI shell step in a disposable repository with a synthetic PR."""
 
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
@@ -75,6 +76,10 @@ class GateRegression(unittest.TestCase):
         (self.repo / "scripts").mkdir()
         for name in ("meta_gate.py", "verify.py"):
             shutil.copy(ROOT / "scripts" / name, self.repo / "scripts" / name)
+        (self.repo / ".harness").mkdir()
+        self.manifest = self.repo / ".harness/skills.json"
+        shutil.copy(ROOT / ".harness/skills.json", self.manifest)
+        shutil.copy(ROOT / "AGENTS.md", self.repo / "AGENTS.md")
         self.shell = self.repo / "apps/aether-desk/src/demo.rs"
         self.shell.parent.mkdir(parents=True)
         self.shell.write_text("fn original() {}\n")
@@ -179,6 +184,42 @@ class GateRegression(unittest.TestCase):
                       "fix(): empty", "feat:  extra space", "feat: \t", "Fix: case",
                       "Merge branch", "fix: \nbody", "fix(scope: no closing parenthesis"):
             self.assertFalse(rules["valid_title"](title), title)
+
+    def test_skill_manifest_contract(self):
+        original = json.loads(self.manifest.read_text(encoding="utf-8"))
+        skills = original["skills"]
+        for case, data in [
+            ("valid", original),
+            ("schema", dict(original, schema=True)),
+            ("missing", dict(original, skills={})),
+            ("extra", dict(original, skills={**skills, "unexpected": "a" * 64})),
+            ("short", dict(original, skills={**skills, "skill-evaluator": "a" * 63})),
+            ("duplicate", '{"schema": 1, ' + json.dumps(original)[1:]),
+            ("version", dict(original, skills={**skills, "skill-evaluator": "A" * 64})),
+            ("escape", dict(original, guide="../AGENTS.md")),
+            ("wrong check", dict(original, check="scripts/meta_gate.py")),
+            ("malformed", "{"),
+            ("deleted", None),
+        ]:
+            with self.subTest(case=case):
+                if data is None:
+                    self.manifest.unlink()
+                else:
+                    self.manifest.write_text(data if isinstance(data, str) else json.dumps(data))
+                result = subprocess.run(
+                    [sys.executable, "-I", "scripts/verify.py", "--static-only"],
+                    cwd=self.repo, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0 if case == "valid" else 1, result.stderr)
+                if case != "valid":
+                    self.assertIn(".harness/skills.json", result.stderr)
+
+    def test_trusted_gate_requires_guide_link(self):
+        (self.repo / "AGENTS.md").write_text("Missing link\n")
+        (self.repo / "scripts/verify.py").write_text("def run_static_guards(): pass\n")
+        code, log = self.run_step("chore(harness): change guide")
+        self.assertEqual(code, 1, log)
+        self.assertIn(".harness/skills.json", log)
 
     def test_normal(self):
         self.shell.write_text("fn changed() {}\n")

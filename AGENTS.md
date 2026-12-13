@@ -2,6 +2,14 @@
 
 本文件固化 **AetherDesk** 项目的官方设计系统与工程约定。所有面向 Desktop（Windows / macOS / Linux）、Mobile（iOS / Android）与 Web 的 UI 改动必须严格遵守以下准则。
 
+## 工程交接与验证
+
+- 开始或接手时核对任务版本、负责人、工作树及未完成的 PR，记录基线和候选提交。版本变化后重验受影响项。
+- [技能清单](.harness/skills.json) 记录已评估的目录 SHA-256。按需用于会话交接、工程体检、质量验证和复盘。另记实际读取的版本，缺失或不符时注明缺口。清单本身不能证明加载成功。
+- 从仓库根目录运行 `python scripts/verify.py --static-only`，新增文件先暂存。此检查离线验证清单结构、入口和静态边界，无需安装外部技能。目录内容由维护者另行比对。
+- 按[贡献指南](CONTRIBUTING.md#verification-and-merge)执行完整验证与独立复核。核对最新提交的 Fast Gate、三端桌面、Android、iOS 和 CI Complete。可选云评审不能替代必需检查。区分桌面构建测试、Android 调试 APK 与 SDK AAR、Apple 未签名 iOS 构建。交付时核对实际制品及摘要，未实测的签名、真机安装或运行标为未验证。
+- 出现漏检、返工或证据冲突时复盘。只保留脱敏的最小反例、预期与实际、命令和退出码、责任范围及复验条件，区分项目、环境、权限和技能问题。
+
 ## 1. 官方 UI 设计系统（已固化真源）
 
 - **标准方案**：**`AetherDesk Fusion · Spatial Bento Glass（A+E 融合旗舰版）`**
