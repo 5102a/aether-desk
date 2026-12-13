@@ -7,7 +7,7 @@ import {
 import { runMcpHubStdio } from "./mcp.js";
 
 function printHelp(): void {
-  console.log(`@aetherdesk/sdk — AetherDesk P2P A2A Agent Hub CLI
+  console.log(`@5102a/aetherdesk-sdk — AetherDesk P2P A2A Agent Hub CLI
 
 Usage:
   aether-hub status [--json]

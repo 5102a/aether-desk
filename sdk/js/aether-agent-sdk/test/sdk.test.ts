@@ -14,7 +14,7 @@ import {
   splitTarget,
 } from "../src/index.js";
 
-describe("@aetherdesk/sdk unit & mock gateway tests", () => {
+describe("@5102a/aetherdesk-sdk unit & mock gateway tests", () => {
   const AUTH_TOKEN = "test-bearer-token-synthetic-0001";
   let server: http.Server;
   let baseUrl: string;
