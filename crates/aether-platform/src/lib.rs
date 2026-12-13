@@ -2,14 +2,17 @@
 
 pub mod hdr_tonemap;
 pub mod input_map;
+#[cfg(feature = "host-os")]
 pub mod linux;
+#[cfg(feature = "host-os")]
 pub mod macos;
 pub mod privacy;
+#[cfg(feature = "host-os")]
 pub mod windows;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "host-os"))]
 mod windows_host;
 pub mod windows_sddl;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "host-os"))]
 pub mod windows_service;
 
 pub use aether_media::traits::{

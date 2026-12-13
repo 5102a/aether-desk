@@ -9,16 +9,12 @@ homepage.workspace = true
 description.workspace = true
 
 [lib]
-crate-type = ["lib", "cdylib", "staticlib"]
-
-[[bin]]
-name = "uniffi-bindgen"
-path = "src/bin/uniffi_bindgen.rs"
+crate-type = ["lib", "cdylib"]
 
 [dependencies]
-aether-core.workspace = true
+aether-core = { path = "../aether-core", default-features = false }
 anyhow.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-uniffi = { workspace = true, features = ["cli"] }
+uniffi.workspace = true

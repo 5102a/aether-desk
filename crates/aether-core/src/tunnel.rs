@@ -41,7 +41,10 @@ use aether_transport::p2p_boost::discover_physical_ips;
 use aether_transport::session::LinkMetrics;
 use aether_transport::EndpointId;
 use bytes::Bytes;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(
+    feature = "desktop-io",
+    not(any(target_os = "android", target_os = "ios"))
+))]
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1459,7 +1462,10 @@ fn build_exec_command(req: &ExecRequest) -> tokio::process::Command {
     cmd
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(all(
+    feature = "desktop-io",
+    not(any(target_os = "android", target_os = "ios"))
+)))]
 async fn handle_host_pty(
     mut send: SendStream,
     _recv: RecvStream,
@@ -1468,14 +1474,17 @@ async fn handle_host_pty(
 ) -> Result<(), CoreError> {
     write_framed_message(
         &mut send,
-        &TunnelStatusResponse::err("移动端暂不支持作为 PTY 服务端"),
+        &TunnelStatusResponse::err("当前构建未启用 PTY 服务端支持"),
     )
     .await?;
     let _ = send.finish();
     Ok(())
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(
+    feature = "desktop-io",
+    not(any(target_os = "android", target_os = "ios"))
+))]
 async fn handle_host_pty(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -1691,7 +1700,10 @@ async fn handle_host_pty(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(
+    feature = "desktop-io",
+    not(any(target_os = "android", target_os = "ios"))
+))]
 fn build_pty_command(req: &PtyOpenRequest) -> CommandBuilder {
     let mut cmd = if let Some(shell) = req
         .shell

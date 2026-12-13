@@ -5,6 +5,12 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=macos/AetherMacBridge.swift");
 
+    // Client-only SDK builds disable `host-os`: skip compiling ScreenCaptureKit Swift bridge
+    // and skip linking macOS host capture frameworks.
+    if env::var_os("CARGO_FEATURE_HOST_OS").is_none() {
+        return;
+    }
+
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "macos" {
         return;

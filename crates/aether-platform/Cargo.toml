@@ -8,19 +8,23 @@ repository.workspace = true
 homepage.workspace = true
 description.workspace = true
 
+[features]
+default = ["host-os"]
+host-os = ["dep:image", "dep:tokio", "dep:tracing", "dep:windows"]
+
 [dependencies]
 aether-media.workspace = true
 aether-protocol.workspace = true
 bytes.workspace = true
-image.workspace = true
+image = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-tokio.workspace = true
-windows = { version = "0.62", features = [
+tokio = { workspace = true, optional = true }
+windows = { version = "0.62", optional = true, features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

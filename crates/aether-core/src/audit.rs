@@ -377,6 +377,7 @@ pub fn generate_qr_matrix(content: &str) -> Result<QrMatrix, CoreError> {
 
 /// Decode a QR code from any local PNG/JPEG/WebP/BMP screenshot or photo file (pure Rust, zero
 /// native deps) — enables instant "上传二维码识别连接" on Windows/macOS/Linux Desktop.
+#[cfg(feature = "qr-image-decode")]
 pub fn decode_qr_from_image_file(path: &Path) -> Result<String, CoreError> {
     let img = image::open(path)
         .map_err(|e| CoreError::Tunnel(format!("无法打开二维码图片 {}: {e}", path.display())))?
