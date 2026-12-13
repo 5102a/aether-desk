@@ -185,6 +185,226 @@ pub struct SavedHost {
     /// Controller-side per-device overrides (never alters the remote Host's own defaults).
     #[serde(default)]
     pub viewer_overrides: PerHostViewerOverrides,
+    /// Whether this saved peer participates in P2P A2A Agent Hub discovery & cross-device dispatch.
+    #[serde(default = "default_true")]
+    pub agent_discovery_enabled: bool,
+}
+
+/// Supported local AI Agent adapter backends registered in the built-in AetherDesk Agent Hub.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalAgentAdapter {
+    /// OpenAI Codex CLI (`codex exec --json --skip-git-repo-check -`)
+    CodexCli,
+    /// Anthropic Claude Code CLI (`claude --print --output-format stream-json --verbose`)
+    ClaudeCli,
+    /// Google Antigravity CLI (`agy --print --output-format stream-json`)
+    AgyCli,
+    /// Upstream standard A2A JSON-RPC 2.0 + SSE HTTP server (`http://127.0.0.1:...`)
+    A2aHttp,
+    /// Custom local command/script adapter (prompt on stdin, streaming stdout)
+    CustomCli,
+}
+
+impl LocalAgentAdapter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CodexCli => "codex-cli",
+            Self::ClaudeCli => "claude-cli",
+            Self::AgyCli => "agy-cli",
+            Self::A2aHttp => "a2a-http",
+            Self::CustomCli => "custom-cli",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::CodexCli => "Codex CLI",
+            Self::ClaudeCli => "Claude Code",
+            Self::AgyCli => "Antigravity CLI",
+            Self::A2aHttp => "A2A HTTP",
+            Self::CustomCli => "Custom CLI",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "codex" | "codex-cli" | "codex_cli" => Some(Self::CodexCli),
+            "claude" | "claude-cli" | "claude_cli" | "claude-code" => Some(Self::ClaudeCli),
+            "agy" | "agy-cli" | "agy_cli" | "antigravity" => Some(Self::AgyCli),
+            "a2a" | "http" | "a2a-http" | "a2a_http" => Some(Self::A2aHttp),
+            "custom" | "custom-cli" | "custom_cli" | "cli" => Some(Self::CustomCli),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for one local AI Agent registered into this device's AetherDesk A2A Agent Hub.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LocalAgentConfig {
+    /// Stable URL-safe slug (e.g. `"codex"`, `"claude"`, `"agy"`).
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Short capability description advertised in the A2A `AgentCard`.
+    pub description: String,
+    /// Backend adapter type.
+    pub adapter: LocalAgentAdapter,
+    /// Whether this agent is locally active in the Hub.
+    pub enabled: bool,
+    /// Whether authorized remote peers may discover and invoke this agent over A2A.
+    pub expose_to_peers: bool,
+    /// Optional explicit executable path (empty = auto-discover on PATH / standard install dirs).
+    pub executable: String,
+    /// Upstream A2A JSON-RPC URL when `adapter == LocalAgentAdapter::A2aHttp`.
+    pub endpoint_url: String,
+    /// Optional bearer token for upstream `A2aHttp` (never printed in logs).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_token: String,
+    /// Optional working directory for CLI execution (supports `~/`).
+    pub default_cwd: String,
+    /// Optional model override forwarded to the CLI adapter.
+    pub model: String,
+    /// Optional extra CLI flags appended to the adapter command.
+    pub extra_args: Vec<String>,
+    /// Semantic skill tags advertised in the A2A `AgentCard`.
+    pub skills: Vec<String>,
+    /// Allow non-interactive auto-execution mode on adapters that support it.
+    pub auto_approve: bool,
+}
+
+impl Default for LocalAgentConfig {
+    fn default() -> Self {
+        Self {
+            id: "custom-agent".to_string(),
+            name: "Custom Agent".to_string(),
+            description: "Local AI Agent bridged by AetherDesk A2A Hub".to_string(),
+            adapter: LocalAgentAdapter::CustomCli,
+            enabled: true,
+            expose_to_peers: true,
+            executable: String::new(),
+            endpoint_url: String::new(),
+            auth_token: String::new(),
+            default_cwd: String::new(),
+            model: String::new(),
+            extra_args: Vec::new(),
+            skills: vec!["general".to_string()],
+            auto_approve: true,
+        }
+    }
+}
+
+impl LocalAgentConfig {
+    pub fn preset_codex() -> Self {
+        Self {
+            id: "codex".to_string(),
+            name: "Codex CLI".to_string(),
+            description: "OpenAI Codex CLI coding & automation agent".to_string(),
+            adapter: LocalAgentAdapter::CodexCli,
+            enabled: true,
+            expose_to_peers: true,
+            executable: String::new(),
+            endpoint_url: String::new(),
+            auth_token: String::new(),
+            default_cwd: String::new(),
+            model: String::new(),
+            extra_args: Vec::new(),
+            skills: vec![
+                "coding".to_string(),
+                "refactor".to_string(),
+                "review".to_string(),
+                "shell".to_string(),
+            ],
+            auto_approve: true,
+        }
+    }
+
+    pub fn preset_claude() -> Self {
+        Self {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            description: "Anthropic Claude Code CLI engineering agent".to_string(),
+            adapter: LocalAgentAdapter::ClaudeCli,
+            enabled: true,
+            expose_to_peers: true,
+            executable: String::new(),
+            endpoint_url: String::new(),
+            auth_token: String::new(),
+            default_cwd: String::new(),
+            model: String::new(),
+            extra_args: Vec::new(),
+            skills: vec![
+                "coding".to_string(),
+                "architecture".to_string(),
+                "debugging".to_string(),
+                "review".to_string(),
+            ],
+            auto_approve: true,
+        }
+    }
+
+    pub fn preset_agy() -> Self {
+        Self {
+            id: "agy".to_string(),
+            name: "Antigravity CLI".to_string(),
+            description: "Google Antigravity autonomous multi-tool agent".to_string(),
+            adapter: LocalAgentAdapter::AgyCli,
+            enabled: true,
+            expose_to_peers: true,
+            executable: String::new(),
+            endpoint_url: String::new(),
+            auth_token: String::new(),
+            default_cwd: String::new(),
+            model: String::new(),
+            extra_args: Vec::new(),
+            skills: vec![
+                "coding".to_string(),
+                "research".to_string(),
+                "automation".to_string(),
+                "orchestration".to_string(),
+            ],
+            auto_approve: true,
+        }
+    }
+}
+
+/// Persistent A2A Agent Hub settings stored inside `DeskAppConfig` (preserved across upgrades).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgentHubConfig {
+    /// Master switch for running the built-in local A2A HTTP/SSE Hub service.
+    pub enabled: bool,
+    /// Allow authorized remote peers to discover and invoke exposed local agents.
+    pub expose_to_peers: bool,
+    /// Automatically wake/spawn registered CLI agents on incoming A2A requests.
+    pub auto_wake_agents: bool,
+    /// Loopback HTTP port for the local A2A Gateway (`0` = OS ephemeral port).
+    pub local_http_port: u16,
+    /// Maximum cross-device A2A forwarding hops (loop protection).
+    pub max_hops: u8,
+    /// Per-task execution timeout in seconds.
+    pub task_timeout_secs: u64,
+    /// Registered local AI Agents (defaults to Codex, Claude Code, and Antigravity presets).
+    pub agents: Vec<LocalAgentConfig>,
+}
+
+impl Default for AgentHubConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            expose_to_peers: true,
+            auto_wake_agents: true,
+            local_http_port: 17860,
+            max_hops: 6,
+            task_timeout_secs: 600,
+            agents: vec![
+                LocalAgentConfig::preset_codex(),
+                LocalAgentConfig::preset_claude(),
+                LocalAgentConfig::preset_agy(),
+            ],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -383,6 +603,9 @@ pub struct DeskAppConfig {
     pub remote_hud_style: String,
     #[serde(default)]
     pub socks5_bind_port: u16,
+    /// Built-in P2P A2A Agent Hub configuration (registered local CLI/HTTP agents & gateway).
+    #[serde(default)]
+    pub agent_hub: AgentHubConfig,
 }
 
 fn default_schema_version() -> u32 {
@@ -443,6 +666,7 @@ impl Default for DeskAppConfig {
             show_host_floating_orb: true,
             remote_hud_style: default_remote_hud_style(),
             socks5_bind_port: 1080,
+            agent_hub: AgentHubConfig::default(),
         }
     }
 }
@@ -511,6 +735,14 @@ impl DeskAppConfig {
 
     pub fn relay_creds_file_path() -> PathBuf {
         Self::config_dir().join("relay-creds.sealed")
+    }
+
+    pub fn agent_hub_descriptor_file_path() -> PathBuf {
+        Self::config_dir().join("agent-hub.json")
+    }
+
+    pub fn agent_artifacts_dir() -> PathBuf {
+        Self::config_dir().join("agent-artifacts")
     }
 
     pub fn load_or_default(path: &Path) -> Self {
@@ -812,6 +1044,7 @@ impl DeskAppConfig {
             last_connected_at: None,
             last_os: String::new(),
             viewer_overrides: PerHostViewerOverrides::default(),
+            agent_discovery_enabled: true,
         });
     }
 
@@ -878,6 +1111,7 @@ impl DeskAppConfig {
             last_connected_at: Some(now_secs),
             last_os: os.unwrap_or_default().trim().to_string(),
             viewer_overrides: PerHostViewerOverrides::default(),
+            agent_discovery_enabled: true,
         });
     }
 
@@ -888,6 +1122,62 @@ impl DeskAppConfig {
             !h.id.eq_ignore_ascii_case(needle) && !h.label.eq_ignore_ascii_case(needle)
         });
         self.saved_hosts.len() != before
+    }
+
+    pub fn set_saved_host_agent_discovery(&mut self, id_or_label: &str, enabled: bool) -> bool {
+        let needle = id_or_label.trim();
+        if let Some(host) = self
+            .saved_hosts
+            .iter_mut()
+            .find(|h| h.id.eq_ignore_ascii_case(needle) || h.label.eq_ignore_ascii_case(needle))
+        {
+            host.agent_discovery_enabled = enabled;
+            return true;
+        }
+        false
+    }
+
+    pub fn upsert_local_agent(&mut self, mut agent: LocalAgentConfig) -> bool {
+        let slug: String = agent
+            .id
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        if slug.is_empty() {
+            return false;
+        }
+        agent.id = slug;
+        if agent.name.trim().is_empty() {
+            agent.name = agent.id.clone();
+        }
+        if let Some(existing) = self
+            .agent_hub
+            .agents
+            .iter_mut()
+            .find(|a| a.id.eq_ignore_ascii_case(&agent.id))
+        {
+            *existing = agent;
+        } else {
+            self.agent_hub.agents.push(agent);
+        }
+        true
+    }
+
+    pub fn remove_local_agent(&mut self, id: &str) -> bool {
+        let needle = id.trim();
+        let before = self.agent_hub.agents.len();
+        self.agent_hub
+            .agents
+            .retain(|a| !a.id.eq_ignore_ascii_case(needle));
+        self.agent_hub.agents.len() != before
     }
 }
 

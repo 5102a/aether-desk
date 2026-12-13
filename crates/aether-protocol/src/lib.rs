@@ -3,6 +3,7 @@
 //! Shared across Windows, macOS, Linux, Android, and iOS clients to guarantee
 //! strict wire compatibility across all endpoints.
 
+pub mod agent;
 pub mod control;
 pub mod input;
 pub mod media;

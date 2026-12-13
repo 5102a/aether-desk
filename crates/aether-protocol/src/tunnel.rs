@@ -65,6 +65,14 @@ pub enum TunnelStreamKind {
     AuditQuery = 0x15,
     /// Redeem one-time temporary assist code for ephemeral authorized session.
     AssistPair = 0x16,
+    /// Query remote Host's exposed A2A Agent Hub catalog (`AgentCardWire` list).
+    AgentCatalog = 0x17,
+    /// Execute a unary A2A JSON-RPC 2.0 call (`message/send`, `tasks/get`, `tasks/cancel`).
+    AgentRpc = 0x18,
+    /// Execute a streaming A2A JSON-RPC 2.0 call (`message/stream`, `tasks/resubscribe`).
+    AgentRpcStream = 0x19,
+    /// Fetch a task-scoped A2A artifact (`aether://artifact/...`) with BLAKE3 integrity verification.
+    AgentArtifactFetch = 0x1A,
 }
 
 impl TryFrom<u8> for TunnelStreamKind {
@@ -94,6 +102,10 @@ impl TryFrom<u8> for TunnelStreamKind {
             0x14 => Ok(Self::PowerAction),
             0x15 => Ok(Self::AuditQuery),
             0x16 => Ok(Self::AssistPair),
+            0x17 => Ok(Self::AgentCatalog),
+            0x18 => Ok(Self::AgentRpc),
+            0x19 => Ok(Self::AgentRpcStream),
+            0x1A => Ok(Self::AgentArtifactFetch),
             other => Err(ProtocolError::UnsupportedStreamKind(other)),
         }
     }
@@ -398,6 +410,13 @@ pub struct PeerPermissions {
     pub remote_terminal: bool,
     pub privacy_screen: bool,
     pub power_control: bool,
+    /// Allow discovering and invoking exposed local A2A Agents on this Host.
+    #[serde(default = "default_perm_true")]
+    pub agent_hub: bool,
+}
+
+fn default_perm_true() -> bool {
+    true
 }
 
 impl Default for PeerPermissions {
@@ -412,6 +431,7 @@ impl Default for PeerPermissions {
             remote_terminal: true,
             privacy_screen: true,
             power_control: false,
+            agent_hub: true,
         }
     }
 }
@@ -429,6 +449,7 @@ impl PeerPermissions {
             remote_terminal: false,
             privacy_screen: false,
             power_control: false,
+            agent_hub: false,
         }
     }
 }
@@ -474,7 +495,7 @@ mod tests {
 
     #[test]
     fn tunnel_stream_kinds_and_payloads_roundtrip() {
-        for tag in 0x01u8..=0x16u8 {
+        for tag in 0x01u8..=0x1Au8 {
             let kind = TunnelStreamKind::try_from(tag).expect("valid tag");
             assert_eq!(kind as u8, tag);
         }

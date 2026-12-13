@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aether_core::agent_hub::gateway::AgentHubGatewayHandle;
+use aether_core::agent_hub::AgentHubService;
 use aether_core::app_config::{now_unix_secs, short_id, DeskAppConfig};
 use aether_core::audit::{AssistCodeManager, AuditLogger};
 use aether_core::config::HostConfig;
@@ -338,13 +340,31 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     let host_caps = HostMediaCapabilities::for_current_os();
     let privacy = PrivacyCurtainController::new();
     let audit_logger = AuditLogger::new(DeskAppConfig::audit_log_file_path());
+    let standalone_cfg = DeskAppConfig::load_or_default(&DeskAppConfig::config_file_path());
+    let agent_hub = AgentHubService::new(
+        endpoint.endpoint_id().to_string(),
+        &standalone_cfg,
+        None,
+        DeskAppConfig::agent_artifacts_dir(),
+        Some(audit_logger.clone()),
+    );
+    agent_hub.set_shared_endpoint(Some(endpoint.clone()));
+    let _standalone_gateway = if standalone_cfg.agent_hub.enabled {
+        agent_hub
+            .start_local_gateway(DeskAppConfig::agent_hub_descriptor_file_path())
+            .await
+            .ok()
+    } else {
+        None
+    };
     let tunnel_ctx = TunnelHostContext::new(
         host_cfg.device_name.clone(),
         Arc::new(RwLock::new(tunnel_caps)),
         None,
     )
     .with_privacy(privacy)
-    .with_audit_logger(audit_logger);
+    .with_audit_logger(audit_logger)
+    .with_agent_hub(Arc::clone(&agent_hub));
 
     loop {
         let conn = endpoint.accept_authorized().await?;
@@ -419,6 +439,8 @@ struct DaemonRuntimeState {
     privacy: PrivacyCurtainController,
     audit_logger: AuditLogger,
     assist_codes: AssistCodeManager,
+    agent_hub: Arc<AgentHubService>,
+    agent_gateway: tokio::sync::Mutex<Option<AgentHubGatewayHandle>>,
     logs: Mutex<Vec<String>>,
     host_slot: tokio::sync::Mutex<Option<DaemonHostSlot>>,
     shutdown_notify: Arc<Notify>,
@@ -455,11 +477,38 @@ impl DaemonRuntimeState {
                 g.insert(p.id.trim().to_ascii_lowercase(), p.expires_at_unix);
             }
         }
+        self.agent_hub.sync_app_config(cfg);
+    }
+
+    async fn sync_agent_gateway(&self, enabled: bool) {
+        let mut slot = self.agent_gateway.lock().await;
+        if enabled && slot.is_none() {
+            match self
+                .agent_hub
+                .start_local_gateway(DeskAppConfig::agent_hub_descriptor_file_path())
+                .await
+            {
+                Ok(handle) => {
+                    self.push_log(format!(
+                        "A2A Agent Hub 本地网关已启动 ({})",
+                        handle.descriptor.base_url
+                    ));
+                    *slot = Some(handle);
+                }
+                Err(e) => {
+                    self.push_log(format!("A2A Agent Hub 本地网关启动失败: {e}"));
+                }
+            }
+        } else if !enabled && slot.is_some() {
+            *slot = None;
+            self.push_log("A2A Agent Hub 本地网关已停止");
+        }
     }
 
     async fn stop_host(&self) {
         let mut slot = self.host_slot.lock().await;
         if let Some(active) = slot.take() {
+            self.agent_hub.set_shared_endpoint(None);
             active.task.abort();
             active.endpoint.close().await;
             self.privacy.disable();
@@ -508,7 +557,10 @@ impl DaemonRuntimeState {
         .with_audit_logger(self.audit_logger.clone())
         .with_allow_power_control(Arc::clone(&self.allow_power))
         .with_peer_permissions(Arc::clone(&self.peer_perms))
-        .with_assist_codes(self.assist_codes.clone());
+        .with_assist_codes(self.assist_codes.clone())
+        .with_agent_hub(Arc::clone(&self.agent_hub));
+        self.agent_hub.set_shared_endpoint(Some(endpoint.clone()));
+        self.sync_agent_gateway(cfg.agent_hub.enabled).await;
 
         let ep_loop = endpoint.clone();
         let host_caps = HostMediaCapabilities::for_current_os();
@@ -686,6 +738,14 @@ async fn run_single_instance_daemon(system_service_worker: bool) -> anyhow::Resu
     let key = DeskAppConfig::load_or_create_device_key(&key_path)?;
     let endpoint_id = key.public().to_string();
 
+    let audit_logger = AuditLogger::new(DeskAppConfig::audit_log_file_path());
+    let agent_hub = AgentHubService::new(
+        endpoint_id.clone(),
+        &cfg,
+        Some(key.clone()),
+        DeskAppConfig::agent_artifacts_dir(),
+        Some(audit_logger.clone()),
+    );
     let state = Arc::new(DaemonRuntimeState {
         daemon_mode: desired_mode,
         config_path,
@@ -696,8 +756,10 @@ async fn run_single_instance_daemon(system_service_worker: bool) -> anyhow::Resu
         peer_perms: Arc::new(RwLock::new(HashMap::new())),
         peer_expiries: Arc::new(RwLock::new(HashMap::new())),
         privacy: PrivacyCurtainController::new(),
-        audit_logger: AuditLogger::new(DeskAppConfig::audit_log_file_path()),
+        audit_logger,
         assist_codes: AssistCodeManager::default(),
+        agent_hub,
+        agent_gateway: tokio::sync::Mutex::new(None),
         logs: Mutex::new(Vec::new()),
         host_slot: tokio::sync::Mutex::new(None),
         shutdown_notify: Arc::new(Notify::new()),
@@ -729,6 +791,7 @@ async fn run_single_instance_daemon(system_service_worker: bool) -> anyhow::Resu
     }
 
     state.stop_host().await;
+    state.sync_agent_gateway(false).await;
     ipc_task.abort();
     Ok(())
 }
@@ -762,6 +825,7 @@ async fn handle_daemon_ipc_request(
                 *g = (*new_cfg).clone();
             }
             state.sync_shared_policies(&new_cfg);
+            state.sync_agent_gateway(new_cfg.agent_hub.enabled).await;
             let slot = state.host_slot.lock().await;
             if let Some(active) = slot.as_ref() {
                 active
@@ -826,6 +890,7 @@ async fn handle_daemon_ipc_request(
             if let Err(e) = g.save_to(&state.config_path) {
                 return DaemonResponse::Error(format!("save config failed: {e}"));
             }
+            state.agent_hub.sync_app_config(&g);
             DaemonResponse::Ok(format!("Saved host added ({label})"))
         }
         DaemonRequest::RemoveSavedHost { id_or_label } => {
@@ -838,6 +903,7 @@ async fn handle_daemon_ipc_request(
             if let Err(e) = g.save_to(&state.config_path) {
                 return DaemonResponse::Error(format!("save config failed: {e}"));
             }
+            state.agent_hub.sync_app_config(&g);
             DaemonResponse::Ok(format!("Saved host removed ({id_or_label})"))
         }
         DaemonRequest::GetLogs => {
