@@ -102,6 +102,20 @@ class ModelAndHidTests(unittest.TestCase):
         empty = AetherConnectTarget(host_id="peer-1", relay_url="", relay_token="skip,second")
         self.assertEqual(empty.effective_relay_token_spec(), "")
 
+    def test_relay_dedup_keeps_case_sensitive_paths_queries_and_tokens(self) -> None:
+        upper = "https://relay.example.com/A?route=X"
+        lower = "https://relay.example.com/a?route=X"
+        query = "https://relay.example.com/A?route=x"
+        target = AetherConnectTarget(
+            "peer",
+            relay_url=f"{upper},{lower}",
+            relay_token="first,second",
+            backup_relay_urls=("HTTPS://RELAY.example.com/A?route=X", query),
+            backup_relay_tokens=("duplicate", "third"),
+        )
+        self.assertEqual(target.effective_relay_url_spec(), f"{upper},{lower},{query}")
+        self.assertEqual(target.effective_relay_token_spec(), "first,second,third")
+
     def test_only_a_bare_token_is_shared(self) -> None:
         for raw, expected in (
             (" shared ", "shared"),

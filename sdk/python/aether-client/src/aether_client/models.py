@@ -7,6 +7,22 @@ from typing import Any
 
 _RELAY_SEPARATOR = re.compile(r"\r\n|[,;\r\n]")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_RELAY_ORIGIN = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)?([^/\\?#]+)")
+
+
+def _relay_key(url: str) -> str:
+    # Fold only the scheme and host. Leave further normalization to RelayUrl.
+    match = _RELAY_ORIGIN.match(url)
+    if not match:
+        return url
+    scheme, authority = match.groups("")
+    userinfo, at, host = authority.rpartition("@")
+    return (
+        scheme.translate(_ASCII_LOWER)
+        + userinfo + at
+        + host.translate(_ASCII_LOWER)
+        + url[match.end():]
+    )
 
 
 class AetherConnectionState(str, Enum):
@@ -63,7 +79,7 @@ class AetherConnectTarget:
         ):
             for idx, raw_url in enumerate(group_urls):
                 url = raw_url.strip()
-                key = url.translate(_ASCII_LOWER)
+                key = _relay_key(url)
                 if not url or key in seen:
                     continue
                 seen.add(key)
