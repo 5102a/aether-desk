@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aether_core::app_config::DeskAppConfig;
+use aether_core::app_config::{now_unix_secs, short_id, DeskAppConfig};
 use aether_core::audit::{AssistCodeManager, AuditLogger};
 use aether_core::config::HostConfig;
 use aether_core::daemon_ipc::{
@@ -415,6 +415,7 @@ struct DaemonRuntimeState {
     caps_lock: Arc<RwLock<TunnelCapabilities>>,
     allow_power: Arc<AtomicBool>,
     peer_perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    peer_expiries: Arc<RwLock<HashMap<String, Option<u64>>>>,
     privacy: PrivacyCurtainController,
     audit_logger: AuditLogger,
     assist_codes: AssistCodeManager,
@@ -446,6 +447,12 @@ impl DaemonRuntimeState {
             g.clear();
             for p in &cfg.allowed_peers {
                 g.insert(p.id.trim().to_ascii_lowercase(), p.permissions);
+            }
+        }
+        if let Ok(mut g) = self.peer_expiries.write() {
+            g.clear();
+            for p in &cfg.allowed_peers {
+                g.insert(p.id.trim().to_ascii_lowercase(), p.expires_at_unix);
             }
         }
     }
@@ -516,6 +523,28 @@ impl DaemonRuntimeState {
                         break;
                     }
                 };
+                let peer_str = conn.remote_id().to_string();
+                let peer_low = peer_str.to_ascii_lowercase();
+                let is_expired = state_bg
+                    .peer_expiries
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&peer_low).copied().flatten())
+                    .is_some_and(|exp| now_unix_secs() >= exp);
+                if is_expired {
+                    state_bg.audit_logger.record(
+                        &peer_str,
+                        "peer_auth_expired",
+                        "peer authorization TTL expired",
+                        false,
+                    );
+                    state_bg.push_log(format!("已拒绝已过期授权设备接入: {}", short_id(&peer_str)));
+                    if let Ok(cfg_guard) = state_bg.config.lock() {
+                        ep_loop.set_allowed_peer_ids(cfg_guard.active_allowed_peer_ids());
+                    }
+                    drop(conn);
+                    continue;
+                }
                 if conn.is_tunnel() {
                     let ctx = tunnel_ctx.clone();
                     tokio::spawn(async move {
@@ -523,7 +552,6 @@ impl DaemonRuntimeState {
                     });
                     continue;
                 }
-                let peer_str = conn.remote_id().to_string();
                 if let Ok(mut g) = active_peer_loop.lock() {
                     *g = Some(peer_str.clone());
                 }
@@ -666,6 +694,7 @@ async fn run_single_instance_daemon(system_service_worker: bool) -> anyhow::Resu
         caps_lock: Arc::new(RwLock::new(cfg.tunnel_capabilities)),
         allow_power: Arc::new(AtomicBool::new(cfg.allow_power_control)),
         peer_perms: Arc::new(RwLock::new(HashMap::new())),
+        peer_expiries: Arc::new(RwLock::new(HashMap::new())),
         privacy: PrivacyCurtainController::new(),
         audit_logger: AuditLogger::new(DeskAppConfig::audit_log_file_path()),
         assist_codes: AssistCodeManager::default(),
@@ -735,13 +764,9 @@ async fn handle_daemon_ipc_request(
             state.sync_shared_policies(&new_cfg);
             let slot = state.host_slot.lock().await;
             if let Some(active) = slot.as_ref() {
-                let ids: Vec<String> = new_cfg
-                    .allowed_peers
-                    .iter()
-                    .map(|p| p.id.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                active.endpoint.set_allowed_peer_ids(ids);
+                active
+                    .endpoint
+                    .set_allowed_peer_ids(new_cfg.active_allowed_peer_ids());
             }
             DaemonResponse::Ok("Config updated".into())
         }
@@ -761,12 +786,9 @@ async fn handle_daemon_ipc_request(
             state.sync_shared_policies(&updated);
             let slot = state.host_slot.lock().await;
             if let Some(active) = slot.as_ref() {
-                let ids: Vec<String> = updated
-                    .allowed_peers
-                    .iter()
-                    .map(|p| p.id.trim().to_string())
-                    .collect();
-                active.endpoint.set_allowed_peer_ids(ids);
+                active
+                    .endpoint
+                    .set_allowed_peer_ids(updated.active_allowed_peer_ids());
             }
             DaemonResponse::Ok(format!("Peer added ({id})"))
         }
@@ -786,12 +808,9 @@ async fn handle_daemon_ipc_request(
             state.sync_shared_policies(&updated);
             let slot = state.host_slot.lock().await;
             if let Some(active) = slot.as_ref() {
-                let ids: Vec<String> = updated
-                    .allowed_peers
-                    .iter()
-                    .map(|p| p.id.trim().to_string())
-                    .collect();
-                active.endpoint.set_allowed_peer_ids(ids);
+                active
+                    .endpoint
+                    .set_allowed_peer_ids(updated.active_allowed_peer_ids());
             }
             DaemonResponse::Ok(format!("Peer removed ({id_or_label})"))
         }

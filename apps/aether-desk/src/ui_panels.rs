@@ -2875,11 +2875,14 @@ impl AetherDeskApp {
         let mut perms_changed = false;
         let expanded_id = self.expanded_peer_acl_id.clone();
 
+        let now = aether_core::app_config::now_unix_secs();
         for peer in &mut self.config.allowed_peers {
             let is_expanded = expanded_id.as_deref() == Some(peer.id.as_str());
             let is_read_only = !peer.permissions.input_control
                 && !peer.permissions.file_transfer
                 && !peer.permissions.remote_terminal;
+            let is_expired = peer.is_expired_at(now);
+            let validity_lbl = peer.validity_label_at(now);
 
             card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2908,7 +2911,10 @@ impl AetherDeskApp {
                                     .color(pal.text_muted),
                             );
                         });
-                        let permissions = summarize_peer_perms(&peer.permissions);
+                        let mut permissions = summarize_peer_perms(&peer.permissions);
+                        if let Some(ref mac) = peer.bound_nic_mac {
+                            permissions.push_str(&format!(" · NIC {mac}"));
+                        }
                         if NATIVE_WINDOW_CHROME {
                             ui.scope(|ui| {
                                 ui.set_max_width((ui.available_width() - 186.0).max(0.0));
@@ -2947,6 +2953,13 @@ impl AetherDeskApp {
                                 Some(peer.id.clone())
                             };
                         }
+                        if is_expired {
+                            pill(ui, &validity_lbl, pal.red_soft, pal.red);
+                        } else if peer.expires_at_unix.is_some() {
+                            pill(ui, &validity_lbl, pal.amber_soft, pal.amber);
+                        } else {
+                            pill(ui, &validity_lbl, pal.bg_elevated, pal.text_secondary);
+                        }
                         if is_read_only {
                             pill(ui, "只读", pal.bg_elevated, pal.text_secondary);
                         } else {
@@ -2968,6 +2981,31 @@ impl AetherDeskApp {
                         {
                             peer.permissions = PeerPermissions::view_only();
                             perms_changed = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("授权有效期：")
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+                        if secondary_btn(ui, pal, "永久有效", Vec2::new(72.0, 24.0)).clicked() {
+                            peer.expires_at_unix = None;
+                            peer.granted_at_unix = Some(now);
+                            perms_changed = true;
+                        }
+                        for (lbl, secs) in [
+                            ("1小时", 3_600u64),
+                            ("24小时", 86_400u64),
+                            ("7天", 7 * 86_400u64),
+                            ("30天", 30 * 86_400u64),
+                        ] {
+                            if secondary_btn(ui, pal, lbl, Vec2::new(58.0, 24.0)).clicked() {
+                                peer.expires_at_unix = Some(now.saturating_add(secs));
+                                peer.granted_at_unix = Some(now);
+                                perms_changed = true;
+                            }
                         }
                     });
                     ui.add_space(6.0);

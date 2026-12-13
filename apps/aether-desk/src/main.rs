@@ -1328,13 +1328,7 @@ impl AetherDeskApp {
     }
 
     fn sync_live_allowlist(&self) {
-        let peers: Vec<String> = self
-            .config
-            .allowed_peers
-            .iter()
-            .map(|p| p.id.trim().to_string())
-            .filter(|id| !id.is_empty())
-            .collect();
+        let peers = self.config.active_allowed_peer_ids();
         if let Some(handle) = &self.host_handle {
             handle.set_allowed_peer_ids(peers);
             handle.set_peer_permissions(&self.config.allowed_peers);
@@ -2154,9 +2148,7 @@ impl AetherDeskApp {
             }
         }
         if actions.update_host_peer_perms {
-            if let Some(h) = &self.host_handle {
-                h.set_peer_permissions(&self.config.allowed_peers);
-            }
+            self.sync_live_allowlist();
         }
         if actions.update_host_privacy_settings {
             if let Some(h) = &self.host_handle {

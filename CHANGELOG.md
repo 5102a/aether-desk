@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.6.1] - 2026-12-13
 
+### Added
+- Hardware/NIC-bound sealed relay credential persistence (`relay-creds.sealed` via `ChaCha20-Poly1305` + `device.key` + per-physical-NIC key wrapping) so relay tokens survive upgrades and config edits without writing plaintext into `app-config.json` or triggering OS keychain prompts.
+- Peer authorization expiry (`expires_at_unix`, default permanent or timed `--ttl 1h|24h|7d|30d|permanent`) and physical NIC binding (`--nic AA:BB:CC:DD:EE:FF`) with dynamic runtime expiry enforcement across `aether-host`, `aether-desk` GUI, and `aether-viewer peer`.
+- Atomic `app-config.json` writes with automatic `.bak` fallback recovery so Host settings (`auto_start_host`, terminal/control/file permissions, peers, relays) are preserved across upgrades and unexpected restarts.
+- Seamless self-update relaunch in `aether-viewer update`: automatically detects running GUI or Headless Daemon mode before swapping binaries and relaunches the same mode by default (with `--no-restart` opt-out).
+
 ### Fixed
 - Read unstripped debug UniFFI metadata in `scripts/linux-build-sdk.sh --release` while still packaging the stripped release native library, enabling full 4-platform independent SDK releases (`sdk-v0.6.1`).
 
