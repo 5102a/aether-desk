@@ -10,6 +10,10 @@ struct SavedDevice: Identifiable, Codable, Equatable {
     var relayToken: String = ""
     var osHint: String = "Desktop"
     var lastConnectedAtMs: Int64 = 0
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, directAddr, relayUrl, osHint, lastConnectedAtMs
+    }
 }
 
 struct DeviceProbeSnapshot: Equatable {
@@ -61,6 +65,10 @@ struct AppPrefs: Codable {
     var touchMode: TouchInputMode = .trackpad
     var showTelemetryOverlay: Bool = true
     var themeMode: AetherThemeMode = .dark
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceName, defaultRelayUrl, defaultQuality, defaultFps, touchMode, showTelemetryOverlay, themeMode
+    }
 }
 
 struct PersistedStore: Codable {
@@ -195,6 +203,8 @@ final class AetherAppState: ObservableObject {
         let coreDir = docs.appendingPathComponent("core", isDirectory: true)
         try? FileManager.default.createDirectory(at: coreDir, withIntermediateDirectories: true)
 
+        Self.excludeFromBackup(coreDir)
+        Self.excludeFromBackup(storeURL)
         let loadedStore = (try? Data(contentsOf: storeURL)).flatMap {
             try? JSONDecoder().decode(PersistedStore.self, from: $0)
         }
@@ -225,17 +235,39 @@ final class AetherAppState: ObservableObject {
 
     // MARK: - Store & Devices
 
-    func saveStore() {
-        let payload = PersistedStore(devices: devices, prefs: prefs)
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: storeURL)
+    private static func excludeFromBackup(_ location: URL) {
+        var url = location
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    @discardableResult
+    func saveStore(nextDevices: [SavedDevice]? = nil, nextPrefs: AppPrefs? = nil) -> Bool {
+        let payload = PersistedStore(devices: nextDevices ?? devices, prefs: nextPrefs ?? prefs)
+        do {
+            let data = try JSONEncoder().encode(payload)
+            try data.write(to: storeURL, options: .atomic)
+            Self.excludeFromBackup(storeURL)
+            return true
+        } catch {
+            showToast("设备设置保存失败", tone: .error)
+            return false
         }
     }
 
     func updatePrefs(_ mutate: (inout AppPrefs) -> Void) {
-        mutate(&prefs)
+        let previousURL = prefs.defaultRelayUrl
+        var next = prefs
+        mutate(&next)
+        guard saveStore(nextPrefs: next) else { return }
+        prefs = next
+        if previousURL != prefs.defaultRelayUrl {
+            for index in devices.indices where devices[index].relayUrl.isEmpty {
+                devices[index].relayToken = ""
+            }
+        }
         core.setDeviceName(name: prefs.deviceName)
-        saveStore()
     }
 
     @discardableResult
@@ -243,36 +275,40 @@ final class AetherAppState: ObservableObject {
         guard let inv = parsePairUri(uri: uri.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return false
         }
-        upsertDevice(SavedDevice(
+        guard upsertDevice(SavedDevice(
             id: inv.endpointId,
             name: inv.deviceName.isEmpty ? shortDeviceId(inv.endpointId) : inv.deviceName,
             relayUrl: inv.relayUrl
-        ))
+        )) else { return false }
         showToast("已导入设备 \(inv.deviceName)", tone: .success)
         return true
     }
 
-    func upsertDevice(_ device: SavedDevice) {
+    func upsertDevice(_ device: SavedDevice) -> Bool {
         let cleanId = device.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else { return }
+        guard !cleanId.isEmpty else { return false }
         var dev = device
         dev.name = dev.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if dev.name.isEmpty { dev.name = shortDeviceId(cleanId) }
+        var next = devices
         if let idx = devices.firstIndex(where: { $0.id.caseInsensitiveCompare(cleanId) == .orderedSame }) {
-            devices[idx] = dev
+            next[idx] = dev
         } else {
-            devices.insert(dev, at: 0)
+            next.insert(dev, at: 0)
         }
-        saveStore()
+        guard saveStore(nextDevices: next) else { return false }
+        devices = next
         probeDevice(dev)
+        return true
     }
 
     func removeDevice(_ id: String) {
-        devices.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame }
+        let next = devices.filter { $0.id.caseInsensitiveCompare(id) != .orderedSame }
+        guard saveStore(nextDevices: next) else { return }
+        devices = next
         if selectedDeviceDetailId?.caseInsensitiveCompare(id) == .orderedSame {
             selectedDeviceDetailId = nil
         }
-        saveStore()
         showToast("已移除设备", tone: .info)
     }
 
@@ -281,7 +317,14 @@ final class AetherAppState: ObservableObject {
     }
 
     func effectiveRelayToken(_ dev: SavedDevice) -> String {
-        dev.relayToken.isEmpty ? prefs.defaultRelayToken : dev.relayToken
+        if !dev.relayToken.isEmpty { return dev.relayToken }
+        return effectiveRelayUrl(dev) == prefs.defaultRelayUrl ? prefs.defaultRelayToken : ""
+    }
+
+    func setSessionToken(_ token: String, for id: String) {
+        guard let index = devices.firstIndex(where: { $0.id == id }) else { return }
+        devices[index].relayToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        probeDevice(devices[index])
     }
 
     func isDeviceConnected(_ id: String) -> Bool {
@@ -324,8 +367,9 @@ final class AetherAppState: ObservableObject {
                 )
                 if res.online && !res.os.isEmpty,
                    let idx = self.devices.firstIndex(where: { $0.id.caseInsensitiveCompare(dev.id) == .orderedSame }) {
-                    self.devices[idx].osHint = res.os
-                    self.saveStore()
+                    var next = self.devices
+                    next[idx].osHint = res.os
+                    if self.saveStore(nextDevices: next) { self.devices = next }
                 }
             }
         }
@@ -735,8 +779,9 @@ final class AetherAppState: ObservableObject {
 
     private func markLastConnected(_ id: String) {
         if let idx = devices.firstIndex(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
-            devices[idx].lastConnectedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-            saveStore()
+            var next = devices
+            next[idx].lastConnectedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if saveStore(nextDevices: next) { devices = next }
         }
     }
 }

@@ -66,17 +66,9 @@ try {
     Pop-Location
 }
 
-$apkRel = if ($Release) {
-    if (Test-Path (Join-Path $root 'apps\android\app\build\outputs\apk\release\app-release.apk')) {
-        'apps\android\app\build\outputs\apk\release\app-release.apk'
-    } else {
-        'apps\android\app\build\outputs\apk\release\app-release-unsigned.apk'
-    }
-} else {
-    'apps\android\app\build\outputs\apk\debug\app-debug.apk'
-}
-$apkPath = Join-Path $root $apkRel
-Write-Host "==> APK ready: $apkPath"
+$apkPath = & "$PSScriptRoot/resolve-android-apk.ps1" -Root $root -AndroidRoot $androidRoot -JdkRoot $jdkRoot -Release:$Release -Install:$Install
+if (-not $apkPath) { return }
+Write-Host "==> APK signature verified: $apkPath"
 
 if ($Install) {
     Write-Host "==> Installing APK to connected ADB device..."

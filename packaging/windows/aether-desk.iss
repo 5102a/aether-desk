@@ -49,6 +49,7 @@ Source: "{#BinDir}\AetherDesk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\aether-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\aether-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\docs\SPEC.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
