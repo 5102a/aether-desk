@@ -40,33 +40,48 @@ data class AetherConnectTarget(
         require(targetFps in 1..240) { "targetFps must be within 1..240" }
     }
 
-    /** Encode primary + backup relay URLs in strict priority order for the Rust transport layer. */
-    fun effectiveRelayUrlSpec(): String {
-        val all = linkedSetOf<String>()
-        relayUrl.split(',', ';', '\n', '\r')
+    private fun resolvedRelayPairs(): List<Pair<String, String>> {
+        val rawPrimaryUrls = relayUrl.split(',', ';', '\n', '\r')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .forEach { all.add(it) }
-        backupRelayUrls
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .forEach { all.add(it) }
-        return all.joinToString(",")
+        val rawPrimaryTokens = relayToken.split(',', ';', '\n', '\r').map { it.trim() }
+        val defaultPrimaryTok = rawPrimaryTokens.firstOrNull().orEmpty()
+
+        val candidates = mutableListOf<Pair<String, String>>()
+        rawPrimaryUrls.forEachIndexed { idx, url ->
+            val tok = rawPrimaryTokens.getOrNull(idx)?.takeIf { it.isNotEmpty() } ?: defaultPrimaryTok
+            candidates.add(url to tok)
+        }
+        backupRelayUrls.forEachIndexed { idx, rawUrl ->
+            val url = rawUrl.trim()
+            if (url.isEmpty()) return@forEachIndexed
+            val tok = backupRelayTokens.getOrNull(idx)?.trim().orEmpty().ifEmpty { defaultPrimaryTok }
+            candidates.add(url to tok)
+        }
+
+        val dedup = LinkedHashMap<String, Pair<String, String>>()
+        for ((url, tok) in candidates) {
+            val key = url.lowercase()
+            if (!dedup.containsKey(key)) {
+                dedup[key] = url to tok
+            }
+        }
+        return dedup.values.toList()
     }
+
+    /** Encode primary + backup relay URLs in strict priority order for the Rust transport layer. */
+    fun effectiveRelayUrlSpec(): String = resolvedRelayPairs().joinToString(",") { it.first }
 
     /** Encode shared or per-relay auth tokens aligned with [effectiveRelayUrlSpec]. */
     fun effectiveRelayTokenSpec(): String {
-        val primaryTok = relayToken.trim()
-        val hasDistinctBackupTok = backupRelayTokens.any { it.trim().isNotEmpty() }
-        if (!hasDistinctBackupTok) {
-            return primaryTok
+        val pairs = resolvedRelayPairs()
+        if (pairs.isEmpty()) return relayToken.trim()
+        val tokens = pairs.map { it.second }
+        return if (tokens.toSet().size <= 1) {
+            tokens.first()
+        } else {
+            tokens.joinToString(",")
         }
-        val tokens = mutableListOf(primaryTok)
-        backupRelayUrls.indices.forEach { idx ->
-            val t = backupRelayTokens.getOrNull(idx)?.trim().orEmpty()
-            tokens.add(t.ifEmpty { primaryTok })
-        }
-        return tokens.joinToString(",")
     }
 }
 

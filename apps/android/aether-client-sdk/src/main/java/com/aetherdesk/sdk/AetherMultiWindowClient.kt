@@ -25,7 +25,7 @@ import java.io.File
 class AetherMultiWindowClient(
     dataDir: File,
     deviceName: String,
-) {
+) : AutoCloseable {
     constructor(context: Context, deviceName: String) : this(
         dataDir = File(context.filesDir, "aether_core").apply { mkdirs() },
         deviceName = deviceName,
@@ -70,11 +70,12 @@ class AetherMultiWindowClient(
         val key = slotId.trim()
         require(key.isNotEmpty()) { "slotId must not be blank" }
         synchronized(lock) {
-            return slotMap.getOrPut(key) {
-                AetherStreamSlot(slotId = key, core = core).also {
-                    _slotIds.value = slotMap.keys.toList()
-                }
-            }
+            val existing = slotMap[key]
+            if (existing != null) return existing
+            val created = AetherStreamSlot(slotId = key, core = core)
+            slotMap[key] = created
+            _slotIds.value = slotMap.keys.toList()
+            return created
         }
     }
 
@@ -127,5 +128,11 @@ class AetherMultiWindowClient(
             copy
         }
         all.forEach { it.release() }
+    }
+
+    /** Release all slots and shut down the underlying native [AetherMobileCore] Tokio runtime. */
+    override fun close() {
+        closeAll()
+        core.close()
     }
 }
