@@ -54,7 +54,7 @@ class AetherStreamStateTest {
             backupRelayTokens = listOf("tok-backup1", ""),
         )
         assertEquals(
-            "tok-primary,tok-backup1,tok-primary",
+            "tok-primary,tok-backup1,",
             distinct.effectiveRelayTokenSpec(),
         )
 
@@ -281,9 +281,38 @@ class AetherStreamStateTest {
         )
         assertEquals("", target.effectiveRelayTokenSpec())
         val multi = target.copy(relayUrl = "https://a,,https://c", relayToken = "a,unused,c")
-        assertEquals("a,c,a", multi.effectiveRelayTokenSpec())
+        assertEquals("a,c,", multi.effectiveRelayTokenSpec())
         val anonymous = target.copy(relayUrl = "https://a", relayToken = "", backupRelayTokens = listOf("b"))
         assertEquals(",b", anonymous.effectiveRelayTokenSpec())
+    }
+
+    @Test
+    fun explicitPrimarySlotsNeverFillBlanksOrShortLists() {
+        val target = AetherConnectTarget("host", relayUrl = "https://a,https://b,https://c")
+        for ((raw, expected) in listOf(
+            "p,,c" to "p,,c",
+            "p;b" to "p,b,",
+            "\r\nb\r\nc" to ",b,c",
+            "p\r\n" to "p,,",
+            "p,p,p" to "p,p,p",
+        )) {
+            assertEquals(expected, target.copy(relayToken = raw).effectiveRelayTokenSpec())
+        }
+        val leading = target.copy(relayUrl = "\r\nhttps://b\r\nhttps://c", relayToken = "unused,b,c")
+        assertEquals("b,c", leading.effectiveRelayTokenSpec())
+    }
+
+    @Test
+    fun backupSlotsShareOnlyWhenNoBackupTokensAreSpecified() {
+        val target = AetherConnectTarget(
+            "host", relayUrl = "https://a,https://b", relayToken = "p",
+            backupRelayUrls = listOf("https://c", "https://d"),
+        )
+        assertEquals("p", target.effectiveRelayTokenSpec())
+        assertEquals("p,p,c,", target.copy(backupRelayTokens = listOf("c")).effectiveRelayTokenSpec())
+        assertEquals("p,p,,d", target.copy(backupRelayTokens = listOf("", "d")).effectiveRelayTokenSpec())
+        assertEquals("p,b,,", target.copy(relayToken = "p,b").effectiveRelayTokenSpec())
+        assertEquals("c,", target.copy(relayUrl = "", backupRelayTokens = listOf("c", "")).effectiveRelayTokenSpec())
     }
 
     @Test
@@ -293,8 +322,7 @@ class AetherStreamStateTest {
             target.copy(relayToken = "one,two"),
             target.copy(backupRelayUrls = listOf("https://a,https://b")),
             target.copy(backupRelayUrls = listOf("https://a"), backupRelayTokens = listOf("a;b")),
-            target.copy(relayUrl = "", relayToken = "", backupRelayUrls = listOf("https://a", "https://b"),
-                backupRelayTokens = listOf("a", "")),
+            target.copy(backupRelayUrls = listOf("https://a"), backupRelayTokens = listOf("a", "b")),
         )) {
             org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
                 invalid.effectiveRelayTokenSpec()

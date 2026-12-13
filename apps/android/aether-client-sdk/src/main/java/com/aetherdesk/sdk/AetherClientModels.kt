@@ -27,7 +27,7 @@ data class AetherConnectTarget(
     val relayToken: String = "",
     /** Optional priority-ordered backup relay URLs (used for automatic failover & auto-failback). */
     val backupRelayUrls: List<String> = emptyList(),
-    /** Optional per-backup relay tokens aligned with [backupRelayUrls] (empty entries inherit [relayToken]). */
+    /** Positional backup credentials. Only an omitted list can inherit a single bound primary token. */
     val backupRelayTokens: List<String> = emptyList(),
     val qualityPreset: String = "smooth",
     val targetFps: Int = 60,
@@ -49,34 +49,32 @@ data class AetherConnectTarget(
     internal fun relaySpecs(): Pair<String, String> {
         val primaryUrls = fields(relayUrl)
         val primaryTokens = fields(relayToken)
-        val defaultToken = primaryTokens.first().takeIf { primaryUrls.first().isNotBlank() }.orEmpty()
-        require(primaryTokens.size == 1 || primaryTokens.size == primaryUrls.size) {
-            "Supply one shared token or one slot per primary URL"
+        require(primaryTokens.size <= primaryUrls.size && backupRelayTokens.size <= backupRelayUrls.size) {
+            "More token slots than relay URLs"
         }
+        val sharedPrimary = primaryTokens.singleOrNull()
         val relays = linkedMapOf<String, Pair<String, String>>()
 
         fun add(url: String, token: String) {
             if (url.isBlank()) return
             // Match Rust's eq_ignore_ascii_case, preserving the original spelling.
             val key = url.map { if (it in 'A'..'Z') it.lowercaseChar() else it }.joinToString("")
-            relays.putIfAbsent(key, url to token.ifEmpty { defaultToken })
+            relays.putIfAbsent(key, url to token)
         }
-        primaryUrls.forEachIndexed { i, url -> add(url, primaryTokens.getOrNull(i).orEmpty()) }
+        primaryUrls.forEachIndexed { i, url ->
+            add(url, sharedPrimary ?: primaryTokens.getOrNull(i).orEmpty())
+        }
+        val shared = sharedPrimary?.takeIf { relays.isNotEmpty() && backupRelayTokens.isEmpty() }
         backupRelayUrls.forEachIndexed { i, raw ->
             val token = backupRelayTokens.getOrNull(i).orEmpty()
             require(fields(raw).size == 1 && fields(token).size == 1) {
                 "Each backup entry must contain a single URL or token"
             }
-            add(raw.trim(), token.trim())
+            add(raw.trim(), shared ?: token.trim())
         }
 
-        val tokens = relays.values.map { it.second }
-        // Native transport inherits the first token for every empty slot. Never
-        // accidentally share a backup-only credential with a different endpoint.
-        require(tokens.firstOrNull().isNullOrEmpty() || tokens.none { it.isEmpty() }) {
-            "Explicit tokens required when the first backup has a private token"
-        }
-        val tokenSpec = tokens.distinct().singleOrNull() ?: tokens.joinToString(",")
+        // Only a bare primary value can be shared. Preserve empty positions in explicit lists.
+        val tokenSpec = shared ?: relays.values.joinToString(",") { it.second }
         return relays.values.joinToString(",") { it.first } to tokenSpec
     }
 
