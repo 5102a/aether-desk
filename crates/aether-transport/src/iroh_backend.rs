@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -419,7 +419,7 @@ pub struct AetherEndpoint {
     active_relay_status: Arc<RwLock<Option<ActiveRelayStatus>>>,
     relay_switch_tx: broadcast::Sender<RelaySwitchEvent>,
     memory_lookup: MemoryLookup,
-    active_peers: Arc<RwLock<HashSet<EndpointId>>>,
+    active_peers: Arc<RwLock<HashMap<EndpointId, usize>>>,
     _relay_proxy: Option<Arc<crate::relay_dialer::RelayProxyGuard>>,
 }
 
@@ -472,6 +472,7 @@ impl AetherEndpoint {
         };
 
         let mut relay_proxy_guard: Option<Arc<crate::relay_dialer::RelayProxyGuard>> = None;
+        let mut selected_proxy_url: Option<url::Url> = None;
         if config.respect_env_proxy {
             builder = builder.proxy_from_env();
         } else if config.allow_relay_fallback
@@ -496,6 +497,7 @@ impl AetherEndpoint {
                         proxy = %binding.proxy_url,
                         "attaching optimal relay signaling proxy to iroh endpoint"
                     );
+                    selected_proxy_url = Some(binding.proxy_url.clone());
                     builder = builder.proxy_url(binding.proxy_url);
                     relay_proxy_guard = binding.guard;
                 }
@@ -582,7 +584,7 @@ impl AetherEndpoint {
         let allowed_peer_ids = Arc::new(RwLock::new(config.allowed_peer_ids.clone()));
         let active_relay_status = Arc::new(RwLock::new(initial_active_status));
         let (relay_switch_tx, _) = broadcast::channel(16);
-        let active_peers = Arc::new(RwLock::new(HashSet::new()));
+        let active_peers = Arc::new(RwLock::new(HashMap::new()));
 
         if config.allow_relay_fallback && !config.bind_loopback_only && effective_relays.len() >= 2
         {
@@ -595,6 +597,7 @@ impl AetherEndpoint {
                 relay_switch_tx.clone(),
                 memory_lookup.clone(),
                 Arc::clone(&active_peers),
+                selected_proxy_url,
             );
         }
 
@@ -649,7 +652,7 @@ impl AetherEndpoint {
     fn track_active_peer(&self, conn: &Connection) {
         let peer_id = conn.remote_id();
         if let Ok(mut guard) = self.active_peers.write() {
-            guard.insert(peer_id);
+            *guard.entry(peer_id).or_insert(0) += 1;
         }
         if let Some(active_url) = self.active_relay_url() {
             self.memory_lookup
@@ -660,7 +663,12 @@ impl AetherEndpoint {
         tokio::spawn(async move {
             let _ = watched.closed().await;
             if let Ok(mut guard) = peers_ref.write() {
-                guard.remove(&peer_id);
+                if let Some(count) = guard.get_mut(&peer_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        guard.remove(&peer_id);
+                    }
+                }
             }
         });
     }
@@ -1079,6 +1087,19 @@ impl AetherConnection {
 
     pub async fn closed(&self) {
         let _ = self.conn.closed().await;
+    }
+
+    /// If the remote peer explicitly closed the QUIC connection at the application layer
+    /// (e.g. Host "Force Disconnect" with code `0` or `CLOSE_CODE_UNAUTHORIZED`), returns
+    /// `Some((error_code, reason_utf8))`. Transport timeouts and network drops return `None`.
+    pub fn application_close_reason(&self) -> Option<(u32, String)> {
+        match self.conn.close_reason()? {
+            iroh::endpoint::ConnectionError::ApplicationClosed(app) => Some((
+                app.error_code.into_inner() as u32,
+                String::from_utf8_lossy(&app.reason).into_owned(),
+            )),
+            _ => None,
+        }
     }
 
     /// Snapshot live path mode (DirectP2p vs RelayFallback), RTT, recommended delivery mode, and MTU.

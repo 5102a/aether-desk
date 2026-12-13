@@ -360,6 +360,7 @@ pub(crate) struct AetherDeskApp {
     pub(crate) system_is_dark: bool,
     pub(crate) palette: AetherPalette,
     pub(crate) show_relay_token: bool,
+    pub(crate) backup_relays_draft: String,
     pub(crate) show_add_device_drawer: bool,
     pub(crate) show_add_peer_drawer: bool,
     pub(crate) show_share_qr_modal: bool,
@@ -531,6 +532,7 @@ impl AetherDeskApp {
         }
         let initial_local_dir = default_local_fs_dir();
         let initial_local_input = initial_local_dir.to_string_lossy().to_string();
+        let backup_relays_draft = config.backup_relay_urls.join(", ");
         let mut app = Self {
             rt_handle,
             proxy,
@@ -564,6 +566,7 @@ impl AetherDeskApp {
             system_is_dark: true,
             palette,
             show_relay_token: false,
+            backup_relays_draft,
             show_add_device_drawer: false,
             show_add_peer_drawer: false,
             show_share_qr_modal: false,
@@ -4285,6 +4288,7 @@ impl AetherDeskApp {
             }
             if !inv.backup_relays.is_empty() && self.config.backup_relay_urls.is_empty() {
                 self.config.backup_relay_urls = inv.backup_relays;
+                self.backup_relays_draft = self.config.backup_relay_urls.join(", ");
             }
             if !inv.relay_token.is_empty() && self.config.relay_token.trim().is_empty() {
                 self.config.relay_token = inv.relay_token;

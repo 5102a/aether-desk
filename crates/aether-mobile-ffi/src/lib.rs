@@ -601,10 +601,18 @@ impl AetherMobileCore {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        let relays = aether_core::transport::session::parse_relay_url_list(&relay_url);
+        let primary_relay = relays.first().cloned().unwrap_or_default();
+        let backup_relays = if relays.len() > 1 {
+            relays[1..].to_vec()
+        } else {
+            Vec::new()
+        };
         PairInvite {
             endpoint_id: self.local_endpoint_id(),
             device_name: name,
-            relay_url: relay_url.trim().to_string(),
+            relay_url: primary_relay,
+            backup_relays,
             os_hint: os_kind_label(mobile_os_kind()),
             ..Default::default()
         }
@@ -622,10 +630,18 @@ impl AetherMobileCore {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        let relays = aether_core::transport::session::parse_relay_url_list(&relay_url);
+        let primary_relay = relays.first().cloned().unwrap_or_default();
+        let backup_relays = if relays.len() > 1 {
+            relays[1..].to_vec()
+        } else {
+            Vec::new()
+        };
         PairInvite {
             endpoint_id: self.local_endpoint_id(),
             device_name: name,
-            relay_url: relay_url.trim().to_string(),
+            relay_url: primary_relay,
+            backup_relays,
             relay_token: if include_token {
                 relay_token.trim().to_string()
             } else {
@@ -1699,6 +1715,32 @@ enum MobileViewerCycleOutcome {
     Finished(String),
 }
 
+async fn wait_mobile_stop(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    loop {
+        if stop_rx.changed().await.is_err() || *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn is_mobile_intentional_remote_close(conn: &AetherConnection) -> Option<String> {
+    let (code, reason) = conn.application_close_reason()?;
+    if code == aether_core::transport::iroh_backend::CLOSE_CODE_UNAUTHORIZED {
+        return Some("远端拒绝连接（未在被控端授权列表中）".to_string());
+    }
+    if code == 0 {
+        return Some(if reason.is_empty() {
+            "被控端已主动断开连接".to_string()
+        } else {
+            format!("被控端已主动断开连接（{reason}）")
+        });
+    }
+    None
+}
+
 async fn dial_mobile_peer_for_handover(
     endpoint: AetherEndpoint,
     base_target: EndpointAddr,
@@ -1714,14 +1756,14 @@ async fn dial_mobile_peer_for_handover(
         }
         let connect_fut = endpoint.connect(dial_addr.clone());
         let attempt = tokio::select! {
-            _ = stop_rx.changed() => return None,
+            _ = wait_mobile_stop(&mut stop_rx) => return None,
             res = tokio::time::timeout(Duration::from_secs(4), connect_fut) => res,
         };
         if let Ok(Ok(conn)) = attempt {
             return Some(conn);
         }
         tokio::select! {
-            _ = stop_rx.changed() => return None,
+            _ = wait_mobile_stop(&mut stop_rx) => return None,
             _ = tokio::time::sleep(Duration::from_millis(400)) => {}
         }
     }
@@ -1781,6 +1823,12 @@ async fn run_mobile_viewer_pipeline(
     let mut auto_reconnect_streak: u32 = 0;
 
     let final_result: anyhow::Result<String> = loop {
+        if *stop_rx.borrow() {
+            if let Some(stale) = pre_connected.take() {
+                stale.close(0, b"mobile user disconnect");
+            }
+            break Ok("已主动断开连接".to_string());
+        }
         let conn = if let Some(ready) = pre_connected.take() {
             ready
         } else {
@@ -1796,7 +1844,7 @@ async fn run_mobile_viewer_pipeline(
                 Duration::from_secs(22)
             };
             tokio::select! {
-                _ = stop_rx.changed() => {
+                _ = wait_mobile_stop(&mut stop_rx) => {
                     break Ok("已取消连接".to_string());
                 }
                 res = tokio::time::timeout(dial_timeout, connect_fut) => {
@@ -1806,7 +1854,7 @@ async fn run_mobile_viewer_pipeline(
                             if is_handover && multi_relay_enabled && auto_reconnect_streak < 3 {
                                 auto_reconnect_streak += 1;
                                 tokio::select! {
-                                    _ = stop_rx.changed() => break Ok("已主动断开连接".to_string()),
+                                    _ = wait_mobile_stop(&mut stop_rx) => break Ok("已主动断开连接".to_string()),
                                     _ = tokio::time::sleep(Duration::from_millis(800)) => continue,
                                 }
                             }
@@ -1826,7 +1874,7 @@ async fn run_mobile_viewer_pipeline(
             }
         };
 
-        auto_reconnect_streak = 0;
+        let cycle_started_at = Instant::now();
         let outcome = run_mobile_viewer_single_connection(
             &endpoint,
             conn,
@@ -1848,12 +1896,21 @@ async fn run_mobile_viewer_pipeline(
         )
         .await;
 
+        if cycle_started_at.elapsed() >= Duration::from_secs(10) {
+            auto_reconnect_streak = 0;
+        }
+
         match outcome {
             Ok(MobileViewerCycleOutcome::HandoverReady {
                 new_conn,
                 switch_event,
             }) => {
+                if *stop_rx.borrow() {
+                    new_conn.close(0, b"mobile user disconnect");
+                    break Ok("已主动断开连接".to_string());
+                }
                 is_handover = true;
+                auto_reconnect_streak = 0;
                 pre_connected = Some(*new_conn);
                 pending_post_notice = Some(if switch_event.is_primary {
                     "已无感切回优先主中继".to_string()
@@ -1868,8 +1925,14 @@ async fn run_mobile_viewer_pipeline(
                 }
                 is_handover = true;
                 auto_reconnect_streak += 1;
-                callback.on_host_notice(1, "中继波动，正在自动切换备用中继恢复连接…".to_string());
-                let _ = tokio::time::timeout(Duration::from_secs(3), relay_switch_rx.recv()).await;
+                if !*stop_rx.borrow() {
+                    callback
+                        .on_host_notice(1, "中继波动，正在自动切换备用中继恢复连接…".to_string());
+                }
+                tokio::select! {
+                    _ = wait_mobile_stop(&mut stop_rx) => break Ok("已主动断开连接".to_string()),
+                    _ = tokio::time::timeout(Duration::from_secs(3), relay_switch_rx.recv()) => {}
+                }
                 pending_post_notice = Some("已自动切换中继并恢复连接".to_string());
                 continue;
             }
@@ -1882,7 +1945,7 @@ async fn run_mobile_viewer_pipeline(
                 {
                     auto_reconnect_streak += 1;
                     tokio::select! {
-                        _ = stop_rx.changed() => break Ok("已主动断开连接".to_string()),
+                        _ = wait_mobile_stop(&mut stop_rx) => break Ok("已主动断开连接".to_string()),
                         _ = tokio::time::sleep(Duration::from_millis(600)) => continue,
                     }
                 }
@@ -1946,13 +2009,25 @@ async fn run_mobile_viewer_single_connection(
         max_fps: 60,
     };
 
-    let session = match viewer_perform_handshake(&conn, viewer_cfg, caps, None).await {
-        Ok(s) => s,
-        Err(e) => {
-            conn.close(1, b"handshake error");
-            return Err(e.into());
+    let session = tokio::select! {
+        _ = wait_mobile_stop(stop_rx) => {
+            conn.close(0, b"mobile user disconnect");
+            return Ok(MobileViewerCycleOutcome::Finished("已主动断开连接".to_string()));
+        }
+        res = viewer_perform_handshake(&conn, viewer_cfg, caps, None) => match res {
+            Ok(s) => s,
+            Err(e) => {
+                conn.close(1, b"handshake error");
+                return Err(e.into());
+            }
         }
     };
+    if *stop_rx.borrow() {
+        conn.close(0, b"mobile user disconnect");
+        return Ok(MobileViewerCycleOutcome::Finished(
+            "已主动断开连接".to_string(),
+        ));
+    }
 
     let negotiated = session.negotiated;
     let disp_w = session.displays.first().map(|d| d.width).unwrap_or(1920);
@@ -2011,9 +2086,12 @@ async fn run_mobile_viewer_single_connection(
         if let Some(cmd) = saved_privacy_cmd.clone() {
             let _ = ctrl_out_tx.try_send(cmd);
         }
-        let primary_disp = session.displays.first().map(|d| d.display_id).unwrap_or(0);
+        let target_disp = match saved_select_display {
+            Some(ControlMessage::SelectDisplay { display_id }) => *display_id,
+            _ => session.displays.first().map(|d| d.display_id).unwrap_or(0),
+        };
         let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
-            display_id: primary_disp,
+            display_id: target_disp,
             reason: KeyframeReason::Initial,
         });
     }
@@ -2119,13 +2197,11 @@ async fn run_mobile_viewer_single_connection(
 
     loop {
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    end_reason = "已主动断开连接".to_string();
-                    conn.close(0, b"mobile user disconnect");
-                    cycle_outcome = Some(MobileViewerCycleOutcome::Finished(end_reason.clone()));
-                    break;
-                }
+            _ = wait_mobile_stop(stop_rx) => {
+                end_reason = "已主动断开连接".to_string();
+                conn.close(0, b"mobile user disconnect");
+                cycle_outcome = Some(MobileViewerCycleOutcome::Finished(end_reason.clone()));
+                break;
             }
             Ok(sw) = relay_switch_rx.recv() => {
                 let metrics = conn.link_metrics(0.0);
@@ -2231,7 +2307,10 @@ async fn run_mobile_viewer_single_connection(
                 }
             }
             dg = conn.read_datagram() => {
-                let raw = dg?;
+                let Ok(raw) = dg else {
+                    end_reason = "远端连接已断开".to_string();
+                    break;
+                };
                 last_peer_activity = Instant::now();
                 let Ok((hdr, _)) = DatagramHeader::decode(raw.clone()) else { continue };
                 match hdr.kind {
@@ -2354,6 +2433,31 @@ async fn run_mobile_viewer_single_connection(
         }
     }
 
+    if let Ok(mut g) = active_reliable_tx.write() {
+        *g = None;
+    }
+    if let Ok(mut g) = active_pointer_tx.write() {
+        *g = None;
+    }
+
+    let had_handover_in_flight = handover_task.is_some();
+    if cycle_outcome.is_none() && had_handover_in_flight && !*stop_rx.borrow() {
+        tokio::select! {
+            _ = wait_mobile_stop(stop_rx) => {
+                cycle_outcome = Some(MobileViewerCycleOutcome::Finished("已主动断开连接".to_string()));
+            }
+            maybe_ready = tokio::time::timeout(Duration::from_millis(500), handover_rx.recv()) => {
+                if let Ok(Some((new_conn, sw))) = maybe_ready {
+                    conn.close(0, b"mobile relay handover");
+                    cycle_outcome = Some(MobileViewerCycleOutcome::HandoverReady {
+                        new_conn: Box::new(new_conn),
+                        switch_event: sw,
+                    });
+                }
+            }
+        }
+    }
+
     if let Some(t) = handover_task.take() {
         t.abort();
     }
@@ -2364,6 +2468,11 @@ async fn run_mobile_viewer_single_connection(
     ctrl_rx_task.abort();
     if let Some(outcome) = cycle_outcome {
         return Ok(outcome);
+    }
+    if !had_handover_in_flight {
+        if let Some(intentional_reason) = is_mobile_intentional_remote_close(&conn) {
+            return Ok(MobileViewerCycleOutcome::Finished(intentional_reason));
+        }
     }
     if multi_relay_enabled && !*stop_rx.borrow() {
         return Ok(MobileViewerCycleOutcome::AutoReconnect {
@@ -2869,6 +2978,43 @@ mod tests {
         let parsed = parse_pair_uri(uri).expect("parse generated pair uri");
         assert_eq!(parsed.endpoint_id, core1.local_endpoint_id());
         assert_eq!(parsed.device_name, "Pixel 9");
+
+        // Multi-relay comma-joined URLs must round-trip cleanly into primary + backup_relay params.
+        let multi_uri = core1.build_pair_uri(
+            "https://primary.example.com,https://backup1.example.com,https://backup2.example.com"
+                .into(),
+        );
+        assert!(multi_uri.contains("backup_relay="));
+        let parsed_multi = parse_pair_uri(multi_uri).expect("parse multi-relay pair uri");
+        assert_eq!(
+            parsed_multi.relay_url,
+            "https://primary.example.com,https://backup1.example.com,https://backup2.example.com"
+        );
+        let share_uri = core1.build_share_uri(
+            "https://primary.example.com,https://backup1.example.com".into(),
+            "tok-1".into(),
+            true,
+        );
+        assert!(share_uri.contains("backup_relay="));
+        let parsed_share = parse_pair_uri(share_uri).expect("parse multi-relay share uri");
+        assert_eq!(
+            parsed_share.relay_url,
+            "https://primary.example.com,https://backup1.example.com"
+        );
+        assert_eq!(parsed_share.relay_token, "tok-1");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wait_mobile_stop_exits_immediately_when_sender_dropped() {
+        let (tx, mut rx) = watch::channel(false);
+        drop(tx);
+        let completed = tokio::time::timeout(Duration::from_millis(200), wait_mobile_stop(&mut rx))
+            .await
+            .is_ok();
+        assert!(
+            completed,
+            "dropped stop_tx must terminate wait_mobile_stop without spinning"
+        );
     }
 }

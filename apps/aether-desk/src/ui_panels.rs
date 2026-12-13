@@ -2547,6 +2547,7 @@ impl AetherDeskApp {
                     }
                     if self.config.backup_relay_urls.is_empty() && !inv.backup_relays.is_empty() {
                         self.config.backup_relay_urls = inv.backup_relays;
+                        self.backup_relays_draft = self.config.backup_relay_urls.join(", ");
                     }
                     if self.config.relay_token.trim().is_empty()
                         && !inv.relay_token.trim().is_empty()
@@ -6167,17 +6168,18 @@ impl AetherDeskApp {
                             .size(12.0)
                             .color(pal.text_secondary),
                     );
-                    let mut backup_joined = self.config.backup_relay_urls.join(", ");
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut backup_joined)
+                            egui::TextEdit::singleline(&mut self.backup_relays_draft)
                                 .desired_width(field_width)
                                 .hint_text("https://backup.example.com（多个用逗号分隔，主恢复后自动切回）"),
                         )
                         .changed()
                     {
                         self.config.backup_relay_urls =
-                            aether_core::transport::session::parse_relay_url_list(&backup_joined);
+                            aether_core::transport::session::parse_relay_url_list(
+                                &self.backup_relays_draft,
+                            );
                         changed = true;
                     }
                     ui.end_row();

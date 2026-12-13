@@ -11,7 +11,7 @@
 //!   notifies live sessions (`RelaySwitchEvent`) while keeping BOTH relays open during a grace
 //!   handover window, and finally removes the lower-priority relay.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -116,6 +116,34 @@ async fn resolve_relay_addrs(raw_url: &str) -> Option<(String, u16, bool, Vec<So
 ///   token verification is performed natively by `iroh` during Make-Before-Break before committing
 ///   any switch.
 pub async fn probe_relay_reachable(raw_url: &str, timeout: Duration) -> bool {
+    probe_relay_reachable_with_proxy(raw_url, timeout, None).await
+}
+
+/// Reachability probe that routes through `proxy_url` (HTTP CONNECT) when the endpoint uses a
+/// relay proxy or scoped VPN interface bridge, falling back to direct TCP/HTTP otherwise.
+pub(crate) async fn probe_relay_reachable_with_proxy(
+    raw_url: &str,
+    timeout: Duration,
+    proxy_url: Option<&Url>,
+) -> bool {
+    if let Some(proxy) = proxy_url {
+        let Ok(parsed) = Url::parse(raw_url.trim()) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str().map(|h| h.trim_matches(['[', ']'])) else {
+            return false;
+        };
+        let Some(port) = parsed.port_or_known_default() else {
+            return false;
+        };
+        return tokio::time::timeout(
+            timeout,
+            crate::relay_dialer::probe_http_connect_proxy(proxy, host, port),
+        )
+        .await
+        .unwrap_or(false);
+    }
+
     let Some((host, _port, is_https, addrs)) =
         tokio::time::timeout(timeout, resolve_relay_addrs(raw_url))
             .await
@@ -334,11 +362,13 @@ impl RelayPriorityTracker {
         }
     }
 
-    /// Record that an attempted switch to `target_index` failed (e.g., TLS/auth rejected by `iroh`).
-    pub(crate) fn abort_switch(&mut self, target_index: usize) {
+    /// Record that an attempted switch to `target_index` failed (e.g., TLS/auth rejected by `iroh`),
+    /// resetting its recovery streak and starting the cooldown window to prevent tight retry loops.
+    pub(crate) fn abort_switch(&mut self, target_index: usize, now: Instant) {
         if target_index < self.recovery_hits.len() {
             self.recovery_hits[target_index] = 0;
         }
+        self.last_switch_at = Some(now);
     }
 }
 
@@ -374,12 +404,12 @@ async fn wait_relay_authenticated(
 /// Refresh `MemoryLookup` for all active peers so `iroh` knows they can be reached over `relay_url`.
 fn advertise_relay_to_memory_lookup(
     memory_lookup: &MemoryLookup,
-    active_peers: &Arc<RwLock<HashSet<EndpointId>>>,
+    active_peers: &Arc<RwLock<HashMap<EndpointId, usize>>>,
     relay_url: &RelayUrl,
 ) {
     let peers: Vec<EndpointId> = active_peers
         .read()
-        .map(|g| g.iter().copied().collect())
+        .map(|g| g.keys().copied().collect())
         .unwrap_or_default();
     for peer_id in peers {
         memory_lookup
@@ -399,7 +429,8 @@ pub(crate) fn spawn_relay_failover_supervisor(
     active_status: Arc<RwLock<Option<ActiveRelayStatus>>>,
     switch_tx: broadcast::Sender<RelaySwitchEvent>,
     memory_lookup: MemoryLookup,
-    active_peers: Arc<RwLock<HashSet<EndpointId>>>,
+    active_peers: Arc<RwLock<HashMap<EndpointId, usize>>>,
+    proxy_url: Option<Url>,
 ) {
     if servers.len() <= 1 {
         return;
@@ -428,6 +459,8 @@ pub(crate) fn spawn_relay_failover_supervisor(
         ticker.tick().await;
 
         let mut status_watcher = endpoint.home_relay_status();
+        let mut prev_active_connected = false;
+        let mut last_eval_at = Instant::now() - probe_interval;
 
         loop {
             tokio::select! {
@@ -440,13 +473,20 @@ pub(crate) fn spawn_relay_failover_supervisor(
                     if res.is_err() {
                         break;
                     }
-                    // Only wake early when the active relay just dropped offline.
+                    // Only wake early on a falling edge (connected -> disconnected) with debounce,
+                    // so transient startup/reconnect events cannot exhaust failover_threshold.
                     let active_url = &parsed_relays[tracker.active_index()].0;
                     let still_up = status_watcher
                         .get()
                         .iter()
                         .any(|s| s.url() == active_url && s.is_connected());
                     if still_up {
+                        prev_active_connected = true;
+                        continue;
+                    }
+                    if !prev_active_connected
+                        || last_eval_at.elapsed() < Duration::from_millis(500)
+                    {
                         continue;
                     }
                 }
@@ -458,6 +498,8 @@ pub(crate) fn spawn_relay_failover_supervisor(
                 .get()
                 .iter()
                 .any(|s| s.url() == active_url && s.is_connected());
+            prev_active_connected = active_connected;
+            last_eval_at = Instant::now();
 
             // Probe active relay + all higher-priority relays (plus backups when active is down).
             let mut probe_results: Vec<Option<bool>> = vec![None; parsed_relays.len()];
@@ -469,8 +511,13 @@ pub(crate) fn spawn_relay_failover_supervisor(
             let mut handles = Vec::with_capacity(indices_to_probe.len());
             for idx in indices_to_probe {
                 let url_str = parsed_relays[idx].0.to_string();
+                let proxy_c = proxy_url.clone();
                 handles.push(tokio::spawn(async move {
-                    (idx, probe_relay_reachable(&url_str, probe_timeout).await)
+                    (
+                        idx,
+                        probe_relay_reachable_with_proxy(&url_str, probe_timeout, proxy_c.as_ref())
+                            .await,
+                    )
                 }));
             }
             for h in handles {
@@ -487,8 +534,17 @@ pub(crate) fn spawn_relay_failover_supervisor(
                 let mut backup_handles = Vec::new();
                 for (idx, (relay_url, _)) in parsed_relays.iter().enumerate().skip(active_idx + 1) {
                     let url_str = relay_url.to_string();
+                    let proxy_c = proxy_url.clone();
                     backup_handles.push(tokio::spawn(async move {
-                        (idx, probe_relay_reachable(&url_str, probe_timeout).await)
+                        (
+                            idx,
+                            probe_relay_reachable_with_proxy(
+                                &url_str,
+                                probe_timeout,
+                                proxy_c.as_ref(),
+                            )
+                            .await,
+                        )
                     }));
                 }
                 for h in backup_handles {
@@ -507,7 +563,7 @@ pub(crate) fn spawn_relay_failover_supervisor(
                 continue;
             };
 
-            let (old_url, _) = parsed_relays[active_idx].clone();
+            let (old_url, old_cfg) = parsed_relays[active_idx].clone();
             let (new_url, new_cfg) = parsed_relays[target_index].clone();
             info!(
                 from = %old_url,
@@ -517,8 +573,12 @@ pub(crate) fn spawn_relay_failover_supervisor(
                 "initiating Make-Before-Break priority relay switch"
             );
 
-            // Step 1 (MAKE): Insert target relay alongside old relay.
+            // Step 1 (MAKE + PROMOTE): Insert target relay and remove old relay from RelayMap so
+            // iroh immediately selects target_url as preferred home relay instead of staying stuck
+            // on old_url due to net_report's 2/3 RTT hysteresis. Existing active relay traffic
+            // stays alive during iroh's inactive cleanup window while we verify and hand over.
             endpoint.insert_relay(new_url.clone(), new_cfg).await;
+            let removed_old = endpoint.remove_relay(&old_url).await;
 
             // Step 2 (VERIFY): Confirm target relay authenticates and comes online via iroh.
             let verify_timeout = Duration::from_secs(5).max(probe_timeout);
@@ -526,16 +586,20 @@ pub(crate) fn spawn_relay_failover_supervisor(
                 warn!(
                     target = %new_url,
                     error = %err,
-                    "aborting relay switch; target relay did not authenticate, staying on current relay"
+                    "aborting relay switch; target relay did not authenticate, rolling back to previous relay"
                 );
+                endpoint
+                    .insert_relay(old_url.clone(), removed_old.unwrap_or(old_cfg))
+                    .await;
                 endpoint.remove_relay(&new_url).await;
-                tracker.abort_switch(target_index);
+                tracker.abort_switch(target_index, Instant::now());
                 continue;
             }
 
             // Step 3 (BRIDGE): Advertise target relay to MemoryLookup & notify live sessions.
             advertise_relay_to_memory_lookup(&memory_lookup, &active_peers, &new_url);
             tracker.commit_switch(target_index, Instant::now());
+            prev_active_connected = true;
 
             if let Ok(mut guard) = active_status.write() {
                 let prev_count = guard.as_ref().map(|s| s.switch_count).unwrap_or(0);
@@ -557,9 +621,8 @@ pub(crate) fn spawn_relay_failover_supervisor(
                 reason,
             });
 
-            // Step 4 (GRACE OVERLAP): For failback (old relay still healthy), keep BOTH relays
-            // open during the handover grace window so Host & Viewer seamlessly migrate live
-            // relay streams without dropping the session.
+            // Step 4 (GRACE OVERLAP): Give Host & Viewer time to complete seamless handover before
+            // the next supervisor evaluation cycle begins.
             if matches!(reason, RelaySwitchReason::Failback) && !handover_grace.is_zero() {
                 tokio::select! {
                     _ = endpoint.closed() => break,
@@ -567,8 +630,6 @@ pub(crate) fn spawn_relay_failover_supervisor(
                 }
             }
 
-            // Step 5 (BREAK): Remove old relay so iroh pins home relay strictly onto target.
-            endpoint.remove_relay(&old_url).await;
             info!(
                 active = %new_url,
                 removed = %old_url,
@@ -679,6 +740,53 @@ mod tests {
         );
         tracker.commit_switch(0, t0 + Duration::from_secs(20));
         assert_eq!(tracker.active_index(), 0);
+    }
+
+    #[test]
+    fn abort_switch_enforces_cooldown_before_retrying_failback() {
+        let policy = RelayFailoverPolicy {
+            failover_threshold: 1,
+            failback_threshold: 2,
+            min_switch_cooldown_ms: 15_000,
+            ..Default::default()
+        };
+        let mut tracker = RelayPriorityTracker::new(2, 1, policy);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            tracker.evaluate(t0, true, &[Some(true), Some(true)]),
+            SwitchDecision::Stay
+        );
+        assert_eq!(
+            tracker.evaluate(t0 + Duration::from_secs(2), true, &[Some(true), Some(true)]),
+            SwitchDecision::Switch {
+                target_index: 0,
+                reason: RelaySwitchReason::Failback,
+            }
+        );
+
+        // Simulated auth failure must reset recovery hits AND start cooldown.
+        tracker.abort_switch(0, t0 + Duration::from_secs(2));
+        assert_eq!(
+            tracker.evaluate(t0 + Duration::from_secs(4), true, &[Some(true), Some(true)]),
+            SwitchDecision::Stay
+        );
+        assert_eq!(
+            tracker.evaluate(t0 + Duration::from_secs(6), true, &[Some(true), Some(true)]),
+            SwitchDecision::Stay,
+            "failback must remain suppressed inside cooldown after abort_switch"
+        );
+        assert_eq!(
+            tracker.evaluate(
+                t0 + Duration::from_secs(18),
+                true,
+                &[Some(true), Some(true)]
+            ),
+            SwitchDecision::Switch {
+                target_index: 0,
+                reason: RelaySwitchReason::Failback,
+            }
+        );
     }
 
     #[tokio::test]
