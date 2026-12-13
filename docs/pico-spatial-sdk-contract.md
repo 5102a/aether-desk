@@ -62,7 +62,7 @@ val slot = client.connectSlot(
         relayUrl = primaryRelayUrl,
         relayToken = primaryRelayToken,
         backupRelayUrls = listOf(backupRelayUrl), // 可选：需要支持多中继的 Rust FFI
-        backupRelayTokens = listOf(),             // 可选：留空继承 primaryRelayToken，或按序填独立 Token
+        backupRelayTokens = listOf(),             // 可选：空列表仅可共享已绑定的裸主令牌，显式列表按位传入
         qualityPreset = "coding_sharp",           // "coding_sharp" | "smooth" | "bandwidth_saver"
         targetFps = 60,
     ),
@@ -77,7 +77,7 @@ val slot = client.connectSlot(
   ```
 - **释放**：单窗口关闭调用 `client.closeSlot(slotId)`；`client.closeAll()` 只清空窗口。应用退出调用 `client.close()` 同时释放核心。
 
-多中继必须使用同版本、支持按位置解析令牌的 Rust FFI。升级时先完整重编原生库，不得复用旧版单中继库。主地址串支持逗号、分号或换行分隔。传入一个共享令牌，或为每个原始地址提供一个令牌槽（含空地址和重复地址）。每个备用列表元素只允许一个值。备用令牌留空会继承已绑定的主令牌，应仅对受信的同凭据中继使用。无法无歧义编码的配置会被拒绝。
+多中继必须使用同版本、支持按位置解析令牌的 Rust FFI。升级时先完整重编原生库，不得复用旧版单中继库。主地址串支持逗号、分号或换行分隔。未带分隔符的单个主令牌可在主地址组内共享。多个主令牌按原始地址的位置配对，空地址和重复地址也占位。每个备用列表元素只允许一个值。只有备用令牌列表为空、主地址已绑定且主令牌是单个共享值时，备用地址才可沿用它。仅对受信且使用相同凭据的中继启用共享。显式令牌列表的空位和缺项均表示无令牌。无法无歧义编码的配置会被拒绝。
 
 ### 3.2 单窗口流与交互：`AetherStreamSlot`
 
