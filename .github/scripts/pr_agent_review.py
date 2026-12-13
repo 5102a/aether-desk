@@ -86,11 +86,13 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
             response = conn.getresponse()
             status = response.status
             if status == 200:
-                if data and path.endswith("/v1/chat/completions"):
-                    # Initial review, verification and proposals share the same decision parser.
-                    limit = MODEL_ENVELOPE_BYTES
-                payload = response.read(limit + 1)
-                require(len(payload) <= limit, "response_too_large")
+                # Only the validated primary review may carry larger provider metadata.
+                wire_limit = 1_048_576 if review_call is True else limit
+                payload = response.read(wire_limit + 1)
+                require(len(payload) <= wire_limit, "response_too_large")
+                if review_call is True:
+                    remaining = getattr(response, "length", None)
+                    require(type(remaining) is not int or remaining == 0, "incomplete_response")
                 return json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
             require(data, "github_http")
             require(status != 400, "model_bad_request")
@@ -356,6 +358,8 @@ path 为原路径。line 必须取自该文件的 right_lines，即新版本有�
 即使 right_lines 为空也要审查该文件并记录覆盖。severity 取 high、medium 或 low，
 trigger、impact、fix、test 分别写触发条件、影响、可执行的修复思路和验收断言。
 四段各用 3 至 300 字中文单行纯文本，允许英文标识符、数字、中文标点，禁止网址、命令、代码、Markdown、提及和引用。
+路径与行号分别填在 path 和 line。四段说明优先使用中文标点。整数省略千位分隔符，小数和百分比可写成“一点五”和“百分之二点五”。
+用中文准确转述运算关系，保留原数值、精度、单位和比较方向。无法安全准确表达时返回 pending。
 本轮职责："""
 
 
@@ -384,8 +388,6 @@ def config():
     return target.netloc, path + "/chat/completions", key, roles, aliases
 
 
-MODEL_ENVELOPE_BYTES = 1_048_576
-MODEL_CONTENT_BYTES = 128_000
 REVIEW_MAX_TOKENS = 12288
 
 
@@ -432,9 +434,13 @@ def model_json(answer, expected, effort, budget=3000):
             "incomplete_response")
     require("content" in message, "missing_content")
     content = message.get("content")
-    require(isinstance(content, str) and content.strip(), "empty_model_json")
-    require(len(content.encode("utf-8")) <= MODEL_CONTENT_BYTES, "response_too_large")
+    require(isinstance(content, str), "empty_model_json")
+    try:
+        require(len(content.encode("utf-8")) <= 128_000, "response_too_large")
+    except UnicodeEncodeError:
+        raise Pending("invalid_model_json") from None
     content = content.strip()
+    require(content, "empty_model_json")
     # One envelope is accepted. Never scan prose for an embedded object.
     fenced = re.fullmatch(r"`{3}(?:json)?\s*\n(.*)\n`{3}", content, re.S)
     try:
