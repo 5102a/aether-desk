@@ -245,6 +245,41 @@ use crate::TransportError;
 /// QUIC application error code sent when Host rejects a peer not in `allowed_peer_ids`.
 pub const CLOSE_CODE_UNAUTHORIZED: u32 = 403;
 
+/// A replacement only authorizes an already prepared handover, never a fresh reconnect.
+pub const CLOSE_CODE_REPLACED: u32 = 0xAE02;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DesktopSessionState {
+    #[default]
+    Running,
+    Replaced,
+    Stopped,
+}
+
+impl DesktopSessionState {
+    pub fn replace_if_running(&mut self) -> bool {
+        if *self != Self::Running {
+            return false;
+        }
+        *self = Self::Replaced;
+        true
+    }
+
+    pub fn close_code(self) -> u32 {
+        if self == Self::Replaced {
+            CLOSE_CODE_REPLACED
+        } else {
+            0
+        }
+    }
+}
+
+pub fn is_terminal_peer_close(code: u32, replacement_ready: bool) -> bool {
+    code == 0
+        || code == CLOSE_CODE_UNAUTHORIZED
+        || (code == CLOSE_CODE_REPLACED && !replacement_ready)
+}
+
 /// QUIC stream reset code used on `RelayFallback` when a newer frame cancels an obsolete frame.
 pub const STREAM_RESET_SUPERSEDED_FRAME: u32 = 0xAE01;
 
@@ -420,6 +455,7 @@ pub struct AetherEndpoint {
     relay_switch_tx: broadcast::Sender<RelaySwitchEvent>,
     memory_lookup: MemoryLookup,
     active_peers: Arc<RwLock<HashMap<EndpointId, usize>>>,
+    _relay_supervisor: Option<Arc<crate::relay_failover::RelaySupervisor>>,
     _relay_proxy: Option<Arc<crate::relay_dialer::RelayProxyGuard>>,
 }
 
@@ -451,10 +487,8 @@ impl AetherEndpoint {
         // When multiple relays are configured in priority order, probe concurrently to start on
         // the highest-priority reachable relay (e.g. primary GCP SG, falling back immediately to
         // SG VPS if primary is down).
-        let initial_relay_idx = if config.allow_relay_fallback
-            && !config.bind_loopback_only
-            && effective_relays.len() >= 2
-        {
+        let supervise = config.can_probe_relays(effective_relays.len());
+        let initial_relay_idx = if supervise {
             let probe_timeout =
                 Duration::from_millis(config.relay_failover.probe_timeout_ms.clamp(500, 2_000));
             let idx = select_initial_relay_index(&effective_relays, probe_timeout).await;
@@ -586,8 +620,7 @@ impl AetherEndpoint {
         let (relay_switch_tx, _) = broadcast::channel(16);
         let active_peers = Arc::new(RwLock::new(HashMap::new()));
 
-        if config.allow_relay_fallback && !config.bind_loopback_only && effective_relays.len() >= 2
-        {
+        let relay_supervisor = if supervise {
             spawn_relay_failover_supervisor(
                 endpoint.clone(),
                 effective_relays,
@@ -598,8 +631,10 @@ impl AetherEndpoint {
                 memory_lookup.clone(),
                 Arc::clone(&active_peers),
                 selected_proxy_url,
-            );
-        }
+            )
+        } else {
+            None
+        };
 
         Ok(Self {
             endpoint,
@@ -610,6 +645,7 @@ impl AetherEndpoint {
             relay_switch_tx,
             memory_lookup,
             active_peers,
+            _relay_supervisor: relay_supervisor,
             _relay_proxy: relay_proxy_guard,
         })
     }
@@ -2066,6 +2102,19 @@ mod tests {
         h_conn.close(0, b"done");
         viewer.close().await;
         host.close().await;
+    }
+
+    #[test]
+    fn an_explicit_stop_takes_precedence_over_replacement() {
+        let mut state = DesktopSessionState::Running;
+        assert!(state.replace_if_running());
+        assert_eq!(state.close_code(), CLOSE_CODE_REPLACED);
+        assert!(!is_terminal_peer_close(state.close_code(), true));
+        assert!(is_terminal_peer_close(state.close_code(), false));
+        state = DesktopSessionState::Stopped;
+        assert!(!state.replace_if_running());
+        assert!(is_terminal_peer_close(state.close_code(), true));
+        assert!(is_terminal_peer_close(CLOSE_CODE_UNAUTHORIZED, true));
     }
 
     #[tokio::test]

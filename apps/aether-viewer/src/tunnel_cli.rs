@@ -1068,9 +1068,9 @@ pub(crate) async fn resolve_and_bind_client(
             }
             if relay_urls.is_empty() && !cfg.relay_url.trim().is_empty() {
                 relay_urls.push(cfg.relay_url.trim().to_string());
-            }
-            if relay_token.is_none() && !cfg.relay_token.trim().is_empty() {
-                relay_token = Some(cfg.relay_token.trim().to_string());
+                if relay_token.is_none() && !cfg.relay_token.trim().is_empty() {
+                    relay_token = Some(cfg.relay_token.clone());
+                }
             }
         }
     }

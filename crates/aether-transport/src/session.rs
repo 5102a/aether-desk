@@ -83,44 +83,51 @@ impl Default for RelayFailoverPolicy {
     }
 }
 
-/// Split a single or multi-relay string (comma, semicolon, or newline delimited) into ordered,
-/// deduplicated relay URLs while preserving priority order.
-pub fn parse_relay_url_list(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for piece in raw.split([',', ';', '\n', '\r']) {
-        let trimmed = piece.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !out
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
-        {
-            out.push(trimmed.to_string());
-        }
+/// Keep the original spelling for display, but compare the same addresses that iroh inserts.
+fn same_relay(left: &str, right: &str) -> bool {
+    match (
+        left.parse::<crate::RelayUrl>(),
+        right.parse::<crate::RelayUrl>(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => left == right,
     }
-    out
 }
 
-/// Parse an optional token string that may either be a single shared token or a comma/newline
-/// aligned list of tokens corresponding to [`parse_relay_url_list`].
-pub fn parse_relay_token_list(raw: &str) -> Vec<Option<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    // Count Windows CRLF once. Empty fields are significant for positional credentials.
+fn relay_fields(raw: &str) -> Vec<String> {
     raw.replace("\r\n", "\n")
         .split([',', ';', '\n', '\r'])
-        .map(|s| {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t.to_string())
-            }
-        })
+        .map(|s| s.trim().to_string())
         .collect()
+}
+
+/// Split a relay list and retain only the first spelling of each endpoint.
+pub fn parse_relay_url_list(raw: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for url in relay_fields(raw) {
+        if !url.is_empty() && !urls.iter().any(|other| same_relay(other, &url)) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+/// A single value is shared. In a list, empty and missing positions stay unauthenticated.
+pub fn parse_relay_token_list(raw: &str) -> Vec<Option<String>> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    relay_fields(raw)
+        .into_iter()
+        .map(|s| (!s.is_empty()).then_some(s))
+        .collect()
+}
+
+fn token_at(tokens: &[Option<String>], index: usize) -> Option<String> {
+    tokens
+        .get(if tokens.len() == 1 { 0 } else { index })
+        .cloned()
+        .flatten()
 }
 
 /// Transport configuration shared by Host, Desktop Viewer, and Mobile FFI SDK.
@@ -180,49 +187,57 @@ impl Default for TransportConfig {
 }
 
 impl TransportConfig {
-    /// Resolve the effective priority-ordered list of configured private relay servers.
-    ///
-    /// Priority order:
-    /// 1. Explicit [`Self::relay_servers`] entries (index 0 = highest priority), inheriting
-    ///    [`Self::relay_auth_token`] when an entry omits its own `auth_token`.
-    /// 2. Any additional URLs present in [`Self::relay_urls`] (supporting comma/newline-separated
-    ///    multi-URL strings for CLI/FFI ergonomics), deduplicated case-insensitively.
-    pub fn effective_relay_servers(&self) -> Vec<RelayServerConfig> {
-        // Host and viewer CLI callers can supply the delimited token list directly.
-        let tokens = parse_relay_token_list(self.relay_auth_token.as_deref().unwrap_or_default());
+    /// Environment proxy selection belongs to iroh. Never perform out-of-band probes in that mode.
+    pub(crate) fn can_probe_relays(&self, count: usize) -> bool {
+        self.allow_relay_fallback
+            && !self.bind_loopback_only
+            && !self.respect_env_proxy
+            && count >= 2
+    }
 
-        let mut out: Vec<RelayServerConfig> = Vec::new();
-        let mut push_unique = |url: &str, token: Option<String>| {
-            let clean = url.trim();
-            if clean.is_empty() {
-                return;
-            }
-            if out
-                .iter()
-                .any(|existing| existing.url.eq_ignore_ascii_case(clean))
-            {
-                return;
-            }
-            let effective_token = token
-                .or_else(|| tokens.get(out.len()).cloned().flatten())
-                .or_else(|| tokens.first().cloned().flatten());
-            out.push(RelayServerConfig {
-                url: clean.to_string(),
-                auth_token: effective_token,
-            });
+    /// Parse and bind positional fields before dropping duplicate or empty addresses.
+    pub fn configure_relays(&mut self, urls: Vec<String>, raw_token: &str) {
+        self.relay_servers.clear();
+        self.relay_urls = urls;
+        self.relay_auth_token = Some(raw_token.to_string());
+        self.relay_servers = self.effective_relay_servers();
+        self.relay_urls = self.relay_servers.iter().map(|s| s.url.clone()).collect();
+        let tokens = parse_relay_token_list(raw_token);
+        self.relay_auth_token = match tokens.as_slice() {
+            [shared] => shared.clone(),
+            _ => None,
         };
+        if !self.relay_servers.is_empty() {
+            self.use_default_public_relays = false;
+        }
+    }
 
-        for entry in &self.relay_servers {
-            let local = parse_relay_token_list(entry.auth_token.as_deref().unwrap_or_default());
-            for (i, u) in parse_relay_url_list(&entry.url).into_iter().enumerate() {
-                let token = local.get(i).or_else(|| local.first()).cloned().flatten();
-                push_unique(&u, token);
+    /// Explicit relay entries take precedence over the legacy CLI list.
+    pub fn effective_relay_servers(&self) -> Vec<RelayServerConfig> {
+        let defaults = parse_relay_token_list(self.relay_auth_token.as_deref().unwrap_or_default());
+        let mut out: Vec<RelayServerConfig> = Vec::new();
+        let mut index = 0;
+        let mut add = |raw: &str, explicit: Option<&str>| {
+            let local = parse_relay_token_list(explicit.unwrap_or_default());
+            for (i, url) in relay_fields(raw).into_iter().enumerate() {
+                let slot = index;
+                index += 1;
+                if url.is_empty() || out.iter().any(|existing| same_relay(&existing.url, &url)) {
+                    continue;
+                }
+                let auth_token = if explicit.is_some() {
+                    token_at(&local, i)
+                } else {
+                    token_at(&defaults, slot)
+                };
+                out.push(RelayServerConfig { url, auth_token });
             }
+        };
+        for entry in &self.relay_servers {
+            add(&entry.url, entry.auth_token.as_deref());
         }
         for raw in &self.relay_urls {
-            for u in parse_relay_url_list(raw) {
-                push_unique(&u, None);
-            }
+            add(raw, None);
         }
         out
     }
@@ -328,6 +343,42 @@ mod tests {
         let servers = cfg.effective_relay_servers();
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].auth_token.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn positional_credentials_are_not_shared_and_aliases_keep_first_entry() {
+        let mut cfg = TransportConfig {
+            relay_urls: vec![
+                "https://a.example,https://b.example,https://c.example,https://d.example".into(),
+            ],
+            relay_auth_token: Some("alpha,,gamma".into()),
+            ..Default::default()
+        };
+        let servers = cfg.effective_relay_servers();
+        assert_eq!(servers[0].auth_token.as_deref(), Some("alpha"));
+        assert_eq!(servers[1].auth_token, None);
+        assert_eq!(servers[2].auth_token.as_deref(), Some("gamma"));
+        assert_eq!(servers[3].auth_token, None);
+        cfg.relay_urls = vec!["https://A.example,https://a.example/,https://c.example".into()];
+        let servers = cfg.effective_relay_servers();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].auth_token.as_deref(), Some("alpha"));
+        assert_eq!(servers[1].auth_token.as_deref(), Some("gamma"));
+        cfg.relay_auth_token = Some("shared".into());
+        assert!(cfg
+            .effective_relay_servers()
+            .iter()
+            .all(|s| s.auth_token.as_deref() == Some("shared")));
+    }
+
+    #[test]
+    fn environment_proxy_and_loopback_disable_active_probes() {
+        let mut config = TransportConfig::default();
+        assert!(config.can_probe_relays(2));
+        assert!(!config.can_probe_relays(1));
+        config.respect_env_proxy = true;
+        assert!(!config.can_probe_relays(2));
+        assert!(!TransportConfig::loopback().can_probe_relays(3));
     }
 
     #[test]

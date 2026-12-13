@@ -2542,17 +2542,8 @@ impl AetherDeskApp {
         {
             match PairInvite::parse_uri(&raw) {
                 Ok(inv) => {
-                    if self.config.relay_url.trim().is_empty() && !inv.relay_url.trim().is_empty() {
-                        self.config.relay_url = inv.relay_url;
-                    }
-                    if self.config.backup_relay_urls.is_empty() && !inv.backup_relays.is_empty() {
-                        self.config.backup_relay_urls = inv.backup_relays;
+                    if self.config.adopt_invite_relays(&inv) {
                         self.backup_relays_draft = self.config.backup_relay_urls.join(", ");
-                    }
-                    if self.config.relay_token.trim().is_empty()
-                        && !inv.relay_token.trim().is_empty()
-                    {
-                        self.config.relay_token = inv.relay_token;
                     }
                     if self.connect_direct_addr.trim().is_empty()
                         && !inv.direct_addr.trim().is_empty()

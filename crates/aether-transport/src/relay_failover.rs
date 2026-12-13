@@ -202,17 +202,15 @@ pub async fn select_initial_relay_index(servers: &[RelayServerConfig], timeout: 
         return 0;
     }
 
-    let mut handles = Vec::with_capacity(servers.len());
+    let mut handles = tokio::task::JoinSet::new();
     for (idx, server) in servers.iter().enumerate() {
         let url = server.url.clone();
-        handles.push(tokio::spawn(async move {
-            (idx, probe_relay_reachable(&url, timeout).await)
-        }));
+        handles.spawn(async move { (idx, probe_relay_reachable(&url, timeout).await) });
     }
 
     let mut results = vec![false; servers.len()];
-    for h in handles {
-        if let Ok((idx, ok)) = h.await {
+    while let Some(h) = handles.join_next().await {
+        if let Ok((idx, ok)) = h {
             if idx < results.len() {
                 results[idx] = ok;
             }
@@ -272,6 +270,17 @@ impl RelayPriorityTracker {
         self.active_index
     }
 
+    fn pick_candidate(&mut self, candidates: impl Iterator<Item = usize> + Clone) -> Option<usize> {
+        let mut available = candidates;
+        let target = available.clone().find(|&i| !self.rejected[i]);
+        if target.is_some() {
+            return target;
+        }
+        let first = available.next()?;
+        self.rejected.fill(false);
+        Some(first)
+    }
+
     /// Evaluate one health-check round.
     ///
     /// `probe_results[i]` is `Some(true)` if relay `i` passed health check, `Some(false)` if it
@@ -317,14 +326,11 @@ impl RelayPriorityTracker {
         let fail_thresh = self.policy.failover_threshold.max(1);
         if self.active_failures >= fail_thresh {
             // Pick highest-priority healthy alternative (prefer higher priority first, then backups).
-            let mut available = (0..self.relay_count).filter(|&i| {
-                i != self.active_index && probe_results.get(i).copied().flatten() == Some(true)
-            });
-            let target = available.clone().find(|&i| !self.rejected[i]).or_else(|| {
-                // All reachable alternatives failed. Start a new pass in priority order.
-                self.rejected.fill(false);
-                available.next()
-            });
+            let active = self.active_index;
+            let target =
+                self.pick_candidate((0..self.relay_count).filter(|&i| {
+                    i != active && probe_results.get(i).copied().flatten() == Some(true)
+                }));
             if let Some(target_index) = target {
                 let reason = if target_index < self.active_index {
                     RelaySwitchReason::Failback
@@ -346,9 +352,13 @@ impl RelayPriorityTracker {
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown);
             if cooldown_ready {
                 let rec_thresh = self.policy.failback_threshold.max(1);
-                if let Some(target_index) =
-                    (0..self.active_index).find(|&i| self.recovery_hits[i] >= rec_thresh)
-                {
+                let ready: Vec<_> = (0..self.active_index)
+                    .filter(|&i| {
+                        self.recovery_hits[i] >= rec_thresh
+                            && probe_results.get(i) == Some(&Some(true))
+                    })
+                    .collect();
+                if let Some(target_index) = self.pick_candidate(ready.into_iter()) {
                     return SwitchDecision::Switch {
                         target_index,
                         reason: RelaySwitchReason::Failback,
@@ -426,6 +436,15 @@ fn advertise_relay_to_memory_lookup(
     }
 }
 
+/// Shared only by application endpoint handles. The background task itself owns no guard.
+pub(crate) struct RelaySupervisor(tokio::task::AbortHandle);
+
+impl Drop for RelaySupervisor {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Spawn the background priority relay supervisor for an `AetherEndpoint`.
 /// Exits automatically when `endpoint.closed()` completes.
 // reason: internal supervisor wiring explicit endpoint state handles
@@ -440,9 +459,9 @@ pub(crate) fn spawn_relay_failover_supervisor(
     memory_lookup: MemoryLookup,
     active_peers: Arc<RwLock<HashMap<EndpointId, usize>>>,
     proxy_url: Option<Url>,
-) {
+) -> Option<Arc<RelaySupervisor>> {
     if servers.len() <= 1 {
-        return;
+        return None;
     }
 
     let parsed_relays: Vec<(RelayUrl, Arc<RelayConfig>)> = servers
@@ -450,10 +469,10 @@ pub(crate) fn spawn_relay_failover_supervisor(
         .filter_map(|s| build_relay_config(s).ok())
         .collect();
     if parsed_relays.len() <= 1 {
-        return;
+        return None;
     }
 
-    tokio::spawn(async move {
+    let supervisor = tokio::spawn(async move {
         let probe_interval = Duration::from_millis(policy.probe_interval_ms.max(1_000));
         let probe_timeout = Duration::from_millis(policy.probe_timeout_ms.max(500));
         let handover_grace = Duration::from_millis(policy.handover_grace_ms);
@@ -517,20 +536,20 @@ pub(crate) fn spawn_relay_failover_supervisor(
                 indices_to_probe.extend((active_idx + 1)..parsed_relays.len());
             }
 
-            let mut handles = Vec::with_capacity(indices_to_probe.len());
+            let mut handles = tokio::task::JoinSet::new();
             for idx in indices_to_probe {
                 let url_str = parsed_relays[idx].0.to_string();
                 let proxy_c = proxy_url.clone();
-                handles.push(tokio::spawn(async move {
+                handles.spawn(async move {
                     (
                         idx,
                         probe_relay_reachable_with_proxy(&url_str, probe_timeout, proxy_c.as_ref())
                             .await,
                     )
-                }));
+                });
             }
-            for h in handles {
-                if let Ok((idx, ok)) = h.await {
+            while let Some(h) = handles.join_next().await {
+                if let Ok((idx, ok)) = h {
                     probe_results[idx] = Some(ok);
                 }
             }
@@ -540,11 +559,11 @@ pub(crate) fn spawn_relay_failover_supervisor(
             if probe_results[active_idx] == Some(false)
                 && ((active_idx + 1)..parsed_relays.len()).any(|i| probe_results[i].is_none())
             {
-                let mut backup_handles = Vec::new();
+                let mut backup_handles = tokio::task::JoinSet::new();
                 for (idx, (relay_url, _)) in parsed_relays.iter().enumerate().skip(active_idx + 1) {
                     let url_str = relay_url.to_string();
                     let proxy_c = proxy_url.clone();
-                    backup_handles.push(tokio::spawn(async move {
+                    backup_handles.spawn(async move {
                         (
                             idx,
                             probe_relay_reachable_with_proxy(
@@ -554,10 +573,10 @@ pub(crate) fn spawn_relay_failover_supervisor(
                             )
                             .await,
                         )
-                    }));
+                    });
                 }
-                for h in backup_handles {
-                    if let Ok((idx, ok)) = h.await {
+                while let Some(h) = backup_handles.join_next().await {
+                    if let Ok((idx, ok)) = h {
                         probe_results[idx] = Some(ok);
                     }
                 }
@@ -648,6 +667,7 @@ pub(crate) fn spawn_relay_failover_supervisor(
             );
         }
     });
+    Some(Arc::new(RelaySupervisor(supervisor.abort_handle())))
 }
 
 #[cfg(test)]
@@ -675,6 +695,20 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[tokio::test]
+    async fn last_owner_cancels_the_supervisor() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let owner = Arc::new(RelaySupervisor(task.abort_handle()));
+        let other = owner.clone();
+        drop(owner);
+        assert!(!task.is_finished());
+        drop(other);
+        let result = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap();
+        assert!(result.unwrap_err().is_cancelled());
     }
 
     #[test]
@@ -772,6 +806,38 @@ mod tests {
         }
         tracker.commit_switch(2, now);
         assert_eq!(tracker.active_index(), 2);
+    }
+
+    #[test]
+    fn failback_rotates_past_a_reachable_rejected_primary() {
+        let policy = RelayFailoverPolicy {
+            min_switch_cooldown_ms: 1000,
+            failback_threshold: 2,
+            ..Default::default()
+        };
+        let mut tracker = RelayPriorityTracker::new(3, 2, policy);
+        let now = Instant::now();
+        let probes = [Some(true); 3];
+        assert_eq!(tracker.evaluate(now, true, &probes), SwitchDecision::Stay);
+        assert_eq!(
+            tracker.evaluate(now, true, &probes),
+            SwitchDecision::Switch {
+                target_index: 0,
+                reason: RelaySwitchReason::Failback,
+            }
+        );
+        tracker.abort_switch(0, now);
+        assert_eq!(tracker.evaluate(now, true, &probes), SwitchDecision::Stay);
+        let later = now + Duration::from_secs(2);
+        assert_eq!(
+            tracker.evaluate(later, true, &probes),
+            SwitchDecision::Switch {
+                target_index: 1,
+                reason: RelaySwitchReason::Failback,
+            }
+        );
+        tracker.commit_switch(1, later);
+        assert_eq!(tracker.active_index(), 1);
     }
 
     #[test]

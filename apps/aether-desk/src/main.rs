@@ -4283,16 +4283,6 @@ impl AetherDeskApp {
             if !inv.direct_addr.is_empty() {
                 self.connect_direct_addr = inv.direct_addr.clone();
             }
-            if !inv.relay_url.is_empty() && self.config.relay_url.trim().is_empty() {
-                self.config.relay_url = inv.relay_url;
-            }
-            if !inv.backup_relays.is_empty() && self.config.backup_relay_urls.is_empty() {
-                self.config.backup_relay_urls = inv.backup_relays;
-                self.backup_relays_draft = self.config.backup_relay_urls.join(", ");
-            }
-            if !inv.relay_token.is_empty() && self.config.relay_token.trim().is_empty() {
-                self.config.relay_token = inv.relay_token;
-            }
             self.show_add_device_drawer = true;
             let disp = if inv.device_name.is_empty() {
                 aether_core::app_config::short_id(&inv.endpoint_id)

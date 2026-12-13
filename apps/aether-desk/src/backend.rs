@@ -41,7 +41,8 @@ use aether_core::session::{host_perform_handshake, viewer_perform_handshake};
 use aether_core::transport::fec::{FecReassembler, ReassembleOutcome};
 use aether_core::transport::identity::parse_endpoint_id;
 use aether_core::transport::iroh_backend::{
-    read_uni_channel, AetherConnection, AetherEndpoint, IncomingUniChannel,
+    is_terminal_peer_close, read_uni_channel, AetherConnection, AetherEndpoint,
+    DesktopSessionState, IncomingUniChannel,
 };
 use aether_core::transport::{EndpointAddr, RelayUrl, SecretKey};
 use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
@@ -199,7 +200,7 @@ pub struct HostHandle {
     tunnel_caps: Arc<RwLock<TunnelCapabilities>>,
     allow_power: Arc<AtomicBool>,
     peer_perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
-    active_desktop_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
     active_view_only: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
     privacy: PrivacyCurtainController,
@@ -215,7 +216,7 @@ impl HostHandle {
     pub fn disconnect_active_peer(&self) {
         if let Ok(mut guard) = self.active_desktop_stop.lock() {
             if let Some(tx) = guard.take() {
-                let _ = tx.send(true);
+                let _ = tx.send(DesktopSessionState::Stopped);
             }
         }
         self.privacy.disable();
@@ -348,7 +349,8 @@ pub fn start_host_service(
     }
     let peer_perms = Arc::new(RwLock::new(perm_map));
     let peer_perms_task = Arc::clone(&peer_perms);
-    let active_desktop_stop: Arc<Mutex<Option<watch::Sender<bool>>>> = Arc::new(Mutex::new(None));
+    let active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>> =
+        Arc::new(Mutex::new(None));
     let active_desktop_stop_task = Arc::clone(&active_desktop_stop);
     let active_view_only: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
     let active_view_only_task = Arc::clone(&active_view_only);
@@ -409,7 +411,7 @@ async fn run_host_loop(
     tunnel_caps: Arc<RwLock<TunnelCapabilities>>,
     allow_power: Arc<AtomicBool>,
     peer_perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
-    shared_active_desktop_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    shared_active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
     shared_active_view_only: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     shared_default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
     privacy: PrivacyCurtainController,
@@ -514,7 +516,7 @@ async fn run_host_loop(
         direct_addrs: direct_addrs.clone(),
     }));
 
-    let mut active_desktop_stop: Option<watch::Sender<bool>> = None;
+    let mut active_desktop_stop: Option<watch::Sender<DesktopSessionState>> = None;
     let desktop_session_gate = Arc::new(tokio::sync::Mutex::new(()));
     let mut relay_switch_rx = endpoint.subscribe_relay_switches();
 
@@ -580,9 +582,9 @@ async fn run_host_loop(
         // Desktop session (`ALPN_AETHER_V1`): replace any previous desktop session cleanly while
         // keeping the accept loop live for simultaneous tunnel sessions.
         if let Some(prev_stop) = active_desktop_stop.take() {
-            let _ = prev_stop.send(true);
+            let _ = prev_stop.send_if_modified(DesktopSessionState::replace_if_running);
         }
-        let (desk_stop_tx, desk_stop_rx) = watch::channel(false);
+        let (desk_stop_tx, desk_stop_rx) = watch::channel(DesktopSessionState::Running);
         if let Ok(mut g) = shared_active_desktop_stop.lock() {
             *g = Some(desk_stop_tx.clone());
         }
@@ -644,7 +646,7 @@ async fn run_host_loop(
     }
 
     if let Some(prev_stop) = active_desktop_stop.take() {
-        let _ = prev_stop.send(true);
+        let _ = prev_stop.send(DesktopSessionState::Stopped);
     }
     audit_task.abort();
     endpoint.set_allowed_peer_ids(Vec::new());
@@ -664,7 +666,7 @@ async fn run_gui_desktop_host_session(
     host_cfg: aether_core::config::HostConfig,
     host_caps: HostMediaCapabilities,
     mut policy: HostSessionPolicy,
-    mut stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<DesktopSessionState>,
     relay_online: bool,
     direct_addrs: Vec<String>,
     proxy: EventLoopProxy<AppEvent>,
@@ -740,8 +742,11 @@ async fn run_gui_desktop_host_session(
     tokio::select! {
         _ = conn.closed() => {}
         _ = stop_rx.changed() => {
-            if *stop_rx.borrow() {
-                stopped_by_host = true;
+            let state = *stop_rx.borrow();
+            stopped_by_host = true;
+            if state == DesktopSessionState::Replaced {
+                conn.close(state.close_code(), b"session replaced");
+            } else {
                 conn.close(0, b"host stopped");
             }
         }
@@ -868,12 +873,12 @@ async fn wait_stop_signal(stop_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn is_intentional_remote_close(conn: &AetherConnection) -> Option<String> {
+fn is_intentional_remote_close(conn: &AetherConnection, replacement_ready: bool) -> Option<String> {
     let (code, reason) = conn.application_close_reason()?;
     if code == aether_core::transport::iroh_backend::CLOSE_CODE_UNAUTHORIZED {
         return Some("远端拒绝连接（未在被控端授权列表中）".to_string());
     }
-    if code == 0 {
+    if is_terminal_peer_close(code, replacement_ready) {
         return Some(if reason.is_empty() {
             "被控端已主动断开连接".to_string()
         } else {
@@ -1643,7 +1648,6 @@ async fn run_viewer_single_connection(
                     is_primary = sw.is_primary,
                     "Make-Before-Break handover connection established; swapping active relay stream"
                 );
-                conn.close(0, b"relay handover");
                 cycle_outcome = Some(ViewerCycleOutcome::HandoverReady {
                     new_conn: Box::new(new_conn),
                     switch_event: sw,
@@ -1925,7 +1929,6 @@ async fn run_viewer_single_connection(
             }
             maybe_ready = tokio::time::timeout(Duration::from_millis(500), handover_rx.recv()) => {
                 if let Ok(Some((new_conn, sw))) = maybe_ready {
-                    conn.close(0, b"relay handover");
                     cycle_outcome = Some(ViewerCycleOutcome::HandoverReady {
                         new_conn: Box::new(new_conn),
                         switch_event: sw,
@@ -1943,12 +1946,26 @@ async fn run_viewer_single_connection(
     ctrl_rx_task.abort();
     input_task.abort();
     ptr_task.abort();
+    // A queued connection never overrides cancellation, revocation or a host stop.
+    let ready = matches!(
+        &cycle_outcome,
+        Some(ViewerCycleOutcome::HandoverReady { .. })
+    );
+    if let Some(reason) = is_intentional_remote_close(&conn, ready) {
+        return Ok(ViewerCycleOutcome::Finished(reason));
+    }
+    if let Some(ViewerCycleOutcome::HandoverReady { new_conn, .. }) = &cycle_outcome {
+        if *stop_rx.borrow() {
+            new_conn.close(0, b"user disconnect");
+            return Ok(ViewerCycleOutcome::Finished("已主动断开连接".to_string()));
+        }
+        if let Some(reason) = is_intentional_remote_close(new_conn, false) {
+            return Ok(ViewerCycleOutcome::Finished(reason));
+        }
+        conn.close(0, b"relay handover");
+    }
     if let Some(outcome) = cycle_outcome {
         return Ok(outcome);
-    }
-    // A failed handover can leave a completed task handle. It must not override a remote stop.
-    if let Some(intentional_reason) = is_intentional_remote_close(&conn) {
-        return Ok(ViewerCycleOutcome::Finished(intentional_reason));
     }
     if multi_relay_enabled && !*stop_rx.borrow() {
         return Ok(ViewerCycleOutcome::AutoReconnect {

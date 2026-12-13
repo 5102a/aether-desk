@@ -1116,9 +1116,7 @@ async fn run_pair_import(rest: &[String]) -> anyhow::Result<i32> {
     let cfg_path = DeskAppConfig::config_file_path();
     let mut cfg = DeskAppConfig::load_or_default(&cfg_path);
     cfg.upsert_saved_host(&invite.endpoint_id, &invite.device_name, "");
-    if cfg.relay_url.trim().is_empty() && !invite.relay_url.trim().is_empty() {
-        cfg.relay_url = invite.relay_url.clone();
-    }
+    cfg.adopt_invite_relays(&invite);
     save_config_and_sync_daemon(&cfg).await?;
     println!(
         "Imported host '{}' ({})",

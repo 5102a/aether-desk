@@ -46,7 +46,8 @@ use aether_core::transport::direct_p2p::DirectPunchPrepared;
 use aether_core::transport::fec::{FecFrameDescriptor, FecReassembler, ReassembleOutcome};
 use aether_core::transport::identity::{load_or_generate_secret_key, parse_endpoint_id};
 use aether_core::transport::iroh_backend::{
-    read_uni_channel, AetherConnection, AetherEndpoint, IncomingUniChannel,
+    is_terminal_peer_close, read_uni_channel, AetherConnection, AetherEndpoint,
+    DesktopSessionState, IncomingUniChannel,
 };
 use aether_core::transport::session::TransportConfig;
 use aether_core::transport::{EndpointAddr, RelayUrl, SecretKey};
@@ -119,36 +120,7 @@ fn mobile_os_kind() -> OsKind {
 
 fn build_transport_config(relay_url: &str, relay_token: &str) -> TransportConfig {
     let mut cfg = TransportConfig::default();
-    let urls = aether_core::transport::session::parse_relay_url_list(relay_url);
-    let tokens = aether_core::transport::session::parse_relay_token_list(relay_token);
-    let shared_token = if tokens.len() == 1 {
-        tokens[0].clone()
-    } else {
-        tokens.first().cloned().flatten()
-    };
-    if let Some(tok) = &shared_token {
-        cfg.relay_auth_token = Some(tok.clone());
-    }
-    if !urls.is_empty() {
-        cfg.relay_urls = urls.clone();
-        cfg.relay_servers = urls
-            .into_iter()
-            .enumerate()
-            .map(|(idx, url)| {
-                let per_relay_tok = if tokens.len() > 1 {
-                    tokens
-                        .get(idx)
-                        .cloned()
-                        .flatten()
-                        .or_else(|| shared_token.clone())
-                } else {
-                    shared_token.clone()
-                };
-                aether_core::transport::session::RelayServerConfig::new(url, per_relay_tok)
-            })
-            .collect();
-        cfg.use_default_public_relays = false;
-    }
+    cfg.configure_relays(vec![relay_url.to_string()], relay_token);
     cfg
 }
 
@@ -447,16 +419,9 @@ pub fn mobile_recommended_profile(on_cellular: bool) -> MobileClientProfile {
 #[uniffi::export]
 pub fn parse_pair_uri(uri: String) -> Option<MobilePairInvite> {
     PairInvite::parse_uri(&uri).ok().map(|inv| {
-        let mut all_relays = Vec::new();
-        if !inv.relay_url.trim().is_empty() {
-            all_relays.push(inv.relay_url.trim().to_string());
-        }
-        for b in inv.backup_relays {
-            if !b.trim().is_empty() && !all_relays.iter().any(|e| e.eq_ignore_ascii_case(b.trim()))
-            {
-                all_relays.push(b.trim().to_string());
-            }
-        }
+        let all_relays = std::iter::once(inv.relay_url)
+            .chain(inv.backup_relays)
+            .collect::<Vec<_>>();
         MobilePairInvite {
             endpoint_id: inv.endpoint_id,
             device_name: inv.device_name,
@@ -601,18 +566,10 @@ impl AetherMobileCore {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
-        let relays = aether_core::transport::session::parse_relay_url_list(&relay_url);
-        let primary_relay = relays.first().cloned().unwrap_or_default();
-        let backup_relays = if relays.len() > 1 {
-            relays[1..].to_vec()
-        } else {
-            Vec::new()
-        };
         PairInvite {
             endpoint_id: self.local_endpoint_id(),
             device_name: name,
-            relay_url: primary_relay,
-            backup_relays,
+            relay_url,
             os_hint: os_kind_label(mobile_os_kind()),
             ..Default::default()
         }
@@ -630,20 +587,12 @@ impl AetherMobileCore {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
-        let relays = aether_core::transport::session::parse_relay_url_list(&relay_url);
-        let primary_relay = relays.first().cloned().unwrap_or_default();
-        let backup_relays = if relays.len() > 1 {
-            relays[1..].to_vec()
-        } else {
-            Vec::new()
-        };
         PairInvite {
             endpoint_id: self.local_endpoint_id(),
             device_name: name,
-            relay_url: primary_relay,
-            backup_relays,
+            relay_url,
             relay_token: if include_token {
-                relay_token.trim().to_string()
+                relay_token
             } else {
                 String::new()
             },
@@ -1010,7 +959,8 @@ impl AetherMobileCore {
         let shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>> = Arc::new(Mutex::new(None));
         let active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>> =
             Arc::new(Mutex::new(None));
-        let active_peer_stop: Arc<Mutex<Option<watch::Sender<bool>>>> = Arc::new(Mutex::new(None));
+        let active_peer_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>> =
+            Arc::new(Mutex::new(None));
         let input_enabled = Arc::new(AtomicBool::new(true));
         let frame_seq = Arc::new(AtomicU32::new(1));
 
@@ -1068,7 +1018,7 @@ pub struct MobileHostSession {
     stop_tx: watch::Sender<bool>,
     shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
     active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
-    active_peer_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    active_peer_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
     input_enabled: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU32>,
 }
@@ -1122,7 +1072,7 @@ impl MobileHostSession {
     pub fn disconnect_peer(&self) {
         if let Ok(mut guard) = self.active_peer_stop.lock() {
             if let Some(tx) = guard.take() {
-                let _ = tx.send(true);
+                let _ = tx.send(DesktopSessionState::Stopped);
             }
         }
     }
@@ -1141,7 +1091,7 @@ async fn run_mobile_host_loop(
     mut stop_rx: watch::Receiver<bool>,
     shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
     active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
-    active_peer_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    active_peer_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
     input_enabled: Arc<AtomicBool>,
     cb: Arc<dyn MobileHostCallback>,
 ) -> anyhow::Result<()> {
@@ -1169,7 +1119,7 @@ async fn run_mobile_host_loop(
         None,
     );
     let desktop_gate = Arc::new(tokio::sync::Mutex::new(()));
-    let mut active_desktop_stop: Option<watch::Sender<bool>> = None;
+    let mut active_desktop_stop: Option<watch::Sender<DesktopSessionState>> = None;
 
     loop {
         let conn = tokio::select! {
@@ -1201,9 +1151,9 @@ async fn run_mobile_host_loop(
         }
 
         if let Some(prev) = active_desktop_stop.take() {
-            let _ = prev.send(true);
+            let _ = prev.send_if_modified(DesktopSessionState::replace_if_running);
         }
-        let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+        let (sess_stop_tx, sess_stop_rx) = watch::channel(DesktopSessionState::Running);
         if let Ok(mut g) = active_peer_stop.lock() {
             *g = Some(sess_stop_tx.clone());
         }
@@ -1232,7 +1182,7 @@ async fn run_mobile_host_loop(
     }
 
     if let Some(prev) = active_desktop_stop.take() {
-        let _ = prev.send(true);
+        let _ = prev.send(DesktopSessionState::Stopped);
     }
     if let Ok(mut g) = shared_endpoint.lock() {
         *g = None;
@@ -1247,7 +1197,7 @@ async fn run_mobile_desktop_host_session(
     host_cfg: HostConfig,
     screen_w: u32,
     screen_h: u32,
-    mut stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<DesktopSessionState>,
     active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
     input_enabled: Arc<AtomicBool>,
     relay_online: bool,
@@ -1479,8 +1429,11 @@ async fn run_mobile_desktop_host_session(
     tokio::select! {
         _ = conn.closed() => {}
         _ = stop_rx.changed() => {
-            if *stop_rx.borrow() {
-                conn.close(0, b"mobile host stopped");
+            let state = *stop_rx.borrow();
+            if state == DesktopSessionState::Replaced {
+                conn.close(state.close_code(), b"session replaced");
+            } else {
+                conn.close(0, b"host stopped");
             }
         }
     }
@@ -1726,12 +1679,15 @@ async fn wait_mobile_stop(stop_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn is_mobile_intentional_remote_close(conn: &AetherConnection) -> Option<String> {
+fn is_mobile_intentional_remote_close(
+    conn: &AetherConnection,
+    replacement_ready: bool,
+) -> Option<String> {
     let (code, reason) = conn.application_close_reason()?;
     if code == aether_core::transport::iroh_backend::CLOSE_CODE_UNAUTHORIZED {
         return Some("远端拒绝连接（未在被控端授权列表中）".to_string());
     }
-    if code == 0 {
+    if is_terminal_peer_close(code, replacement_ready) {
         return Some(if reason.is_empty() {
             "被控端已主动断开连接".to_string()
         } else {
@@ -2241,7 +2197,6 @@ async fn run_mobile_viewer_single_connection(
                     is_primary = sw.is_primary,
                     "mobile Make-Before-Break handover ready; swapping active relay stream"
                 );
-                conn.close(0, b"mobile relay handover");
                 cycle_outcome = Some(MobileViewerCycleOutcome::HandoverReady {
                     new_conn: Box::new(new_conn),
                     switch_event: sw,
@@ -2448,7 +2403,6 @@ async fn run_mobile_viewer_single_connection(
             }
             maybe_ready = tokio::time::timeout(Duration::from_millis(500), handover_rx.recv()) => {
                 if let Ok(Some((new_conn, sw))) = maybe_ready {
-                    conn.close(0, b"mobile relay handover");
                     cycle_outcome = Some(MobileViewerCycleOutcome::HandoverReady {
                         new_conn: Box::new(new_conn),
                         switch_event: sw,
@@ -2466,12 +2420,28 @@ async fn run_mobile_viewer_single_connection(
     ctrl_tx_task.abort();
     uni_rx_task.abort();
     ctrl_rx_task.abort();
+    // A queued connection never overrides cancellation, revocation or a host stop.
+    let ready = matches!(
+        &cycle_outcome,
+        Some(MobileViewerCycleOutcome::HandoverReady { .. })
+    );
+    if let Some(reason) = is_mobile_intentional_remote_close(&conn, ready) {
+        return Ok(MobileViewerCycleOutcome::Finished(reason));
+    }
+    if let Some(MobileViewerCycleOutcome::HandoverReady { new_conn, .. }) = &cycle_outcome {
+        if *stop_rx.borrow() {
+            new_conn.close(0, b"user disconnect");
+            return Ok(MobileViewerCycleOutcome::Finished(
+                "已主动断开连接".to_string(),
+            ));
+        }
+        if let Some(reason) = is_mobile_intentional_remote_close(new_conn, false) {
+            return Ok(MobileViewerCycleOutcome::Finished(reason));
+        }
+        conn.close(0, b"mobile relay handover");
+    }
     if let Some(outcome) = cycle_outcome {
         return Ok(outcome);
-    }
-    // A failed handover can leave a completed task handle. It must not override a remote stop.
-    if let Some(intentional_reason) = is_mobile_intentional_remote_close(&conn) {
-        return Ok(MobileViewerCycleOutcome::Finished(intentional_reason));
     }
     if multi_relay_enabled && !*stop_rx.borrow() {
         return Ok(MobileViewerCycleOutcome::AutoReconnect {
@@ -2936,6 +2906,18 @@ impl MobileTunnelSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_relay_slots_are_preserved_before_trimming() {
+        let servers = build_transport_config(
+            "https://a.example,https://b.example,https://c.example",
+            "\r\nsecond",
+        )
+        .effective_relay_servers();
+        assert_eq!(servers[0].auth_token, None);
+        assert_eq!(servers[1].auth_token.as_deref(), Some("second"));
+        assert_eq!(servers[2].auth_token, None);
+    }
 
     #[test]
     fn mobile_ffi_exports_protocol_profiles_pairing_and_touch_mapping() {
