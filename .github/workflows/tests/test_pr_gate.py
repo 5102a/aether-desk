@@ -8,8 +8,58 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+class AndroidPackageRegression(unittest.TestCase):
+    def check_package(self, workflow, apk_ffi, *, sdk=False, aar_ffi=None, omit_aar=False):
+        text = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
+        step = text.split("- name: Verify 16 KB ELF alignment", 1)[1].split("\n      - name:", 1)[0]
+        # Exercise the actual archive checks without the NDK, signing or staging.
+        commands, marker, _ = step.split("run: |\n", 1)[1].partition("\n          for so in ")
+        self.assertTrue(marker)
+        variant = "debug" if workflow == "ci.yml" else "release"
+        with tempfile.TemporaryDirectory() as tmp:
+            android = Path(tmp) / "apps/android"
+            apk = android / f"app/build/outputs/apk/{variant}/app-{variant}.apk"
+            apk.parent.mkdir(parents=True)
+            with ZipFile(apk, "w") as package:
+                package.writestr("lib/arm64-v8a/libjnidispatch.so", b"JNA")
+                if apk_ffi is not None:
+                    package.writestr("lib/arm64-v8a/libaether_mobile_ffi.so", apk_ffi)
+            if sdk:
+                module = android / "aether-client-sdk"
+                module.mkdir()
+                if not omit_aar:
+                    aar = module / "build/outputs/aar/aether-client-sdk-release.aar"
+                    aar.parent.mkdir(parents=True)
+                    with ZipFile(aar, "w") as package:
+                        package.writestr("AndroidManifest.xml", b"<manifest/>")
+                        if aar_ffi is not None:
+                            package.writestr("jni/arm64-v8a/libaether_mobile_ffi.so", aar_ffi)
+            bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "/bin/bash"
+            return subprocess.run(
+                [bash, "--noprofile", "--norc", "-c", 'export TMPDIR="$PWD"\n' + textwrap.dedent(commands)],
+                cwd=tmp, env={**os.environ, "ANDROID_NDK_HOME": "unused"}, capture_output=True,
+                stdin=subprocess.DEVNULL, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).returncode
+
+    def test_apk_requires_ffi_even_when_jna_is_packaged(self):
+        for workflow in ("ci.yml", "release.yml"):
+            with self.subTest(workflow=workflow):
+                self.assertEqual(self.check_package(workflow, b"ffi"), 0)
+                self.assertNotEqual(self.check_package(workflow, None), 0)
+                self.assertNotEqual(self.check_package(workflow, b""), 0)
+
+    def test_sdk_requires_release_aar_with_nonempty_ffi(self):
+        for workflow in ("ci.yml", "release.yml"):
+            with self.subTest(workflow=workflow):
+                self.assertEqual(self.check_package(workflow, b"ffi", sdk=True, aar_ffi=b"ffi"), 0)
+                self.assertNotEqual(self.check_package(workflow, b"ffi", sdk=True, omit_aar=True), 0)
+                self.assertNotEqual(self.check_package(workflow, b"ffi", sdk=True), 0)
+                self.assertNotEqual(self.check_package(workflow, b"ffi", sdk=True, aar_ffi=b""), 0)
 
 
 class GateRegression(unittest.TestCase):

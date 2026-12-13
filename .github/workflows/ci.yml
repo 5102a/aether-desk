@@ -233,26 +233,42 @@ jobs:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
         run: |
           set -euo pipefail
-          mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a
+          if [ -d "apps/android/aether-client-sdk" ]; then
+            ANDROID_FFI_MAIN="apps/android/aether-client-sdk/src/main"
+          else
+            ANDROID_FFI_MAIN="apps/android/app/src/main"
+          fi
+          mkdir -p "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a"
           cargo ndk -t arm64-v8a build --release --locked -p aether-mobile-ffi
-          rm -f apps/android/app/src/main/jniLibs/arm64-v8a/*.so
+          rm -f "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/"*.so
           cp target/aarch64-linux-android/release/libaether_mobile_ffi.so \
-             apps/android/app/src/main/jniLibs/arm64-v8a/libaether_mobile_ffi.so
+             "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/libaether_mobile_ffi.so"
 
       - name: Regenerate UniFFI Kotlin bindings
         run: |
           set -euo pipefail
+          if [ -d "apps/android/aether-client-sdk" ]; then
+            ANDROID_FFI_JAVA="apps/android/aether-client-sdk/src/main/java"
+          else
+            ANDROID_FFI_JAVA="apps/android/app/src/main/java"
+          fi
           cargo build --locked -p aether-mobile-ffi
           cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
             --library target/debug/libaether_mobile_ffi.so \
             --language kotlin \
             --config crates/aether-mobile-ffi/uniffi.toml \
-            --out-dir apps/android/app/src/main/java \
+            --out-dir "${ANDROID_FFI_JAVA}" \
             --no-format
 
-      - name: Build Android APK (Debug)
+      - name: Build Android SDK & APK (Debug)
         working-directory: apps/android
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -euo pipefail
+          if [ -d "aether-client-sdk" ]; then
+            gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleRelease :app:assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
 
       - name: Verify 16 KB ELF alignment for all packaged .so libraries
         run: |
@@ -260,6 +276,13 @@ jobs:
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           TMP_UNZIP="$(mktemp -d)"
           unzip -q apps/android/app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/*.so" -d "${TMP_UNZIP}"
+          test -s "${TMP_UNZIP}/lib/arm64-v8a/libaether_mobile_ffi.so"
+          if [ -d "apps/android/aether-client-sdk" ]; then
+            AAR_SRC="apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar"
+            test -s "$AAR_SRC"
+            unzip -q "$AAR_SRC" "jni/arm64-v8a/libaether_mobile_ffi.so" -d "${TMP_UNZIP}"
+            test -s "${TMP_UNZIP}/jni/arm64-v8a/libaether_mobile_ffi.so"
+          fi
           for so in "${TMP_UNZIP}"/lib/arm64-v8a/*.so; do
             echo "==> Checking ELF LOAD alignment: $(basename "${so}")"
             "${READELF}" -l "${so}" | grep -E "LOAD"
@@ -280,12 +303,13 @@ jobs:
           if-no-files-found: error
 
   ci-complete:
-    name: CI Complete
+    name: ${{ github.event_name == 'pull_request' && 'CI Complete' || 'CI summary (non-PR)' }}
     if: always() && github.event_name == 'pull_request'
     needs: [fast-gate, check-and-test, build-ios, build-android-apk]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
+      checks: read
       actions: read
     steps:
       - name: Verify every job in this run attempt
@@ -318,6 +342,75 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           path = f"/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
 
+          summary = "Agent Review Complete"
+
+          def metadata(route):
+              import subprocess
+              try:
+                  reply = subprocess.run(["gh", "api", f"repos/{repo}/{route}"], capture_output=True, timeout=10)
+              except subprocess.TimeoutExpired:
+                  raise SystemExit("Review metadata timed out.") from None
+              if reply.returncode:
+                  raise SystemExit("Cannot verify review metadata.")
+              return json.loads(reply.stdout)
+
+          def valid_summary(job):
+              # GitHub may attach a standalone check to this run. It cannot stand in for a CI job.
+              import re
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+                  pr = json.load(event)["pull_request"]
+              head, base, number = pr["head"]["sha"], pr["base"]["sha"], pr["number"]
+              page = metadata(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete&filter=all&per_page=100")
+              check, = page["check_runs"]
+              if not (pr["user"]["login"] == "5102a" and pr["head"]["repo"]["full_name"] == repo
+                      and pr["base"]["ref"] == "main" and pr["base"]["repo"]["full_name"] == repo
+                      and type(page["total_count"]) is int and page["total_count"] == 1 and type(check["id"]) is int and check["id"] == job["id"]
+                      and type(check["app"]["id"]) is int and check["app"]["id"] == 15368
+                      and check["app"]["slug"] == "github-actions" and check["name"] == summary
+                      and check["head_sha"] == head == job["head_sha"]
+                      and check["status"] == job["status"] == "completed"
+                      and check["conclusion"] == job["conclusion"] == "success"):
+                  return False
+              match = re.fullmatch(r"(cloud-v1|local-v1):([1-9][0-9]*):([0-9a-f]{40}):([0-9a-f]{40}):"
+                                   r"([1-9][0-9]*):([1-9][0-9]*)", check["external_id"])
+              if not match or match.groups()[1:4] != (str(number), head, base):
+                  return False
+              source, revision = int(match[5]), int(match[6])
+              root = f"https://github.com/{repo}"
+              if source == run or check["details_url"] not in (
+                      f"{root}/runs/{job['id']}", f"{root}/actions/runs/{source}/attempts/{revision}"):
+                  return False
+              origin = metadata(f"actions/runs/{source}")
+              if not (type(origin["id"]) is int and origin["id"] == source
+                      and type(origin["run_attempt"]) is int and origin["run_attempt"] == revision
+                      and origin["repository"]["full_name"] == origin["head_repository"]["full_name"] == repo
+                      and origin["actor"]["login"] == origin["triggering_actor"]["login"] == "5102a"
+                      and (origin["status"], origin["conclusion"]) in (("in_progress", None), ("completed", "success"))):
+                  return False
+              cloud = match[1] == "cloud-v1"
+              publisher = "PR Review Gate" if cloud else "Verify independent review"
+              required = {publisher, "screen", "review", "PR agent publish (bot-v1)"} if cloud else {publisher}
+              page = metadata(f"actions/runs/{source}/attempts/{revision}/jobs?per_page=100")
+              rows = page["jobs"]
+              if not (len(required) == len(rows) == page["total_count"] == len({r["id"] for r in rows})
+                      and {r["name"] for r in rows} == required):
+                  return False
+              for row in rows:
+                  active = origin["status"] == "in_progress" and row["name"] == publisher
+                  state = (row["status"], row["conclusion"])
+                  if (type(row["id"]) is not int or row["id"] <= 0 or row["id"] == check["id"]
+                          or row["run_id"] != source or row["run_attempt"] != revision or row["head_sha"] != origin["head_sha"]
+                          or not (state == ("completed", "success") or (active and state == ("in_progress", None)))):
+                      return False
+              if cloud:
+                  return (origin["event"] == "pull_request_target" and origin["head_sha"] == head
+                          and origin["head_branch"] == pr["head"]["ref"]
+                          and origin["path"] == ".github/workflows/pr-agent-review.yml"
+                          and origin["display_title"] == f"pr-review-v1-{number}-{head}")
+              return (origin["event"] == "workflow_dispatch" and origin["head_sha"] == base and revision == 1
+                      and origin["head_branch"] == "main" and origin["path"] == ".github/workflows/independent-review.yml"
+                      and origin["display_title"] == f"local-review-v1-{number}-{head}-{base}")
+
           def complete():
               with closing(HTTPSConnection("api.github.com", timeout=10)) as api:
                   api.request("GET", path, headers={
@@ -333,15 +426,19 @@ jobs:
               names = {job["name"] for job in jobs}
               if (type(data["total_count"]) is not int or data["total_count"] != len(jobs)
                       or len(names) != len(jobs)
-                      or len({j["id"] for j in jobs}) != len(jobs) or not names <= expected):
+                      or len({j["id"] for j in jobs}) != len(jobs) or not names <= expected | {summary}):
                   raise SystemExit("Unexpected, duplicate or truncated job list.")
-              ready = names == expected
+              ready = names - {summary} == expected
               for job in jobs:
                   if (type(job["id"]) is not int or job["id"] <= 0
                           or type(job["run_id"]) is not int or job["run_id"] != run
                           or type(job["run_attempt"]) is not int or job["run_attempt"] != attempt
                           or job["head_sha"] != os.environ["PR_HEAD"]):
                       raise SystemExit("Job identity does not match this PR attempt.")
+                  if job["name"] == summary:
+                      if not valid_summary(job):
+                          raise SystemExit("Unexpected review summary or source.")
+                      continue
                   target = ("in_progress", None) if job["name"] == "CI Complete" else ("completed", "success")
                   if (job["status"], job["conclusion"]) != target:
                       if job["status"] in ("queued", "in_progress") and job["conclusion"] is None:
