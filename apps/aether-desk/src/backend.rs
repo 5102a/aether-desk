@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aether_core::agent_hub::AgentHubService;
 use aether_core::audit::{AssistCodeManager, AuditLogger};
 use aether_core::daemon_ipc::{DaemonRequest, DaemonResponse};
 use aether_core::desktop_session::{
@@ -172,6 +173,12 @@ pub enum AppEvent {
     },
     UpdateCheckFinished(Result<Box<aether_core::updater::UpdateCheckResult>, String>),
     UpdateInstallResult(Result<String, String>),
+    AgentDiscoveryFinished(usize),
+    AgentTaskStreamDelta(String),
+    AgentTaskFinished {
+        ok: bool,
+        text: String,
+    },
     DaemonIpcCommand(DaemonRequest, tokio::sync::oneshot::Sender<DaemonResponse>),
     // reason: tray menu events are emitted on Windows/macOS desktop builds
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
@@ -334,6 +341,8 @@ impl ViewerSessionHandle {
     }
 }
 
+// reason: host service startup wires explicit runtime handles and controllers cleanly from main
+#[allow(clippy::too_many_arguments)]
 pub fn start_host_service(
     rt: &Handle,
     secret_key: SecretKey,
@@ -341,6 +350,7 @@ pub fn start_host_service(
     cfg: AppConfig,
     privacy: PrivacyCurtainController,
     assist_codes: AssistCodeManager,
+    agent_hub: Arc<AgentHubService>,
     proxy: EventLoopProxy<AppEvent>,
 ) -> HostHandle {
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -387,6 +397,7 @@ pub fn start_host_service(
             default_privacy_task,
             privacy_task,
             assist_task,
+            agent_hub,
             proxy.clone(),
         )
         .await
@@ -431,6 +442,7 @@ async fn run_host_loop(
     shared_default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
     privacy: PrivacyCurtainController,
     assist_codes: AssistCodeManager,
+    agent_hub: Arc<AgentHubService>,
     proxy: EventLoopProxy<AppEvent>,
 ) -> anyhow::Result<()> {
     let _ = proxy.send_event(AppEvent::HostStateChanged(HostStatus::Starting));
@@ -524,7 +536,9 @@ async fn run_host_loop(
             .with_audit_logger(audit_logger.clone())
             .with_allow_power_control(Arc::clone(&allow_power))
             .with_peer_permissions(Arc::clone(&peer_perms))
-            .with_assist_codes(assist_codes);
+            .with_assist_codes(assist_codes)
+            .with_agent_hub(Arc::clone(&agent_hub));
+    agent_hub.set_shared_endpoint(Some(endpoint.clone()));
 
     let _ = proxy.send_event(AppEvent::HostStateChanged(HostStatus::Listening {
         relay_online,

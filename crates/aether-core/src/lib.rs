@@ -1,5 +1,6 @@
 //! Shared orchestration core used by Desktop Host, Desktop Viewer, and Mobile FFI SDK.
 
+pub mod agent_hub;
 pub mod app_config;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod audio_out;

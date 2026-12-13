@@ -1,3 +1,4 @@
+mod agent_cli;
 mod cli_mgmt;
 mod gui;
 mod probe;
@@ -84,7 +85,10 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                        aether-viewer shell   <TARGET> [--cwd DIR] [--shell PATH]\n\
                        aether-viewer forward <TARGET> [-L [BIND:]LPORT:RHOST:RPORT]... [-R RPORT[:LHOST]:LPORT]...\n\
                        aether-viewer push    <TARGET> <LOCAL_FILE> <REMOTE_PATH> [--no-overwrite]\n\
-                       aether-viewer pull    <TARGET> <REMOTE_PATH> <LOCAL_FILE>"
+                       aether-viewer pull    <TARGET> <REMOTE_PATH> <LOCAL_FILE>\n\n\
+                     P2P A2A Agent Hub & MCP Bridge:\n\
+                       aether-viewer agent   status|list|discover|register|unregister|peer-discovery|send|tasks|cancel\n\
+                       aether-viewer mcp-hub"
                 );
                 std::process::exit(0);
             }
@@ -109,6 +113,23 @@ fn now_us() -> u64 {
 fn main() -> anyhow::Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first() {
+        if agent_cli::is_agent_subcommand(first) {
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+                )
+                .init();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let code = rt.block_on(agent_cli::run_agent_subcommand(&raw_args))?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
         if cli_mgmt::is_mgmt_subcommand(first) {
             tracing_subscriber::fmt()
                 .with_writer(std::io::stderr)

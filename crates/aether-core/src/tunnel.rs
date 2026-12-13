@@ -15,6 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aether_platform::current_os;
 use aether_platform::privacy::{execute_power_action, PrivacyCurtainController};
+use aether_protocol::agent::{
+    AgentArtifactFetchRequest, AgentArtifactFrame, AgentArtifactHeader, AgentCatalogRequest,
+    AgentCatalogResponse, AgentRpcRequest, AgentRpcResponse, AgentStreamFrame,
+};
 use aether_protocol::control::{
     DirectPunchOffer, PathMode, PrivacyScreenConfig, PrivacyScreenStatus, RemotePowerAction,
 };
@@ -73,6 +77,7 @@ pub struct TunnelHostContext {
     pub allow_power_control: Arc<AtomicBool>,
     pub peer_permissions: Arc<RwLock<HashMap<String, PeerPermissions>>>,
     pub assist_codes: AssistCodeManager,
+    pub agent_hub: Option<Arc<crate::agent_hub::AgentHubService>>,
     bulk_hub: Arc<OnceCell<Arc<BulkTcpHub>>>,
 }
 
@@ -91,6 +96,7 @@ impl TunnelHostContext {
             allow_power_control: Arc::new(AtomicBool::new(false)),
             peer_permissions: Arc::new(RwLock::new(HashMap::new())),
             assist_codes: AssistCodeManager::default(),
+            agent_hub: None,
             bulk_hub: Arc::new(OnceCell::new()),
         }
     }
@@ -120,6 +126,11 @@ impl TunnelHostContext {
 
     pub fn with_assist_codes(mut self, assist_codes: AssistCodeManager) -> Self {
         self.assist_codes = assist_codes;
+        self
+    }
+
+    pub fn with_agent_hub(mut self, agent_hub: Arc<crate::agent_hub::AgentHubService>) -> Self {
+        self.agent_hub = Some(agent_hub);
         self
     }
 
@@ -274,7 +285,304 @@ async fn dispatch_host_stream(
         TunnelStreamKind::AssistPair => {
             handle_host_assist_pair(conn, send, recv, &ctx, peer_short).await
         }
+        TunnelStreamKind::AgentCatalog => {
+            handle_host_agent_catalog(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::AgentRpc => {
+            handle_host_agent_rpc(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::AgentRpcStream => {
+            handle_host_agent_rpc_stream(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::AgentArtifactFetch => {
+            handle_host_agent_artifact_fetch(conn, send, recv, &ctx, peer_short).await
+        }
     }
+}
+
+async fn handle_host_agent_catalog(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: AgentCatalogRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before AgentCatalogRequest".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let perm = ctx.peer_permissions_for(&peer_full);
+    if !perm.agent_hub {
+        ctx.record_structured_audit(&peer_full, "agent_catalog", "permission denied", false);
+        let resp = AgentCatalogResponse {
+            ok: false,
+            hub_enabled: false,
+            device_name: ctx.device_name.clone(),
+            endpoint_id: String::new(),
+            os: current_os(),
+            arch: std::env::consts::ARCH.to_string(),
+            agents: Vec::new(),
+            error: Some("权限不足：当前授权设备未开启 Agent Hub 访问权限".into()),
+        };
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let resp = match &ctx.agent_hub {
+        Some(hub) => {
+            let cat = hub.build_exposed_catalog(req.skill_filter.as_deref());
+            ctx.log_audit(format!(
+                "AgentCatalog({peer_short}): hub_enabled={}, exposed_agents={}",
+                cat.hub_enabled,
+                cat.agents.len()
+            ));
+            cat
+        }
+        None => AgentCatalogResponse {
+            ok: true,
+            hub_enabled: false,
+            device_name: ctx.device_name.clone(),
+            endpoint_id: String::new(),
+            os: current_os(),
+            arch: std::env::consts::ARCH.to_string(),
+            agents: Vec::new(),
+            error: Some("Agent Hub 未在该 Host 上初始化".into()),
+        },
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_agent_rpc(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: AgentRpcRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before AgentRpcRequest".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let perm = ctx.peer_permissions_for(&peer_full);
+    if !perm.agent_hub {
+        ctx.record_structured_audit(
+            &peer_full,
+            "agent_rpc",
+            format!("agent={} denied", req.agent_id),
+            false,
+        );
+        let resp = AgentRpcResponse {
+            ok: false,
+            jsonrpc_body: String::new(),
+            error: Some("权限不足：当前授权设备未开启 Agent Hub 权限".into()),
+        };
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let resp = match &ctx.agent_hub {
+        Some(hub) => {
+            ctx.log_audit(format!(
+                "AgentRpc({peer_short}) -> agent={} (hop={})",
+                req.agent_id, req.hop_count
+            ));
+            let body = hub
+                .handle_local_a2a_rpc(
+                    &req.agent_id,
+                    &req.jsonrpc_body,
+                    &peer_full,
+                    req.caller_agent.as_deref(),
+                    req.trace_id.as_deref(),
+                    req.hop_count,
+                    None,
+                )
+                .await;
+            AgentRpcResponse {
+                ok: true,
+                jsonrpc_body: body,
+                error: None,
+            }
+        }
+        None => AgentRpcResponse {
+            ok: false,
+            jsonrpc_body: String::new(),
+            error: Some("Agent Hub 未在该 Host 上运行".into()),
+        },
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_agent_rpc_stream(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: AgentRpcRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before AgentRpcRequest (stream)".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let perm = ctx.peer_permissions_for(&peer_full);
+    if !perm.agent_hub {
+        ctx.record_structured_audit(
+            &peer_full,
+            "agent_rpc_stream",
+            format!("agent={} denied", req.agent_id),
+            false,
+        );
+        write_framed_message(
+            &mut send,
+            &AgentStreamFrame::Error {
+                message: "权限不足：当前授权设备未开启 Agent Hub 权限".into(),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    let Some(hub) = ctx.agent_hub.clone() else {
+        write_framed_message(
+            &mut send,
+            &AgentStreamFrame::Error {
+                message: "Agent Hub 未在该 Host 上运行".into(),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    };
+    ctx.log_audit(format!(
+        "AgentRpcStream({peer_short}) -> agent={} (hop={})",
+        req.agent_id, req.hop_count
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let hub_run = Arc::clone(&hub);
+    let peer_c = peer_full.clone();
+    let worker = tokio::spawn(async move {
+        hub_run
+            .handle_local_a2a_rpc(
+                &req.agent_id,
+                &req.jsonrpc_body,
+                &peer_c,
+                req.caller_agent.as_deref(),
+                req.trace_id.as_deref(),
+                req.hop_count,
+                Some(tx),
+            )
+            .await
+    });
+    while let Some(ev) = rx.recv().await {
+        if write_framed_message(&mut send, &AgentStreamFrame::Event { data_json: ev })
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let _ = worker.await;
+    let _ = write_framed_message(&mut send, &AgentStreamFrame::End).await;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_agent_artifact_fetch(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: AgentArtifactFetchRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before AgentArtifactFetchRequest".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let perm = ctx.peer_permissions_for(&peer_full);
+    if !perm.agent_hub || !perm.file_transfer {
+        ctx.record_structured_audit(
+            &peer_full,
+            "agent_artifact_fetch",
+            format!("artifact={} denied", req.artifact_id),
+            false,
+        );
+        let hdr = AgentArtifactHeader {
+            ok: false,
+            name: String::new(),
+            mime_type: String::new(),
+            size_bytes: 0,
+            blake3_hex: String::new(),
+            error: Some("权限不足：未开启 Agent Hub 或文件传输权限".into()),
+        };
+        write_framed_message(&mut send, &hdr).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+
+    let Some(item) = ctx
+        .agent_hub
+        .as_ref()
+        .and_then(|hub| hub.artifacts().lookup(&req.artifact_id))
+    else {
+        let hdr = AgentArtifactHeader {
+            ok: false,
+            name: String::new(),
+            mime_type: String::new(),
+            size_bytes: 0,
+            blake3_hex: String::new(),
+            error: Some(format!("artifact '{}' not found", req.artifact_id)),
+        };
+        write_framed_message(&mut send, &hdr).await?;
+        let _ = send.finish();
+        return Ok(());
+    };
+
+    let bytes = match tokio::fs::read(&item.local_path).await {
+        Ok(b) => b,
+        Err(e) => {
+            let hdr = AgentArtifactHeader {
+                ok: false,
+                name: item.name,
+                mime_type: item.mime_type,
+                size_bytes: 0,
+                blake3_hex: String::new(),
+                error: Some(format!("failed reading staged artifact: {e}")),
+            };
+            write_framed_message(&mut send, &hdr).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+
+    let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+    let hdr = AgentArtifactHeader {
+        ok: true,
+        name: item.name.clone(),
+        mime_type: item.mime_type.clone(),
+        size_bytes: bytes.len() as u64,
+        blake3_hex: blake3_hex.clone(),
+        error: None,
+    };
+    write_framed_message(&mut send, &hdr).await?;
+    for chunk in bytes.chunks(FILE_TRANSFER_CHUNK_BYTES) {
+        write_framed_message(&mut send, &AgentArtifactFrame::Chunk(chunk.to_vec())).await?;
+    }
+    write_framed_message(&mut send, &AgentArtifactFrame::Finish { blake3_hex }).await?;
+    let _ = send.finish();
+    ctx.record_structured_audit(
+        &peer_full,
+        "agent_artifact_fetch",
+        format!(
+            "peer={peer_short} artifact={} ({} bytes)",
+            req.artifact_id,
+            bytes.len()
+        ),
+        true,
+    );
+    Ok(())
 }
 
 fn now_unix_us() -> u64 {
@@ -3029,6 +3337,135 @@ impl TunnelClient {
         read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
             .await?
             .ok_or_else(|| CoreError::Tunnel("host closed AssistPair stream".into()))
+    }
+
+    /// Query exposed A2A Agent Hub catalog on the remote Host (`TunnelStreamKind::AgentCatalog`).
+    pub async fn query_agent_catalog(
+        &self,
+        req: AgentCatalogRequest,
+    ) -> Result<AgentCatalogResponse, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::AgentCatalog)
+            .await?;
+        write_framed_message(&mut send, &req).await?;
+        let _ = send.finish();
+        let resp: AgentCatalogResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| {
+                CoreError::Tunnel("host closed AgentCatalog stream (older host version?)".into())
+            })?;
+        if !resp.ok {
+            let msg = resp
+                .error
+                .unwrap_or_else(|| "AgentCatalog rejected by host".into());
+            if msg.contains("权限") {
+                return Err(CoreError::PermissionDenied(msg));
+            }
+            return Err(CoreError::Tunnel(msg));
+        }
+        Ok(resp)
+    }
+
+    /// Execute a unary A2A JSON-RPC 2.0 request on a remote Host (`TunnelStreamKind::AgentRpc`).
+    pub async fn call_agent_rpc(
+        &self,
+        req: AgentRpcRequest,
+    ) -> Result<AgentRpcResponse, CoreError> {
+        let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::AgentRpc).await?;
+        write_framed_message(&mut send, &req).await?;
+        let _ = send.finish();
+        let resp: AgentRpcResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed AgentRpc stream".into()))?;
+        if !resp.ok {
+            let msg = resp
+                .error
+                .clone()
+                .unwrap_or_else(|| "AgentRpc failed on host".into());
+            if msg.contains("权限") {
+                return Err(CoreError::PermissionDenied(msg));
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Execute a streaming A2A JSON-RPC 2.0 call on a remote Host (`TunnelStreamKind::AgentRpcStream`).
+    pub async fn call_agent_rpc_stream(
+        &self,
+        req: AgentRpcRequest,
+        event_tx: mpsc::UnboundedSender<AgentStreamFrame>,
+    ) -> Result<(), CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::AgentRpcStream)
+            .await?;
+        write_framed_message(&mut send, &req).await?;
+        let _ = send.finish();
+        while let Some(frame) =
+            read_framed_message::<AgentStreamFrame>(&mut recv, MAX_TUNNEL_FRAME_BYTES).await?
+        {
+            let is_done = matches!(
+                frame,
+                AgentStreamFrame::End | AgentStreamFrame::Error { .. }
+            );
+            if event_tx.send(frame).is_err() || is_done {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch a staged A2A task artifact (`TunnelStreamKind::AgentArtifactFetch`) and verify BLAKE3.
+    pub async fn fetch_agent_artifact(
+        &self,
+        req: AgentArtifactFetchRequest,
+    ) -> Result<(AgentArtifactHeader, Vec<u8>), CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::AgentArtifactFetch)
+            .await?;
+        write_framed_message(&mut send, &req).await?;
+        let _ = send.finish();
+        let hdr: AgentArtifactHeader = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed AgentArtifactFetch stream".into()))?;
+        if !hdr.ok {
+            let msg = hdr
+                .error
+                .unwrap_or_else(|| "artifact fetch rejected by host".into());
+            if msg.contains("权限") {
+                return Err(CoreError::PermissionDenied(msg));
+            }
+            return Err(CoreError::Tunnel(msg));
+        }
+
+        let mut out = Vec::with_capacity(hdr.size_bytes.min(32 * 1024 * 1024) as usize);
+        let mut hasher = blake3::Hasher::new();
+        while let Some(frame) =
+            read_framed_message::<AgentArtifactFrame>(&mut recv, MAX_TUNNEL_FRAME_BYTES).await?
+        {
+            match frame {
+                AgentArtifactFrame::Chunk(chunk) => {
+                    hasher.update(&chunk);
+                    out.extend_from_slice(&chunk);
+                }
+                AgentArtifactFrame::Finish { blake3_hex } => {
+                    let computed = hasher.finalize().to_hex().to_string();
+                    if computed != blake3_hex {
+                        return Err(CoreError::Tunnel(format!(
+                            "artifact BLAKE3 mismatch: expected {blake3_hex}, got {computed}"
+                        )));
+                    }
+                    return Ok((hdr, out));
+                }
+                AgentArtifactFrame::Abort { error } => {
+                    return Err(CoreError::Tunnel(format!(
+                        "artifact fetch aborted by host: {error}"
+                    )));
+                }
+            }
+        }
+        Err(CoreError::Tunnel(
+            "host closed AgentArtifactFetch stream before Finish frame".into(),
+        ))
     }
 
     /// Execute a command on the remote Host with real-time streaming callbacks for stdout/stderr.

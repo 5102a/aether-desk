@@ -337,7 +337,7 @@ fn paint_keyboard_focus(
     }
 }
 
-fn page_heading(ui: &mut egui::Ui, pal: &AetherPalette, title: &str, detail: &str) {
+pub(crate) fn page_heading(ui: &mut egui::Ui, pal: &AetherPalette, title: &str, detail: &str) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(semibold_text(title, 20.0, pal.text));
@@ -345,7 +345,7 @@ fn page_heading(ui: &mut egui::Ui, pal: &AetherPalette, title: &str, detail: &st
     });
 }
 
-fn card_frame(pal: &AetherPalette) -> Frame {
+pub(crate) fn card_frame(pal: &AetherPalette) -> Frame {
     let mut f = Frame::new()
         .fill(pal.bg_card)
         .stroke(Stroke::new(1.0, pal.border))
@@ -362,7 +362,7 @@ fn card_frame(pal: &AetherPalette) -> Frame {
     f
 }
 
-fn hero_card_frame(pal: &AetherPalette) -> Frame {
+pub(crate) fn hero_card_frame(pal: &AetherPalette) -> Frame {
     let mut f = Frame::new()
         .fill(pal.bg_card)
         .stroke(Stroke::new(1.0, pal.border_strong))
@@ -379,7 +379,7 @@ fn hero_card_frame(pal: &AetherPalette) -> Frame {
     f
 }
 
-fn sub_card_frame(pal: &AetherPalette) -> Frame {
+pub(crate) fn sub_card_frame(pal: &AetherPalette) -> Frame {
     Frame::new()
         .fill(pal.bg_elevated)
         .stroke(Stroke::new(1.0, pal.divider))
@@ -387,7 +387,7 @@ fn sub_card_frame(pal: &AetherPalette) -> Frame {
         .inner_margin(Margin::symmetric(12, 9))
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
+pub(crate) fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     let galley = ui.painter().layout_no_wrap(
         text.to_string(),
         egui::FontId::new(11.0, egui::FontFamily::Name(FONT_FAMILY_MEDIUM.into())),
@@ -427,7 +427,7 @@ fn icon_pill(ui: &mut egui::Ui, ico: Icon, text: &str, bg: Color32, fg: Color32)
     }
 }
 
-fn status_dot(ui: &mut egui::Ui, color: Color32, glow: bool) {
+pub(crate) fn status_dot(ui: &mut egui::Ui, color: Color32, glow: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
     if glow {
         let halo = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 48);
@@ -455,7 +455,7 @@ fn primary_btn(
     response
 }
 
-fn primary_icon_btn(
+pub(crate) fn primary_icon_btn(
     ui: &mut egui::Ui,
     pal: &AetherPalette,
     ico: Icon,
@@ -505,7 +505,7 @@ fn primary_icon_btn(
     resp
 }
 
-fn secondary_icon_btn(
+pub(crate) fn secondary_icon_btn(
     ui: &mut egui::Ui,
     pal: &AetherPalette,
     ico: Icon,
@@ -595,7 +595,7 @@ fn primary_btn_enabled(
     }
 }
 
-fn secondary_btn(
+pub(crate) fn secondary_btn(
     ui: &mut egui::Ui,
     pal: &AetherPalette,
     label: &str,
@@ -614,7 +614,7 @@ fn secondary_btn(
     response
 }
 
-fn danger_soft_btn(
+pub(crate) fn danger_soft_btn(
     ui: &mut egui::Ui,
     pal: &AetherPalette,
     label: &str,
@@ -643,7 +643,7 @@ fn ghost_btn(ui: &mut egui::Ui, pal: &AetherPalette, label: &str) -> egui::Respo
 }
 
 /// Crisp iOS / macOS style pill toggle switch with full AccessKit `Role::Switch` AXTree semantics.
-fn toggle_switch(
+pub(crate) fn toggle_switch(
     ui: &mut egui::Ui,
     label: &str,
     on: &mut bool,
@@ -711,7 +711,7 @@ fn setting_toggle_row(
     changed
 }
 
-fn subtle_divider(ui: &mut egui::Ui, pal: &AetherPalette) {
+pub(crate) fn subtle_divider(ui: &mut egui::Ui, pal: &AetherPalette) {
     ui.add_space(6.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, pal.divider);
@@ -826,6 +826,9 @@ fn summarize_peer_perms(p: &PeerPermissions) -> String {
     }
     if p.power_control {
         parts.push("电源");
+    }
+    if p.agent_hub {
+        parts.push("Agent");
     }
     if parts.is_empty() {
         "基础查看".to_string()
@@ -1108,6 +1111,7 @@ impl AetherDeskApp {
                             NavTab::Devices => self.build_devices_tab(ui, &pal, actions),
                             NavTab::Host => self.build_host_tab(ui, &pal, actions),
                             NavTab::Workspace => self.build_workspace_tab(ui, &pal, actions),
+                            NavTab::AgentHub => self.build_agent_hub_tab(ui, &pal, actions),
                             NavTab::Settings => self.build_settings_tab(ui, &pal, actions),
                         });
                 });
@@ -1126,6 +1130,9 @@ impl AetherDeskApp {
         }
         if self.show_share_qr_modal {
             self.build_share_qr_modal(&ctx, &pal, actions);
+        }
+        if self.show_add_agent_modal {
+            self.build_add_agent_modal(&ctx, &pal, actions);
         }
         if self.pending_power_confirm.is_some() {
             self.build_confirm_power_modal(&ctx, &pal, actions);
@@ -1344,6 +1351,7 @@ impl AetherDeskApp {
                     (NavTab::Devices, "设备", Icon::Grid),
                     (NavTab::Host, "本机被控", Icon::Radio),
                     (NavTab::Workspace, "终端与文件", Icon::Terminal),
+                    (NavTab::AgentHub, "Agent 桥接", Icon::Sparkles),
                     (NavTab::Settings, "设置", Icon::Settings),
                 ];
 
@@ -3033,6 +3041,9 @@ impl AetherDeskApp {
                             .changed();
                         perms_changed |= ui
                             .checkbox(&mut peer.permissions.power_control, "电源操作")
+                            .changed();
+                        perms_changed |= ui
+                            .checkbox(&mut peer.permissions.agent_hub, "Agent 桥接")
                             .changed();
                     });
                 }
@@ -8755,7 +8766,7 @@ fn paint_modal_backdrop(ctx: &egui::Context, id_salt: &str, mut on_dismiss: impl
         });
 }
 
-fn show_dashboard_dialog(
+pub(crate) fn show_dashboard_dialog(
     ctx: &egui::Context,
     pal: &AetherPalette,
     title: &str,
@@ -8791,7 +8802,7 @@ fn show_dashboard_dialog(
     }
 }
 
-fn dialog_close_button(ui: &mut egui::Ui, pal: &AetherPalette) -> bool {
+pub(crate) fn dialog_close_button(ui: &mut egui::Ui, pal: &AetherPalette) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "关闭"));
     if response.hovered() {

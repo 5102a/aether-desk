@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod agent_hub_ui;
 mod autostart;
 mod backend;
 mod diagnostics;
@@ -89,6 +90,7 @@ pub(crate) enum NavTab {
     Devices,
     Host,
     Workspace,
+    AgentHub,
     Settings,
 }
 
@@ -483,6 +485,25 @@ pub(crate) struct AetherDeskApp {
     pub(crate) fs_parent_path: Option<String>,
     pub(crate) fs_entries: Vec<FsEntry>,
     pub(crate) fs_new_dir_name: String,
+
+    // Built-in P2P A2A Agent Hub runtime & UI state
+    pub(crate) agent_hub: Arc<aether_core::agent_hub::AgentHubService>,
+    pub(crate) agent_gateway: Option<aether_core::agent_hub::gateway::AgentHubGatewayHandle>,
+    pub(crate) agent_discovering: bool,
+    pub(crate) agent_dispatch_target: String,
+    pub(crate) agent_dispatch_prompt: String,
+    pub(crate) agent_dispatch_file: String,
+    pub(crate) agent_dispatch_running: bool,
+    pub(crate) agent_dispatch_output: String,
+    pub(crate) show_add_agent_modal: bool,
+    pub(crate) new_agent_adapter: aether_core::app_config::LocalAgentAdapter,
+    pub(crate) new_agent_id: String,
+    pub(crate) new_agent_name: String,
+    pub(crate) new_agent_exe: String,
+    pub(crate) new_agent_url: String,
+    pub(crate) new_agent_cwd: String,
+    pub(crate) new_agent_skills: String,
+    pub(crate) new_agent_expose: bool,
 }
 
 impl AetherDeskApp {
@@ -533,6 +554,15 @@ impl AetherDeskApp {
         let initial_local_dir = default_local_fs_dir();
         let initial_local_input = initial_local_dir.to_string_lossy().to_string();
         let backup_relays_draft = config.backup_relay_urls.join(", ");
+        let agent_hub = aether_core::agent_hub::AgentHubService::new(
+            local_endpoint_id.clone(),
+            &config,
+            Some(secret_key.clone()),
+            AppConfig::agent_artifacts_dir(),
+            Some(aether_core::audit::AuditLogger::new(
+                AppConfig::audit_log_file_path(),
+            )),
+        );
         let mut app = Self {
             rt_handle,
             proxy,
@@ -681,7 +711,26 @@ impl AetherDeskApp {
             fs_parent_path: None,
             fs_entries: Vec::new(),
             fs_new_dir_name: String::new(),
+            agent_hub,
+            agent_gateway: None,
+            agent_discovering: false,
+            agent_dispatch_target: "local:codex".to_string(),
+            agent_dispatch_prompt: String::new(),
+            agent_dispatch_file: String::new(),
+            agent_dispatch_running: false,
+            agent_dispatch_output: String::new(),
+            show_add_agent_modal: false,
+            new_agent_adapter: aether_core::app_config::LocalAgentAdapter::CodexCli,
+            new_agent_id: String::new(),
+            new_agent_name: String::new(),
+            new_agent_exe: String::new(),
+            new_agent_url: String::new(),
+            new_agent_cwd: String::new(),
+            new_agent_skills: String::new(),
+            new_agent_expose: true,
         };
+
+        app.sync_agent_gateway();
 
         app.refresh_local_audit_entries();
         if !NATIVE_WINDOW_CHROME {
@@ -1272,6 +1321,7 @@ impl AetherDeskApp {
     }
 
     fn save_config(&mut self, notify: bool) {
+        self.agent_hub.sync_app_config(&self.config);
         match self.config.save_to(&self.config_path) {
             Ok(()) => {
                 if self.system_service_active {
@@ -1378,6 +1428,7 @@ impl AetherDeskApp {
             self.config.clone(),
             self.privacy_controller.clone(),
             self.assist_codes.clone(),
+            Arc::clone(&self.agent_hub),
             self.proxy.clone(),
         );
         self.host_handle = Some(handle);
@@ -1397,10 +1448,233 @@ impl AetherDeskApp {
         if let Some(handle) = self.host_handle.take() {
             handle.stop();
         }
+        self.agent_hub.set_shared_endpoint(None);
         self.privacy_controller.disable();
         self.host_status = HostStatus::Stopped;
         self.host_config_dirty = false;
         self.close_shared_endpoint_if_idle();
+    }
+
+    fn sync_agent_gateway(&mut self) {
+        if self.system_service_active {
+            return;
+        }
+        self.agent_hub.sync_app_config(&self.config);
+        if self.config.agent_hub.enabled {
+            let need_restart = match &self.agent_gateway {
+                None => true,
+                Some(gw) => {
+                    let configured_port = self.config.agent_hub.local_http_port;
+                    configured_port != 0
+                        && !gw
+                            .descriptor
+                            .bind_addr
+                            .ends_with(&format!(":{configured_port}"))
+                }
+            };
+            if need_restart {
+                self.agent_gateway = None;
+                let hub = Arc::clone(&self.agent_hub);
+                let desc_path = AppConfig::agent_hub_descriptor_file_path();
+                match self.rt_handle.block_on(hub.start_local_gateway(desc_path)) {
+                    Ok(gw) => {
+                        self.push_host_log(format!(
+                            "A2A Agent Hub 本地网关已就绪 ({})",
+                            gw.descriptor.base_url
+                        ));
+                        self.agent_gateway = Some(gw);
+                    }
+                    Err(e) => {
+                        self.push_host_log(format!("A2A Agent Hub 网关启动失败：{e}"));
+                    }
+                }
+            }
+        } else if self.agent_gateway.take().is_some() {
+            self.push_host_log("A2A Agent Hub 本地网关已停用".to_string());
+        }
+    }
+
+    fn trigger_agent_peer_discovery(&mut self) {
+        if self.agent_discovering {
+            return;
+        }
+        self.agent_discovering = true;
+        self.agent_hub.sync_app_config(&self.config);
+        let hub = Arc::clone(&self.agent_hub);
+        let proxy = self.proxy.clone();
+        self.rt_handle.spawn(async move {
+            let peers = hub.discover_all_peers().await;
+            let total_agents: usize = peers.iter().map(|p| p.agents.len()).sum();
+            let _ = proxy.send_event(AppEvent::AgentDiscoveryFinished(total_agents));
+        });
+    }
+
+    fn trigger_agent_task_dispatch(&mut self, target: String, prompt: String, file_path: String) {
+        if self.agent_dispatch_running {
+            return;
+        }
+        self.agent_dispatch_running = true;
+        self.agent_dispatch_output.clear();
+        let hub = Arc::clone(&self.agent_hub);
+        let proxy = self.proxy.clone();
+        self.rt_handle.spawn(async move {
+            let mut file_parts = Vec::new();
+            if !file_path.is_empty() {
+                match hub.stage_local_file(std::path::Path::new(&file_path), None) {
+                    Ok((staged, uri)) => {
+                        file_parts.push(aether_core::agent_hub::a2a::A2aFileContent {
+                            name: Some(staged.name),
+                            mime_type: Some(staged.mime_type),
+                            bytes: None,
+                            uri: Some(uri),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = proxy.send_event(AppEvent::AgentTaskFinished {
+                            ok: false,
+                            text: format!("附带文件暂存失败：{e}"),
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let (peer_opt, agent_id) = if let Some((p, a)) = target.split_once(':') {
+                let pt = p.trim();
+                if pt.is_empty() || pt.eq_ignore_ascii_case("local") {
+                    (None, a.trim().to_string())
+                } else {
+                    (Some(pt.to_string()), a.trim().to_string())
+                }
+            } else {
+                (None, target.trim().to_string())
+            };
+
+            let rpc_body = aether_core::agent_hub::a2a::build_message_rpc_request(
+                "gui-1",
+                "message/stream",
+                &prompt,
+                file_parts,
+                None,
+                None,
+            );
+
+            match peer_opt {
+                None => {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let p_stream = proxy.clone();
+                    let pump = tokio::spawn(async move {
+                        while let Some(ev) = rx.recv().await {
+                            if let Some(txt) = extract_a2a_stream_delta(&ev) {
+                                let _ = p_stream.send_event(AppEvent::AgentTaskStreamDelta(txt));
+                            }
+                        }
+                    });
+                    let final_json = hub
+                        .handle_local_a2a_rpc(
+                            &agent_id,
+                            &rpc_body,
+                            "local",
+                            Some("aether-desk-gui"),
+                            None,
+                            0,
+                            Some(tx),
+                        )
+                        .await;
+                    let _ = pump.await;
+                    let summary = extract_a2a_text(&final_json).unwrap_or(final_json);
+                    let _ = proxy.send_event(AppEvent::AgentTaskFinished {
+                        ok: true,
+                        text: summary,
+                    });
+                }
+                Some(peer) => {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+                        aether_core::protocol::agent::AgentStreamFrame,
+                    >();
+                    let p_stream = proxy.clone();
+                    let mut collected = String::new();
+                    let worker_hub = Arc::clone(&hub);
+                    let peer_c = peer.clone();
+                    let agent_c = agent_id.clone();
+                    let worker = tokio::spawn(async move {
+                        worker_hub
+                            .call_remote_agent_stream(
+                                &peer_c,
+                                &agent_c,
+                                rpc_body,
+                                Some("aether-desk-gui".into()),
+                                None,
+                                0,
+                                tx,
+                            )
+                            .await
+                    });
+                    let mut err_msg: Option<String> = None;
+                    while let Some(frame) = rx.recv().await {
+                        match frame {
+                            aether_core::protocol::agent::AgentStreamFrame::Event { data_json } => {
+                                if let Some(txt) = extract_a2a_text(&data_json) {
+                                    collected = txt;
+                                }
+                                if let Some(delta) = extract_a2a_stream_delta(&data_json) {
+                                    let _ =
+                                        p_stream.send_event(AppEvent::AgentTaskStreamDelta(delta));
+                                }
+                            }
+                            aether_core::protocol::agent::AgentStreamFrame::End => break,
+                            aether_core::protocol::agent::AgentStreamFrame::Error { message } => {
+                                err_msg = Some(message);
+                                break;
+                            }
+                        }
+                    }
+                    let join_res = worker.await;
+                    if let Some(e) = err_msg {
+                        hub.record_outbound_task_summary(
+                            &format!("out-{}", aether_core::app_config::now_unix_secs()),
+                            "gui",
+                            &peer,
+                            &agent_id,
+                            &prompt,
+                            aether_core::agent_hub::a2a::TaskState::Failed,
+                            &e,
+                        );
+                        let _ =
+                            proxy.send_event(AppEvent::AgentTaskFinished { ok: false, text: e });
+                    } else if let Ok(Err(e)) = join_res {
+                        let msg = e.to_string();
+                        hub.record_outbound_task_summary(
+                            &format!("out-{}", aether_core::app_config::now_unix_secs()),
+                            "gui",
+                            &peer,
+                            &agent_id,
+                            &prompt,
+                            aether_core::agent_hub::a2a::TaskState::Failed,
+                            &msg,
+                        );
+                        let _ = proxy.send_event(AppEvent::AgentTaskFinished {
+                            ok: false,
+                            text: msg,
+                        });
+                    } else {
+                        hub.record_outbound_task_summary(
+                            &format!("out-{}", aether_core::app_config::now_unix_secs()),
+                            "gui",
+                            &peer,
+                            &agent_id,
+                            &prompt,
+                            aether_core::agent_hub::a2a::TaskState::Completed,
+                            &collected,
+                        );
+                        let _ = proxy.send_event(AppEvent::AgentTaskFinished {
+                            ok: true,
+                            text: collected,
+                        });
+                    }
+                }
+            }
+        });
     }
 
     fn connect_to_host(&mut self, host_id: String, label: String, direct_addr: String) {
@@ -2576,6 +2850,22 @@ impl AetherDeskApp {
                 h.send(cmd);
             }
         }
+        if actions.agent_sync_config {
+            self.agent_hub.sync_app_config(&self.config);
+        }
+        if actions.agent_sync_gateway {
+            self.sync_agent_gateway();
+        }
+        if actions.agent_discover_peers {
+            self.trigger_agent_peer_discovery();
+        }
+        if let Some((target, prompt, file_path)) = actions.agent_dispatch_task {
+            self.trigger_agent_task_dispatch(target, prompt, file_path);
+        }
+        if let Some(tid) = actions.agent_cancel_task {
+            let _ = self.agent_hub.cancel_local_task(&tid);
+            self.set_toast(format!("已取消本地任务 {tid}"), false);
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -2656,7 +2946,17 @@ impl AetherDeskApp {
                 DaemonResponse::Ok("Host restarted".into())
             }
             DaemonRequest::GetConfig => DaemonResponse::Config(Box::new(self.config.clone())),
-            DaemonRequest::UpdateConfig(new_cfg) => {
+            DaemonRequest::UpdateConfig(mut new_cfg) => {
+                if new_cfg.relay_token.trim().is_empty()
+                    && (!new_cfg.relay_url.trim().is_empty()
+                        || new_cfg
+                            .backup_relay_urls
+                            .iter()
+                            .any(|u| !u.trim().is_empty()))
+                    && !self.config.relay_token.trim().is_empty()
+                {
+                    new_cfg.relay_token = self.config.relay_token.clone();
+                }
                 self.config = *new_cfg;
                 self.save_config(false);
                 self.sync_live_allowlist();
@@ -3432,7 +3732,42 @@ impl ApplicationHandler<AppEvent> for AetherDeskApp {
                 }
                 self.request_redraw();
             }
+            AppEvent::AgentDiscoveryFinished(count) => {
+                self.agent_discovering = false;
+                self.set_toast(
+                    format!("对端 Agent 发现完成，共发现 {count} 个远端 Agent"),
+                    false,
+                );
+                self.request_redraw();
+            }
+            AppEvent::AgentTaskStreamDelta(delta) => {
+                if !delta.is_empty() {
+                    if !self.agent_dispatch_output.is_empty()
+                        && !self.agent_dispatch_output.ends_with('\n')
+                    {
+                        self.agent_dispatch_output.push('\n');
+                    }
+                    self.agent_dispatch_output.push_str(&delta);
+                }
+                self.request_redraw();
+            }
+            AppEvent::AgentTaskFinished { ok, text } => {
+                self.agent_dispatch_running = false;
+                if !text.trim().is_empty() {
+                    self.agent_dispatch_output = text;
+                }
+                self.set_toast(
+                    if ok {
+                        "A2A 任务已完成"
+                    } else {
+                        "A2A 任务执行失败"
+                    },
+                    !ok,
+                );
+                self.request_redraw();
+            }
             AppEvent::RequestAppExit => {
+                self.agent_gateway = None;
                 self.disconnect_viewer();
                 self.disconnect_tunnel();
                 self.stop_host();
@@ -3469,6 +3804,7 @@ impl ApplicationHandler<AppEvent> for AetherDeskApp {
                         self.request_redraw();
                     }
                     tray::MENU_QUIT => {
+                        self.agent_gateway = None;
                         self.disconnect_viewer();
                         self.disconnect_tunnel();
                         self.stop_host();
@@ -4016,12 +4352,57 @@ pub(crate) struct UiActions {
     pub dock_terminal_id: Option<u64>,
     pub refresh_local_fs: bool,
     pub tunnel_cmds: Vec<TunnelWorkspaceCmd>,
+    pub agent_sync_config: bool,
+    pub agent_sync_gateway: bool,
+    pub agent_discover_peers: bool,
+    pub agent_dispatch_task: Option<(String, String, String)>,
+    pub agent_cancel_task: Option<String>,
     #[cfg(target_os = "macos")]
     pub refresh_mac_perms: bool,
     #[cfg(target_os = "macos")]
     pub request_mac_perm: Option<u8>,
     #[cfg(target_os = "macos")]
     pub open_mac_privacy_url: Option<&'static str>,
+}
+
+fn extract_a2a_stream_delta(raw_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let res = val.get("result")?;
+    if res.get("kind").and_then(|k| k.as_str()) != Some("status-update") {
+        return None;
+    }
+    if res.get("final").and_then(|f| f.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    extract_a2a_text(raw_json)
+}
+
+fn extract_a2a_text(raw_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    if let Some(err) = val
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+    {
+        return Some(format!("Error: {err}"));
+    }
+    let res = val.get("result")?;
+    let parts = res
+        .get("status")
+        .and_then(|s| s.get("message"))
+        .and_then(|m| m.get("parts"))
+        .and_then(|p| p.as_array())?;
+    let mut out = String::new();
+    for p in parts {
+        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+            out.push_str(t);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn append_capped(buf: &mut String, chunk: &str, max_bytes: usize) {

@@ -1064,8 +1064,35 @@ pub(crate) async fn resolve_and_bind_client(
     };
 
     let desk_cfg: Option<DeskConfigPreview> = desk_dir.as_ref().and_then(|dir| {
-        let raw = std::fs::read_to_string(dir.join("app-config.json")).ok()?;
-        serde_json::from_str(&raw).ok()
+        let cfg_path = dir.join("app-config.json");
+        if !cfg_path.is_file() && !dir.join("app-config.json.bak").is_file() {
+            return None;
+        }
+        let full = aether_core::app_config::DeskAppConfig::load_or_default(&cfg_path);
+        Some(DeskConfigPreview {
+            relay_url: full.relay_url,
+            backup_relay_urls: full.backup_relay_urls,
+            relay_from_invite: full.relay_from_invite,
+            relay_token: full.relay_token,
+            allow_relay_fallback: Some(full.allow_relay_fallback),
+            saved_hosts: full
+                .saved_hosts
+                .into_iter()
+                .map(|h| DeskHostEntry {
+                    id: h.id,
+                    label: h.label,
+                    direct_addr: h.direct_addr,
+                })
+                .collect(),
+            allowed_peers: full
+                .allowed_peers
+                .into_iter()
+                .map(|p| DeskPeerEntry {
+                    id: p.id,
+                    label: p.label,
+                })
+                .collect(),
+        })
     });
 
     // Resolve identity key:
