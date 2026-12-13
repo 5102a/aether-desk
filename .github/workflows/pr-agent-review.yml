@@ -255,6 +255,11 @@ jobs:
                           and [(p["number"], p["base"]["sha"], p["head"]["sha"]) for p in r["pull_requests"]] == [(n, base, head)],
                           "wrong revision, actor, run or attempt")
                   executed = items(f"actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs", "jobs")
+                  attached = [j for j in executed if j["name"] == name]
+                  require(len(attached) <= 1 and all(j["id"] == prior["id"] and j["run_id"] == r["id"]
+                          and j["head_sha"] == head and j["run_attempt"] == r["run_attempt"]
+                          and j["conclusion"] == "success" for j in attached), "unexpected summary association")
+                  executed = [j for j in executed if j["name"] != name]
                   require(sorted(j["name"] for j in executed) == sorted(jobs), "unexpected workflow jobs")
                   for job in executed:
                       row = actual[job["name"]]
