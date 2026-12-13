@@ -160,15 +160,25 @@ jobs:
         with:
           tool: cargo-about@0.9.3
           fallback: none
+      - name: Cache Cargo registry for fast license generation
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-
       - name: Generate locked Rust notices for Android, Apple, Windows, and Linux SDKs
         run: |
           set -euo pipefail
           cargo fetch --locked
           mkdir -p "$RUNNER_TEMP/sdk-notices"
-          python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/sdk-notices/android-arm64.txt"
-          python packaging/licenses/generate.py aarch64-apple-darwin > "$RUNNER_TEMP/sdk-notices/apple.txt"
-          python packaging/licenses/generate.py x86_64-pc-windows-msvc > "$RUNNER_TEMP/sdk-notices/windows-x86_64.txt"
-          python packaging/licenses/generate.py x86_64-unknown-linux-gnu > "$RUNNER_TEMP/sdk-notices/linux-x86_64.txt"
+          python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/sdk-notices/android-arm64.txt" &
+          python packaging/licenses/generate.py aarch64-apple-darwin > "$RUNNER_TEMP/sdk-notices/apple.txt" &
+          python packaging/licenses/generate.py x86_64-pc-windows-msvc > "$RUNNER_TEMP/sdk-notices/windows-x86_64.txt" &
+          python packaging/licenses/generate.py x86_64-unknown-linux-gnu > "$RUNNER_TEMP/sdk-notices/linux-x86_64.txt" &
+          wait
       - name: Upload pre-generated SDK notices
         uses: actions/upload-artifact@v4
         with:
@@ -201,11 +211,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
-      - name: Install Linux host dependencies for uniffi-bindgen
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/microsoft*.sources
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
       - name: Set up Android SDK & NDK r27
         run: |
           set -euo pipefail
@@ -239,16 +244,17 @@ jobs:
           export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
           ANDROID_FFI_MAIN="apps/android/aether-client-sdk/src/main"
           mkdir -p "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a"
-          cargo ndk -t arm64-v8a build --release --locked -p aether-mobile-ffi
+          cargo ndk -t arm64-v8a build --profile release-unstripped --locked -p aether-mobile-ffi
           rm -f "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/"*.so
-          cp target/aarch64-linux-android/release/libaether_mobile_ffi.so \
+          cp target/aarch64-linux-android/release-unstripped/libaether_mobile_ffi.so \
              "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/libaether_mobile_ffi.so"
+          "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+            --strip-unneeded "${ANDROID_FFI_MAIN}/jniLibs/arm64-v8a/libaether_mobile_ffi.so"
       - name: Regenerate UniFFI Kotlin bindings
         run: |
           set -euo pipefail
-          cargo build --locked -p aether-mobile-ffi
-          cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
-            --library target/debug/libaether_mobile_ffi.so \
+          cargo run --locked -p aether-uniffi-bindgen --bin uniffi-bindgen -- generate \
+            --library target/aarch64-linux-android/release-unstripped/libaether_mobile_ffi.so \
             --language kotlin \
             --out-dir apps/android/aether-client-sdk/src/main/java \
             --no-format
@@ -323,7 +329,7 @@ jobs:
         run: |
           set -euo pipefail
           export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
-          cargo build --release --locked -p aether-mobile-ffi --lib --target "${{ matrix.rust_target }}"
+          cargo rustc --release --locked -p aether-mobile-ffi --lib --target "${{ matrix.rust_target }}" --crate-type staticlib
           ls -lh "target/${{ matrix.rust_target }}/release/libaether_mobile_ffi.a"
       - name: Upload Apple staticlib slice
         uses: actions/upload-artifact@v4
@@ -377,7 +383,7 @@ jobs:
           trap 'rm -rf "$TMP_GEN"' EXIT
           mkdir -p "$FFI_SRC_DIR" "$SDK_DIR/Frameworks"
 
-          cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
+          cargo run --locked -p aether-uniffi-bindgen --bin uniffi-bindgen -- generate \
             --library "$MAC_ARM" \
             --language swift \
             --out-dir "$TMP_GEN"

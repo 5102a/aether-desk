@@ -37,8 +37,10 @@ jobs:
       app_desktop_only: ${{ steps.plan.outputs.app_desktop_only }}
       publish_sdk: ${{ steps.plan.outputs.publish_sdk }}
       publish_native_sdk: ${{ steps.plan.outputs.publish_native_sdk }}
+      publish_npm_sdk: ${{ steps.plan.outputs.publish_npm_sdk }}
       sdk_tag: ${{ steps.plan.outputs.sdk_tag }}
       sdk_prerelease: ${{ steps.plan.outputs.sdk_prerelease }}
+      npm_version: ${{ steps.plan.outputs.npm_version }}
     steps:
       - name: Checkout tested main commit
         uses: actions/checkout@v4
@@ -68,8 +70,10 @@ jobs:
             echo "publish_app=false" >> "$GITHUB_OUTPUT"
             echo "publish_sdk=false" >> "$GITHUB_OUTPUT"
             echo "publish_native_sdk=false" >> "$GITHUB_OUTPUT"
+            echo "publish_npm_sdk=false" >> "$GITHUB_OUTPUT"
             echo "app_desktop_only=true" >> "$GITHUB_OUTPUT"
             echo "sdk_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "npm_version=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -95,6 +99,7 @@ jobs:
           PUBLISH_APP=false
           PUBLISH_SDK=false
           PUBLISH_NATIVE_SDK=false
+          PUBLISH_NPM_SDK=false
           SDK_PRE=false
 
           if [ "$HAS_APP_TAG" = false ]; then
@@ -108,6 +113,7 @@ jobs:
             git push origin "refs/tags/${SDK_TAG}"
             PUBLISH_SDK=true
             PUBLISH_NATIVE_SDK=true
+            PUBLISH_NPM_SDK=true
             SDK_PRE=false
           else
             # Detect what actually changed since the last sdk-v* tag to avoid rebuilding
@@ -136,8 +142,9 @@ jobs:
               SDK_TAG="sdk-v${VERSION}-canary.${RUN_NUMBER}"
               git tag -a "$SDK_TAG" "$SHA" -m "AetherDesk SDK ${SDK_TAG}"
               git push origin "refs/tags/${SDK_TAG}"
-              PUBLISH_SDK=true
+              PUBLISH_SDK="$NATIVE_CHANGED"
               PUBLISH_NATIVE_SDK="$NATIVE_CHANGED"
+              PUBLISH_NPM_SDK="$NPM_CHANGED"
               SDK_PRE=true
               echo "Publishing canary SDK ${SDK_TAG} (native=${NATIVE_CHANGED}, npm=${NPM_CHANGED})."
             else
@@ -145,14 +152,17 @@ jobs:
             fi
           fi
 
+          NPM_VER="${SDK_TAG#sdk-v}"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "publish_app=${PUBLISH_APP}" >> "$GITHUB_OUTPUT"
           echo "app_tag=${APP_TAG}" >> "$GITHUB_OUTPUT"
           echo "app_desktop_only=${DESKTOP_ONLY}" >> "$GITHUB_OUTPUT"
           echo "publish_sdk=${PUBLISH_SDK}" >> "$GITHUB_OUTPUT"
           echo "publish_native_sdk=${PUBLISH_NATIVE_SDK}" >> "$GITHUB_OUTPUT"
+          echo "publish_npm_sdk=${PUBLISH_NPM_SDK}" >> "$GITHUB_OUTPUT"
           echo "sdk_tag=${SDK_TAG}" >> "$GITHUB_OUTPUT"
           echo "sdk_prerelease=${SDK_PRE}" >> "$GITHUB_OUTPUT"
+          echo "npm_version=${NPM_VER}" >> "$GITHUB_OUTPUT"
 
   publish-app:
     name: Auto-Publish App Release (${{ needs.prepare.outputs.app_tag }})
@@ -164,8 +174,67 @@ jobs:
       desktop_only: ${{ needs.prepare.outputs.app_desktop_only == 'true' }}
     secrets: inherit
 
+  publish-npm-direct:
+    name: Auto-Publish @5102a/aetherdesk-sdk to npm (${{ needs.prepare.outputs.npm_version }})
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.publish_npm_sdk == 'true' &&
+      vars.ENABLE_NPM_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout tested main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Build, verify, and publish @5102a/aetherdesk-sdk via OIDC
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.sdk_prerelease }}
+          NPM_VERSION: ${{ needs.prepare.outputs.npm_version }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "sdk/js/aether-agent-sdk/package.json" ]; then
+            echo "sdk/js/aether-agent-sdk not found; skipping npm publish."
+            exit 0
+          fi
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${NPM_TRUSTED_PUBLISHING:-}" != "true" ]; then
+            echo "Neither NPM_TOKEN nor NPM_TRUSTED_PUBLISHING=true is configured; skipping." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${NPM_TRUSTED_PUBLISHING:-}" = "true" ]; then
+            unset NPM_CONFIG_USERCONFIG
+          fi
+          cp LICENSE-MIT LICENSE-APACHE sdk/js/aether-agent-sdk/
+          pushd sdk/js/aether-agent-sdk
+          npm ci --no-audit --no-fund
+          if [ "$(node -p "require('./package.json').version")" != "$NPM_VERSION" ]; then
+            npm version "$NPM_VERSION" --no-git-tag-version --allow-same-version
+          fi
+          npm run typecheck
+          npm run build
+          npm test
+          PACKED="$(npm pack --silent | tail -n 1)"
+          DIST_TAG="latest"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            DIST_TAG="canary"
+          fi
+          npm publish "./${PACKED}" --registry https://registry.npmjs.org --access public --provenance --tag "$DIST_TAG"
+          echo "Published @5102a/aetherdesk-sdk@${NPM_VERSION} to npmjs.com (dist-tag: ${DIST_TAG})." >> "$GITHUB_STEP_SUMMARY"
+          popd
+
   publish-sdk:
-    name: Auto-Publish SDKs (${{ needs.prepare.outputs.sdk_tag }})
+    name: Auto-Publish Native SDKs (${{ needs.prepare.outputs.sdk_tag }})
     needs: prepare
     if: needs.prepare.outputs.publish_sdk == 'true'
     uses: ./.github/workflows/sdk-release.yml
@@ -173,5 +242,5 @@ jobs:
       tag: ${{ needs.prepare.outputs.sdk_tag }}
       prerelease: ${{ needs.prepare.outputs.sdk_prerelease == 'true' }}
       publish_native: ${{ needs.prepare.outputs.publish_native_sdk == 'true' }}
-      publish_npm: ${{ vars.ENABLE_NPM_PUBLISH == 'true' }}
+      publish_npm: false
     secrets: inherit
