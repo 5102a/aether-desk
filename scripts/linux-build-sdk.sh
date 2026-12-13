@@ -37,8 +37,15 @@ C_ABI_SO="$TARGET_DIR/libaether_c_abi.so"
 echo "==> 2. Generating UniFFI Python bindings..."
 PY_FFI_DIR="$ROOT_DIR/sdk/python/aether-client/src/aether_client/_ffi"
 mkdir -p "$PY_FFI_DIR"
+# Release profile enables `strip = "symbols"`, which strips UniFFI metadata sections on Linux ELF.
+# Extract UniFFI metadata from an unstripped debug build while still bundling the requested profile binary.
+UNIFFI_META_SO="$FFI_SO"
+if [[ "$PROFILE" == "release" ]]; then
+  cargo build --locked -p aether-mobile-ffi
+  UNIFFI_META_SO="$ROOT_DIR/target/debug/libaether_mobile_ffi.so"
+fi
 cargo run --locked -p aether-mobile-ffi --bin uniffi-bindgen -- generate \
-  --library "$FFI_SO" \
+  --library "$UNIFFI_META_SO" \
   --language python \
   --out-dir "$PY_FFI_DIR"
 cp "$FFI_SO" "$PY_FFI_DIR/libaether_mobile_ffi.so"
