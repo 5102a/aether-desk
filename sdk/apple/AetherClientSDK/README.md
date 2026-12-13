@@ -12,6 +12,8 @@ From the repository root on macOS (with Rust + Xcode installed):
 
 This cross-compiles `crates/aether-mobile-ffi` for iOS (`aarch64-apple-ios`, `aarch64-apple-ios-sim`) and macOS (`aarch64-apple-darwin`, optionally `x86_64-apple-darwin`), regenerates UniFFI Swift bindings into `Sources/AetherClientFFI/`, and packages `Frameworks/AetherMobileFFI.xcframework`.
 
+The Swift FFI file is a build output. Run the script again after changing the native API. It generates the bindings and library from the same revision.
+
 Build the XCFramework before opening the package or running `swift test --package-path sdk/apple/AetherClientSDK`. The build currently packages arm64 device and simulator slices for iOS and an arm64 slice for macOS. Use `--universal` to include Intel Macs. The UIKit adapter can be reused on visionOS once matching Rust and XCFramework slices are available.
 
 ## Modules

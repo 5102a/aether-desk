@@ -32,7 +32,7 @@ echo "==> 2. Building aether-mobile-ffi staticlibs..."
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
 export MACOSX_DEPLOYMENT_TARGET=13.0
 for target in "${TARGETS[@]}"; do
-  cargo build --release --locked -p aether-mobile-ffi --target "$target"
+  cargo build --release --locked -p aether-mobile-ffi --lib --target "$target"
 done
 
 echo "==> 3. Generating UniFFI Swift bindings into $FFI_SRC_DIR..."
