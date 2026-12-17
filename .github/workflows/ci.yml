@@ -108,9 +108,15 @@ jobs:
             else
               echo "run_js=false" >> "$GITHUB_OUTPUT"
             fi
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(packages/|apps/web-desktop/|apps/mobile-rn/|design/|package\.json$|pnpm-lock\.yaml$|biome\.json$|\.github/workflows/ci\.yml$)'; then
+              echo "run_frontend=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_frontend=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "run_rust=true" >> "$GITHUB_OUTPUT"
             echo "run_js=true" >> "$GITHUB_OUTPUT"
+            echo "run_frontend=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Linux desktop/audio build dependencies
@@ -157,6 +163,24 @@ jobs:
           npm run build
           npm test
 
+      - name: Set up pnpm for frontend monorepo verification
+        if: steps.changes.outputs.run_frontend == 'true'
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js 22 for frontend monorepo verification
+        if: steps.changes.outputs.run_frontend == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Verify HeroUI monorepo (tokens, lint, typecheck, tests, build)
+        if: steps.changes.outputs.run_frontend == 'true'
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm verify:frontend
+
   check-and-test:
     name: Build & Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -188,7 +212,7 @@ jobs:
             echo "Push to main already verified by strict PR CI; skipping duplicate desktop build."
           elif [ "${{ github.event_name }}" = "pull_request" ] && git rev-parse --verify -q HEAD^1 >/dev/null 2>&1; then
             CHANGED="$(git diff --name-only HEAD^1 HEAD || true)"
-            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(crates/|apps/aether-|Cargo\.toml$|Cargo\.lock$|\.cargo/|packaging/|\.github/workflows/ci\.yml$)'; then
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(crates/|apps/aether-|apps/desktop-tauri/|apps/web-desktop/|packages/|Cargo\.toml$|Cargo\.lock$|pnpm-lock\.yaml$|\.cargo/|packaging/|\.github/workflows/ci\.yml$)'; then
               echo "run_desktop=true" >> "$GITHUB_OUTPUT"
             else
               echo "run_desktop=false" >> "$GITHUB_OUTPUT"
@@ -213,7 +237,28 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
-            libwayland-dev libvulkan-dev mesa-vulkan-drivers
+            libwayland-dev libvulkan-dev mesa-vulkan-drivers \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+            libayatana-appindicator3-dev libssl-dev
+
+      - name: Set up pnpm for Tauri desktop frontend
+        if: steps.changes.outputs.run_desktop == 'true'
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js 22 for Tauri desktop frontend
+        if: steps.changes.outputs.run_desktop == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Build HeroUI desktop frontend bundle (@aetherdesk/web-desktop)
+        if: steps.changes.outputs.run_desktop == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm exec turbo run build --filter=@aetherdesk/web-desktop...
 
       - name: Install stable Rust toolchain
         if: steps.changes.outputs.run_desktop == 'true'
@@ -223,15 +268,20 @@ jobs:
         if: steps.changes.outputs.run_desktop == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-desktop-v2
+          key: ci-desktop-v3
+          workspaces: |
+            .
+            apps/desktop-tauri -> apps/desktop-tauri/target
 
       - name: Run workspace test suite
         if: steps.changes.outputs.run_desktop == 'true'
         run: cargo test --workspace --locked
 
-      - name: Build Windows and macOS desktop products
-        if: steps.changes.outputs.run_desktop == 'true' && (runner.os == 'Windows' || runner.os == 'macOS')
-        run: cargo build --locked -p aether-desk -p aether-host -p aether-viewer
+      - name: Build desktop products (HeroUI Tauri + CLI tools)
+        if: steps.changes.outputs.run_desktop == 'true'
+        run: |
+          cargo build --locked -p aether-desk -p aether-host -p aether-viewer
+          cargo build --locked --manifest-path apps/desktop-tauri/Cargo.toml --features custom-protocol
 
   build-ios:
     name: iOS device build

@@ -24,7 +24,11 @@ class AndroidPackageRegression(unittest.TestCase):
         variant = "debug" if workflow == "ci.yml" else "release"
         with tempfile.TemporaryDirectory() as tmp:
             android = Path(tmp) / "apps/android"
-            apk = android / f"app/build/outputs/apk/{variant}/app-{variant}.apk"
+            apk = (
+                android / f"app/build/outputs/apk/{variant}/app-{variant}.apk"
+                if workflow == "ci.yml"
+                else Path(tmp) / f"apps/mobile-rn/android/app/build/outputs/apk/{variant}/app-{variant}.apk"
+            )
             apk.parent.mkdir(parents=True)
             with ZipFile(apk, "w") as package:
                 package.writestr("lib/arm64-v8a/libjnidispatch.so", b"JNA")
@@ -32,7 +36,7 @@ class AndroidPackageRegression(unittest.TestCase):
                     package.writestr("lib/arm64-v8a/libaether_mobile_ffi.so", apk_ffi)
             if sdk:
                 module = android / "aether-client-sdk"
-                module.mkdir()
+                module.mkdir(parents=True, exist_ok=True)
                 if not omit_aar:
                     aar = module / f"build/outputs/aar/aether-client-sdk-{variant}.aar"
                     aar.parent.mkdir(parents=True)

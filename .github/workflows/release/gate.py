@@ -43,6 +43,14 @@ def check_android_version(tag):
     require(previous.isdecimal(), "expected a reviewed previous Android version code")
     require(len(codes) == 1 and int(previous) < int(codes[0]) <= 2100000000,
             "Android versionCode must increase")
+    rn_app_json = Path("apps/mobile-rn/app.json")
+    if rn_app_json.is_file():
+        expo = json.loads(rn_app_json.read_text(encoding="utf-8")).get("expo", {})
+        rn_version = expo.get("version")
+        rn_code = expo.get("android", {}).get("versionCode")
+        require(rn_version == tag[1:], "Mobile RN app.json version must match the release tag")
+        require(isinstance(rn_code, int) and not isinstance(rn_code, bool) and str(rn_code) == codes[0],
+                "Mobile RN app.json android.versionCode must match Gradle versionCode")
     return codes[0]
 
 

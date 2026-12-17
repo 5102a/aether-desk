@@ -724,8 +724,8 @@ jobs:
     needs: [source, build-npm-sdk]
     if: >-
       needs.build-npm-sdk.outputs.has_npm == 'true' &&
-      ((github.event_name == 'workflow_call' && inputs.publish_npm == true) ||
-       (github.event_name != 'workflow_call' && (vars.ENABLE_NPM_PUBLISH == 'true' || inputs.publish_npm == true)))
+      (inputs.publish_npm == true ||
+       (github.event_name == 'push' && vars.ENABLE_NPM_PUBLISH == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
