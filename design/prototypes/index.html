@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      var saved = localStorage.getItem("aether-proto-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+    } catch (_) {}
+  </script>
+  <title>AetherDesk v2.0 最终定稿版原型（PC + 移动端）与统一设计规范</title>
+  <link rel="stylesheet" href="../tokens.css" />
+  <link rel="stylesheet" href="./shared/studio.css" />
+</head>
+<body>
+  <div class="studio-root">
+    <header class="studio-header">
+      <div class="studio-brand">
+        <span id="studioBrandLogo" aria-hidden="true"></span>
+        <div>
+          <div class="studio-brand-title">AetherDesk · 最终定稿版原型（PC + 移动端）</div>
+          <div class="studio-brand-sub">PC 静谧两列预览工作台 + 上下文右侧配置 · 移动 F1 对称连控精修</div>
+        </div>
+      </div>
+
+      <div id="studioTablist" class="studio-tablist" role="tablist" aria-label="设计规范与五版原型切换"></div>
+
+      <div class="studio-actions">
+        <div id="viewportControls" class="row" style="gap:4px"></div>
+        <button id="archiveToggleBtn" type="button" class="btn btn-sm ghost" data-action="toggle-archive"></button>
+        <button id="themeToggleBtn" type="button" class="btn btn-sm" data-action="toggle-theme"></button>
+        <button type="button" class="btn btn-sm ai-soft" data-action="open-dialog" data-dialog="command" title="全局命令面板 Ctrl+K">
+          <span class="mono" style="font-size:11px">Ctrl+K</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="studioMain" class="col" style="gap:14px"></main>
+  </div>
+
+  <!-- Native light-dismiss modal dialog (with Safari fallback in shared/app.js) -->
+  <dialog id="aetherDialog" class="aether-dialog" closedby="any" aria-labelledby="aetherDialogTitle"></dialog>
+
+  <div id="studioToast" class="studio-toast" role="status" aria-live="polite"></div>
+
+  <!-- Classic defer scripts so the prototype studio runs 100% offline via both file:// and http:// -->
+  <script defer src="./shared/phosphor-icons.js"></script>
+  <script defer src="./shared/mock-data.js"></script>
+  <script defer src="./shared/finalist-kit.js"></script>
+  <script defer src="./shared/spec-view.js"></script>
+  <script defer src="./editions/final-edition.js"></script>
+  <script defer src="./editions/f1-spatial-workbench.js"></script>
+  <script defer src="./editions/f2-porcelain-precision.js"></script>
+  <script defer src="./editions/f3-mesh-command.js"></script>
+  <script defer src="./editions/v1-spatial-bento.js"></script>
+  <script defer src="./editions/v2-command-deck.js"></script>
+  <script defer src="./editions/v3-ai-mesh.js"></script>
+  <script defer src="./editions/v4-porcelain-minimal.js"></script>
+  <script defer src="./editions/v5-spatial-tabs.js"></script>
+  <script defer src="./shared/app.js"></script>
+</body>
+</html>

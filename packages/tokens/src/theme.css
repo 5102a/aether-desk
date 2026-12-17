@@ -1,0 +1,266 @@
+/* @aetherdesk/tokens — AetherDesk Unified Design System v2.0
+ * Shared Tailwind CSS v4 @theme & HeroUI v3 / HeroUI Native (Uniwind) semantic bridge.
+ * Authoritative source: design/tokens.css & design/design-tokens.json
+ */
+
+@theme {
+  /* Typography */
+  --font-sans:
+    "Inter", "SF Pro Text", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC",
+    "Microsoft YaHei UI", sans-serif;
+  --font-display:
+    "Inter", "SF Pro Display", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC",
+    "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace;
+
+  /* 4px Component-Scoped Spacing Grammar (内紧外松) */
+  --spacing-inline: 6px;
+  --spacing-control: 8px;
+  --spacing-grid: 12px;
+  --spacing-grid-mobile: 10px;
+  --spacing-card-sm: 14px;
+  --spacing-card-lg: 18px;
+  --spacing-section: 18px;
+
+  /* Control Height Scale */
+  --spacing-ctrl-xs: 22px;
+  --spacing-ctrl-sm: 28px;
+  --spacing-ctrl-md: 34px;
+  --spacing-ctrl-lg: 40px;
+  --spacing-ctrl-lg-mobile: 48px;
+
+  /* Final Layout Geometry Scale */
+  --spacing-titlebar: 36px;
+  --spacing-sidebar: 190px;
+  --spacing-inspector: 252px;
+  --spacing-safety-orb: 46px;
+  --spacing-mob-row: 50px;
+
+  /* Radii */
+  --radius-ctrl-xs: 9999px;
+  --radius-ctrl-sm: 7px;
+  --radius-ctrl-md: 9px;
+  --radius-ctrl-lg: 11px;
+  --radius-card-sm: 14px;
+  --radius-card-lg: 18px;
+
+  /* Semantic Color Mapping (resolved via CSS variables below) */
+  --color-ad-bg: var(--bg);
+  --color-ad-surface: var(--surface);
+  --color-ad-surface-warm: var(--surface-warm);
+  --color-ad-surface-elevated: var(--surface-elevated);
+  --color-ad-fg: var(--fg);
+  --color-ad-fg-2: var(--fg-2);
+  --color-ad-muted: var(--muted);
+  --color-ad-meta: var(--meta);
+  --color-ad-border: var(--border);
+  --color-ad-border-soft: var(--border-soft);
+  --color-ad-accent: var(--accent);
+  --color-ad-accent-cyan: var(--accent-cyan);
+  --color-ad-accent-hover: var(--accent-hover);
+  --color-ad-accent-active: var(--accent-active);
+  --color-ad-ai: var(--ai-accent);
+  --color-ad-ai-soft: var(--ai-soft);
+  --color-ad-ai-border: var(--ai-border);
+  --color-ad-accent-soft: var(--ad-accent-soft);
+  --color-ad-accent-border: var(--ad-accent-border);
+  --color-ad-success: var(--success);
+  --color-ad-success-soft: var(--success-soft);
+  --color-ad-warn: var(--warn);
+  --color-ad-warn-soft: var(--warn-soft);
+  --color-ad-danger: var(--danger);
+  --color-ad-danger-soft: var(--danger-soft);
+  --color-ad-chrome: var(--ad-chrome-bg);
+  --color-ad-telemetry: var(--ad-telemetry-bg);
+  --color-ad-remote-canvas: var(--ad-remote-canvas-bg);
+  --color-ad-safety-orb: var(--ad-safety-orb-bg);
+}
+
+:root,
+.dark,
+[data-theme="dark"] {
+  /* ─── Spatial Dark (Default) ───────────────────────────────────── */
+  --bg: #0a0e17;
+  --surface: rgba(22, 29, 44, 0.74);
+  --surface-warm: rgba(34, 44, 66, 0.68);
+  --surface-elevated: rgba(28, 37, 56, 0.86);
+  --fg: #f4f7fc;
+  --fg-2: #c7d2e3;
+  --muted: #8494ad;
+  --meta: #5d6d86;
+
+  --border: rgba(255, 255, 255, 0.11);
+  --border-soft: rgba(255, 255, 255, 0.06);
+  --accent: #3b82f6;
+  --accent-cyan: #38bdf8;
+  --accent-on: #ffffff;
+  --accent-hover: #60a5fa;
+  --accent-active: #2563eb;
+  --ai-accent: #818cf8;
+  --ai-soft: rgba(129, 140, 248, 0.15);
+  --ai-border: rgba(129, 140, 248, 0.36);
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.14);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.15);
+  --danger: #fb7185;
+  --danger-soft: rgba(251, 113, 133, 0.15);
+
+  /* HeroUI v3 & HeroUI Native Semantic Bridge */
+  --background: #0a0e17;
+  --foreground: #f4f7fc;
+  --surface-secondary: rgba(34, 44, 66, 0.68);
+  --surface-secondary-foreground: #f4f7fc;
+  --surface-tertiary: rgba(42, 54, 80, 0.72);
+  --surface-tertiary-foreground: #f4f7fc;
+  --surface-foreground: #f4f7fc;
+  --overlay: #182133;
+  --overlay-foreground: #f4f7fc;
+  --default: rgba(34, 44, 66, 0.78);
+  --default-foreground: #f4f7fc;
+  --segment: rgba(56, 189, 248, 0.18);
+  --segment-foreground: #f4f7fc;
+  --separator: rgba(255, 255, 255, 0.09);
+  --accent-foreground: #ffffff;
+  --accent-soft: rgba(56, 189, 248, 0.16);
+  --accent-soft-foreground: #7dd3fc;
+  --warning: #fbbf24;
+  --warning-foreground: #0a0e17;
+  --warning-soft: rgba(251, 191, 36, 0.16);
+  --warning-soft-foreground: #fcd34d;
+  --success-foreground: #052e16;
+  --success-soft-foreground: #6ee7b7;
+  --danger-foreground: #ffffff;
+  --danger-soft-foreground: #fda4af;
+  --focus: #38bdf8;
+  --field-background: rgba(14, 19, 31, 0.78);
+  --field-foreground: #f4f7fc;
+  --field-placeholder: #8494ad;
+  --field-border: rgba(255, 255, 255, 0.13);
+  --field-border-width: 1px;
+  --radius: 0.5625rem;
+  --field-radius: 9px;
+  --surface-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 4px 16px rgba(0, 0, 0, 0.28);
+  --field-shadow: none;
+  --overlay-shadow: 0 20px 50px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.12);
+
+  /* Control Scale & Spacing */
+  --ctrl-h-xs: 22px;
+  --ctrl-h-sm: 28px;
+  --ctrl-h-md: 34px;
+  --ctrl-h-lg: 40px;
+  --ctrl-h-lg-mobile: 48px;
+  --gap-inline: 6px;
+  --gap-control: 8px;
+  --gap-grid: 12px;
+  --gap-grid-mobile: 10px;
+  --pad-card-sm: 14px;
+  --pad-card-lg: 18px;
+  --gap-section: 18px;
+
+  /* Elevation & Motion */
+  --elev-ring: 0 0 0 1px var(--border);
+  --elev-raised: 0 14px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --focus-ring: 0 0 0 2px rgba(56, 189, 248, 0.45);
+  --motion-fast: 150ms;
+  --motion-base: 220ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  /* AetherDesk Domain Extensions */
+  --ad-chrome-bg: rgba(14, 19, 31, 0.84);
+  --ad-tab-active: rgba(255, 255, 255, 0.11);
+  --ad-accent-grad: linear-gradient(135deg, #38bdf8 0%, #3b82f6 100%);
+  --ad-accent-soft: rgba(56, 189, 248, 0.14);
+  --ad-accent-border: rgba(56, 189, 248, 0.36);
+  --ad-remote-canvas-bg: #08101e;
+  --ad-telemetry-bg: rgba(10, 14, 22, 0.64);
+  --ad-safety-orb-bg: rgba(12, 18, 32, 0.9);
+}
+
+.light,
+[data-theme="light"] {
+  /* ─── Porcelain Light ──────────────────────────────────────────── */
+  --bg: #f3f6fb;
+  --surface: rgba(255, 255, 255, 0.88);
+  --surface-warm: rgba(235, 241, 250, 0.85);
+  --surface-elevated: rgba(255, 255, 255, 0.96);
+  --fg: #0f172a;
+  --fg-2: #334155;
+  --muted: #64748b;
+  --meta: #94a3b8;
+  --border: rgba(15, 23, 42, 0.09);
+  --border-soft: rgba(15, 23, 42, 0.05);
+  --accent: #2563eb;
+  --accent-cyan: #0ea5e9;
+  --accent-on: #ffffff;
+  --accent-hover: #3b82f6;
+  --accent-active: #1d4ed8;
+  --ai-accent: #6366f1;
+  --ai-soft: rgba(99, 102, 241, 0.11);
+  --ai-border: rgba(99, 102, 241, 0.3);
+  --success: #16a34a;
+  --success-soft: rgba(22, 163, 74, 0.11);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.12);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.11);
+
+  /* HeroUI v3 & HeroUI Native Semantic Bridge */
+  --background: #f3f6fb;
+  --foreground: #0f172a;
+  --surface-secondary: rgba(235, 241, 250, 0.85);
+  --surface-secondary-foreground: #0f172a;
+  --surface-tertiary: rgba(226, 232, 240, 0.78);
+  --surface-tertiary-foreground: #0f172a;
+  --surface-foreground: #0f172a;
+  --overlay: #ffffff;
+  --overlay-foreground: #0f172a;
+  --default: rgba(226, 232, 240, 0.82);
+  --default-foreground: #0f172a;
+  --segment: #ffffff;
+  --segment-foreground: #0f172a;
+  --separator: rgba(15, 23, 42, 0.08);
+  --accent-foreground: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.11);
+  --accent-soft-foreground: #1d4ed8;
+  --warning: #d97706;
+  --warning-foreground: #ffffff;
+  --warning-soft: rgba(217, 119, 6, 0.12);
+  --warning-soft-foreground: #b45309;
+  --success-foreground: #ffffff;
+  --success-soft-foreground: #15803d;
+  --danger-foreground: #ffffff;
+  --danger-soft-foreground: #b91c1c;
+  --focus: #2563eb;
+  --field-background: rgba(255, 255, 255, 0.94);
+  --field-foreground: #0f172a;
+  --field-placeholder: #64748b;
+  --field-border: rgba(15, 23, 42, 0.12);
+  --field-border-width: 1px;
+  --radius: 0.5625rem;
+  --field-radius: 9px;
+  --surface-shadow: 0 0 0 1px rgba(15, 23, 42, 0.07), 0 4px 14px rgba(15, 23, 42, 0.04);
+  --field-shadow: none;
+  --overlay-shadow: 0 18px 42px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.08);
+
+  --elev-raised: 0 10px 30px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --ad-chrome-bg: rgba(232, 239, 248, 0.92);
+  --ad-tab-active: #ffffff;
+  --ad-accent-grad: linear-gradient(135deg, #2563eb 0%, #3b82f6 100%);
+  --ad-accent-soft: rgba(37, 99, 235, 0.1);
+  --ad-accent-border: rgba(37, 99, 235, 0.28);
+  --ad-remote-canvas-bg: #08101e;
+  --ad-telemetry-bg: rgba(10, 14, 22, 0.64);
+  --ad-safety-orb-bg: rgba(12, 18, 32, 0.9);
+}
+
+.tabular-telemetry {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.surface-always-dark {
+  background-color: var(--ad-remote-canvas-bg);
+  color: #f4f7fc;
+}

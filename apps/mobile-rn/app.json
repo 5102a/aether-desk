@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "AetherDesk",
+    "slug": "aetherdesk",
+    "version": "0.7.0",
+    "scheme": "aether",
+    "icon": "./assets/icon.png",
+    "orientation": "default",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "bundleIdentifier": "com.aetherdesk.ios",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.aetherdesk",
+      "versionCode": 71,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0A0E17"
+      }
+    },
+    "plugins": [
+      "expo-router",
+      "expo-font",
+      "expo-secure-store",
+      "expo-localization",
+      "./plugins/withAetherNative"
+    ]
+  }
+}

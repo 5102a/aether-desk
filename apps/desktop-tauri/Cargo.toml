@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "aether-desktop-tauri"
+version = "0.7.0"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+description = "Tauri v2 native desktop shell for AetherDesk (HeroUI v3 UI + aether-desk-runtime + native hot-paths)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aether-core = { path = "../../crates/aether-core" }
+aether-desk-runtime = { path = "../../crates/aether-desk-runtime" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

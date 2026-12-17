@@ -1,0 +1,2090 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aether_core::agent_hub::AgentHubService;
+use aether_core::audit::{AssistCodeManager, AuditLogger};
+use aether_core::desktop_session::{
+    enumerate_host_displays, spawn_host_input_tasks_with_guard, spawn_pointer_coalescer,
+    spawn_reliable_input_sender, spawn_viewer_direct_upgrade,
+    start_host_desktop_stream_with_policy, HostSessionPolicy, HostStreamEvent, LatestFrameSlot,
+    VideoFrameSequencer,
+};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use aether_core::media::traits::VideoDecoder;
+use aether_core::media::traits::{EncodedFrame, NativeFrameHandle};
+use aether_core::negotiation::HostMediaCapabilities;
+use aether_core::platform::current_os;
+#[cfg(target_os = "macos")]
+use aether_core::platform::macos::MacVideoDecoder;
+use aether_core::platform::privacy::PrivacyCurtainController;
+#[cfg(target_os = "windows")]
+use aether_core::platform::windows::{MfD3d11VideoDecoder, WinKeepAwakeGuard};
+use aether_core::protocol::control::{
+    ClientCapabilities, ControlMessage, KeyframeReason, PathMode, PrivacyScreenConfig,
+    TelemetrySnapshot,
+};
+use aether_core::protocol::input::{PointerMoveDatagram, ReliableInputEvent};
+use aether_core::protocol::media::{BitDepth, ChromaSubsampling, VideoCodec};
+use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
+use aether_core::protocol::wire::{
+    decode_datagram_payload, DatagramHeader, DatagramKind, PingProbePayload,
+};
+use aether_core::protocol::PROTOCOL_VERSION;
+use aether_core::session::{host_perform_handshake, viewer_perform_handshake};
+use aether_core::transport::fec::{FecReassembler, ReassembleOutcome};
+use aether_core::transport::identity::parse_endpoint_id;
+use aether_core::transport::iroh_backend::{
+    is_terminal_peer_close, read_uni_channel, AetherConnection, AetherEndpoint,
+    DesktopSessionState, IncomingUniChannel,
+};
+use aether_core::transport::{EndpointAddr, RelayUrl, SecretKey};
+use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
+use anyhow::{bail, Context};
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
+use tracing::{error, info, warn};
+
+use crate::events::{
+    HostStatus, RuntimeEvent, RuntimeEventSender, ViewerLiveTelemetry, ViewerSessionInfo,
+};
+use crate::{short_id, AppConfig, PeerEntry};
+
+pub struct HostHandle {
+    stop_tx: watch::Sender<bool>,
+    shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
+    tunnel_caps: Arc<RwLock<TunnelCapabilities>>,
+    allow_power: Arc<AtomicBool>,
+    peer_perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    peer_expiries: Arc<RwLock<HashMap<String, Option<u64>>>>,
+    active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
+    active_view_only: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
+    privacy: PrivacyCurtainController,
+}
+
+impl HostHandle {
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+        self.privacy.disable();
+    }
+
+    /// Immediately disconnect the currently connected remote Viewer while keeping Host listening.
+    pub fn disconnect_active_peer(&self) {
+        if let Ok(mut guard) = self.active_desktop_stop.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(DesktopSessionState::Stopped);
+            }
+        }
+        self.privacy.disable();
+    }
+
+    /// Live-toggle whether the currently connected remote Viewer may inject mouse/keyboard input.
+    pub fn set_active_input_allowed(&self, allowed: bool) {
+        if let Ok(guard) = self.active_view_only.lock() {
+            if let Some(flag) = guard.as_ref() {
+                flag.store(!allowed, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn is_active_input_allowed(&self) -> bool {
+        self.active_view_only
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|f| !f.load(Ordering::Relaxed)))
+            .unwrap_or(true)
+    }
+
+    pub fn disable_privacy(&self) {
+        self.privacy.disable();
+    }
+
+    pub fn is_privacy_active(&self) -> bool {
+        self.privacy.status().active
+    }
+
+    /// Update the Host's default privacy wallpaper/screensaver live. If the privacy curtain is
+    /// currently visible, immediately re-apply it so the physical monitors refresh in real time!
+    pub fn update_privacy_settings(
+        &self,
+        settings: &aether_core::app_config::PrivacyScreensaverSettings,
+    ) {
+        let cfg = settings.to_privacy_config(true);
+        if let Ok(mut guard) = self.default_privacy.write() {
+            *guard = cfg.clone();
+        }
+        if self.privacy.is_active() {
+            let _ = self.privacy.apply(cfg);
+        }
+    }
+
+    pub fn shared_endpoint(&self) -> Option<AetherEndpoint> {
+        self.shared_endpoint
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn set_tunnel_capabilities(&self, caps: TunnelCapabilities) {
+        if let Ok(mut guard) = self.tunnel_caps.write() {
+            *guard = caps;
+        }
+    }
+
+    pub fn set_allow_power_control(&self, allow: bool) {
+        self.allow_power.store(allow, Ordering::Relaxed);
+    }
+
+    pub fn set_peer_permissions(&self, peers: &[PeerEntry]) {
+        if let Ok(mut guard) = self.peer_perms.write() {
+            guard.clear();
+            for p in peers {
+                guard.insert(p.id.trim().to_ascii_lowercase(), p.permissions);
+            }
+        }
+        if let Ok(mut guard) = self.peer_expiries.write() {
+            guard.clear();
+            for p in peers {
+                guard.insert(p.id.trim().to_ascii_lowercase(), p.expires_at_unix);
+            }
+        }
+    }
+
+    pub fn set_allowed_peer_ids(&self, peers: Vec<String>) {
+        if let Some(ep) = self.shared_endpoint() {
+            ep.set_allowed_peer_ids(peers);
+        }
+    }
+}
+
+pub struct ViewerSessionHandle {
+    pub reliable_tx: mpsc::UnboundedSender<ReliableInputEvent>,
+    pub pointer_tx: mpsc::UnboundedSender<PointerMoveDatagram>,
+    ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
+    clipboard_enabled: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
+    latest_frame: LatestFrameSlot,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl ViewerSessionHandle {
+    pub fn disconnect(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    pub fn send_control(&self, msg: ControlMessage) {
+        let _ = self.ctrl_cmd_tx.send(msg);
+    }
+
+    pub fn set_clipboard_sync(&self, enabled: bool) {
+        self.clipboard_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        self.audio_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn take_latest_frame(&self) -> Option<NativeFrameHandle> {
+        self.latest_frame.take()
+    }
+}
+
+// reason: host service startup wires explicit runtime handles and controllers cleanly from main
+// reason: desktop session orchestration passes distinct atomic/channel handles
+#[allow(clippy::too_many_arguments)]
+pub fn start_host_service(
+    rt: &Handle,
+    secret_key: SecretKey,
+    existing_endpoint: Option<AetherEndpoint>,
+    cfg: AppConfig,
+    privacy: PrivacyCurtainController,
+    assist_codes: AssistCodeManager,
+    agent_hub: Arc<AgentHubService>,
+    proxy: RuntimeEventSender,
+) -> HostHandle {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let shared_endpoint = Arc::new(Mutex::new(existing_endpoint.clone()));
+    let shared_ep_task = Arc::clone(&shared_endpoint);
+    let tunnel_caps = Arc::new(RwLock::new(cfg.tunnel_capabilities));
+    let tunnel_caps_task = Arc::clone(&tunnel_caps);
+    let allow_power = Arc::new(AtomicBool::new(cfg.allow_power_control));
+    let allow_power_task = Arc::clone(&allow_power);
+    let mut perm_map = HashMap::new();
+    let mut expiry_map = HashMap::new();
+    for p in &cfg.allowed_peers {
+        let key = p.id.trim().to_ascii_lowercase();
+        perm_map.insert(key.clone(), p.permissions);
+        expiry_map.insert(key, p.expires_at_unix);
+    }
+    let peer_perms = Arc::new(RwLock::new(perm_map));
+    let peer_perms_task = Arc::clone(&peer_perms);
+    let peer_expiries = Arc::new(RwLock::new(expiry_map));
+    let peer_expiries_task = Arc::clone(&peer_expiries);
+    let active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>> =
+        Arc::new(Mutex::new(None));
+    let active_desktop_stop_task = Arc::clone(&active_desktop_stop);
+    let active_view_only: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let active_view_only_task = Arc::clone(&active_view_only);
+    let default_privacy = Arc::new(RwLock::new(cfg.privacy_screensaver.to_privacy_config(true)));
+    let default_privacy_task = Arc::clone(&default_privacy);
+    let privacy_task = privacy.clone();
+    let assist_task = assist_codes.clone();
+
+    rt.spawn(async move {
+        if let Err(err) = run_host_loop(
+            secret_key,
+            existing_endpoint,
+            cfg,
+            stop_rx,
+            shared_ep_task,
+            tunnel_caps_task,
+            allow_power_task,
+            peer_perms_task,
+            peer_expiries_task,
+            active_desktop_stop_task,
+            active_view_only_task,
+            default_privacy_task,
+            privacy_task,
+            assist_task,
+            agent_hub,
+            proxy.clone(),
+        )
+        .await
+        {
+            error!(error = %err, "host service stopped with error");
+            let _ = proxy.send_event(RuntimeEvent::HostLog(format!("Host 错误：{err}")));
+            let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Error(
+                err.to_string(),
+            )));
+        } else {
+            let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Stopped));
+        }
+    });
+
+    HostHandle {
+        stop_tx,
+        shared_endpoint,
+        tunnel_caps,
+        allow_power,
+        peer_perms,
+        peer_expiries,
+        active_desktop_stop,
+        active_view_only,
+        default_privacy,
+        privacy,
+    }
+}
+
+// reason: desktop session orchestration passes distinct atomic/channel handles
+#[allow(clippy::too_many_arguments)]
+async fn run_host_loop(
+    secret_key: SecretKey,
+    existing_endpoint: Option<AetherEndpoint>,
+    cfg: AppConfig,
+    mut stop_rx: watch::Receiver<bool>,
+    shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
+    tunnel_caps: Arc<RwLock<TunnelCapabilities>>,
+    allow_power: Arc<AtomicBool>,
+    peer_perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    peer_expiries: Arc<RwLock<HashMap<String, Option<u64>>>>,
+    shared_active_desktop_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
+    shared_active_view_only: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    shared_default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
+    privacy: PrivacyCurtainController,
+    assist_codes: AssistCodeManager,
+    agent_hub: Arc<AgentHubService>,
+    proxy: RuntimeEventSender,
+) -> anyhow::Result<()> {
+    let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Starting));
+
+    #[cfg(target_os = "macos")]
+    let _keep_awake = aether_core::platform::macos::MacKeepAwakeGuard::acquire();
+    #[cfg(target_os = "windows")]
+    let _keep_awake = WinKeepAwakeGuard::acquire();
+
+    #[cfg(target_os = "macos")]
+    let _virtual_display = if cfg.enable_virtual_display {
+        match aether_core::platform::macos::MacVirtualDisplay::create(
+            cfg.virtual_width.clamp(1280, 5120),
+            cfg.virtual_height.clamp(720, 2880),
+            cfg.target_fps.clamp(30, 120) as u16,
+            false,
+        ) {
+            Ok(vd) => {
+                let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+                    "已创建 macOS 虚拟显示器 ({}x{})",
+                    cfg.virtual_width, cfg.virtual_height
+                )));
+                Some(vd)
+            }
+            Err(e) => {
+                let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+                    "虚拟显示器创建失败，将使用物理显示器：{e}"
+                )));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let host_cfg = cfg.build_host_config();
+    let owns_endpoint = existing_endpoint.is_none();
+    let endpoint = match existing_endpoint {
+        Some(ep) => {
+            ep.set_allowed_peer_ids(host_cfg.transport.allowed_peer_ids.clone());
+            ep
+        }
+        None => AetherEndpoint::bind(host_cfg.transport.clone(), Some(secret_key)).await?,
+    };
+    if let Ok(mut guard) = shared_endpoint.lock() {
+        *guard = Some(endpoint.clone());
+    }
+
+    let mut relay_online = endpoint.wait_online(Duration::from_secs(8)).await;
+    let direct_addrs: Vec<String> = endpoint
+        .endpoint_addr()
+        .ip_addrs()
+        .map(|a| a.to_string())
+        .collect();
+
+    info!(
+        endpoint_id = %endpoint.endpoint_id(),
+        relay_online,
+        allowlist = host_cfg.transport.allowed_peer_ids.len(),
+        "AetherDesk GUI Host started"
+    );
+
+    let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+        "Host 已就绪（中继在线={}，已授权 {} 台设备）",
+        if relay_online {
+            "是"
+        } else {
+            "否/仅局域网"
+        },
+        host_cfg.transport.allowed_peer_ids.len()
+    )));
+    if host_cfg.transport.allowed_peer_ids.is_empty() {
+        let _ = proxy.send_event(RuntimeEvent::HostLog(
+            "提示：当前授权白名单为空，外部连接将被零信任策略拦截，请先在下方添加主控端 EndpointId。"
+                .to_string(),
+        ));
+    }
+
+    let host_caps = HostMediaCapabilities::for_current_os();
+    let audit_logger = AuditLogger::new(AppConfig::audit_log_file_path());
+    let (audit_tx, mut audit_rx) = mpsc::unbounded_channel::<String>();
+    let proxy_audit = proxy.clone();
+    let audit_task = tokio::spawn(async move {
+        while let Some(line) = audit_rx.recv().await {
+            let _ = proxy_audit.send_event(RuntimeEvent::HostLog(line));
+        }
+    });
+    let tunnel_ctx =
+        TunnelHostContext::new(host_cfg.device_name.clone(), tunnel_caps, Some(audit_tx))
+            .with_privacy(privacy.clone())
+            .with_audit_logger(audit_logger.clone())
+            .with_allow_power_control(Arc::clone(&allow_power))
+            .with_peer_permissions(Arc::clone(&peer_perms))
+            .with_assist_codes(assist_codes)
+            .with_agent_hub(Arc::clone(&agent_hub));
+    agent_hub.set_shared_endpoint(Some(endpoint.clone()));
+
+    let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Listening {
+        relay_online,
+        direct_addrs: direct_addrs.clone(),
+    }));
+
+    let mut active_desktop_stop: Option<watch::Sender<DesktopSessionState>> = None;
+    let desktop_session_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let mut relay_switch_rx = endpoint.subscribe_relay_switches();
+
+    loop {
+        let conn = tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            Ok(sw) = relay_switch_rx.recv() => {
+                let tag = if sw.is_primary {
+                    format!("优先主中继已恢复，已自动切回：{}", sw.to_url)
+                } else {
+                    format!("主中继异常，已自动切至备用中继 #{}：{}", sw.to_index, sw.to_url)
+                };
+                let _ = proxy.send_event(RuntimeEvent::HostLog(tag));
+                continue;
+            }
+            Some(now_online) = endpoint.wait_relay_status_change(relay_online) => {
+                relay_online = now_online;
+                let fresh_addrs: Vec<String> = endpoint
+                    .endpoint_addr()
+                    .ip_addrs()
+                    .map(|a| a.to_string())
+                    .collect();
+                let _ = proxy.send_event(RuntimeEvent::HostLog(if now_online {
+                    "私有中继连接已在线（跨网远控就绪）".to_string()
+                } else {
+                    "私有中继连接暂时离线（等待自动重连，局域网仍可用）".to_string()
+                }));
+                if active_desktop_stop.as_ref().is_none_or(|tx| tx.is_closed()) {
+                    let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Listening {
+                        relay_online,
+                        direct_addrs: if fresh_addrs.is_empty() { direct_addrs.clone() } else { fresh_addrs },
+                    }));
+                }
+                continue;
+            }
+            res = endpoint.accept_authorized() => {
+                match res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = proxy.send_event(RuntimeEvent::HostLog(format!("拦截或连接失败：{e}")));
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let incoming_peer = conn.remote_id().to_string();
+        let incoming_peer_low = incoming_peer.to_ascii_lowercase();
+        let is_expired = peer_expiries
+            .read()
+            .ok()
+            .and_then(|g| g.get(&incoming_peer_low).copied().flatten())
+            .is_some_and(|exp| aether_core::app_config::now_unix_secs() >= exp);
+        if is_expired {
+            audit_logger.record(
+                &incoming_peer,
+                "peer_auth_expired",
+                "peer authorization TTL expired",
+                false,
+            );
+            let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+                "已拦截过期授权设备：{}",
+                aether_core::app_config::short_id(&incoming_peer)
+            )));
+            drop(conn);
+            continue;
+        }
+
+        // Headless tunnel connections (port forward, exec, PTY, file transfer) always run
+        // concurrently without interrupting desktop sessions or blocking subsequent connections.
+        if conn.is_tunnel() {
+            let ctx = tunnel_ctx.clone();
+            tokio::spawn(async move {
+                serve_tunnel_connection(conn, ctx).await;
+            });
+            continue;
+        }
+
+        // Desktop session (`ALPN_AETHER_V1`): replace any previous desktop session cleanly while
+        // keeping the accept loop live for simultaneous tunnel sessions.
+        if let Some(prev_stop) = active_desktop_stop.take() {
+            let _ = prev_stop.send_if_modified(DesktopSessionState::replace_if_running);
+        }
+        let (desk_stop_tx, desk_stop_rx) = watch::channel(DesktopSessionState::Running);
+        if let Ok(mut g) = shared_active_desktop_stop.lock() {
+            *g = Some(desk_stop_tx.clone());
+        }
+        active_desktop_stop = Some(desk_stop_tx);
+
+        let host_cfg_c = host_cfg.clone();
+        let host_caps_c = host_caps.clone();
+        let proxy_c = proxy.clone();
+        let direct_addrs_c = direct_addrs.clone();
+        let gate_c = Arc::clone(&desktop_session_gate);
+        let peer_id_low = conn.remote_id().to_string().to_ascii_lowercase();
+        let peer_perm = peer_perms
+            .read()
+            .ok()
+            .and_then(|g| g.get(&peer_id_low).copied())
+            .unwrap_or_default();
+        let auto_privacy = if cfg.privacy_screensaver.auto_enable_on_connect {
+            Some(
+                shared_default_privacy
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| cfg.privacy_screensaver.to_privacy_config(true)),
+            )
+        } else {
+            None
+        };
+        let view_only_flag = Arc::new(AtomicBool::new(!peer_perm.input_control));
+        if let Ok(mut g) = shared_active_view_only.lock() {
+            *g = Some(Arc::clone(&view_only_flag));
+        }
+        let policy = HostSessionPolicy {
+            privacy: privacy.clone(),
+            auto_privacy_config: auto_privacy,
+            host_default_privacy: Some(Arc::clone(&shared_default_privacy)),
+            allow_power_control: Arc::clone(&allow_power),
+            lock_on_disconnect: cfg.lock_on_disconnect,
+            peer_permissions: peer_perm,
+            audit_logger: Some(audit_logger.clone()),
+            view_only_flag,
+            shortcut_dispatcher: None,
+            allow_virtual_display_match: cfg.enable_virtual_display || cfg.match_viewer_resolution,
+            allow_relay_media: cfg.allow_relay_media,
+        };
+        tokio::spawn(async move {
+            let _gate = gate_c.lock().await;
+            run_gui_desktop_host_session(
+                conn,
+                host_cfg_c,
+                host_caps_c,
+                policy,
+                desk_stop_rx,
+                relay_online,
+                direct_addrs_c,
+                proxy_c,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+    }
+
+    if let Some(prev_stop) = active_desktop_stop.take() {
+        let _ = prev_stop.send(DesktopSessionState::Stopped);
+    }
+    audit_task.abort();
+    endpoint.set_allowed_peer_ids(Vec::new());
+    if let Ok(mut guard) = shared_endpoint.lock() {
+        *guard = None;
+    }
+    if owns_endpoint {
+        endpoint.close().await;
+    }
+    let _ = proxy.send_event(RuntimeEvent::HostLog("Host 服务已停止".to_string()));
+    Ok(())
+}
+
+// reason: desktop session orchestration passes distinct atomic/channel handles
+#[allow(clippy::too_many_arguments)]
+async fn run_gui_desktop_host_session(
+    conn: AetherConnection,
+    host_cfg: aether_core::config::HostConfig,
+    host_caps: HostMediaCapabilities,
+    mut policy: HostSessionPolicy,
+    mut stop_rx: watch::Receiver<DesktopSessionState>,
+    relay_online: bool,
+    direct_addrs: Vec<String>,
+    proxy: RuntimeEventSender,
+) {
+    let metrics = conn.link_metrics(0.0);
+    let peer_id = conn.remote_id().to_string();
+    let displays = enumerate_host_displays();
+
+    let session =
+        match host_perform_handshake(&conn, &host_cfg, &host_caps, displays.clone(), None).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+                    "与 {} 握手失败：{e}",
+                    short_id(&peer_id)
+                )));
+                conn.close(1, b"handshake failed");
+                return;
+            }
+        };
+
+    let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+        "已接入主控端 {} ({})，协商 {:?} {:?}",
+        session.client_device_name,
+        short_id(&peer_id),
+        session.negotiated.codec,
+        session.negotiated.bit_depth
+    )));
+    let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Connected {
+        peer_id: peer_id.clone(),
+        client_name: session.client_device_name.clone(),
+        client_os: format!("{:?}", session.client_os),
+        path_mode: metrics.path_mode,
+        delivery_mode: metrics.delivery_mode,
+    }));
+
+    let input_tasks = spawn_host_input_tasks_with_guard(&conn, Arc::clone(&policy.view_only_flag));
+    policy.shortcut_dispatcher = input_tasks.shortcut_dispatcher();
+    let proxy_ev = proxy.clone();
+    let codec_ev = session.negotiated.codec;
+    let depth_ev = session.negotiated.bit_depth;
+    let on_stream_event = Arc::new(move |ev: HostStreamEvent| match ev {
+        HostStreamEvent::CaptureStarted {
+            backend,
+            width,
+            height,
+            fps,
+        } => {
+            let _ = proxy_ev.send_event(RuntimeEvent::HostLog(format!(
+                "{backend} 已启动：{width}x{height} @ {fps}fps ({codec_ev:?} {depth_ev:?})"
+            )));
+        }
+        HostStreamEvent::CaptureFailed(err) => {
+            let _ = proxy_ev.send_event(RuntimeEvent::HostLog(format!("屏幕采集启动失败：{err}")));
+        }
+        HostStreamEvent::FirstFrameSent {
+            frame_id,
+            bytes,
+            delivery_mode,
+        } => {
+            let _ = proxy_ev.send_event(RuntimeEvent::HostLog(format!(
+                "已发出首帧视频（frame_id={frame_id}，{bytes} bytes，{delivery_mode:?}）"
+            )));
+        }
+        HostStreamEvent::SendError(err) => {
+            let _ = proxy_ev.send_event(RuntimeEvent::HostLog(format!("视频帧发送异常：{err}")));
+        }
+    });
+    let stream_tasks =
+        start_host_desktop_stream_with_policy(&conn, session, &displays, policy, on_stream_event);
+
+    let mut stopped_by_host = false;
+    tokio::select! {
+        _ = conn.closed() => {}
+        _ = stop_rx.changed() => {
+            let state = *stop_rx.borrow();
+            stopped_by_host = true;
+            if state == DesktopSessionState::Replaced {
+                conn.close(state.close_code(), b"session replaced");
+            } else {
+                conn.close(0, b"host stopped");
+            }
+        }
+    }
+
+    stream_tasks.abort();
+    input_tasks.abort();
+    let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+        "主控端 {} 已断开桌面连接",
+        short_id(&peer_id)
+    )));
+    if !stopped_by_host {
+        let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Listening {
+            relay_online,
+            direct_addrs,
+        }));
+    }
+}
+
+pub fn start_viewer_session(
+    rt: &Handle,
+    secret_key: SecretKey,
+    shared_endpoint: Option<AetherEndpoint>,
+    cfg: AppConfig,
+    target_id_str: String,
+    direct_addr_str: String,
+    proxy: RuntimeEventSender,
+) -> anyhow::Result<ViewerSessionHandle> {
+    let clean_target = target_id_str.trim();
+    if clean_target.is_empty() {
+        bail!("请输入目标设备的 EndpointId");
+    }
+    let target_id = parse_endpoint_id(clean_target)
+        .context("EndpointId 格式无效（应为 64 位十六进制 Ed25519 公钥）")?;
+    if target_id == secret_key.public() {
+        bail!("不能连接本机自身的 EndpointId，请填写另一台电脑的 EndpointId");
+    }
+
+    let mut target_addr = EndpointAddr::new(target_id);
+    let clean_direct = direct_addr_str.trim();
+    if !clean_direct.is_empty() {
+        let sock: SocketAddr = clean_direct
+            .parse()
+            .with_context(|| format!("直连地址格式无效（示例 192.0.2.20:4433）：{clean_direct}"))?;
+        target_addr = target_addr.with_ip_addr(sock);
+    }
+    for relay_str in cfg.all_relay_urls() {
+        let relay: RelayUrl = relay_str
+            .parse()
+            .with_context(|| format!("中继 URL 格式无效：{relay_str}"))?;
+        target_addr = target_addr.with_relay_url(relay);
+    }
+
+    let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
+    let (pointer_tx, pointer_rx) = mpsc::unbounded_channel();
+    let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::unbounded_channel();
+    let clipboard_enabled = Arc::new(AtomicBool::new(cfg.enable_clipboard_sync));
+    let audio_enabled = Arc::new(AtomicBool::new(cfg.enable_audio));
+    let latest_frame = LatestFrameSlot::new();
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    let viewer_cfg = cfg.build_viewer_config();
+    let latest_frame_task = latest_frame.clone();
+    let clip_flag_task = Arc::clone(&clipboard_enabled);
+    let audio_flag_task = Arc::clone(&audio_enabled);
+    rt.spawn(async move {
+        let result = run_viewer_pipeline(
+            secret_key,
+            shared_endpoint,
+            viewer_cfg,
+            target_addr,
+            reliable_rx,
+            pointer_rx,
+            ctrl_cmd_rx,
+            clip_flag_task,
+            audio_flag_task,
+            latest_frame_task,
+            stop_rx,
+            proxy.clone(),
+        )
+        .await;
+
+        let reason = match result {
+            Ok(msg) => msg,
+            Err(err) => {
+                error!(error = %err, "viewer session ended with error");
+                format!("连接中断：{err}")
+            }
+        };
+        let _ = proxy.send_event(RuntimeEvent::ViewerDisconnected(reason));
+    });
+
+    Ok(ViewerSessionHandle {
+        reliable_tx,
+        pointer_tx,
+        ctrl_cmd_tx,
+        clipboard_enabled,
+        audio_enabled,
+        latest_frame,
+        stop_tx,
+    })
+}
+
+enum ViewerCycleOutcome {
+    /// Seamless Make-Before-Break handover: `new_conn` is already dialed on `switch_event.to_url`.
+    HandoverReady {
+        new_conn: Box<AetherConnection>,
+        switch_event: aether_core::transport::relay_failover::RelaySwitchEvent,
+    },
+    /// Unexpected drop while multi-relay failover is configured; auto-reconnect without closing UI.
+    AutoReconnect { last_reason: String },
+    /// Normal exit (user disconnected or non-recoverable failure).
+    Finished(String),
+}
+
+async fn wait_stop_signal(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    loop {
+        if stop_rx.changed().await.is_err() || *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn is_intentional_remote_close(conn: &AetherConnection, replacement_ready: bool) -> Option<String> {
+    let (code, reason) = conn.application_close_reason()?;
+    if code == aether_core::transport::iroh_backend::CLOSE_CODE_UNAUTHORIZED {
+        return Some("远端拒绝连接（未在被控端授权列表中）".to_string());
+    }
+    if is_terminal_peer_close(code, replacement_ready) {
+        return Some(if reason.is_empty() {
+            "被控端已主动断开连接".to_string()
+        } else {
+            format!("被控端已主动断开连接（{reason}）")
+        });
+    }
+    None
+}
+
+async fn dial_peer_for_handover(
+    endpoint: AetherEndpoint,
+    base_target: EndpointAddr,
+    target_relay_url: String,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Option<AetherConnection> {
+    let parsed_relay = target_relay_url.parse::<RelayUrl>().ok()?;
+    let dial_addr = endpoint.peer_addr_with_relay(&base_target, &parsed_relay);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if *stop_rx.borrow() {
+            return None;
+        }
+        let connect_fut = endpoint.connect(dial_addr.clone());
+        let attempt = tokio::select! {
+            _ = wait_stop_signal(&mut stop_rx) => return None,
+            res = tokio::time::timeout(Duration::from_secs(4), connect_fut) => res,
+        };
+        if let Ok(Ok(conn)) = attempt {
+            return Some(conn);
+        }
+        tokio::select! {
+            _ = wait_stop_signal(&mut stop_rx) => return None,
+            _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+    }
+    None
+}
+
+// reason: desktop session orchestration passes distinct atomic/channel handles
+#[allow(clippy::too_many_arguments)]
+async fn run_viewer_pipeline(
+    secret_key: SecretKey,
+    shared_endpoint: Option<AetherEndpoint>,
+    viewer_cfg: aether_core::config::ViewerConfig,
+    target_addr: EndpointAddr,
+    mut reliable_rx: mpsc::UnboundedReceiver<ReliableInputEvent>,
+    mut pointer_rx: mpsc::UnboundedReceiver<PointerMoveDatagram>,
+    mut ctrl_cmd_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    clipboard_enabled: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
+    latest_frame: LatestFrameSlot,
+    mut stop_rx: watch::Receiver<bool>,
+    proxy: RuntimeEventSender,
+) -> anyhow::Result<String> {
+    let owns_endpoint = shared_endpoint.is_none();
+    let endpoint = match shared_endpoint {
+        Some(ep) => ep,
+        None => AetherEndpoint::bind(viewer_cfg.transport.clone(), Some(secret_key)).await?,
+    };
+    let multi_relay_enabled = endpoint.configured_relay_urls().len() >= 2;
+    let mut relay_switch_rx = endpoint.subscribe_relay_switches();
+
+    // Persistent input/pointer relays allow seamless Make-Before-Break connection swaps without
+    // losing the ViewerSessionHandle channels owned by the UI window.
+    let active_reliable_tx: Arc<
+        std::sync::RwLock<Option<mpsc::UnboundedSender<ReliableInputEvent>>>,
+    > = Arc::new(std::sync::RwLock::new(None));
+    let active_pointer_tx: Arc<
+        std::sync::RwLock<Option<mpsc::UnboundedSender<PointerMoveDatagram>>>,
+    > = Arc::new(std::sync::RwLock::new(None));
+    let rel_router_slot = Arc::clone(&active_reliable_tx);
+    let rel_router_task = tokio::spawn(async move {
+        while let Some(ev) = reliable_rx.recv().await {
+            if let Ok(g) = rel_router_slot.read() {
+                if let Some(tx) = g.as_ref() {
+                    let _ = tx.send(ev);
+                }
+            }
+        }
+    });
+    let ptr_router_slot = Arc::clone(&active_pointer_tx);
+    let ptr_router_task = tokio::spawn(async move {
+        while let Some(pt) = pointer_rx.recv().await {
+            if let Ok(g) = ptr_router_slot.read() {
+                if let Some(tx) = g.as_ref() {
+                    let _ = tx.send(pt);
+                }
+            }
+        }
+    });
+
+    // Track last user session control overrides so they are replayed seamlessly after handover.
+    let mut saved_select_display: Option<ControlMessage> = None;
+    let mut saved_update_pref: Option<ControlMessage> = None;
+    let mut saved_privacy_cmd: Option<ControlMessage> = None;
+    let mut saved_input_mode: Option<ControlMessage> = None;
+    let mut saved_viewport_resize: Option<ControlMessage> = None;
+    let mut pre_connected: Option<AetherConnection> = None;
+    let mut is_handover = false;
+    let mut pending_post_notice: Option<String> = None;
+    let mut auto_reconnect_streak: u32 = 0;
+
+    let final_result: anyhow::Result<String> = loop {
+        if *stop_rx.borrow() {
+            if let Some(stale) = pre_connected.take() {
+                stale.close(0, b"user disconnect");
+            }
+            break Ok("已主动断开连接".to_string());
+        }
+        let conn = if let Some(ready) = pre_connected.take() {
+            ready
+        } else {
+            let dial_addr = if let Some(active_relay) = endpoint.active_relay_url() {
+                endpoint.peer_addr_with_relay(&target_addr, &active_relay)
+            } else {
+                target_addr.clone()
+            };
+            let connect_fut = endpoint.connect(dial_addr);
+            let dial_timeout = if is_handover {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(25)
+            };
+            tokio::select! {
+                _ = wait_stop_signal(&mut stop_rx) => {
+                    break Ok("已取消连接".to_string());
+                }
+                res = tokio::time::timeout(dial_timeout, connect_fut) => {
+                    match res {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => {
+                            if is_handover && multi_relay_enabled && auto_reconnect_streak < 3 {
+                                auto_reconnect_streak += 1;
+                                tokio::select! {
+                                    _ = wait_stop_signal(&mut stop_rx) => break Ok("已主动断开连接".to_string()),
+                                    _ = tokio::time::sleep(Duration::from_millis(800)) => continue,
+                                }
+                            }
+                            break Err(e.into());
+                        }
+                        Err(_) => {
+                            if is_handover && multi_relay_enabled && auto_reconnect_streak < 3 {
+                                auto_reconnect_streak += 1;
+                                continue;
+                            }
+                            break Err(anyhow::anyhow!(
+                                "连接超时（请确认对方 Host 已启动、中继配置一致且已将本机 ID 加入白名单）"
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        let cycle_started_at = Instant::now();
+        let outcome = run_viewer_single_connection(
+            &endpoint,
+            conn,
+            &viewer_cfg,
+            &target_addr,
+            multi_relay_enabled,
+            is_handover,
+            pending_post_notice.take(),
+            &active_reliable_tx,
+            &active_pointer_tx,
+            &mut ctrl_cmd_rx,
+            &mut saved_select_display,
+            &mut saved_update_pref,
+            &mut saved_privacy_cmd,
+            &mut saved_input_mode,
+            &mut saved_viewport_resize,
+            &clipboard_enabled,
+            &audio_enabled,
+            &latest_frame,
+            &mut stop_rx,
+            &mut relay_switch_rx,
+            &proxy,
+        )
+        .await;
+
+        if cycle_started_at.elapsed() >= Duration::from_secs(10) {
+            auto_reconnect_streak = 0;
+        }
+
+        match outcome {
+            Ok(ViewerCycleOutcome::HandoverReady {
+                new_conn,
+                switch_event,
+            }) => {
+                if *stop_rx.borrow() {
+                    new_conn.close(0, b"user disconnect");
+                    break Ok("已主动断开连接".to_string());
+                }
+                is_handover = true;
+                auto_reconnect_streak = 0;
+                pre_connected = Some(*new_conn);
+                pending_post_notice = Some(if switch_event.is_primary {
+                    "已无感切回优先主中继".to_string()
+                } else {
+                    format!("已无感切换至备用中继 #{}", switch_event.to_index)
+                });
+                continue;
+            }
+            Ok(ViewerCycleOutcome::AutoReconnect { last_reason }) => {
+                if *stop_rx.borrow() || !multi_relay_enabled || auto_reconnect_streak >= 3 {
+                    break Ok(last_reason);
+                }
+                is_handover = true;
+                auto_reconnect_streak += 1;
+                let _ = proxy.send_event(RuntimeEvent::ViewerHostNotice(
+                    1,
+                    "中继波动，正在自动切换备用中继恢复连接…".to_string(),
+                ));
+                // Briefly wait for the priority relay supervisor to finish failing over while
+                // still honoring immediate user cancellation.
+                tokio::select! {
+                    _ = wait_stop_signal(&mut stop_rx) => break Ok("已主动断开连接".to_string()),
+                    _ = tokio::time::timeout(Duration::from_secs(3), relay_switch_rx.recv()) => {}
+                }
+                pending_post_notice = Some("已自动切换中继并恢复连接".to_string());
+                continue;
+            }
+            Ok(ViewerCycleOutcome::Finished(reason)) => break Ok(reason),
+            Err(err) => {
+                if is_handover
+                    && multi_relay_enabled
+                    && auto_reconnect_streak < 3
+                    && !*stop_rx.borrow()
+                {
+                    auto_reconnect_streak += 1;
+                    tokio::select! {
+                        _ = wait_stop_signal(&mut stop_rx) => break Ok("已主动断开连接".to_string()),
+                        _ = tokio::time::sleep(Duration::from_millis(600)) => continue,
+                    }
+                }
+                break Err(err);
+            }
+        }
+    };
+
+    if let Ok(mut g) = active_reliable_tx.write() {
+        *g = None;
+    }
+    if let Ok(mut g) = active_pointer_tx.write() {
+        *g = None;
+    }
+    rel_router_task.abort();
+    ptr_router_task.abort();
+    if owns_endpoint {
+        endpoint.close().await;
+    }
+    final_result
+}
+
+// reason: internal single-connection viewer cycle sharing persistent router handles across handovers
+// reason: desktop session orchestration passes distinct atomic/channel handles
+#[allow(clippy::too_many_arguments)]
+async fn run_viewer_single_connection(
+    endpoint: &AetherEndpoint,
+    conn: AetherConnection,
+    viewer_cfg: &aether_core::config::ViewerConfig,
+    target_addr: &EndpointAddr,
+    multi_relay_enabled: bool,
+    is_handover: bool,
+    post_handover_notice: Option<String>,
+    active_reliable_tx: &Arc<std::sync::RwLock<Option<mpsc::UnboundedSender<ReliableInputEvent>>>>,
+    active_pointer_tx: &Arc<std::sync::RwLock<Option<mpsc::UnboundedSender<PointerMoveDatagram>>>>,
+    ctrl_cmd_rx: &mut mpsc::UnboundedReceiver<ControlMessage>,
+    saved_select_display: &mut Option<ControlMessage>,
+    saved_update_pref: &mut Option<ControlMessage>,
+    saved_privacy_cmd: &mut Option<ControlMessage>,
+    saved_input_mode: &mut Option<ControlMessage>,
+    saved_viewport_resize: &mut Option<ControlMessage>,
+    clipboard_enabled: &Arc<AtomicBool>,
+    audio_enabled: &Arc<AtomicBool>,
+    latest_frame: &LatestFrameSlot,
+    stop_rx: &mut watch::Receiver<bool>,
+    relay_switch_rx: &mut tokio::sync::broadcast::Receiver<
+        aether_core::transport::relay_failover::RelaySwitchEvent,
+    >,
+    proxy: &RuntimeEventSender,
+) -> anyhow::Result<ViewerCycleOutcome> {
+    let target_id_text = target_addr.id.to_string();
+
+    let supported_codecs = if cfg!(target_os = "macos") {
+        vec![VideoCodec::Hevc, VideoCodec::H264]
+    } else {
+        vec![VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264]
+    };
+    let caps = ClientCapabilities {
+        protocol_version: PROTOCOL_VERSION,
+        os: current_os(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        supported_codecs,
+        supported_chroma: vec![ChromaSubsampling::Yuv420],
+        supported_bit_depths: vec![BitDepth::Bit10, BitDepth::Bit8],
+        supports_still_rgb_refinement: true,
+        max_width: 3840,
+        max_height: 2400,
+        max_fps: 120,
+    };
+
+    let session = tokio::select! {
+        _ = wait_stop_signal(stop_rx) => {
+            conn.close(0, b"user disconnect");
+            return Ok(ViewerCycleOutcome::Finished("已主动断开连接".to_string()));
+        }
+        res = viewer_perform_handshake(&conn, viewer_cfg, caps, None) => match res {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(reason) = is_intentional_remote_close(&conn, false) {
+                    return Ok(ViewerCycleOutcome::Finished(reason));
+                }
+                conn.close(1, b"handshake error");
+                return Err(e.into());
+            }
+        }
+    };
+    if *stop_rx.borrow() {
+        conn.close(0, b"user disconnect");
+        return Ok(ViewerCycleOutcome::Finished("已主动断开连接".to_string()));
+    }
+
+    // Publish input routes only after stream setup succeeds.
+    let input_tx = match conn.open_reliable_input_stream().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            if let Some(reason) = is_intentional_remote_close(&conn, false) {
+                return Ok(ViewerCycleOutcome::Finished(reason));
+            }
+            return Err(err.into());
+        }
+    };
+
+    let negotiated = session.negotiated;
+    let disp_w = session.displays.first().map(|d| d.width).unwrap_or(1920);
+    let disp_h = session.displays.first().map(|d| d.height).unwrap_or(1080);
+
+    if !is_handover {
+        let _ = proxy.send_event(RuntimeEvent::ViewerConnected(ViewerSessionInfo {
+            host_name: session.host_name.clone(),
+            host_id: target_id_text,
+            codec: negotiated.codec,
+            bit_depth: negotiated.bit_depth,
+            chroma: negotiated.chroma,
+            still_rgb_enabled: negotiated.still_rgb_refinement_enabled,
+            display_width: disp_w,
+            display_height: disp_h,
+            displays: session.displays.clone(),
+        }));
+    } else {
+        let _ = proxy.send_event(RuntimeEvent::ViewerDisplaysUpdated(
+            session.displays.clone(),
+        ));
+        if let Some(notice) = post_handover_notice {
+            let _ = proxy.send_event(RuntimeEvent::ViewerHostNotice(0, notice));
+        }
+    }
+
+    let (cycle_rel_tx, cycle_rel_rx) = mpsc::unbounded_channel();
+    let (cycle_ptr_tx, cycle_ptr_rx) = mpsc::unbounded_channel();
+    if let Ok(mut g) = active_reliable_tx.write() {
+        *g = Some(cycle_rel_tx);
+    }
+    if let Ok(mut g) = active_pointer_tx.write() {
+        *g = Some(cycle_ptr_tx);
+    }
+
+    let input_task = spawn_reliable_input_sender(conn.clone(), input_tx, cycle_rel_rx);
+
+    let ptr_task = spawn_pointer_coalescer(conn.clone(), cycle_ptr_rx);
+
+    let (mut ctrl_sender, mut ctrl_receiver) = session.control.split();
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(32);
+    if is_handover {
+        if let Some(cmd) = saved_select_display.clone() {
+            let _ = ctrl_out_tx.try_send(cmd);
+        }
+        if let Some(cmd) = saved_update_pref.clone() {
+            let _ = ctrl_out_tx.try_send(cmd);
+        }
+        if let Some(cmd) = saved_privacy_cmd.clone() {
+            let _ = ctrl_out_tx.try_send(cmd);
+        }
+        if let Some(cmd) = saved_input_mode.clone() {
+            let _ = ctrl_out_tx.try_send(cmd);
+        }
+        if let Some(cmd) = saved_viewport_resize.clone() {
+            let _ = ctrl_out_tx.try_send(cmd);
+        }
+        let target_disp = match saved_select_display {
+            Some(ControlMessage::SelectDisplay { display_id }) => *display_id,
+            _ => session.displays.first().map(|d| d.display_id).unwrap_or(0),
+        };
+        let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+            display_id: target_disp,
+            reason: KeyframeReason::Initial,
+        });
+    }
+    let direct_offer_tx = spawn_viewer_direct_upgrade(conn.clone(), ctrl_out_tx.clone());
+    let clipboard_sync = aether_core::clipboard::spawn_clipboard_sync(
+        clipboard_enabled.load(Ordering::Relaxed),
+        ctrl_out_tx.clone(),
+    );
+    let audio_player =
+        aether_core::audio_out::RemoteAudioPlayer::start(!audio_enabled.load(Ordering::Relaxed));
+    let ctrl_tx_task = tokio::spawn(async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            if ctrl_sender.send(&msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<EncodedFrame>(16);
+    let proxy_dec = proxy.clone();
+    let ctrl_out_dec = ctrl_out_tx.clone();
+    let latest_frame_dec = latest_frame.clone();
+    let dec_in_total = Arc::new(AtomicU64::new(0));
+    let dec_out_total = Arc::new(AtomicU64::new(0));
+    let dec_none_total = Arc::new(AtomicU64::new(0));
+    let dec_pli_total = Arc::new(AtomicU64::new(0));
+    let dec_us_window = Arc::new(AtomicU64::new(0));
+    let dec_samples_window = Arc::new(AtomicU64::new(0));
+    let dec_in_t = Arc::clone(&dec_in_total);
+    let dec_out_t = Arc::clone(&dec_out_total);
+    let dec_none_t = Arc::clone(&dec_none_total);
+    let dec_pli_t = Arc::clone(&dec_pli_total);
+    let dec_us_t = Arc::clone(&dec_us_window);
+    let dec_samples_t = Arc::clone(&dec_samples_window);
+    let decoder_stop = Arc::new(AtomicBool::new(false));
+    let decoder_stop_push = Arc::clone(&decoder_stop);
+    let decoder_stop_loop = Arc::clone(&decoder_stop);
+    let push_latest = move |handle: NativeFrameHandle| {
+        if decoder_stop_push.load(Ordering::Acquire) {
+            return;
+        }
+        if latest_frame_dec.push(handle) {
+            let _ = proxy_dec.send_event(RuntimeEvent::ViewerVideoFrameReady);
+        }
+    };
+    let decoder_join = std::thread::Builder::new()
+        .name("aether-desk-decoder".to_string())
+        .spawn(move || {
+            #[cfg(target_os = "windows")]
+            let mut decoder = match MfD3d11VideoDecoder::new(
+                negotiated.codec,
+                negotiated.bit_depth,
+                disp_w,
+                disp_h,
+            ) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    error!(error = %e, "failed to initialize Windows MF D3D11 decoder");
+                    None
+                }
+            };
+            #[cfg(target_os = "macos")]
+            let mut decoder = match MacVideoDecoder::new(negotiated.codec, negotiated.bit_depth) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    error!(error = %e, "failed to initialize macOS VideoToolbox decoder");
+                    None
+                }
+            };
+
+            let mut decoded_count = 0u64;
+            let mut sequencer = VideoFrameSequencer::default();
+            let mut consecutive_none = 0u32;
+            let mut last_dec_pli = Instant::now() - Duration::from_secs(1);
+            loop {
+                if decoder_stop_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                let incoming = match decode_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(frame) => Some(frame),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if decoder_stop_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                let now = Instant::now();
+                let outcome = if let Some(raw_enc) = incoming {
+                    sequencer.push(raw_enc, now)
+                } else {
+                    if let Some(disp) = sequencer.poll_gap_timeout(now) {
+                        if last_dec_pli.elapsed() >= Duration::from_millis(350) {
+                            last_dec_pli = now;
+                            dec_pli_t.fetch_add(1, Ordering::Relaxed);
+                            let _ = ctrl_out_dec.try_send(ControlMessage::RequestKeyframe {
+                                display_id: disp,
+                                reason: KeyframeReason::PacketLoss,
+                            });
+                        }
+                    }
+                    continue;
+                };
+                if let Some(disp) = outcome.request_pli_display {
+                    if last_dec_pli.elapsed() >= Duration::from_millis(350) {
+                        last_dec_pli = now;
+                        dec_pli_t.fetch_add(1, Ordering::Relaxed);
+                        let _ = ctrl_out_dec.try_send(ControlMessage::RequestKeyframe {
+                            display_id: disp,
+                            reason: KeyframeReason::PacketLoss,
+                        });
+                    }
+                }
+                if outcome.display_changed {
+                    consecutive_none = 0;
+                    #[cfg(target_os = "windows")]
+                    if let Some(dec) = &mut decoder {
+                        dec.flush();
+                    }
+                }
+                for enc in outcome.ready {
+                    if decoder_stop_loop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    dec_in_t.fetch_add(1, Ordering::Relaxed);
+
+                    if decoded_count == 0 {
+                        info!(
+                            frame_id = enc.frame_id,
+                            bytes = enc.payload.len(),
+                            is_keyframe = enc.is_keyframe,
+                            codec = ?enc.codec,
+                            bit_depth = ?enc.bit_depth,
+                            "viewer received encoded frame for decoding"
+                        );
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some(dec) = &mut decoder {
+                        let dec_t0 = Instant::now();
+                        match dec.decode(&enc) {
+                            Ok(Some(handle)) => {
+                                let dec_us = dec_t0.elapsed().as_micros() as u64;
+                                dec_us_t.fetch_add(dec_us, Ordering::Relaxed);
+                                dec_samples_t.fetch_add(1, Ordering::Relaxed);
+                                if consecutive_none >= 2 {
+                                    info!(
+                                        frame_id = enc.frame_id,
+                                        is_keyframe = enc.is_keyframe,
+                                        stalled_frames = consecutive_none,
+                                        "MF decoder recovered output"
+                                    );
+                                }
+                                consecutive_none = 0;
+                                decoded_count += 1;
+                                dec_out_t.fetch_add(1, Ordering::Relaxed);
+                                if decoded_count == 1 {
+                                    info!(frame_id = enc.frame_id, "decoded first GPU video frame");
+                                }
+                                push_latest(handle);
+                                while let Ok(Some(extra)) = dec.drain_next_frame() {
+                                    decoded_count += 1;
+                                    dec_out_t.fetch_add(1, Ordering::Relaxed);
+                                    push_latest(extra);
+                                }
+                            }
+                            Ok(None) => {
+                                consecutive_none = consecutive_none.saturating_add(1);
+                                dec_none_t.fetch_add(1, Ordering::Relaxed);
+                                if consecutive_none >= 2
+                                    && last_dec_pli.elapsed() >= Duration::from_millis(400)
+                                {
+                                    last_dec_pli = Instant::now();
+                                    dec_pli_t.fetch_add(1, Ordering::Relaxed);
+                                    warn!(
+                                        frame_id = enc.frame_id,
+                                        is_keyframe = enc.is_keyframe,
+                                        consecutive_none,
+                                        "MF decoder returned no output for consecutive frames; requesting PLI"
+                                    );
+                                    let _ = ctrl_out_dec.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: enc.display_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                warn!(error = %e, frame_id = enc.frame_id, "MF decode error; requesting PLI");
+                                if last_dec_pli.elapsed() >= Duration::from_millis(300) {
+                                    last_dec_pli = Instant::now();
+                                    dec_pli_t.fetch_add(1, Ordering::Relaxed);
+                                    let _ = ctrl_out_dec.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: enc.display_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(dec) = &mut decoder {
+                        let dec_t0 = Instant::now();
+                        match dec.decode(&enc) {
+                            Ok(Some(handle)) => {
+                                let dec_us = dec_t0.elapsed().as_micros() as u64;
+                                dec_us_t.fetch_add(dec_us, Ordering::Relaxed);
+                                dec_samples_t.fetch_add(1, Ordering::Relaxed);
+                                if consecutive_none >= 2 {
+                                    info!(
+                                        frame_id = enc.frame_id,
+                                        is_keyframe = enc.is_keyframe,
+                                        stalled_frames = consecutive_none,
+                                        "VideoToolbox decoder recovered output"
+                                    );
+                                }
+                                consecutive_none = 0;
+                                decoded_count += 1;
+                                dec_out_t.fetch_add(1, Ordering::Relaxed);
+                                if decoded_count == 1 {
+                                    info!(frame_id = enc.frame_id, "decoded first VideoToolbox GPU video frame");
+                                }
+                                push_latest(handle);
+                            }
+                            Ok(None) => {
+                                consecutive_none = consecutive_none.saturating_add(1);
+                                dec_none_t.fetch_add(1, Ordering::Relaxed);
+                                if consecutive_none >= 2
+                                    && last_dec_pli.elapsed() >= Duration::from_millis(400)
+                                {
+                                    last_dec_pli = Instant::now();
+                                    dec_pli_t.fetch_add(1, Ordering::Relaxed);
+                                    warn!(
+                                        frame_id = enc.frame_id,
+                                        is_keyframe = enc.is_keyframe,
+                                        consecutive_none,
+                                        "VideoToolbox decoder returned no output for consecutive frames; requesting PLI"
+                                    );
+                                    let _ = ctrl_out_dec.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: enc.display_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                warn!(error = %e, frame_id = enc.frame_id, "VideoToolbox decode error; requesting PLI");
+                                if last_dec_pli.elapsed() >= Duration::from_millis(300) {
+                                    last_dec_pli = Instant::now();
+                                    dec_pli_t.fetch_add(1, Ordering::Relaxed);
+                                    let _ = ctrl_out_dec.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: enc.display_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    {
+                        let _ = (
+                            &enc,
+                            &push_latest,
+                            &ctrl_out_dec,
+                            &mut last_dec_pli,
+                            disp_w,
+                            disp_h,
+                            &mut decoded_count,
+                            &mut consecutive_none,
+                            &dec_out_t,
+                            &dec_none_t,
+                            &dec_us_t,
+                            &dec_samples_t,
+                        );
+                    }
+                }
+            }
+        })?;
+
+    // Accept uni-streams and read each stream concurrently (bounded to 16) so a slow baseline
+    // relay frame stream can NEVER block a newly promoted 12 ms direct-QUIC keyframe stream!
+    let (uni_tx, mut uni_rx) = mpsc::channel::<IncomingUniChannel>(32);
+    let conn_uni = conn.clone();
+    let uni_rx_task = tokio::spawn(async move {
+        let sem = Arc::new(tokio::sync::Semaphore::new(16));
+        loop {
+            match conn_uni.accept_raw_uni().await {
+                Ok(recv) => {
+                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let tx = uni_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Ok(ch) = read_uni_channel(recv).await {
+                            let _ = tx.send(ch).await;
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!(error = %e, "viewer uni-stream acceptor ended");
+                    break;
+                }
+            }
+        }
+    });
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Option<ControlMessage>>(16);
+    let ctrl_rx_task = tokio::spawn(async move {
+        loop {
+            match ctrl_receiver.recv().await {
+                Ok(Some(msg)) => {
+                    if ctrl_tx.send(Some(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    let _ = ctrl_tx.send(None).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut reassembler = FecReassembler::default();
+    let mut ping_interval = tokio::time::interval(Duration::from_millis(500));
+    let mut ping_seq = 0u32;
+    let mut frame_count = 0u32;
+    let mut window_bytes = 0u64;
+    let mut last_decode_ms = 0.0f32;
+    let mut total_uni_frames = 0u64;
+    let mut total_dgram_frames = 0u64;
+    let mut total_lost_frames = 0u64;
+    let mut fec_recoveries = 0u32;
+    let mut still_frames = 0u32;
+    let mut fps_window_start = Instant::now();
+    let mut last_diag_log = Instant::now();
+    let mut last_peer_activity = Instant::now();
+    let mut last_rtt_ms = 0.0f32;
+    let mut last_pli_sent = Instant::now() - Duration::from_secs(1);
+    let mut end_reason = "远端已关闭会话".to_string();
+    let mut cycle_outcome: Option<ViewerCycleOutcome> = None;
+    let (handover_tx, mut handover_rx) = mpsc::channel::<(
+        AetherConnection,
+        aether_core::transport::relay_failover::RelaySwitchEvent,
+    )>(1);
+    let mut handover_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    loop {
+        tokio::select! {
+            _ = wait_stop_signal(stop_rx) => {
+                end_reason = "已主动断开连接".to_string();
+                conn.close(0, b"user disconnect");
+                cycle_outcome = Some(ViewerCycleOutcome::Finished(end_reason.clone()));
+                break;
+            }
+            Ok(sw) = relay_switch_rx.recv() => {
+                let metrics = conn.link_metrics(0.0);
+                if metrics.path_mode == PathMode::DirectP2p {
+                    info!(
+                        to = %sw.to_url,
+                        is_primary = sw.is_primary,
+                        "relay switched while on DirectP2p; keeping live direct connection untouched"
+                    );
+                } else {
+                    let msg = if sw.is_primary {
+                        "高优先级主中继已恢复，正在无感切回…".to_string()
+                    } else {
+                        format!("主中继异常，正在无感切至备用中继 #{}…", sw.to_index)
+                    };
+                    let _ = proxy.send_event(RuntimeEvent::ViewerHostNotice(0, msg));
+                    if let Some(prev) = handover_task.take() {
+                        prev.abort();
+                    }
+                    let ep_c = endpoint.clone();
+                    let addr_c = target_addr.clone();
+                    let stop_c = stop_rx.clone();
+                    let h_tx = handover_tx.clone();
+                    let to_url = sw.to_url.clone();
+                    handover_task = Some(tokio::spawn(async move {
+                        if let Some(new_conn) =
+                            dial_peer_for_handover(ep_c, addr_c, to_url, stop_c).await
+                        {
+                            let _ = h_tx.send((new_conn, sw)).await;
+                        }
+                    }));
+                }
+            }
+            Some((new_conn, sw)) = handover_rx.recv() => {
+                info!(
+                    to = %sw.to_url,
+                    is_primary = sw.is_primary,
+                    "Make-Before-Break handover connection established; swapping active relay stream"
+                );
+                cycle_outcome = Some(ViewerCycleOutcome::HandoverReady {
+                    new_conn: Box::new(new_conn),
+                    switch_event: sw,
+                });
+                break;
+            }
+            _ = ping_interval.tick() => {
+                ping_seq = ping_seq.wrapping_add(1);
+                let now = now_us();
+                let _ = conn.send_ping_probe(ping_seq, now, &PingProbePayload {
+                    probe_id: ping_seq,
+                    is_reply: false,
+                    sender_timestamp_us: now,
+                    echoed_timestamp_us: 0,
+                });
+                if ping_seq.is_multiple_of(4) {
+                    let _ = ctrl_out_tx.try_send(ControlMessage::Heartbeat {
+                        unix_ms: now / 1000,
+                    });
+                }
+                if last_peer_activity.elapsed() >= Duration::from_secs(8) {
+                    warn!("viewer liveness watchdog triggered (no peer activity for 8s)");
+                    end_reason = "远端连接超时无响应（网络切换或对方休眠）".to_string();
+                    break;
+                }
+
+                let elapsed = fps_window_start.elapsed().as_secs_f32();
+                if elapsed >= 0.9 {
+                    let fps = (frame_count as f32) / elapsed;
+                    let bitrate_kbps = ((window_bytes as f32) * 8.0) / (elapsed * 1000.0);
+                    let dec_us = dec_us_window.swap(0, Ordering::Relaxed);
+                    let dec_n = dec_samples_window.swap(0, Ordering::Relaxed);
+                    if dec_n > 0 {
+                        last_decode_ms = (dec_us as f32 / dec_n as f32) / 1000.0;
+                    }
+                    let loss_pct = reassembler.take_window_loss_pct();
+                    let metrics = conn.link_metrics(loss_pct);
+                    let rtt_ms = if last_rtt_ms > 0.0 { last_rtt_ms } else { metrics.rtt_ms };
+                    let _ = ctrl_out_tx.try_send(ControlMessage::Telemetry(TelemetrySnapshot {
+                        path_mode: metrics.path_mode,
+                        delivery_mode: metrics.delivery_mode,
+                        rtt_ms,
+                        queuing_delay_ms: 0.0,
+                        packet_loss_pct: loss_pct,
+                        encode_ms: 0.0,
+                        decode_ms: last_decode_ms,
+                        fps,
+                        bitrate_kbps: bitrate_kbps.round() as u32,
+                    }));
+                    let _ = proxy.send_event(RuntimeEvent::ViewerTelemetry(ViewerLiveTelemetry {
+                        path_mode: metrics.path_mode,
+                        delivery_mode: metrics.delivery_mode,
+                        rtt_ms,
+                        fps,
+                        bitrate_kbps,
+                        decode_ms: last_decode_ms,
+                        packet_loss_pct: loss_pct,
+                        fec_recoveries,
+                        still_frames,
+                    }));
+                    if last_diag_log.elapsed() >= Duration::from_secs(5) {
+                        last_diag_log = Instant::now();
+                        info!(
+                            path = ?metrics.path_mode,
+                            rtt_ms = format!("{rtt_ms:.1}"),
+                            fps = format!("{fps:.1}"),
+                            bitrate_kbps = format!("{bitrate_kbps:.1}"),
+                            decode_ms = format!("{last_decode_ms:.1}"),
+                            loss_pct = format!("{loss_pct:.2}"),
+                            dgram_frames = total_dgram_frames,
+                            uni_frames = total_uni_frames,
+                            lost_frames = total_lost_frames,
+                            dec_in = dec_in_total.load(Ordering::Relaxed),
+                            dec_out = dec_out_total.load(Ordering::Relaxed),
+                            dec_none = dec_none_total.load(Ordering::Relaxed),
+                            pli = dec_pli_total.load(Ordering::Relaxed),
+                            "viewer video pipeline telemetry"
+                        );
+                    }
+                    frame_count = 0;
+                    window_bytes = 0;
+                    fps_window_start = Instant::now();
+                }
+            }
+            dg = conn.read_datagram() => {
+                let Ok(raw) = dg else {
+                    end_reason = "远端连接已断开".to_string();
+                    break;
+                };
+                last_peer_activity = Instant::now();
+                let Ok((hdr, body)) = DatagramHeader::decode(raw.clone()) else { continue };
+                match hdr.kind {
+                    DatagramKind::AudioFrame => {
+                        window_bytes = window_bytes.saturating_add(raw.len() as u64);
+                        if let Some(player) = &audio_player {
+                            player.set_muted(!audio_enabled.load(Ordering::Relaxed));
+                            player.push_encoded_packet(&body);
+                        }
+                    }
+                    DatagramKind::VideoShard => {
+                        window_bytes = window_bytes.saturating_add(raw.len() as u64);
+                        match reassembler.push_datagram(raw, Instant::now()) {
+                            Ok(ReassembleOutcome::Completed { frame, lost_frames }) => {
+                                if !lost_frames.is_empty() {
+                                    total_lost_frames += lost_frames.len() as u64;
+                                }
+                                if !lost_frames.is_empty() && last_pli_sent.elapsed() >= Duration::from_millis(250) {
+                                    last_pli_sent = Instant::now();
+                                    let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: frame.display_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                                frame_count += 1;
+                                total_dgram_frames += 1;
+                                if frame.recovered_with_fec {
+                                    fec_recoveries += 1;
+                                }
+                                let disp_id = frame.display_id;
+                                if decode_tx.try_send(EncodedFrame {
+                                    frame_id: frame.frame_id,
+                                    display_id: disp_id,
+                                    codec: frame.codec,
+                                    chroma: frame.chroma,
+                                    bit_depth: frame.bit_depth,
+                                    is_keyframe: frame.is_keyframe,
+                                    timestamp_us: frame.timestamp_us,
+                                    encode_us: 0,
+                                    payload: frame.payload,
+                                }).is_err() && last_pli_sent.elapsed() >= Duration::from_millis(250) {
+                                    last_pli_sent = Instant::now();
+                                    let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: disp_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                            }
+                            Ok(ReassembleOutcome::Incomplete { lost_frames }) => {
+                                if !lost_frames.is_empty() {
+                                    total_lost_frames += lost_frames.len() as u64;
+                                }
+                                if !lost_frames.is_empty() && last_pli_sent.elapsed() >= Duration::from_millis(250) {
+                                    last_pli_sent = Instant::now();
+                                    let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+                                        display_id: lost_frames[0].display_id,
+                                        reason: KeyframeReason::PacketLoss,
+                                    });
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    DatagramKind::PingProbe => {
+                        if let Ok((_, probe)) = decode_datagram_payload::<PingProbePayload>(raw) {
+                            if probe.is_reply {
+                                last_rtt_ms =
+                                    now_us().saturating_sub(probe.echoed_timestamp_us) as f32 / 1000.0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            maybe_uni = uni_rx.recv() => {
+                let Some(uni) = maybe_uni else { break };
+                last_peer_activity = Instant::now();
+                match uni {
+                    IncomingUniChannel::VideoFrame { header, payload } => {
+                        window_bytes = window_bytes.saturating_add(payload.len() as u64);
+                        frame_count += 1;
+                        total_uni_frames += 1;
+                        if total_uni_frames == 1 {
+                            info!(
+                                frame_id = header.frame_id,
+                                bytes = payload.len(),
+                                is_keyframe = header.is_keyframe,
+                                "viewer received first MoQ relay video frame"
+                            );
+                        }
+                        if decode_tx.try_send(EncodedFrame {
+                            frame_id: header.frame_id,
+                            display_id: header.display_id,
+                            codec: header.codec,
+                            chroma: header.chroma,
+                            bit_depth: header.bit_depth,
+                            is_keyframe: header.is_keyframe,
+                            timestamp_us: header.timestamp_us,
+                            encode_us: header.encode_us,
+                            payload,
+                        }).is_err() && last_pli_sent.elapsed() >= Duration::from_millis(250) {
+                            last_pli_sent = Instant::now();
+                            let _ = ctrl_out_tx.try_send(ControlMessage::RequestKeyframe {
+                                display_id: header.display_id,
+                                reason: KeyframeReason::PacketLoss,
+                            });
+                        }
+                    }
+                    IncomingUniChannel::StillRefinement(still) => {
+                        let still_bytes: u64 =
+                            still.tiles.iter().map(|t| t.data.len() as u64).sum();
+                        window_bytes = window_bytes.saturating_add(still_bytes);
+                        still_frames += 1;
+                        let _ = proxy.send_event(RuntimeEvent::ViewerStillRefinement(still));
+                    }
+                    IncomingUniChannel::CancelledVideoFrame | IncomingUniChannel::ReliableInput(_) => {}
+                }
+            }
+            maybe_cmd = ctrl_cmd_rx.recv() => {
+                if let Some(cmd) = maybe_cmd {
+                    match &cmd {
+                        ControlMessage::SelectDisplay { .. } => *saved_select_display = Some(cmd.clone()),
+                        ControlMessage::UpdatePreference(_) => *saved_update_pref = Some(cmd.clone()),
+                        ControlMessage::SetPrivacyScreen(_) => *saved_privacy_cmd = Some(cmd.clone()),
+                        ControlMessage::SetInputMode { .. } => *saved_input_mode = Some(cmd.clone()),
+                        ControlMessage::ViewerViewportResize { .. } => {
+                            *saved_viewport_resize = Some(cmd.clone())
+                        }
+                        _ => {}
+                    }
+                    clipboard_sync.set_enabled(clipboard_enabled.load(Ordering::Relaxed));
+                    if let Some(player) = &audio_player {
+                        player.set_muted(!audio_enabled.load(Ordering::Relaxed));
+                    }
+                    let _ = ctrl_out_tx.try_send(cmd);
+                }
+            }
+            maybe_ctrl = ctrl_rx.recv() => {
+                last_peer_activity = Instant::now();
+                clipboard_sync.set_enabled(clipboard_enabled.load(Ordering::Relaxed));
+                match maybe_ctrl {
+                    Some(Some(ControlMessage::DirectUpgradeOffer(host_offer))) => {
+                        let _ = direct_offer_tx.try_send(host_offer);
+                    }
+                    Some(Some(ControlMessage::CursorUpdate(cursor))) => {
+                        let _ = proxy.send_event(RuntimeEvent::ViewerCursorUpdate(cursor));
+                    }
+                    Some(Some(ControlMessage::PrivacyScreenState(st))) => {
+                        let _ = proxy.send_event(RuntimeEvent::ViewerPrivacyState(st));
+                    }
+                    Some(Some(ControlMessage::DisplaysUpdated(displays))) => {
+                        let _ = proxy.send_event(RuntimeEvent::ViewerDisplaysUpdated(displays));
+                    }
+                    Some(Some(ControlMessage::HostNotice { level, message })) => {
+                        let _ = proxy.send_event(RuntimeEvent::ViewerHostNotice(level, message));
+                    }
+                    Some(Some(clip @ (ControlMessage::ClipboardText(_) | ControlMessage::ClipboardImage(_)))) => {
+                        clipboard_sync.apply_remote(clip);
+                    }
+                    Some(Some(ControlMessage::Telemetry(_))) => {}
+                    Some(Some(_)) => {}
+                    Some(None) | None => break,
+                }
+            }
+        }
+    }
+
+    // Immediately detach input channels and stop the decoder thread so no stale input or video
+    // frames from this connection can leak into a subsequent session or handover connection.
+    if let Ok(mut g) = active_reliable_tx.write() {
+        *g = None;
+    }
+    if let Ok(mut g) = active_pointer_tx.write() {
+        *g = None;
+    }
+    decoder_stop.store(true, Ordering::Release);
+    drop(decode_tx);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = decoder_join.join();
+    })
+    .await;
+
+    // Order-2 handover race guard: if Host replaced our old session just before `handover_task`
+    // delivered the newly dialed connection B, briefly wait for `handover_rx` instead of aborting B.
+    let had_handover_in_flight = handover_task.is_some();
+    if cycle_outcome.is_none() && had_handover_in_flight && !*stop_rx.borrow() {
+        tokio::select! {
+            _ = wait_stop_signal(stop_rx) => {
+                cycle_outcome = Some(ViewerCycleOutcome::Finished("已主动断开连接".to_string()));
+            }
+            maybe_ready = tokio::time::timeout(Duration::from_millis(500), handover_rx.recv()) => {
+                if let Ok(Some((new_conn, sw))) = maybe_ready {
+                    cycle_outcome = Some(ViewerCycleOutcome::HandoverReady {
+                        new_conn: Box::new(new_conn),
+                        switch_event: sw,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(t) = handover_task.take() {
+        t.abort();
+    }
+    ctrl_tx_task.abort();
+    uni_rx_task.abort();
+    ctrl_rx_task.abort();
+    input_task.abort();
+    ptr_task.abort();
+    // A queued connection never overrides cancellation, revocation or a host stop.
+    let ready = matches!(
+        &cycle_outcome,
+        Some(ViewerCycleOutcome::HandoverReady { .. })
+    );
+    if let Some(reason) = is_intentional_remote_close(&conn, ready) {
+        return Ok(ViewerCycleOutcome::Finished(reason));
+    }
+    if let Some(ViewerCycleOutcome::HandoverReady { new_conn, .. }) = &cycle_outcome {
+        if *stop_rx.borrow() {
+            new_conn.close(0, b"user disconnect");
+            return Ok(ViewerCycleOutcome::Finished("已主动断开连接".to_string()));
+        }
+        if let Some(reason) = is_intentional_remote_close(new_conn, false) {
+            return Ok(ViewerCycleOutcome::Finished(reason));
+        }
+        conn.close(0, b"relay handover");
+    }
+    if let Some(outcome) = cycle_outcome {
+        return Ok(outcome);
+    }
+    if multi_relay_enabled && !*stop_rx.borrow() {
+        return Ok(ViewerCycleOutcome::AutoReconnect {
+            last_reason: end_reason,
+        });
+    }
+    Ok(ViewerCycleOutcome::Finished(end_reason))
+}
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+/// Concurrently probe all saved hosts over lightweight tunnel `Ping` to populate Device Card
+/// live Online/Offline badges and RTT ms without interfering with active sessions.
+pub fn spawn_saved_hosts_online_probe(
+    rt: &Handle,
+    secret_key: SecretKey,
+    shared_endpoint: Option<AetherEndpoint>,
+    cfg: AppConfig,
+    proxy: RuntimeEventSender,
+) {
+    if cfg.saved_hosts.is_empty() {
+        return;
+    }
+    let hosts = cfg.saved_hosts.clone();
+    let transport = cfg.build_transport_config(false);
+    let all_relays = cfg.all_relay_urls();
+    rt.spawn(async move {
+        let owns_ep = shared_endpoint.is_none();
+        let ep = match shared_endpoint {
+            Some(e) => e,
+            None => match AetherEndpoint::bind(transport, Some(secret_key)).await {
+                Ok(e) => e,
+                Err(_) => return,
+            },
+        };
+        let mut tasks = Vec::new();
+        for host in hosts {
+            let ep_c = ep.clone();
+            let proxy_c = proxy.clone();
+            let relays_c = all_relays.clone();
+            tasks.push(tokio::spawn(async move {
+                let Ok(target_id) = parse_endpoint_id(host.id.trim()) else {
+                    return;
+                };
+                let mut addr = EndpointAddr::new(target_id);
+                if let Ok(sock) = host.direct_addr.trim().parse::<SocketAddr>() {
+                    addr = addr.with_ip_addr(sock);
+                }
+                for relay_s in &relays_c {
+                    if let Ok(r) = relay_s.parse::<RelayUrl>() {
+                        addr = addr.with_relay_url(r);
+                    }
+                }
+                match tokio::time::timeout(Duration::from_secs(6), ep_c.connect_tunnel(addr)).await
+                {
+                    Ok(Ok(conn)) => {
+                        let client = aether_core::tunnel::TunnelClient::new(conn);
+                        let metrics = client.link_metrics();
+                        let (rtt_ms, os, privacy_active) =
+                            match tokio::time::timeout(Duration::from_secs(3), client.ping()).await
+                            {
+                                Ok(Ok((pong, rtt))) => (
+                                    Some(rtt),
+                                    Some(format!("{:?}", pong.os)),
+                                    pong.privacy_active,
+                                ),
+                                _ => (Some(metrics.rtt_ms), None, false),
+                            };
+                        client.close();
+                        let _ = proxy_c.send_event(RuntimeEvent::HostOnlineProbeResult {
+                            id: host.id,
+                            online: true,
+                            rtt_ms,
+                            os,
+                            path_mode: Some(metrics.path_mode),
+                            privacy_active,
+                        });
+                    }
+                    _ => {
+                        let _ = proxy_c.send_event(RuntimeEvent::HostOnlineProbeResult {
+                            id: host.id,
+                            online: false,
+                            rtt_ms: None,
+                            os: None,
+                            path_mode: None,
+                            privacy_active: false,
+                        });
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+        if owns_ep {
+            ep.close().await;
+        }
+    });
+}
+
+/// Parameters for uploading a file dropped onto the Remote Desktop viewport.
+pub struct DesktopDropUploadRequest {
+    pub secret_key: SecretKey,
+    pub shared_endpoint: Option<AetherEndpoint>,
+    pub cfg: AppConfig,
+    pub target_id_str: String,
+    pub direct_addr_str: String,
+    pub local_path: PathBuf,
+}
+
+/// Upload a file dropped directly onto the Remote Desktop viewport to the remote Host's `~/Desktop`.
+pub fn spawn_desktop_file_drop_upload(
+    rt: &Handle,
+    req: DesktopDropUploadRequest,
+    proxy: RuntimeEventSender,
+) {
+    let DesktopDropUploadRequest {
+        secret_key,
+        shared_endpoint,
+        cfg,
+        target_id_str,
+        direct_addr_str,
+        local_path,
+    } = req;
+    rt.spawn(async move {
+        let file_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "uploaded.bin".into());
+        let remote_path = format!("~/Desktop/{file_name}");
+        let Ok(target_id) = parse_endpoint_id(target_id_str.trim()) else {
+            let _ = proxy.send_event(RuntimeEvent::DesktopDropUploadResult {
+                ok: false,
+                message: "拖拽上传失败：目标 EndpointId 无效".into(),
+            });
+            return;
+        };
+        let mut addr = EndpointAddr::new(target_id);
+        if let Ok(sock) = direct_addr_str.trim().parse::<SocketAddr>() {
+            addr = addr.with_ip_addr(sock);
+        }
+        for relay_s in cfg.all_relay_urls() {
+            if let Ok(r) = relay_s.parse::<RelayUrl>() {
+                addr = addr.with_relay_url(r);
+            }
+        }
+        let owns_ep = shared_endpoint.is_none();
+        let ep = match shared_endpoint {
+            Some(e) => e,
+            None => match AetherEndpoint::bind(cfg.build_transport_config(false), Some(secret_key))
+                .await
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = proxy.send_event(RuntimeEvent::DesktopDropUploadResult {
+                        ok: false,
+                        message: format!("拖拽上传失败：{e}"),
+                    });
+                    return;
+                }
+            },
+        };
+        let res = match tokio::time::timeout(Duration::from_secs(12), ep.connect_tunnel(addr)).await
+        {
+            Ok(Ok(conn)) => {
+                let client = aether_core::tunnel::TunnelClient::new(conn);
+                let r = client
+                    .push_file(&local_path, remote_path.clone(), true, |_, _| {})
+                    .await;
+                client.close();
+                r
+            }
+            Ok(Err(e)) => Err(aether_core::CoreError::Transport(e)),
+            Err(_) => Err(aether_core::CoreError::Tunnel("隧道连接超时".into())),
+        };
+        if owns_ep {
+            ep.close().await;
+        }
+        match res {
+            Ok(_) => {
+                let _ = proxy.send_event(RuntimeEvent::DesktopDropUploadResult {
+                    ok: true,
+                    message: format!("已拖拽上传至远端桌面：{remote_path}"),
+                });
+            }
+            Err(e) => {
+                let _ = proxy.send_event(RuntimeEvent::DesktopDropUploadResult {
+                    ok: false,
+                    message: format!("拖拽上传失败：{e}"),
+                });
+            }
+        }
+    });
+}

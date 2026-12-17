@@ -1,0 +1,696 @@
+import {
+  type AgentHubSnapshot,
+  type DeskAppConfig,
+  DeskAppConfigSchema,
+  type HostStatus,
+  type PerHostViewerOverrides,
+  type RemotePowerAction,
+  type SavedHost,
+  type ToolApprovalRequest,
+  type ViewerLiveTelemetry,
+  type ViewerSessionInfo,
+} from "@aetherdesk/contracts";
+import type {
+  AgentDispatchPayload,
+  HostOnlineProbe,
+  RuntimeBridge,
+  RuntimeBridgeEventHandlers,
+} from "@aetherdesk/core";
+import { NativeEventEmitter, NativeModules, Platform } from "react-native";
+
+interface AetherNativeModuleShape {
+  getLocalIdentity(): Promise<{
+    endpoint_id: string;
+    short_id: string;
+    device_name: string;
+    sdk_version: string;
+    protocol_version: number;
+  }>;
+  loadConfigJson(): Promise<string>;
+  saveConfigJson(jsonText: string): Promise<boolean>;
+  parsePairUri(uri: string): Promise<{
+    endpoint_id: string;
+    label: string;
+    direct_addr: string;
+    relay_url: string;
+    mac_address: string;
+  } | null>;
+  probeHost(
+    hostId: string,
+    directAddr: string,
+    relayUrl: string,
+    relayToken: string,
+  ): Promise<HostOnlineProbe & { device_name: string }>;
+  startHost(relayUrl: string, relayToken: string, allowedPeerIds: string[]): Promise<HostStatus>;
+  stopHost(): Promise<HostStatus>;
+  connectViewer(
+    hostId: string,
+    directAddr: string,
+    relayUrl: string,
+    relayToken: string,
+    qualityPreset: string,
+    targetFps: number,
+    viewOnly: boolean,
+    privacyScreen: boolean,
+  ): Promise<ViewerSessionInfo>;
+  disconnectViewer(): Promise<boolean>;
+  selectDisplay(displayId: number): Promise<boolean>;
+  updateQuality(qualityPreset: string, targetFps: number): Promise<boolean>;
+  setViewOnly(viewOnly: boolean): Promise<boolean>;
+  setPrivacyScreen(enabled: boolean): Promise<boolean>;
+  sendPowerAction(action: string): Promise<boolean>;
+  sendVirtualShortcut(name: string): Promise<boolean>;
+  sendText(text: string): Promise<boolean>;
+  discoverRemoteAgents(
+    hostId: string,
+    directAddr: string,
+    relayUrl: string,
+    relayToken: string,
+  ): Promise<{
+    ok: boolean;
+    hub_enabled: boolean;
+    endpoint_id: string;
+    device_name: string;
+    os: string;
+    agents: Array<{
+      id: string;
+      name: string;
+      description: string;
+      skills: string[];
+      streaming: boolean;
+      host_endpoint_id?: string;
+      host_device_name?: string;
+    }>;
+    error?: string;
+  }>;
+  dispatchRemoteAgentTask(
+    hostId: string,
+    directAddr: string,
+    relayUrl: string,
+    relayToken: string,
+    agentId: string,
+    prompt: string,
+    taskId: string,
+  ): Promise<{ task_id: string; output: string }>;
+  addListener(eventName: string): void;
+  removeListeners(count: number): void;
+}
+
+function getNativeModule(): AetherNativeModuleShape | null {
+  const mod = NativeModules?.AetherNative as AetherNativeModuleShape | undefined;
+  return mod && typeof mod.getLocalIdentity === "function" ? mod : null;
+}
+
+export function isNativeMobileRuntime(): boolean {
+  return getNativeModule() !== null;
+}
+
+export interface MobileNativeCapabilities {
+  platform: "android" | "ios" | "web";
+  videoDecoderBackend: "MediaCodecSurfaceZeroCopy" | "VideoToolboxMetalZeroCopy" | "WebFallback";
+  supportsHostScreenShare: boolean;
+  pageSize16KbAligned: boolean;
+  rustFfiActive: boolean;
+}
+
+export interface MobileHostMeta {
+  online: boolean;
+  pathLabel: "UDP P2P" | "QUIC Relay" | "Standby";
+  rttMs: number | null;
+  fps: number;
+  codecLabel: string;
+  primaryDisplay: string;
+}
+
+const HOST_MACBOOK = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const HOST_LINUX_GPU = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const HOST_THINKPAD = "7c14b9e210ff48237c14b9e210ff48237c14b9e210ff48237c14b9e210ff4823";
+const HOST_STANDBY = "51e9a4c8b220190f51e9a4c8b220190f51e9a4c8b220190f51e9a4c8b220190f";
+
+export function getMobileNativeCapabilities(): MobileNativeCapabilities {
+  const rustFfiActive = isNativeMobileRuntime();
+  if (Platform.OS === "android") {
+    return {
+      platform: "android",
+      videoDecoderBackend: "MediaCodecSurfaceZeroCopy",
+      supportsHostScreenShare: true,
+      pageSize16KbAligned: true,
+      rustFfiActive,
+    };
+  }
+  if (Platform.OS === "ios") {
+    return {
+      platform: "ios",
+      videoDecoderBackend: "VideoToolboxMetalZeroCopy",
+      supportsHostScreenShare: true,
+      pageSize16KbAligned: true,
+      rustFfiActive,
+    };
+  }
+  return {
+    platform: "web",
+    videoDecoderBackend: "WebFallback",
+    supportsHostScreenShare: false,
+    pageSize16KbAligned: true,
+    rustFfiActive,
+  };
+}
+
+export function getMobileHostMeta(
+  host: SavedHost,
+  snapshot: AgentHubSnapshot,
+  probes?: Record<string, HostOnlineProbe>,
+): MobileHostMeta {
+  const peer = snapshot.remote_peers.find((p) => p.endpoint_id === host.id);
+  const probe = probes?.[host.id];
+
+  if (probe) {
+    const pathLabel: "UDP P2P" | "QUIC Relay" | "Standby" = !probe.online
+      ? "Standby"
+      : probe.path_mode === "RelayFallback"
+        ? "QUIC Relay"
+        : "UDP P2P";
+    return {
+      online: probe.online,
+      pathLabel,
+      rttMs: probe.rtt_ms,
+      fps: probe.online ? 60 : 0,
+      codecLabel: "HEVC HW",
+      primaryDisplay: probe.online
+        ? `屏 1 · ${probe.os || host.last_os || "Desktop"}`
+        : "屏 1 · 离线待机",
+    };
+  }
+
+  if (isNativeMobileRuntime()) {
+    const online = peer?.online ?? false;
+    return {
+      online,
+      pathLabel: online ? "UDP P2P" : "Standby",
+      rttMs: peer?.rtt_ms ?? null,
+      fps: online ? 60 : 0,
+      codecLabel: "HEVC HW",
+      primaryDisplay: online
+        ? `屏 1 · ${host.last_os || "Desktop"}`
+        : host.direct_addr || "未探测到心跳（可尝试直连）",
+    };
+  }
+
+  if (host.id === HOST_STANDBY) {
+    return {
+      online: peer?.online ?? false,
+      pathLabel: "Standby",
+      rttMs: null,
+      fps: 0,
+      codecLabel: "HEVC HW",
+      primaryDisplay: "屏 1 · 待机休眠",
+    };
+  }
+  if (host.id === HOST_LINUX_GPU) {
+    return {
+      online: peer?.online ?? true,
+      pathLabel: "UDP P2P",
+      rttMs: peer?.rtt_ms ?? 6.2,
+      fps: 60,
+      codecLabel: "AV1 HW",
+      primaryDisplay: "屏 1 · 4K 144Hz DP-1",
+    };
+  }
+  if (host.id === HOST_THINKPAD) {
+    return {
+      online: peer?.online ?? true,
+      pathLabel: "QUIC Relay",
+      rttMs: peer?.rtt_ms ?? 18.4,
+      fps: 45,
+      codecLabel: "H.264 HW",
+      primaryDisplay: "屏 1 · 2880×1800 OLED",
+    };
+  }
+  return {
+    online: peer?.online ?? true,
+    pathLabel: "UDP P2P",
+    rttMs: peer?.rtt_ms ?? 4.8,
+    fps: 60,
+    codecLabel: "HEVC HW",
+    primaryDisplay: "屏 1 · Liquid Retina 3456×2234",
+  };
+}
+
+export function createInitialMobileApprovals(): ToolApprovalRequest[] {
+  return [
+    {
+      request_id: "mob-appr-1",
+      task_id: "mob-task-1",
+      agent_id: "codex",
+      source_device_name: "Lab-4090 Ubuntu Workstation",
+      target_device_name: "Lab-4090 Ubuntu Workstation",
+      action_kind: "shell_exec",
+      title: "重启 GPU 训练守护进程并清理旧检查点",
+      summary: "systemctl --user restart aether-worker && rm -rf /var/tmp/ckpt-old",
+      risk: "high",
+      requested_at_unix: Math.floor(Date.now() / 1000) - 60,
+      status: "pending",
+    },
+  ];
+}
+
+export function createDemoMobileSavedHosts(): SavedHost[] {
+  return [
+    {
+      id: HOST_MACBOOK,
+      label: "Studio MacBook Pro M4",
+      direct_addr: "192.0.2.15:4433",
+      mac_address: "",
+      last_os: "macOS 15.4",
+      viewer_overrides: { quality_preset: "CodingSharp", privacy_screen: true },
+      agent_discovery_enabled: true,
+    },
+    {
+      id: HOST_LINUX_GPU,
+      label: "Lab-4090 Ubuntu Workstation",
+      direct_addr: "198.51.100.42:4433",
+      mac_address: "",
+      last_os: "Ubuntu 24.04",
+      viewer_overrides: {},
+      agent_discovery_enabled: true,
+    },
+  ];
+}
+
+let sharedNativeBridge: RuntimeBridge | null = null;
+let sharedFallbackBridge: RuntimeBridge | null = null;
+
+export function getMobileRuntimeBridge(): RuntimeBridge {
+  return createMobileRuntimeBridge();
+}
+
+export function createMobileRuntimeBridge(): RuntimeBridge {
+  const nativeMod = getNativeModule();
+
+  if (nativeMod) {
+    if (sharedNativeBridge) return sharedNativeBridge;
+    let cachedConfig: DeskAppConfig = DeskAppConfigSchema.parse({});
+    const emitter = new NativeEventEmitter(nativeMod as unknown as never);
+
+    sharedNativeBridge = {
+      platform: "mobile-rn",
+      async getLocalIdentity() {
+        const id = await nativeMod.getLocalIdentity();
+        return { endpoint_id: id.endpoint_id, device_name: id.device_name };
+      },
+      async loadConfig() {
+        const identity = await nativeMod.getLocalIdentity();
+        const raw = await nativeMod.loadConfigJson();
+        if (raw && raw.trim().length > 0) {
+          try {
+            const parsed = DeskAppConfigSchema.safeParse(JSON.parse(raw));
+            if (parsed.success) {
+              cachedConfig = {
+                ...parsed.data,
+                device_name:
+                  parsed.data.device_name && parsed.data.device_name !== "AetherDesk"
+                    ? parsed.data.device_name
+                    : identity.device_name,
+              };
+              return cachedConfig;
+            }
+          } catch {
+            // Fall through to clean initial config if file was corrupt.
+          }
+        }
+        cachedConfig = DeskAppConfigSchema.parse({
+          device_name: identity.device_name,
+          theme_mode: "system",
+          saved_hosts: [],
+        });
+        return cachedConfig;
+      },
+      async saveConfig(next: DeskAppConfig) {
+        const parsed = DeskAppConfigSchema.parse(next);
+        cachedConfig = parsed;
+        await nativeMod.saveConfigJson(JSON.stringify(parsed));
+      },
+      async probeHosts() {
+        const hosts = cachedConfig.saved_hosts;
+        const relayUrl = cachedConfig.relay_url ?? "";
+        await Promise.allSettled(
+          hosts.map((h) => nativeMod.probeHost(h.id, h.direct_addr ?? "", relayUrl, "")),
+        );
+      },
+      async startHost(): Promise<HostStatus> {
+        const peers = cachedConfig.allowed_peers.map((p) => p.id);
+        return nativeMod.startHost(cachedConfig.relay_url ?? "", "", peers);
+      },
+      async stopHost(): Promise<HostStatus> {
+        return nativeMod.stopHost();
+      },
+      async connectViewer(
+        hostId: string,
+        directAddr?: string,
+        overrides?: PerHostViewerOverrides,
+      ): Promise<ViewerSessionInfo> {
+        const saved = cachedConfig.saved_hosts.find((h) => h.id === hostId);
+        const effQuality =
+          overrides?.quality_preset ??
+          saved?.viewer_overrides?.quality_preset ??
+          cachedConfig.quality_preset;
+        const effFps =
+          overrides?.target_fps ?? saved?.viewer_overrides?.target_fps ?? cachedConfig.target_fps;
+        const effViewOnly = overrides?.view_only ?? saved?.viewer_overrides?.view_only ?? false;
+        const effPrivacy =
+          overrides?.privacy_screen ?? saved?.viewer_overrides?.privacy_screen ?? false;
+        return nativeMod.connectViewer(
+          hostId,
+          directAddr ?? saved?.direct_addr ?? "",
+          cachedConfig.relay_url ?? "",
+          "",
+          effQuality,
+          effFps,
+          effViewOnly,
+          effPrivacy,
+        );
+      },
+      async disconnectViewer() {
+        await nativeMod.disconnectViewer();
+      },
+      async selectDisplay(displayId: number) {
+        await nativeMod.selectDisplay(displayId);
+      },
+      async updateSessionOverrides(overrides: PerHostViewerOverrides) {
+        if (overrides.quality_preset || overrides.target_fps) {
+          await nativeMod.updateQuality(
+            overrides.quality_preset ?? cachedConfig.quality_preset,
+            overrides.target_fps ?? cachedConfig.target_fps,
+          );
+        }
+        if (typeof overrides.view_only === "boolean") {
+          await nativeMod.setViewOnly(overrides.view_only);
+        }
+        if (typeof overrides.privacy_screen === "boolean") {
+          await nativeMod.setPrivacyScreen(overrides.privacy_screen);
+        }
+      },
+      async sendPowerAction(_hostId: string, action: RemotePowerAction) {
+        await nativeMod.sendPowerAction(action);
+      },
+      async sendVirtualShortcut(name: string) {
+        await nativeMod.sendVirtualShortcut(name);
+      },
+      async sendText(text: string) {
+        await nativeMod.sendText(text);
+      },
+      async discoverAgents(): Promise<AgentHubSnapshot> {
+        const identity = await nativeMod.getLocalIdentity();
+        const relayUrl = cachedConfig.relay_url ?? "";
+        const targets = cachedConfig.saved_hosts.filter((h) => h.agent_discovery_enabled);
+        const results = await Promise.allSettled(
+          targets.map(async (h) => {
+            const cat = await nativeMod.discoverRemoteAgents(
+              h.id,
+              h.direct_addr ?? "",
+              relayUrl,
+              "",
+            );
+            return { host: h, cat };
+          }),
+        );
+        const remotePeers = results.flatMap((res, idx) => {
+          const fallbackHost = targets[idx];
+          if (!fallbackHost) return [];
+          if (res.status === "fulfilled" && res.value.cat.ok) {
+            const c = res.value.cat;
+            return [
+              {
+                endpoint_id: c.endpoint_id || fallbackHost.id,
+                device_name: c.device_name || fallbackHost.label,
+                os: c.os || fallbackHost.last_os || "Desktop",
+                online: true,
+                rtt_ms: null,
+                agents: c.agents,
+              },
+            ];
+          }
+          return [
+            {
+              endpoint_id: fallbackHost.id,
+              device_name: fallbackHost.label,
+              os: fallbackHost.last_os || "Desktop",
+              online: false,
+              rtt_ms: null,
+              agents: [],
+            },
+          ];
+        });
+
+        return {
+          enabled: true,
+          local_endpoint_id: identity.endpoint_id,
+          local_device_name: cachedConfig.device_name || identity.device_name,
+          gateway_url: null,
+          local_agents: [],
+          remote_peers: remotePeers,
+          recent_tasks: [],
+        };
+      },
+      async dispatchAgentTask(payload: AgentDispatchPayload, onDelta?: (delta: string) => void) {
+        const targetHost =
+          cachedConfig.saved_hosts.find((h) => h.id === payload.targetPeerId) ??
+          cachedConfig.saved_hosts[0];
+        if (!targetHost) {
+          throw new Error("请先扫码或添加至少一台远端节点后再派发任务");
+        }
+        const taskId = payload.taskId ?? `mob-a2a-${Date.now()}`;
+        let streamedAny = false;
+        const sub = onDelta
+          ? emitter.addListener("aether://agent-delta", (raw: unknown) => {
+              const ev = raw as { task_id?: string; delta?: string } | undefined;
+              if (ev?.task_id === taskId && ev.delta) {
+                streamedAny = true;
+                onDelta(ev.delta);
+              }
+            })
+          : null;
+        try {
+          const res = await nativeMod.dispatchRemoteAgentTask(
+            targetHost.id,
+            targetHost.direct_addr ?? "",
+            cachedConfig.relay_url ?? "",
+            "",
+            payload.agentId,
+            payload.prompt,
+            taskId,
+          );
+          if (!streamedAny && res.output && onDelta) {
+            onDelta(res.output);
+          }
+          return { taskId: res.task_id, output: res.output };
+        } finally {
+          sub?.remove();
+        }
+      },
+      subscribeEvents(handlers: RuntimeBridgeEventHandlers) {
+        const subs: Array<{ remove(): void }> = [];
+        if (handlers.onHostStatus) {
+          subs.push(
+            emitter.addListener("aether://host-status", (raw: unknown) =>
+              handlers.onHostStatus?.(raw as HostStatus),
+            ),
+          );
+        }
+        if (handlers.onHostProbe) {
+          subs.push(
+            emitter.addListener("aether://host-probe", (raw: unknown) =>
+              handlers.onHostProbe?.(raw as HostOnlineProbe),
+            ),
+          );
+        }
+        if (handlers.onViewerConnected) {
+          subs.push(
+            emitter.addListener("aether://viewer-connected", (raw: unknown) =>
+              handlers.onViewerConnected?.(raw as ViewerSessionInfo),
+            ),
+          );
+        }
+        if (handlers.onViewerTelemetry) {
+          subs.push(
+            emitter.addListener("aether://viewer-telemetry", (raw: unknown) =>
+              handlers.onViewerTelemetry?.(raw as ViewerLiveTelemetry),
+            ),
+          );
+        }
+        if (handlers.onViewerDisconnected) {
+          subs.push(
+            emitter.addListener("aether://viewer-disconnected", (raw: unknown) =>
+              handlers.onViewerDisconnected?.(typeof raw === "string" ? raw : String(raw ?? "")),
+            ),
+          );
+        }
+        if (handlers.onAgentDelta) {
+          subs.push(
+            emitter.addListener("aether://agent-delta", (raw: unknown) => {
+              const ev = raw as { task_id?: string; delta?: string } | undefined;
+              if (ev?.task_id && ev.delta) handlers.onAgentDelta?.(ev.task_id, ev.delta);
+            }),
+          );
+        }
+        return () => {
+          for (const s of subs) s.remove();
+        };
+      },
+    };
+    return sharedNativeBridge;
+  }
+
+  if (sharedFallbackBridge) return sharedFallbackBridge;
+
+  // Non-native fallback (Web / test preview when native Rust FFI module is absent).
+  let config = DeskAppConfigSchema.parse({
+    device_name: Platform.OS === "ios" ? "iPhone Aether" : "Android Aether",
+    saved_hosts: [
+      {
+        id: HOST_MACBOOK,
+        label: "Studio MacBook Pro M4",
+        direct_addr: "192.0.2.15:4433",
+        last_os: "macOS 15.4",
+        viewer_overrides: { quality_preset: "CodingSharp", privacy_screen: true },
+        agent_discovery_enabled: true,
+      },
+      {
+        id: HOST_LINUX_GPU,
+        label: "Lab-4090 Ubuntu Workstation",
+        direct_addr: "198.51.100.42:4433",
+        last_os: "Ubuntu 24.04",
+        viewer_overrides: {},
+        agent_discovery_enabled: true,
+      },
+      {
+        id: HOST_THINKPAD,
+        label: "Office ThinkPad X1 Carbon",
+        direct_addr: "203.0.113.24:4433",
+        last_os: "Windows 11",
+        viewer_overrides: { view_only: true },
+        agent_discovery_enabled: true,
+      },
+      {
+        id: HOST_STANDBY,
+        label: "Home NAS Gateway",
+        direct_addr: "",
+        last_os: "Linux ARM64",
+        viewer_overrides: {},
+        agent_discovery_enabled: true,
+      },
+    ],
+  });
+
+  sharedFallbackBridge = {
+    platform: "mobile-rn",
+    async loadConfig() {
+      return config;
+    },
+    async saveConfig(next: DeskAppConfig) {
+      config = DeskAppConfigSchema.parse(next);
+    },
+    async startHost(): Promise<HostStatus> {
+      return {
+        state: "listening",
+        relay_online: true,
+        direct_addrs: ["192.0.2.30:4433"],
+      };
+    },
+    async stopHost(): Promise<HostStatus> {
+      return { state: "stopped" };
+    },
+    async connectViewer(
+      hostId: string,
+      _directAddr?: string,
+      _overrides?: PerHostViewerOverrides,
+    ): Promise<ViewerSessionInfo> {
+      return {
+        host_name: config.saved_hosts.find((h) => h.id === hostId)?.label ?? hostId.slice(0, 8),
+        host_id: hostId,
+        codec: hostId === HOST_LINUX_GPU ? "Av1" : "Hevc",
+        bit_depth: "Bit10",
+        chroma: "Yuv420",
+        still_rgb_enabled: true,
+        display_width: 2560,
+        display_height: 1440,
+        displays: [
+          { id: 0, name: "屏 1 · 主屏幕", width: 2560, height: 1440, is_primary: true },
+          { id: 1, name: "屏 2 · 副屏", width: 1920, height: 1080, is_primary: false },
+        ],
+      };
+    },
+    async disconnectViewer() {},
+    async sendPowerAction(_hostId: string, _action: RemotePowerAction) {},
+    async discoverAgents(): Promise<AgentHubSnapshot> {
+      return {
+        enabled: true,
+        local_endpoint_id: HOST_STANDBY,
+        local_device_name: config.device_name,
+        gateway_url: null,
+        local_agents: [],
+        remote_peers: [
+          {
+            endpoint_id: HOST_MACBOOK,
+            device_name: "Studio MacBook Pro M4",
+            os: "macOS 15.4",
+            online: true,
+            rtt_ms: 4.8,
+            agents: [
+              {
+                id: "claude",
+                name: "Claude Code (macOS)",
+                description: "Design system & Xcode SwiftUI assistant",
+                skills: ["swift", "ui", "review"],
+                streaming: true,
+                host_device_name: "Studio MacBook Pro M4",
+              },
+            ],
+          },
+          {
+            endpoint_id: HOST_LINUX_GPU,
+            device_name: "Lab-4090 Ubuntu Workstation",
+            os: "Ubuntu 24.04",
+            online: true,
+            rtt_ms: 6.2,
+            agents: [
+              {
+                id: "codex",
+                name: "Codex CLI (CUDA)",
+                description: "Remote Rust/TS build & GPU training agent",
+                skills: ["cuda", "rust", "test"],
+                streaming: true,
+                host_device_name: "Lab-4090 Ubuntu Workstation",
+              },
+            ],
+          },
+          {
+            endpoint_id: HOST_THINKPAD,
+            device_name: "Office ThinkPad X1 Carbon",
+            os: "Windows 11",
+            online: true,
+            rtt_ms: 18.4,
+            agents: [
+              {
+                id: "agy",
+                name: "Antigravity Ops",
+                description: "Enterprise gateway & audit ops agent",
+                skills: ["gateway", "audit"],
+                streaming: true,
+                host_device_name: "Office ThinkPad X1 Carbon",
+              },
+            ],
+          },
+        ],
+        recent_tasks: [],
+      };
+    },
+    async dispatchAgentTask(payload: AgentDispatchPayload, onDelta?: (delta: string) => void) {
+      const taskId = payload.taskId ?? `mob-a2a-${Date.now()}`;
+      const output = `[QUIC Mobile FFI -> ${payload.agentId}] 已通过端到端加密通道派发：${payload.prompt}`;
+      onDelta?.(output);
+      return { taskId, output };
+    },
+  };
+  return sharedFallbackBridge;
+}

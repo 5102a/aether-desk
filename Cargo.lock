@@ -215,6 +215,7 @@ name = "aether-desk"
 version = "0.7.0"
 dependencies = [
  "aether-core",
+ "aether-desk-runtime",
  "aether-renderer",
  "anyhow",
  "egui",
@@ -230,6 +231,18 @@ dependencies = [
  "wgpu",
  "winit",
  "winresource",
+]
+
+[[package]]
+name = "aether-desk-runtime"
+version = "0.7.0"
+dependencies = [
+ "aether-core",
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
