@@ -59,7 +59,12 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
+mod agent_hub_ffi;
 mod client_endpoint;
+pub use agent_hub_ffi::{
+    MobileAgentCard, MobileAgentCatalog, MobileAgentHostCallback, MobileAgentHostSession,
+    MobileAgentRpcResponse, MobileAgentStreamCallback, MobileLocalAgentSpec,
+};
 use client_endpoint::{EndpointPool, Lease, Role};
 
 uniffi::setup_scaffolding!();
@@ -508,6 +513,7 @@ pub struct AetherMobileCore {
     rt: Arc<Runtime>,
     pool: Arc<EndpointPool>,
     secret_key: SecretKey,
+    data_dir: PathBuf,
     device_name: Mutex<String>,
 }
 
@@ -532,6 +538,7 @@ impl AetherMobileCore {
             rt,
             pool,
             secret_key,
+            data_dir: dir,
             device_name: Mutex::new(name),
         }))
     }
@@ -995,6 +1002,108 @@ impl AetherMobileCore {
             input_enabled,
             frame_seq,
         }))
+    }
+
+    /// Query the exposed A2A Agent Hub catalog on a remote AetherDesk peer over E2EE QUIC.
+    pub fn query_remote_agent_catalog(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+        skill_filter: Option<String>,
+    ) -> Result<MobileAgentCatalog, MobileError> {
+        agent_hub_ffi::core_query_remote_agent_catalog(
+            &self.rt,
+            &self.pool,
+            host_id,
+            direct_addr,
+            relay_url,
+            relay_token,
+            skill_filter,
+        )
+    }
+
+    /// Send a unary A2A JSON-RPC 2.0 request to an agent hosted on a remote AetherDesk peer.
+    // reason: UniFFI exported method signature takes flat primitive arguments across the FFI boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_remote_agent_rpc(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+        agent_id: String,
+        jsonrpc_body: String,
+        caller_agent: Option<String>,
+    ) -> Result<MobileAgentRpcResponse, MobileError> {
+        agent_hub_ffi::core_call_remote_agent_rpc(
+            &self.rt,
+            &self.pool,
+            host_id,
+            direct_addr,
+            relay_url,
+            relay_token,
+            agent_id,
+            jsonrpc_body,
+            caller_agent,
+        )
+    }
+
+    /// Stream A2A JSON-RPC 2.0 events (`message/stream`) from a remote AetherDesk peer agent.
+    // reason: UniFFI exported method signature takes flat primitive arguments across the FFI boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_remote_agent_rpc_stream(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+        agent_id: String,
+        jsonrpc_body: String,
+        caller_agent: Option<String>,
+        callback: Box<dyn MobileAgentStreamCallback>,
+    ) -> Result<(), MobileError> {
+        agent_hub_ffi::core_call_remote_agent_rpc_stream(
+            &self.rt,
+            &self.pool,
+            host_id,
+            direct_addr,
+            relay_url,
+            relay_token,
+            agent_id,
+            jsonrpc_body,
+            caller_agent,
+            callback,
+        )
+    }
+
+    /// Expose one or more local mobile/XR agents as an authorized AetherDesk A2A Hub peer over QUIC.
+    pub fn start_agent_hub_host(
+        &self,
+        relay_url: String,
+        relay_token: String,
+        allowed_peer_ids: Vec<String>,
+        agents: Vec<MobileLocalAgentSpec>,
+        callback: Box<dyn MobileAgentHostCallback>,
+    ) -> Result<Arc<MobileAgentHostSession>, MobileError> {
+        let device_name = self
+            .device_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        agent_hub_ffi::start_agent_hub_host_impl(
+            Arc::clone(&self.rt),
+            Arc::clone(&self.pool),
+            self.secret_key.clone(),
+            device_name,
+            self.data_dir.join("agent-artifacts"),
+            relay_url,
+            relay_token,
+            allowed_peer_ids,
+            agents,
+            callback,
+        )
     }
 }
 
@@ -2984,6 +3093,63 @@ impl MobileTunnelSession {
                 .map_err(|e| MobileError::Message {
                     msg: format!("下载文件失败：{e}"),
                 })
+        })
+    }
+
+    pub fn query_agent_catalog(
+        &self,
+        skill_filter: Option<String>,
+    ) -> Result<MobileAgentCatalog, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            agent_hub_ffi::tunnel_query_agent_catalog(&client, skill_filter).await
+        })
+    }
+
+    pub fn call_agent_rpc(
+        &self,
+        agent_id: String,
+        jsonrpc_body: String,
+        caller_agent: Option<String>,
+        trace_id: Option<String>,
+        hop_count: u8,
+    ) -> Result<MobileAgentRpcResponse, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            agent_hub_ffi::tunnel_call_agent_rpc(
+                &client,
+                agent_id,
+                jsonrpc_body,
+                caller_agent,
+                trace_id,
+                hop_count,
+            )
+            .await
+        })
+    }
+
+    pub fn call_agent_rpc_stream(
+        &self,
+        agent_id: String,
+        jsonrpc_body: String,
+        caller_agent: Option<String>,
+        trace_id: Option<String>,
+        hop_count: u8,
+        callback: Box<dyn MobileAgentStreamCallback>,
+    ) -> Result<(), MobileError> {
+        let client = self.client.clone();
+        let cb: Arc<dyn MobileAgentStreamCallback> = Arc::from(callback);
+        self.rt.block_on(async move {
+            agent_hub_ffi::tunnel_call_agent_rpc_stream(
+                &client,
+                agent_id,
+                jsonrpc_body,
+                caller_agent,
+                trace_id,
+                hop_count,
+                cb,
+            )
+            .await
         })
     }
 
