@@ -22,6 +22,8 @@
     "@tanstack/react-query": "catalog:",
     "expo": "catalog:",
     "expo-blur": "catalog:",
+    "expo-camera": "catalog:",
+    "expo-clipboard": "catalog:",
     "expo-font": "catalog:",
     "expo-localization": "catalog:",
     "expo-router": "catalog:",

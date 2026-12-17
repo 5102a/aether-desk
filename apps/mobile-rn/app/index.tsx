@@ -67,6 +67,7 @@ export default function MobileConnectScreen() {
 
   const [roleMode, setRoleMode] = useState<MobilePrimaryRole>("connect");
   const [activeSheet, setActiveSheet] = useState<MobileSheetKind>(null);
+  const [pairNotice, setPairNotice] = useState<string | null>(null);
   const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
   const hydratedRef = useRef(false);
@@ -300,6 +301,23 @@ export default function MobileConnectScreen() {
             </Tabs.List>
           </Tabs>
 
+          {/* Pair Success Banner */}
+          {pairNotice ? (
+            <Alert status="success" className="rounded-[12px] px-[12px] py-[10px]">
+              <Alert.Content className="flex-row items-center justify-between gap-[8px]">
+                <Alert.Description className="flex-1 text-[11.5px]">{pairNotice}</Alert.Description>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onPress={() => setPairNotice(null)}
+                  className="h-[26px] rounded-[6px] px-[8px]"
+                >
+                  <Button.Label className="text-[11px]">知道了</Button.Label>
+                </Button>
+              </Alert.Content>
+            </Alert>
+          ) : null}
+
           {/* Live Runtime Error Banner */}
           {viewerError ? (
             <Alert status="danger" className="rounded-[12px] px-[12px] py-[10px]">
@@ -406,7 +424,7 @@ export default function MobileConnectScreen() {
               <Button
                 variant="primary"
                 size="lg"
-                onPress={() => setActiveSheet("pair")}
+                onPress={() => setActiveSheet("my-card")}
                 className="h-[48px] w-full flex-row items-center justify-center gap-[6px] rounded-[11px]"
               >
                 <QrCodeIcon size={17} weight="regular" color="#FFFFFF" />
@@ -620,6 +638,11 @@ export default function MobileConnectScreen() {
       <MobileSheetsHost
         bridge={bridge}
         activeSheet={activeSheet}
+        onOpenSheet={setActiveSheet}
+        onPairSuccess={(label) => {
+          setRoleMode("connect");
+          setPairNotice(`已通过扫码/链接添加信任设备「${label}」，正在探测在线状态`);
+        }}
         onClose={() => setActiveSheet(null)}
       />
     </SafeAreaView>
