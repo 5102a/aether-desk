@@ -1,4 +1,4 @@
-pub use aether_core::app_config::{short_id, DeskAppConfig as AppConfig, PeerEntry};
+pub use aether_core::app_config::{short_id, DeskAppConfig as AppConfig};
 
 #[cfg(test)]
 mod tests {

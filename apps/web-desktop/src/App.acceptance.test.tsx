@@ -1,0 +1,130 @@
+import { useAetherStore } from "@aetherdesk/core";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+import { createDesktopRuntimeBridge, createInitialDemoApprovals } from "./bridge/desktop-bridge";
+
+/**
+ * Production UI Acceptance Test Suite verifying AetherDesk Final Edition Design System invariants
+ * directly against rendered React components across all routes & state transitions.
+ */
+describe("web-desktop Final Edition UI Acceptance", () => {
+  beforeEach(async () => {
+    // Allow renderToStaticMarkup to read live Zustand snapshots while preserving React Aria's useIsSSR().
+    vi.spyOn(React, "useSyncExternalStore").mockImplementation(
+      (_subscribe, getSnapshot, getServerSnapshot) => {
+        if (getServerSnapshot && getServerSnapshot() === true && getSnapshot() === false) {
+          return true as ReturnType<typeof getSnapshot>;
+        }
+        return getSnapshot();
+      },
+    );
+    const bridge = createDesktopRuntimeBridge();
+    const cfg = await bridge.loadConfig();
+    const hub = await bridge.discoverAgents();
+    useAetherStore.setState({
+      activeTab: "workbench",
+      selectedHostId: cfg.saved_hosts[0]?.id ?? null,
+      pcInspectorOpen: true,
+      pcInspectorTab: "overrides",
+      activeViewer: null,
+      liveTelemetry: null,
+      immersiveMinimalDot: false,
+      activeDisplayIndex: 0,
+      pendingApprovals: createInitialDemoApprovals(),
+      suspendedSessions: [],
+      taskStreamOutputs: {},
+    });
+    useAetherStore.getState().hydrateConfig(cfg);
+    useAetherStore.getState().setAgentHubSnapshot(hub);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders Workbench with pure 36px search titlebar, 2-column preview grid, and right 3-tab Inspector", () => {
+    const html = renderToStaticMarkup(<App />);
+
+    // Pure 36px chrome with global Ctrl+K search and contextual inspector toggle
+    expect(html).toContain("Ctrl+K");
+    expect(html).toContain("收起配置");
+    // 4 primary sidebar nav routes
+    expect(html).toContain("工作台");
+    expect(html).toContain("节点拓扑");
+    expect(html).toContain("Agent 协作");
+    expect(html).toContain("角色偏好");
+    // 2-column balanced preview grid
+    expect(html).toContain("lg:grid-cols-2");
+    expect(html).toContain("Studio MacBook Pro M4");
+    expect(html).toContain("Lab-4090 Ubuntu Workstation");
+    expect(html).toContain("设备离线待机");
+    // Right 3-tab single-device Inspector visible
+    expect(html).toContain('aria-label="当前设备配置检查器"');
+    expect(html).toContain("覆写");
+    expect(html).toContain("遥测");
+    expect(html).toContain("单机覆写生效中");
+  });
+
+  it("renders Topology with smooth Bezier routing curves and keeps right Inspector visible", () => {
+    useAetherStore.getState().setActiveTab("topology");
+    const html = renderToStaticMarkup(<App />);
+
+    expect(html).toContain("节点路由拓扑");
+    expect(html).toContain("M 50 50 Q");
+    expect(html).toContain("UDP P2P 直连");
+    expect(html).toContain("本机零信任网关");
+    expect(html).toContain('aria-label="当前设备配置检查器"');
+  });
+
+  it("strictly hides right single-device Inspector on Agent Hub and Role Settings pages", () => {
+    for (const route of ["agents", "settings"] as const) {
+      useAetherStore.getState().setActiveTab(route);
+      const html = renderToStaticMarkup(<App />);
+
+      expect(html).not.toContain('aria-label="当前设备配置检查器"');
+      expect(html).not.toContain("收起配置");
+      expect(html).not.toContain("设备配置");
+    }
+  });
+
+  it("switches to full-window immersive remote hiding app chrome, supporting screen tabs and micro-dot collapse", async () => {
+    const bridge = createDesktopRuntimeBridge();
+    const host = useAetherStore.getState().config.saved_hosts[0];
+    expect(host).toBeDefined();
+    if (!host) return;
+
+    const session = await bridge.connectViewer(host.id, host.direct_addr, host.viewer_overrides);
+    useAetherStore.getState().setActiveViewer(session);
+    useAetherStore.getState().setLiveTelemetry({
+      path_mode: "DirectP2p",
+      delivery_mode: "P2pDatagramFec",
+      rtt_ms: 4.8,
+      fps: 60,
+      bitrate_kbps: 4820,
+      decode_ms: 1.9,
+      packet_loss_pct: 0,
+      fec_recoveries: 0,
+      still_frames: 0,
+    });
+
+    // Topbar screen-switcher mode: sidebar & right inspector must be completely unmounted
+    const topbarHtml = renderToStaticMarkup(<App />);
+    expect(topbarHtml).not.toContain('aria-label="主导航栏"');
+    expect(topbarHtml).not.toContain('aria-label="当前设备配置检查器"');
+    expect(topbarHtml).toContain("返回工作台");
+    expect(topbarHtml).toContain("屏 1 · 主显示器");
+    expect(topbarHtml).toContain("屏 2 · 扩展副屏");
+    expect(topbarHtml).toContain("收起顶栏");
+    expect(topbarHtml).toContain("pointer-events-none");
+
+    // Collapsed 99% pure-canvas micro-dot mode: 36px topbar <header> must be unmounted
+    useAetherStore.getState().setImmersiveMinimalDot(true);
+    const dotHtml = renderToStaticMarkup(<App />);
+    expect(dotHtml).not.toContain("<header");
+    expect(dotHtml).toContain("屏1");
+    expect(dotHtml).toContain("屏2");
+    expect(dotHtml).toContain("top_inset_px: 0");
+  });
+});

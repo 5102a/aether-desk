@@ -1,0 +1,9 @@
+@import "tailwindcss";
+@import "uniwind";
+@import "heroui-native/styles";
+@import "@aetherdesk/tokens/theme.css";
+
+@source "./app/**/*.{ts,tsx}";
+@source "./src/**/*.{ts,tsx}";
+@source "../../packages/ui-shared/src/**/*.{ts,tsx}";
+@source "../../node_modules/heroui-native/lib";

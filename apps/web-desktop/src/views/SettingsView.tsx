@@ -1,0 +1,428 @@
+import type { QualityPreset, ThemeMode } from "@aetherdesk/contracts";
+import {
+  extractDefaultViewerSettings,
+  hasAnyHostOverride,
+  type RuntimeBridge,
+  resolveEffectiveViewerSettings,
+  type SettingsRoleTab,
+  useAetherStore,
+} from "@aetherdesk/core";
+import {
+  Button,
+  Card,
+  Chip,
+  EmptyState,
+  Separator,
+  Switch,
+  Tabs,
+  ToggleButton,
+  ToggleButtonGroup,
+} from "@heroui/react";
+import {
+  Broadcast,
+  DownloadSimple,
+  Monitor,
+  Pulse,
+  QrCode,
+  ShieldCheck,
+  SlidersHorizontal,
+  TerminalWindow,
+} from "@phosphor-icons/react";
+import { useState } from "react";
+import { WorkspaceView } from "./WorkspaceView";
+
+interface SettingsViewProps {
+  bridge: RuntimeBridge;
+  onOpenPairModal: () => void;
+  onOpenSafetyOrb: () => void;
+}
+
+const ROLE_TABS: ReadonlyArray<{ id: SettingsRoleTab; label: string }> = [
+  { id: "viewer", label: "控制端 (Viewer)" },
+  { id: "host", label: "被控端与服务 (Host)" },
+  { id: "app", label: "应用常规 (App)" },
+  { id: "diagnostics", label: "诊断与隧道工具" },
+];
+
+/**
+ * Full-Width Role-Separated Settings & Diagnostics (Final Edition, 100% HeroUI v3).
+ * Strictly NO single-device right Inspector on this page.
+ */
+export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: SettingsViewProps) {
+  const config = useAetherStore((s) => s.config);
+  const roleTab = useAetherStore((s) => s.settingsRoleTab);
+  const setRoleTab = useAetherStore((s) => s.setSettingsRoleTab);
+  const selectedHostId = useAetherStore((s) => s.selectedHostId);
+  const hostStatus = useAetherStore((s) => s.hostStatus);
+  const setHostStatus = useAetherStore((s) => s.setHostStatus);
+  const setThemeMode = useAetherStore((s) => s.setThemeMode);
+  const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
+  const setShowHostFloatingOrb = useAetherStore((s) => s.setShowHostFloatingOrb);
+  const immersiveMinimalDot = useAetherStore((s) => s.immersiveMinimalDot);
+  const setImmersiveMinimalDot = useAetherStore((s) => s.setImmersiveMinimalDot);
+  const hitlStrictApproval = useAetherStore((s) => s.hitlStrictApproval);
+  const setHitlStrictApproval = useAetherStore((s) => s.setHitlStrictApproval);
+  const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
+  const clearHostViewerOverrides = useAetherStore((s) => s.clearHostViewerOverrides);
+
+  const [showTunnelTools, setShowTunnelTools] = useState(false);
+  const [diagExported, setDiagExported] = useState(false);
+
+  const activeHost =
+    config.saved_hosts.find((h) => h.id === selectedHostId) ?? config.saved_hosts[0];
+  const hostOnline = hostStatus.state === "listening" || hostStatus.state === "connected";
+
+  const applyTheme = (mode: ThemeMode) => {
+    setThemeMode(mode);
+    const resolved =
+      mode === "system"
+        ? window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light"
+        : mode;
+    document.documentElement.dataset.theme = resolved;
+    document.documentElement.classList.toggle("dark", resolved === "dark");
+    document.documentElement.classList.toggle("light", resolved === "light");
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    if (meta) meta.content = mode === "system" ? "light dark" : mode;
+    try {
+      if (mode === "system") localStorage.removeItem("aetherdesk-color-scheme");
+      else localStorage.setItem("aetherdesk-color-scheme", mode);
+    } catch {
+      // Ignore storage restrictions.
+    }
+  };
+
+  return (
+    <section className="mx-auto flex max-w-[920px] flex-col gap-[16px]">
+      <div>
+        <h1 className="text-ad-fg m-0 text-[20px] leading-[1.25] font-semibold tracking-[-0.02em]">
+          角色偏好与系统设置
+        </h1>
+        <p className="text-ad-muted mt-[2px] mb-0 text-[12px]">
+          严格隔离控制端 (Viewer) · 被控端 (Host) · 应用常规 (App) · 诊断与审计 (Diagnostics)
+        </p>
+      </div>
+
+      {/* Official HeroUI v3 Role Tabs */}
+      <Tabs
+        selectedKey={roleTab}
+        onSelectionChange={(k) => setRoleTab(String(k) as SettingsRoleTab)}
+      >
+        <Tabs.ListContainer className="w-fit">
+          <Tabs.List aria-label="角色配置分类">
+            {ROLE_TABS.map((t) => (
+              <Tabs.Tab key={t.id} id={t.id} className="px-[14px] text-[12.5px]">
+                {t.label}
+                <Tabs.Indicator />
+              </Tabs.Tab>
+            ))}
+          </Tabs.List>
+        </Tabs.ListContainer>
+
+        <Tabs.Panel id="viewer" className="mt-[14px] p-0">
+          {activeHost ? (
+            <Card className="border-ad-border rounded-[16px] border p-[18px]">
+              {(() => {
+                const eff = resolveEffectiveViewerSettings(
+                  extractDefaultViewerSettings(config),
+                  activeHost.viewer_overrides,
+                );
+                const hasOv = hasAnyHostOverride(activeHost.viewer_overrides);
+                return (
+                  <div className="flex flex-col gap-[14px]">
+                    <div className="flex flex-wrap items-center justify-between gap-[8px]">
+                      <div className="flex items-center gap-[8px]">
+                        <Monitor size={17} weight="regular" className="text-ad-accent" />
+                        <div>
+                          <div className="text-ad-fg text-[14px] font-semibold">
+                            控制端单机覆写（PerHostViewerOverrides）
+                          </div>
+                          <div className="text-ad-muted text-[11.5px]">
+                            当前编辑目标：{activeHost.label} ·
+                            修改仅保存于控制端，绝不篡改被控端默认
+                          </div>
+                        </div>
+                      </div>
+                      <Chip size="sm" variant="soft" color={hasOv ? "accent" : "default"}>
+                        {hasOv ? "已启用单机覆写" : "沿用被控端默认"}
+                      </Chip>
+                    </div>
+
+                    <Separator />
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-[13px]">防窥黑屏（锁定远端物理键鼠）</span>
+                      <Switch
+                        isSelected={eff.privacy_screen}
+                        onChange={(v) =>
+                          updateHostViewerOverrides(activeHost.id, { privacy_screen: v })
+                        }
+                        aria-label="防窥黑屏"
+                      >
+                        <Switch.Control>
+                          <Switch.Thumb />
+                        </Switch.Control>
+                      </Switch>
+                    </div>
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-[13px]">只读观察模式</span>
+                      <Switch
+                        isSelected={eff.view_only}
+                        onChange={(v) => updateHostViewerOverrides(activeHost.id, { view_only: v })}
+                        aria-label="只读观察模式"
+                      >
+                        <Switch.Control>
+                          <Switch.Thumb />
+                        </Switch.Control>
+                      </Switch>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-[8px]">
+                      <span className="text-[13px]">画质编码预设</span>
+                      <ToggleButtonGroup
+                        size="sm"
+                        selectionMode="single"
+                        disallowEmptySelection
+                        selectedKeys={new Set([eff.quality_preset])}
+                        onSelectionChange={(keys) => {
+                          const q = Array.from(keys)[0] as QualityPreset | undefined;
+                          if (q) updateHostViewerOverrides(activeHost.id, { quality_preset: q });
+                        }}
+                      >
+                        <ToggleButton id="Smooth">流畅</ToggleButton>
+                        <ToggleButton id="CodingSharp">锐利代码</ToggleButton>
+                        <ToggleButton id="BandwidthSaver">省流</ToggleButton>
+                      </ToggleButtonGroup>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-[8px]">
+                      <span className="text-[13px]">全屏沉浸远控顶栏形态</span>
+                      <ToggleButtonGroup
+                        size="sm"
+                        selectionMode="single"
+                        disallowEmptySelection
+                        selectedKeys={new Set([immersiveMinimalDot ? "dot" : "bar"])}
+                        onSelectionChange={(keys) => {
+                          const k = Array.from(keys)[0];
+                          if (k === "dot" || k === "bar") setImmersiveMinimalDot(k === "dot");
+                        }}
+                      >
+                        <ToggleButton id="bar">36px 融合切屏顶栏</ToggleButton>
+                        <ToggleButton id="dot">99% 极简悬浮微点</ToggleButton>
+                      </ToggleButtonGroup>
+                    </div>
+
+                    {hasOv ? (
+                      <div className="flex justify-end pt-[4px]">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onPress={() => clearHostViewerOverrides(activeHost.id)}
+                        >
+                          清除该设备覆写，恢复沿用被控默认
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })()}
+            </Card>
+          ) : (
+            <Card className="border-ad-border rounded-[16px] border p-[24px]">
+              <EmptyState className="text-ad-muted text-center text-[12.5px]">
+                暂未保存受控设备，添加设备后即可按单机管理控制端覆写策略。
+              </EmptyState>
+            </Card>
+          )}
+        </Tabs.Panel>
+
+        <Tabs.Panel id="host" className="mt-[14px] p-0">
+          <Card className="border-ad-border rounded-[16px] border p-[18px]">
+            <div className="flex flex-col gap-[14px]">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-[8px]">
+                  <Broadcast size={17} weight="regular" className="text-ad-success" />
+                  <div>
+                    <div className="text-ad-fg text-[14px] font-semibold">
+                      本机被控服务与零信任白名单
+                    </div>
+                    <div className="text-ad-muted text-[11.5px]">
+                      独立于控制端配置 · 仅允许授权 Ed25519 公钥设备接入本机
+                    </div>
+                  </div>
+                </div>
+                <Chip size="sm" variant="soft" color={hostOnline ? "success" : "default"}>
+                  {hostOnline ? "监听中" : "已停止"}
+                </Chip>
+              </div>
+
+              <Separator />
+
+              <div className="flex items-center justify-between">
+                <span className="text-[13px]">启用本机被控服务</span>
+                <Switch
+                  isSelected={hostOnline}
+                  onChange={async (v) =>
+                    setHostStatus(v ? await bridge.startHost() : await bridge.stopHost())
+                  }
+                  aria-label="启用本机被控服务"
+                >
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch>
+              </div>
+
+              <div className="flex items-center justify-between gap-[10px]">
+                <div>
+                  <div className="text-[13px]">被控时默认显示 46pt 本机独享安全小浮窗</div>
+                  <div className="text-ad-muted text-[11.5px]">
+                    拦截远端点击，本机物理鼠标即使在防窥锁键鼠状态下也可强断
+                  </div>
+                </div>
+                <div className="flex items-center gap-[8px]">
+                  <Button size="sm" variant="secondary" onPress={onOpenSafetyOrb}>
+                    预览
+                  </Button>
+                  <Switch
+                    isSelected={config.show_host_floating_orb}
+                    onChange={setShowHostFloatingOrb}
+                    aria-label="被控安全小浮窗"
+                  >
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-[10px]">
+                <div>
+                  <div className="text-[13px]">AI Agent 高危工具调用强制人工审批 (HITL)</div>
+                  <div className="text-ad-muted text-[11.5px]">
+                    远端 Agent 请求执行 Shell 或修改网关策略前必须弹窗确认
+                  </div>
+                </div>
+                <Switch
+                  isSelected={hitlStrictApproval}
+                  onChange={setHitlStrictApproval}
+                  aria-label="高危工具人工审批"
+                >
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch>
+              </div>
+            </div>
+          </Card>
+        </Tabs.Panel>
+
+        <Tabs.Panel id="app" className="mt-[14px] p-0">
+          <Card className="border-ad-border rounded-[16px] border p-[18px]">
+            <div className="flex flex-col gap-[14px]">
+              <div className="flex items-center gap-[8px]">
+                <SlidersHorizontal size={17} weight="regular" className="text-ad-accent" />
+                <div className="text-ad-fg text-[14px] font-semibold">应用外观与交互常规</div>
+              </div>
+
+              <Separator />
+
+              <div className="flex items-center justify-between gap-[8px]">
+                <span className="text-[13px]">外观主题（Porcelain Light / Spatial Dark）</span>
+                <ToggleButtonGroup
+                  size="sm"
+                  selectionMode="single"
+                  disallowEmptySelection
+                  selectedKeys={new Set([config.theme_mode])}
+                  onSelectionChange={(keys) => {
+                    const m = Array.from(keys)[0] as ThemeMode | undefined;
+                    if (m) applyTheme(m);
+                  }}
+                >
+                  <ToggleButton id="system">跟随系统</ToggleButton>
+                  <ToggleButton id="light">瓷白浅色</ToggleButton>
+                  <ToggleButton id="dark">深空暗色</ToggleButton>
+                </ToggleButtonGroup>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-[13px]">远控右下角 8 行鼠标穿透遥测面板</span>
+                <Switch
+                  isSelected={config.show_live_stats_overlay}
+                  onChange={setShowLiveStatsOverlay}
+                  aria-label="右下角遥测面板"
+                >
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-[13px]">aether://connect 扫码配对与共享名片</span>
+                <Button size="sm" variant="secondary" onPress={onOpenPairModal}>
+                  <QrCode size={14} weight="regular" />
+                  打开配对弹窗
+                </Button>
+              </div>
+            </div>
+          </Card>
+        </Tabs.Panel>
+
+        <Tabs.Panel id="diagnostics" className="mt-[14px] p-0">
+          <div className="flex flex-col gap-[14px]">
+            <Card className="border-ad-border rounded-[16px] border p-[18px]">
+              <div className="flex flex-col gap-[12px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-ad-fg flex items-center gap-[8px] text-[14px] font-semibold">
+                    <Pulse size={17} weight="regular" className="text-ad-success" />
+                    诊断脱敏包与热路径状态
+                  </span>
+                  <Chip size="sm" variant="soft" color="success">
+                    <ShieldCheck size={12} weight="regular" />
+                    <Chip.Label>Noise_IK 校验正常</Chip.Label>
+                  </Chip>
+                </div>
+                <div className="flex justify-between text-[12.5px]">
+                  <span className="text-ad-muted">桌面硬件渲染管线</span>
+                  <span className="tabular-telemetry">wgpu DX12 / Metal · Zero-Copy</span>
+                </div>
+                <div className="flex justify-between text-[12.5px]">
+                  <span className="text-ad-muted">移动端硬件渲染管线</span>
+                  <span className="tabular-telemetry">SurfaceView / VideoToolbox · 16KB Align</span>
+                </div>
+                <div className="flex flex-wrap gap-[8px] pt-[4px]">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onPress={() => {
+                      setDiagExported(true);
+                      setTimeout(() => setDiagExported(false), 2000);
+                    }}
+                  >
+                    <DownloadSimple size={14} weight="regular" />
+                    {diagExported ? "已生成脱敏诊断包" : "导出脱敏诊断包"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onPress={() => setShowTunnelTools((v) => !v)}
+                  >
+                    <TerminalWindow size={14} weight="regular" />
+                    {showTunnelTools
+                      ? "收起无画面隧道工作区"
+                      : "展开无画面隧道工作区（PTY / 端口 / 文件）"}
+                  </Button>
+                </div>
+              </div>
+            </Card>
+
+            {showTunnelTools ? <WorkspaceView /> : null}
+          </div>
+        </Tabs.Panel>
+      </Tabs>
+    </section>
+  );
+}

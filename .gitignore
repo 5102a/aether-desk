@@ -3,6 +3,23 @@
 /dist/
 **/*.rs.bk
 
+# Frontend Monorepo / Node / pnpm / Turbo / Expo / Storybook
+node_modules/
+.turbo/
+.expo/
+.expo-shared/
+storybook-static/
+packages/*/dist/
+apps/web-desktop/dist/
+apps/desktop-tauri/target/
+apps/desktop-tauri/gen/schemas/
+apps/mobile-rn/android/
+apps/mobile-rn/ios/
+apps/mobile-rn/native-android/**/build/
+apps/mobile-rn/native-android/**/.gradle/
+apps/mobile-rn/uniwind-types.d.ts
+*.tsbuildinfo
+
 # Native / C++ / Swift / Apple
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/

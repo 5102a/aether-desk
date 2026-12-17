@@ -1,0 +1,149 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+@import "@aetherdesk/tokens/theme.css";
+
+@source "../../../packages/ui-shared/src/**/*.{ts,tsx}";
+
+:root {
+  color-scheme: light dark;
+  --ad-scrollbar-thumb-idle: transparent;
+  --ad-scrollbar-thumb: rgba(15, 23, 42, 0.34);
+  --ad-scrollbar-thumb-hover: rgba(15, 23, 42, 0.52);
+  --ad-scrollbar-track: transparent;
+  --scrollbar-thumb: var(--ad-scrollbar-thumb);
+  --scrollbar-track: transparent;
+  --scrollbar-width: thin;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+}
+
+.dark,
+[data-theme="dark"],
+.surface-always-dark {
+  --ad-scrollbar-thumb-idle: transparent;
+  --ad-scrollbar-thumb: rgba(148, 163, 184, 0.42);
+  --ad-scrollbar-thumb-hover: rgba(203, 213, 225, 0.62);
+  --ad-scrollbar-track: transparent;
+  --scrollbar-thumb: var(--ad-scrollbar-thumb);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.48;
+  background-color: var(--bg);
+  color: var(--fg);
+}
+
+/* Strict 3-tier weight discipline: cap headings and bold tags at 600 SemiBold */
+strong,
+b,
+h1,
+h2,
+h3 {
+  font-weight: 600;
+}
+
+.spatial-backdrop {
+  background-color: var(--bg);
+}
+
+.dark .spatial-backdrop,
+[data-theme="dark"] .spatial-backdrop {
+  background:
+    radial-gradient(640px 400px at 14% 8%, rgba(56, 189, 248, 0.12), transparent 64%),
+    radial-gradient(520px 360px at 88% 12%, rgba(59, 130, 246, 0.1), transparent 68%), var(--bg);
+}
+
+.glass-panel {
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+
+/* Component-specific always-dark isolation for Remote Canvas, Telemetry HUD, and 46pt Safety Orb */
+.surface-always-dark {
+  color-scheme: only dark;
+  background-color: var(--ad-remote-canvas-bg);
+  color: #f4f7fc;
+  accent-color: #38bdf8;
+}
+
+@supports (corner-shape: squircle) {
+  .squircle-surface {
+    corner-shape: squircle;
+  }
+}
+
+/* Keep HeroUI Select trigger text vertically centered at all compact heights */
+.select__trigger {
+  align-items: center;
+}
+
+/* macOS-inspired slim, quiet scrollbars (standards-first with WebKit fallback) */
+.aether-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ad-scrollbar-thumb-idle) var(--ad-scrollbar-track);
+  scrollbar-gutter: auto;
+}
+
+.aether-scroll:hover,
+.aether-scroll:focus-within {
+  scrollbar-color: var(--ad-scrollbar-thumb) var(--ad-scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .aether-scroll {
+    scrollbar-width: auto;
+  }
+
+  .aether-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .aether-scroll::-webkit-scrollbar-track {
+    background: var(--ad-scrollbar-track);
+  }
+
+  .aether-scroll::-webkit-scrollbar-thumb {
+    background: var(--ad-scrollbar-thumb-idle);
+    border-radius: 9999px;
+  }
+
+  .aether-scroll:hover::-webkit-scrollbar-thumb,
+  .aether-scroll:focus-within::-webkit-scrollbar-thumb {
+    background: var(--ad-scrollbar-thumb);
+  }
+
+  .aether-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--ad-scrollbar-thumb-hover);
+  }
+}
+
+/* Progressive branded fallback for any native <select> */
+@supports (appearance: base-select) {
+  select.aether-native-select,
+  select.aether-native-select::picker(select) {
+    appearance: base-select;
+  }
+
+  select.aether-native-select::picker(select) {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-elevated);
+    color: var(--fg);
+    padding: 4px;
+    box-shadow: var(--elev-raised);
+  }
+}

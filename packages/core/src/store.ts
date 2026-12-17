@@ -1,0 +1,383 @@
+import {
+  type AgentHubSnapshot,
+  type DeskAppConfig,
+  DeskAppConfigSchema,
+  type DisplayDescriptor,
+  type HostStatus,
+  type PeerEntry,
+  type PerHostViewerOverrides,
+  type RemoteHudStyle,
+  type SavedHost,
+  type ThemeMode,
+  type ToolApprovalRequest,
+  type ViewerLiveTelemetry,
+  type ViewerSessionInfo,
+} from "@aetherdesk/contracts";
+import { create } from "zustand";
+import type { HostOnlineProbe } from "./adapters";
+
+export type PrimaryNavTab =
+  "workbench" | "topology" | "agents" | "settings" | "home" | "devices" | "workspace";
+export type SettingsRoleTab = "viewer" | "host" | "app" | "diagnostics";
+export type InspectorTab = "overrides" | "telemetry" | "agent";
+export type TouchInputMode = "trackpad" | "direct";
+
+export interface SuspendedSession {
+  id: string;
+  kind: "remote" | "agent";
+  hostId: string;
+  title: string;
+  badge: string;
+  subtitle: string;
+  meta: string;
+  sessionInfo?: ViewerSessionInfo;
+}
+
+export interface AetherStoreState {
+  config: DeskAppConfig;
+  activeTab: PrimaryNavTab;
+  settingsRoleTab: SettingsRoleTab;
+  selectedHostId: string | null;
+  pcInspectorOpen: boolean;
+  pcInspectorTab: InspectorTab;
+  activeDisplayIndex: number;
+  immersiveMinimalDot: boolean;
+  mobileTouchMode: TouchInputMode;
+  hitlStrictApproval: boolean;
+  hostStatus: HostStatus;
+  hostProbes: Record<string, HostOnlineProbe>;
+  activeViewer: ViewerSessionInfo | null;
+  viewerError: string | null;
+  suspendedSessions: SuspendedSession[];
+  liveTelemetry: ViewerLiveTelemetry | null;
+  agentHub: AgentHubSnapshot;
+  pendingApprovals: ToolApprovalRequest[];
+  taskStreamOutputs: Record<string, string>;
+
+  setActiveTab: (tab: PrimaryNavTab) => void;
+  setSettingsRoleTab: (tab: SettingsRoleTab) => void;
+  setSelectedHostId: (hostId: string | null) => void;
+  setPcInspectorOpen: (open: boolean) => void;
+  togglePcInspectorOpen: () => void;
+  setPcInspectorTab: (tab: InspectorTab) => void;
+  setActiveDisplayIndex: (index: number) => void;
+  setImmersiveMinimalDot: (minimal: boolean) => void;
+  toggleImmersiveMinimalDot: () => void;
+  setMobileTouchMode: (mode: TouchInputMode) => void;
+  toggleMobileTouchMode: () => void;
+  setHitlStrictApproval: (strict: boolean) => void;
+  hydrateConfig: (config: DeskAppConfig) => void;
+  setThemeMode: (mode: ThemeMode) => void;
+  setRelayUrl: (relayUrl: string) => void;
+  setRemoteHudStyle: (style: RemoteHudStyle) => void;
+  setShowLiveStatsOverlay: (show: boolean) => void;
+  setShowHostFloatingOrb: (show: boolean) => void;
+  setHostStatus: (status: HostStatus) => void;
+  upsertHostProbe: (probe: HostOnlineProbe) => void;
+  setActiveViewer: (session: ViewerSessionInfo | null) => void;
+  updateActiveViewerDisplays: (displays: DisplayDescriptor[]) => void;
+  setViewerError: (error: string | null) => void;
+  suspendActiveViewer: () => void;
+  disconnectViewerSession: () => void;
+  upsertSuspendedSession: (item: SuspendedSession) => void;
+  closeSuspendedSession: (sessionId: string) => void;
+  setLiveTelemetry: (telemetry: ViewerLiveTelemetry | null) => void;
+  upsertSavedHost: (host: SavedHost) => void;
+  removeSavedHost: (hostId: string) => void;
+  upsertAllowedPeer: (peer: PeerEntry) => void;
+  removeAllowedPeer: (peerId: string) => void;
+  updateHostViewerOverrides: (hostId: string, patch: Partial<PerHostViewerOverrides>) => void;
+  clearHostViewerOverrides: (hostId: string) => void;
+  setAgentHubSnapshot: (snapshot: AgentHubSnapshot) => void;
+  appendTaskStreamDelta: (taskId: string, delta: string) => void;
+  enqueueToolApproval: (req: ToolApprovalRequest) => void;
+  resolveToolApproval: (requestId: string, decision: "approved" | "denied") => void;
+}
+
+const initialConfig = DeskAppConfigSchema.parse({});
+
+const initialAgentHub: AgentHubSnapshot = {
+  enabled: true,
+  local_endpoint_id: "",
+  local_device_name: initialConfig.device_name,
+  gateway_url: `http://127.0.0.1:${initialConfig.agent_hub.local_http_port}`,
+  local_agents: [],
+  remote_peers: [],
+  recent_tasks: [],
+};
+
+export const useAetherStore = create<AetherStoreState>((set) => ({
+  config: initialConfig,
+  activeTab: "workbench",
+  settingsRoleTab: "viewer",
+  selectedHostId: null,
+  pcInspectorOpen: true,
+  pcInspectorTab: "overrides",
+  activeDisplayIndex: 0,
+  immersiveMinimalDot: false,
+  mobileTouchMode: "trackpad",
+  hitlStrictApproval: true,
+  hostStatus: { state: "stopped" },
+  hostProbes: {},
+  activeViewer: null,
+  viewerError: null,
+  suspendedSessions: [],
+  liveTelemetry: null,
+  agentHub: initialAgentHub,
+  pendingApprovals: [],
+  taskStreamOutputs: {},
+
+  setActiveTab: (activeTab) => set({ activeTab }),
+  setSettingsRoleTab: (settingsRoleTab) => set({ settingsRoleTab }),
+  setSelectedHostId: (selectedHostId) => set({ selectedHostId, activeDisplayIndex: 0 }),
+  setPcInspectorOpen: (pcInspectorOpen) => set({ pcInspectorOpen }),
+  togglePcInspectorOpen: () => set((s) => ({ pcInspectorOpen: !s.pcInspectorOpen })),
+  setPcInspectorTab: (pcInspectorTab) => set({ pcInspectorTab }),
+  setActiveDisplayIndex: (activeDisplayIndex) => set({ activeDisplayIndex }),
+  setImmersiveMinimalDot: (immersiveMinimalDot) => set({ immersiveMinimalDot }),
+  toggleImmersiveMinimalDot: () => set((s) => ({ immersiveMinimalDot: !s.immersiveMinimalDot })),
+  setMobileTouchMode: (mobileTouchMode) => set({ mobileTouchMode }),
+  toggleMobileTouchMode: () =>
+    set((s) => ({ mobileTouchMode: s.mobileTouchMode === "trackpad" ? "direct" : "trackpad" })),
+  setHitlStrictApproval: (hitlStrictApproval) => set({ hitlStrictApproval }),
+
+  hydrateConfig: (config) => {
+    const parsed = DeskAppConfigSchema.parse(config);
+    set((s) => ({
+      config: parsed,
+      selectedHostId:
+        s.selectedHostId && parsed.saved_hosts.some((h) => h.id === s.selectedHostId)
+          ? s.selectedHostId
+          : (parsed.saved_hosts[0]?.id ?? null),
+    }));
+  },
+
+  setThemeMode: (theme_mode) =>
+    set((s) => ({
+      config: { ...s.config, theme_mode },
+    })),
+
+  setRelayUrl: (relay_url) =>
+    set((s) => ({
+      config: { ...s.config, relay_url },
+    })),
+
+  setRemoteHudStyle: (remote_hud_style) =>
+    set((s) => ({
+      config: { ...s.config, remote_hud_style },
+      immersiveMinimalDot: remote_hud_style === "floating",
+    })),
+
+  setShowLiveStatsOverlay: (show_live_stats_overlay) =>
+    set((s) => ({
+      config: { ...s.config, show_live_stats_overlay },
+    })),
+
+  setShowHostFloatingOrb: (show_host_floating_orb) =>
+    set((s) => ({
+      config: { ...s.config, show_host_floating_orb },
+    })),
+
+  setHostStatus: (hostStatus) => set({ hostStatus }),
+
+  upsertHostProbe: (probe) =>
+    set((s) => ({
+      hostProbes: {
+        ...s.hostProbes,
+        [probe.id]: probe,
+      },
+    })),
+
+  setViewerError: (viewerError) => set({ viewerError }),
+
+  updateActiveViewerDisplays: (displays) =>
+    set((s) =>
+      s.activeViewer
+        ? {
+            activeViewer: {
+              ...s.activeViewer,
+              displays,
+            },
+          }
+        : {},
+    ),
+
+  setActiveViewer: (activeViewer) =>
+    set((s) => {
+      if (!activeViewer) {
+        return { activeViewer: null, liveTelemetry: null };
+      }
+      const podId = `remote-${activeViewer.host_id}`;
+      const nextPod: SuspendedSession = {
+        id: podId,
+        kind: "remote",
+        hostId: activeViewer.host_id,
+        title: activeViewer.host_name,
+        badge: `远控保活 · 屏${s.activeDisplayIndex + 1}`,
+        subtitle: `${activeViewer.codec} HW · ${activeViewer.display_width}×${activeViewer.display_height}`,
+        meta: s.liveTelemetry
+          ? `${s.liveTelemetry.rtt_ms.toFixed(1)} ms · ${Math.round(s.liveTelemetry.fps)} fps`
+          : "P2P E2EE",
+        sessionInfo: activeViewer,
+      };
+      return {
+        activeViewer,
+        selectedHostId: activeViewer.host_id,
+        suspendedSessions: [nextPod, ...s.suspendedSessions.filter((item) => item.id !== podId)],
+      };
+    }),
+
+  suspendActiveViewer: () =>
+    set((s) => {
+      if (!s.activeViewer) return {};
+      const podId = `remote-${s.activeViewer.host_id}`;
+      const nextPod: SuspendedSession = {
+        id: podId,
+        kind: "remote",
+        hostId: s.activeViewer.host_id,
+        title: s.activeViewer.host_name,
+        badge: `远控保活 · 屏${s.activeDisplayIndex + 1}`,
+        subtitle: `${s.activeViewer.codec} HW · 后台保活不断连`,
+        meta: s.liveTelemetry
+          ? `${s.liveTelemetry.rtt_ms.toFixed(1)} ms · ${Math.round(s.liveTelemetry.fps)} fps`
+          : "P2P E2EE",
+        sessionInfo: s.activeViewer,
+      };
+      return {
+        activeViewer: null,
+        suspendedSessions: [nextPod, ...s.suspendedSessions.filter((item) => item.id !== podId)],
+      };
+    }),
+
+  disconnectViewerSession: () =>
+    set((s) => {
+      const targetId = s.activeViewer ? `remote-${s.activeViewer.host_id}` : null;
+      return {
+        activeViewer: null,
+        liveTelemetry: null,
+        suspendedSessions: targetId
+          ? s.suspendedSessions.filter((item) => item.id !== targetId)
+          : s.suspendedSessions,
+      };
+    }),
+
+  upsertSuspendedSession: (item) =>
+    set((s) => ({
+      suspendedSessions: [item, ...s.suspendedSessions.filter((cur) => cur.id !== item.id)],
+    })),
+
+  closeSuspendedSession: (sessionId) =>
+    set((s) => {
+      const closing = s.suspendedSessions.find((item) => item.id === sessionId);
+      const clearActive = closing?.kind === "remote" && s.activeViewer?.host_id === closing.hostId;
+      return {
+        suspendedSessions: s.suspendedSessions.filter((item) => item.id !== sessionId),
+        activeViewer: clearActive ? null : s.activeViewer,
+        liveTelemetry: clearActive ? null : s.liveTelemetry,
+      };
+    }),
+
+  setLiveTelemetry: (liveTelemetry) => set({ liveTelemetry }),
+
+  upsertSavedHost: (host) =>
+    set((s) => {
+      const idx = s.config.saved_hosts.findIndex((h) => h.id === host.id);
+      const next = [...s.config.saved_hosts];
+      if (idx >= 0) {
+        next[idx] = host;
+      } else {
+        next.unshift(host);
+      }
+      return {
+        config: { ...s.config, saved_hosts: next },
+        selectedHostId: s.selectedHostId ?? host.id,
+      };
+    }),
+
+  removeSavedHost: (hostId) =>
+    set((s) => {
+      const remaining = s.config.saved_hosts.filter((h) => h.id !== hostId);
+      return {
+        config: {
+          ...s.config,
+          saved_hosts: remaining,
+        },
+        selectedHostId: s.selectedHostId === hostId ? (remaining[0]?.id ?? null) : s.selectedHostId,
+      };
+    }),
+
+  upsertAllowedPeer: (peer) =>
+    set((s) => {
+      const idx = s.config.allowed_peers.findIndex((p) => p.id === peer.id);
+      const next = [...s.config.allowed_peers];
+      if (idx >= 0) {
+        next[idx] = peer;
+      } else {
+        next.unshift(peer);
+      }
+      return {
+        config: { ...s.config, allowed_peers: next },
+      };
+    }),
+
+  removeAllowedPeer: (peerId) =>
+    set((s) => ({
+      config: {
+        ...s.config,
+        allowed_peers: s.config.allowed_peers.filter((p) => p.id !== peerId),
+      },
+    })),
+
+  updateHostViewerOverrides: (hostId, patch) =>
+    set((s) => ({
+      config: {
+        ...s.config,
+        saved_hosts: s.config.saved_hosts.map((host) =>
+          host.id === hostId
+            ? {
+                ...host,
+                viewer_overrides: {
+                  ...host.viewer_overrides,
+                  ...patch,
+                },
+              }
+            : host,
+        ),
+      },
+    })),
+
+  clearHostViewerOverrides: (hostId) =>
+    set((s) => ({
+      config: {
+        ...s.config,
+        saved_hosts: s.config.saved_hosts.map((host) =>
+          host.id === hostId ? { ...host, viewer_overrides: {} } : host,
+        ),
+      },
+    })),
+
+  setAgentHubSnapshot: (agentHub) => set({ agentHub }),
+
+  appendTaskStreamDelta: (taskId, delta) =>
+    set((s) => ({
+      taskStreamOutputs: {
+        ...s.taskStreamOutputs,
+        [taskId]: `${s.taskStreamOutputs[taskId] ?? ""}${delta}`,
+      },
+    })),
+
+  enqueueToolApproval: (req) =>
+    set((s) => ({
+      pendingApprovals: [
+        req,
+        ...s.pendingApprovals.filter((item) => item.request_id !== req.request_id),
+      ],
+    })),
+
+  resolveToolApproval: (requestId, decision) =>
+    set((s) => ({
+      pendingApprovals: s.pendingApprovals.map((item) =>
+        item.request_id === requestId ? { ...item, status: decision } : item,
+      ),
+    })),
+}));

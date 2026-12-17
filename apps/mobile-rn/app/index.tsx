@@ -1,0 +1,627 @@
+import {
+  compactEndpointId,
+  extractDefaultViewerSettings,
+  hasAnyHostOverride,
+  resolveEffectiveViewerSettings,
+  useAetherStore,
+} from "@aetherdesk/core";
+import type { MobilePrimaryRole } from "@aetherdesk/ui-shared";
+import { Alert, Button, Card, Chip, ListGroup, Separator, Switch, Tabs } from "heroui-native";
+import {
+  ArrowsClockwiseIcon,
+  BroadcastIcon,
+  MonitorIcon,
+  PlugChargingIcon,
+  QrCodeIcon,
+  ScanIcon,
+  ShieldCheckIcon,
+  SlidersHorizontalIcon,
+  TerminalWindowIcon,
+} from "phosphor-react-native";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ScrollView, Text, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { BrandLogo } from "../src/components/BrandLogo";
+import { MobileImmersiveRemote } from "../src/components/MobileImmersiveRemote";
+import { type MobileSheetKind, MobileSheetsHost } from "../src/components/MobileSheets";
+import {
+  createDemoMobileSavedHosts,
+  createInitialMobileApprovals,
+  getMobileHostMeta,
+  getMobileRuntimeBridge,
+  isNativeMobileRuntime,
+} from "../src/native/AetherNativeBridge";
+import { MONO_TEXT_STYLE, useMobileTheme } from "../src/theme/useMobileTheme";
+
+/**
+ * Mobile Final Edition Connect Screen (Refined F1):
+ * - 100% HeroUI Native interactive & surface primitives (Button, Tabs, Card, Chip, ListGroup, Alert, Separator, Switch).
+ * - Explicit top actions: "工具" (converged low-freq tools) & "扫码".
+ * - Symmetric "连接远端" <-> "本机被控" primary switch via HeroUI Native Tabs.
+ * - Live background remote session resume strip ("后台保持 · 继续").
+ * - Large live preview Hero card + 48dp CTA + "预览中" highlighted node list.
+ */
+export default function MobileConnectScreen() {
+  const { isDark, palette } = useMobileTheme();
+  const bridge = useMemo(() => getMobileRuntimeBridge(), []);
+  const nativeRuntime = isNativeMobileRuntime();
+  const config = useAetherStore((s) => s.config);
+  const selectedHostId = useAetherStore((s) => s.selectedHostId);
+  const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
+  const activeViewer = useAetherStore((s) => s.activeViewer);
+  const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
+  const disconnectViewerSession = useAetherStore((s) => s.disconnectViewerSession);
+  const suspendedSessions = useAetherStore((s) => s.suspendedSessions);
+  const hostStatus = useAetherStore((s) => s.hostStatus);
+  const setHostStatus = useAetherStore((s) => s.setHostStatus);
+  const hostProbes = useAetherStore((s) => s.hostProbes);
+  const upsertHostProbe = useAetherStore((s) => s.upsertHostProbe);
+  const viewerError = useAetherStore((s) => s.viewerError);
+  const setViewerError = useAetherStore((s) => s.setViewerError);
+  const setLiveTelemetry = useAetherStore((s) => s.setLiveTelemetry);
+  const agentHub = useAetherStore((s) => s.agentHub);
+  const hydrateConfig = useAetherStore((s) => s.hydrateConfig);
+  const upsertSavedHost = useAetherStore((s) => s.upsertSavedHost);
+  const setAgentHubSnapshot = useAetherStore((s) => s.setAgentHubSnapshot);
+  const enqueueToolApproval = useAetherStore((s) => s.enqueueToolApproval);
+
+  const [roleMode, setRoleMode] = useState<MobilePrimaryRole>("connect");
+  const [activeSheet, setActiveSheet] = useState<MobileSheetKind>(null);
+  const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
+  const [probing, setProbing] = useState(false);
+  const hydratedRef = useRef(false);
+
+  useEffect(() => {
+    const unsub = bridge.subscribeEvents?.({
+      onHostStatus: (status) => setHostStatus(status),
+      onHostProbe: (probe) => upsertHostProbe(probe),
+      onViewerConnected: (session) => {
+        setViewerError(null);
+        setActiveViewer(session);
+      },
+      onViewerTelemetry: (telemetry) => setLiveTelemetry(telemetry),
+      onViewerDisconnected: (reason) => {
+        disconnectViewerSession();
+        if (reason) setViewerError(reason);
+      },
+    });
+
+    void (async () => {
+      try {
+        const cfg = await bridge.loadConfig();
+        hydrateConfig(cfg);
+        hydratedRef.current = true;
+        const localId = await bridge.getLocalIdentity?.();
+        if (localId?.endpoint_id) {
+          setAgentHubSnapshot({
+            ...useAetherStore.getState().agentHub,
+            local_endpoint_id: localId.endpoint_id,
+            local_device_name: cfg.device_name || localId.device_name,
+          });
+        }
+        if (cfg.auto_start_host || !nativeRuntime) {
+          void bridge
+            .startHost()
+            .then((status) => setHostStatus(status))
+            .catch((err) => setViewerError(err instanceof Error ? err.message : String(err)));
+        }
+        if (!nativeRuntime) {
+          for (const req of createInitialMobileApprovals()) {
+            enqueueToolApproval(req);
+          }
+        }
+        void bridge
+          .discoverAgents()
+          .then((hub) => setAgentHubSnapshot(hub))
+          .catch(() => undefined);
+        void bridge.probeHosts?.();
+      } catch (err) {
+        setViewerError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+
+    return () => {
+      unsub?.();
+    };
+  }, [
+    bridge,
+    nativeRuntime,
+    hydrateConfig,
+    setAgentHubSnapshot,
+    setHostStatus,
+    upsertHostProbe,
+    setActiveViewer,
+    setLiveTelemetry,
+    disconnectViewerSession,
+    setViewerError,
+    enqueueToolApproval,
+  ]);
+
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    const timer = setTimeout(() => {
+      void bridge.saveConfig(config).catch(() => undefined);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [bridge, config]);
+
+  const savedHosts = config.saved_hosts;
+  const previewHost = savedHosts.find((h) => h.id === selectedHostId) ?? savedHosts[0] ?? null;
+  const previewMeta = previewHost ? getMobileHostMeta(previewHost, agentHub, hostProbes) : null;
+  const previewEff = previewHost
+    ? resolveEffectiveViewerSettings(
+        extractDefaultViewerSettings(config),
+        previewHost.viewer_overrides,
+      )
+    : null;
+  const previewHasOv = hasAnyHostOverride(previewHost?.viewer_overrides);
+  const hostOnline = hostStatus.state === "listening" || hostStatus.state === "connected";
+  const remotePod = suspendedSessions.find((s) => s.kind === "remote");
+
+  const handleProbeAll = async () => {
+    setProbing(true);
+    try {
+      await bridge.saveConfig(config);
+      await bridge.probeHosts?.();
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleConnectHost = async (hostId: string) => {
+    const target = savedHosts.find((h) => h.id === hostId);
+    if (!target) return;
+    const meta = getMobileHostMeta(target, agentHub, hostProbes);
+    if (!meta.online && !nativeRuntime) return;
+    setSelectedHostId(target.id);
+    setViewerError(null);
+    setConnectingHostId(target.id);
+    try {
+      await bridge.saveConfig(config);
+      const session = await bridge.connectViewer(
+        target.id,
+        target.direct_addr,
+        target.viewer_overrides,
+      );
+      setActiveViewer(session);
+    } catch (err) {
+      setViewerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingHostId(null);
+    }
+  };
+
+  const handleToggleHost = async (next: boolean) => {
+    setViewerError(null);
+    try {
+      await bridge.saveConfig(config);
+      const status = next ? await bridge.startHost() : await bridge.stopHost();
+      setHostStatus(status);
+    } catch (err) {
+      setViewerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDisconnect = async () => {
+    await bridge.disconnectViewer();
+    disconnectViewerSession();
+  };
+
+  const handleLoadDemoHosts = () => {
+    for (const demo of createDemoMobileSavedHosts()) {
+      upsertSavedHost(demo);
+    }
+  };
+
+  return (
+    <SafeAreaView edges={["top", "left", "right"]} className="bg-ad-bg flex-1">
+      {activeViewer ? (
+        <View className="flex-1 p-[12px]">
+          <MobileImmersiveRemote
+            bridge={bridge}
+            onOpenControlCenter={() => setActiveSheet("control-center")}
+            onDisconnect={() => void handleDisconnect()}
+          />
+        </View>
+      ) : (
+        <ScrollView contentContainerClassName="gap-[12px] px-[14px] pt-[12px] pb-[20px]">
+          {/* Explicit Top Bar: Brand + Clear HeroUI Native "工具" & "扫码" buttons */}
+          <View className="flex-row items-center justify-between">
+            <View className="flex-row items-center gap-[8px]">
+              <BrandLogo size={24} />
+              <Text className="text-ad-fg text-[17px] font-semibold">AetherDesk</Text>
+            </View>
+            <View className="flex-row items-center gap-[6px]">
+              <Button
+                size="sm"
+                variant="secondary"
+                onPress={() => setActiveSheet("tools")}
+                className="h-[32px] flex-row items-center gap-[5px] rounded-[8px] px-[10px]"
+              >
+                <TerminalWindowIcon
+                  size={14}
+                  weight="regular"
+                  color={isDark ? palette.accentCyan : palette.accent}
+                />
+                <Button.Label className="text-[12px] font-medium">工具</Button.Label>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onPress={() => setActiveSheet("pair")}
+                className="h-[32px] flex-row items-center gap-[5px] rounded-[8px] px-[10px]"
+              >
+                <ScanIcon
+                  size={14}
+                  weight="regular"
+                  color={isDark ? palette.accentCyan : palette.accent}
+                />
+                <Button.Label className="text-[12px] font-medium">扫码</Button.Label>
+              </Button>
+            </View>
+          </View>
+
+          {/* Symmetric Primary Switch: 连接远端 <-> 本机被控 */}
+          <Tabs
+            value={roleMode}
+            onValueChange={(value) => setRoleMode(value as MobilePrimaryRole)}
+            variant="primary"
+          >
+            <Tabs.List className="border-ad-border-soft bg-ad-surface-warm w-full rounded-[11px] border p-[3px]">
+              <Tabs.Indicator className="rounded-[8px]" />
+              <Tabs.Trigger
+                value="connect"
+                className="h-[34px] flex-1 flex-row items-center justify-center gap-[6px] rounded-[8px]"
+              >
+                <MonitorIcon
+                  size={14}
+                  weight="regular"
+                  color={
+                    roleMode === "connect"
+                      ? isDark
+                        ? palette.accentCyan
+                        : palette.accent
+                      : palette.muted
+                  }
+                />
+                <Tabs.Label className="text-[12.5px] font-medium">连接远端</Tabs.Label>
+              </Tabs.Trigger>
+              <Tabs.Trigger
+                value="host"
+                className="h-[34px] flex-1 flex-row items-center justify-center gap-[6px] rounded-[8px]"
+              >
+                <BroadcastIcon
+                  size={14}
+                  weight="regular"
+                  color={roleMode === "host" ? palette.success : palette.muted}
+                />
+                <Tabs.Label className="text-[12.5px] font-medium">本机被控</Tabs.Label>
+              </Tabs.Trigger>
+            </Tabs.List>
+          </Tabs>
+
+          {/* Live Runtime Error Banner */}
+          {viewerError ? (
+            <Alert status="danger" className="rounded-[12px] px-[12px] py-[10px]">
+              <Alert.Content className="flex-row items-center justify-between gap-[8px]">
+                <Alert.Description className="flex-1 text-[11.5px]">
+                  {viewerError}
+                </Alert.Description>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onPress={() => setViewerError(null)}
+                  className="h-[26px] rounded-[6px] px-[8px]"
+                >
+                  <Button.Label className="text-[11px]">关闭</Button.Label>
+                </Button>
+              </Alert.Content>
+            </Alert>
+          ) : null}
+
+          {/* Live Background Remote Session Resume Strip */}
+          {remotePod ? (
+            <Card className="border-ad-success/35 bg-ad-success-soft flex-row items-center justify-between gap-[8px] rounded-[12px] border px-[11px] py-[8px]">
+              <View className="flex-1 gap-[2px]">
+                <View className="flex-row items-center gap-[6px]">
+                  <Chip size="sm" variant="soft" color="success">
+                    <Chip.Label className="text-[10px]">后台保持</Chip.Label>
+                  </Chip>
+                  <Text className="text-ad-fg flex-1 text-[12px] font-semibold" numberOfLines={1}>
+                    {remotePod.title}
+                  </Text>
+                </View>
+                <Text className="text-ad-muted text-[10.5px]">{remotePod.meta}</Text>
+              </View>
+              <Button
+                size="sm"
+                variant="primary"
+                onPress={() => {
+                  if (remotePod.sessionInfo) {
+                    setActiveViewer(remotePod.sessionInfo);
+                  } else {
+                    void handleConnectHost(remotePod.hostId);
+                  }
+                }}
+                className="h-[30px] rounded-[7px] px-[12px]"
+              >
+                <Button.Label>继续</Button.Label>
+              </Button>
+            </Card>
+          ) : null}
+
+          {roleMode === "host" ? (
+            <Card className="border-ad-border bg-ad-surface gap-[12px] rounded-[18px] border p-[16px]">
+              <View className="flex-row items-center justify-between gap-[10px]">
+                <View className="flex-1">
+                  <Text className="text-ad-fg text-[15px] font-semibold">允许本机被远程连接</Text>
+                  <Text className="text-ad-muted mt-[2px] text-[11.5px]">
+                    {hostOnline ? "正在等待白名单设备连接" : "已关闭，外部无法发起连接"}
+                  </Text>
+                </View>
+                <Switch
+                  isSelected={hostOnline}
+                  onSelectedChange={(v) => void handleToggleHost(v)}
+                />
+              </View>
+
+              <Separator />
+
+              <View className="flex-row items-center justify-between gap-[8px]">
+                <View className="flex-1">
+                  <Text className="text-ad-muted text-[11px]">本机设备识别码</Text>
+                  <Text
+                    style={MONO_TEXT_STYLE}
+                    className="text-ad-fg mt-[2px] text-[12px] font-medium"
+                  >
+                    {compactEndpointId(
+                      agentHub.local_endpoint_id ||
+                        "51e9a4c8b220190f51e9a4c8b220190f51e9a4c8b220190f51e9a4c8b220190f",
+                    )}
+                  </Text>
+                </View>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onPress={() => setActiveSheet("whitelist")}
+                  className="h-[30px] rounded-[7px] px-[10px]"
+                >
+                  <Button.Label className="text-[11.5px] font-medium">
+                    白名单 ({config.allowed_peers.length})
+                  </Button.Label>
+                </Button>
+              </View>
+
+              <Alert status="success" className="rounded-[10px] px-[10px] py-[8px]">
+                <Alert.Indicator>
+                  <ShieldCheckIcon size={15} weight="regular" color={palette.success} />
+                </Alert.Indicator>
+                <Alert.Content>
+                  <Alert.Description className="text-[11.5px]">
+                    仅白名单设备可连 · 46pt 本机安全浮窗随时可强制断开
+                  </Alert.Description>
+                </Alert.Content>
+              </Alert>
+
+              <Button
+                variant="primary"
+                size="lg"
+                onPress={() => setActiveSheet("pair")}
+                className="h-[48px] w-full flex-row items-center justify-center gap-[6px] rounded-[11px]"
+              >
+                <QrCodeIcon size={17} weight="regular" color="#FFFFFF" />
+                <Button.Label>展示本机被控二维码</Button.Label>
+              </Button>
+            </Card>
+          ) : (
+            <>
+              {/* Large Unconnected Preview Hero Card */}
+              {previewHost && previewMeta && previewEff ? (
+                <Card className="border-ad-border bg-ad-surface gap-[10px] rounded-[18px] border p-[14px]">
+                  <View className="flex-row items-center justify-between gap-[8px]">
+                    <View className="flex-1">
+                      <Text className="text-ad-fg text-[14.5px] font-semibold" numberOfLines={1}>
+                        {previewHost.label}
+                      </Text>
+                      <Text className="text-ad-muted mt-[2px] text-[11px]">
+                        {previewMeta.online
+                          ? `${previewMeta.pathLabel} · ${previewMeta.rttMs !== null ? `${previewMeta.rttMs.toFixed(1)} ms` : "直连就绪"} · ${previewHasOv ? "单机覆写" : "默认画质"}`
+                          : previewHost.direct_addr
+                            ? `未收到探测心跳 · ${previewHost.direct_addr}`
+                            : "当前离线待机"}
+                      </Text>
+                    </View>
+                    <Button
+                      isIconOnly
+                      size="sm"
+                      variant="secondary"
+                      aria-label="单机覆写与控制中心"
+                      onPress={() => setActiveSheet("control-center")}
+                      className="h-[32px] w-[32px] rounded-[8px]"
+                    >
+                      <SlidersHorizontalIcon size={15} weight="regular" color={palette.fg2} />
+                    </Button>
+                  </View>
+
+                  {/* Always-dark balanced 16:9.5 preview frame */}
+                  <View className="h-[116px] justify-between rounded-[12px] border border-white/12 bg-[#0d1c34] p-[11px]">
+                    <View className="flex-row items-center justify-between">
+                      <Text className="text-[11px] font-medium text-sky-300">
+                        {previewMeta.primaryDisplay}
+                      </Text>
+                      <Chip
+                        size="sm"
+                        variant="soft"
+                        color={previewMeta.online ? "success" : "default"}
+                        className={previewMeta.online ? "bg-emerald-500/20" : "bg-white/10"}
+                      >
+                        <Chip.Label
+                          className={
+                            previewMeta.online
+                              ? "text-[10.5px] text-emerald-300"
+                              : "text-[10.5px] text-slate-300"
+                          }
+                        >
+                          {previewMeta.online ? `${previewMeta.fps} fps` : "待机"}
+                        </Chip.Label>
+                      </Chip>
+                    </View>
+                    <Text className="text-[11px] text-slate-300">
+                      {previewMeta.online
+                        ? `${previewMeta.codecLabel} · 实时未连接缩略预览`
+                        : "设备当前休眠，上线后可随时直连"}
+                    </Text>
+                  </View>
+
+                  <Button
+                    variant="primary"
+                    size="lg"
+                    isDisabled={
+                      connectingHostId !== null || (!previewMeta.online && !nativeRuntime)
+                    }
+                    onPress={() => void handleConnectHost(previewHost.id)}
+                    className="h-[48px] w-full flex-row items-center justify-center gap-[6px] rounded-[11px]"
+                  >
+                    <PlugChargingIcon size={17} weight="regular" color="#FFFFFF" />
+                    <Button.Label>
+                      {connectingHostId === previewHost.id
+                        ? "正在建立 QUIC 加密会话…"
+                        : previewMeta.online
+                          ? `进入全屏远控（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
+                          : nativeRuntime
+                            ? `尝试建立全屏远控（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
+                            : "设备当前离线 · 暂不可连接"}
+                    </Button.Label>
+                  </Button>
+                </Card>
+              ) : (
+                <Card className="border-ad-border bg-ad-surface gap-[10px] rounded-[18px] border p-[16px]">
+                  <Text className="text-ad-fg text-[14.5px] font-semibold">尚无已配对远端设备</Text>
+                  <Text className="text-ad-muted text-[12px]">
+                    粘贴对方 aether://connect?... 配对链接或扫码，即可通过 QUIC 端到端直连远控
+                  </Text>
+                  <View className="flex-row gap-[8px]">
+                    <Button
+                      variant="primary"
+                      size="md"
+                      onPress={() => setActiveSheet("pair")}
+                      className="h-[44px] flex-1 rounded-[10px]"
+                    >
+                      <Button.Label>扫码 / 粘贴链接添加</Button.Label>
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      onPress={handleLoadDemoHosts}
+                      className="h-[44px] rounded-[10px] px-[12px]"
+                    >
+                      <Button.Label>示例节点</Button.Label>
+                    </Button>
+                  </View>
+                </Card>
+              )}
+
+              {/* All Connectable Nodes with explicit "预览中" Indicator via HeroUI Native ListGroup */}
+              {savedHosts.length > 0 ? (
+                <View className="gap-[6px]">
+                  <View className="flex-row items-center justify-between px-[4px]">
+                    <Text className="text-ad-muted text-[11px] font-medium">
+                      全部设备（点名称切预览 · 点连接进画面）
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      isDisabled={probing}
+                      onPress={() => void handleProbeAll()}
+                      className="h-[24px] flex-row items-center gap-[4px] rounded-[6px] px-[6px]"
+                    >
+                      <ArrowsClockwiseIcon size={12} weight="regular" color={palette.muted} />
+                      <Button.Label className="text-[11px]">
+                        {probing ? "探测中…" : "探测在线"}
+                      </Button.Label>
+                    </Button>
+                  </View>
+                  <ListGroup className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border">
+                    {savedHosts.map((host, idx) => {
+                      const meta = getMobileHostMeta(host, agentHub, hostProbes);
+                      const isPreviewing = host.id === previewHost?.id;
+                      const isConnecting = connectingHostId === host.id;
+                      return (
+                        <Fragment key={host.id}>
+                          {idx > 0 ? <Separator /> : null}
+                          <ListGroup.Item
+                            onPress={() => setSelectedHostId(host.id)}
+                            className={
+                              isPreviewing
+                                ? "bg-ad-accent-soft min-h-[54px] px-[13px] py-[10px]"
+                                : "min-h-[54px] px-[13px] py-[10px]"
+                            }
+                          >
+                            <ListGroup.ItemPrefix>
+                              <View
+                                className={
+                                  meta.online
+                                    ? "bg-ad-success h-[7px] w-[7px] rounded-full"
+                                    : "bg-ad-meta h-[7px] w-[7px] rounded-full"
+                                }
+                              />
+                            </ListGroup.ItemPrefix>
+                            <ListGroup.ItemContent>
+                              <View className="flex-row items-center gap-[6px]">
+                                <ListGroup.ItemTitle
+                                  className="text-ad-fg text-[13px] font-medium"
+                                  numberOfLines={1}
+                                >
+                                  {host.label}
+                                </ListGroup.ItemTitle>
+                                {isPreviewing ? (
+                                  <Chip size="sm" variant="soft" color="accent">
+                                    <Chip.Label className="text-[10px]">预览中</Chip.Label>
+                                  </Chip>
+                                ) : null}
+                              </View>
+                              <ListGroup.ItemDescription className="text-ad-muted text-[10.5px]">
+                                {meta.online
+                                  ? `${meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "在线"} · ${host.last_os || "Desktop"}`
+                                  : host.direct_addr || "离线待机"}
+                              </ListGroup.ItemDescription>
+                            </ListGroup.ItemContent>
+                            <ListGroup.ItemSuffix>
+                              {meta.online || nativeRuntime ? (
+                                <Button
+                                  size="sm"
+                                  variant={meta.online ? "primary" : "secondary"}
+                                  isDisabled={connectingHostId !== null}
+                                  onPress={() => void handleConnectHost(host.id)}
+                                  className="h-[32px] rounded-[8px] px-[12px]"
+                                >
+                                  <Button.Label>
+                                    {isConnecting ? "连接中" : meta.online ? "连接" : "直连"}
+                                  </Button.Label>
+                                </Button>
+                              ) : (
+                                <Chip size="sm" variant="soft" color="default">
+                                  <Chip.Label className="text-[11px]">离线</Chip.Label>
+                                </Chip>
+                              )}
+                            </ListGroup.ItemSuffix>
+                          </ListGroup.Item>
+                        </Fragment>
+                      );
+                    })}
+                  </ListGroup>
+                </View>
+              ) : null}
+            </>
+          )}
+        </ScrollView>
+      )}
+
+      <MobileSheetsHost
+        bridge={bridge}
+        activeSheet={activeSheet}
+        onClose={() => setActiveSheet(null)}
+      />
+    </SafeAreaView>
+  );
+}

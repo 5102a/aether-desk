@@ -1,0 +1,522 @@
+import type { QualityPreset } from "@aetherdesk/contracts";
+import {
+  buildPairUri,
+  extractDefaultViewerSettings,
+  hasAnyHostOverride,
+  parsePairUri,
+  type RuntimeBridge,
+  resolveEffectiveViewerSettings,
+  useAetherStore,
+} from "@aetherdesk/core";
+import {
+  Button,
+  Card,
+  Chip,
+  Input,
+  Modal,
+  Separator,
+  Switch,
+  ToggleButton,
+  ToggleButtonGroup,
+} from "@heroui/react";
+import {
+  Check,
+  Copy,
+  Plus,
+  Power,
+  QrCode,
+  ShieldCheck,
+  SlidersHorizontal,
+} from "@phosphor-icons/react";
+import QRCode from "qrcode";
+import { type ReactNode, useEffect, useState } from "react";
+import { DEMO_LOCAL_ENDPOINT_ID } from "../bridge/desktop-bridge";
+import { BrandLogo } from "./BrandLogo";
+
+/**
+ * Track whether the user is actively navigating via keyboard (Tab / Arrow keys)
+ * so pointer-driven modal closes don't leave a sticky focus ring on topbar triggers.
+ */
+let keyboardNavActive = false;
+let modalityListenersBound = false;
+
+export function ensureModalityTracking() {
+  if (modalityListenersBound || typeof window === "undefined") return;
+  modalityListenersBound = true;
+  window.addEventListener(
+    "pointerdown",
+    () => {
+      keyboardNavActive = false;
+    },
+    { capture: true, passive: true },
+  );
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Tab" || e.key.startsWith("Arrow")) {
+        keyboardNavActive = true;
+      }
+    },
+    { capture: true },
+  );
+}
+
+export function blurRestoredPointerFocus() {
+  if (keyboardNavActive || typeof document === "undefined") return;
+  const clear = () => {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body) {
+      active.blur();
+    }
+  };
+  clear();
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(clear);
+  }
+}
+
+interface AetherModalProps {
+  open: boolean;
+  onClose: () => void;
+  title: ReactNode;
+  children: ReactNode;
+  footer?: ReactNode;
+}
+
+/**
+ * Official HeroUI v3 Modal wrapper with blur backdrop, scroll containment,
+ * CloseTrigger, and pointer-modality focus cleanup.
+ */
+function AetherModal({ open, onClose, title, children, footer }: AetherModalProps) {
+  useEffect(() => {
+    ensureModalityTracking();
+  }, []);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      onClose();
+      blurRestoredPointerFocus();
+    }
+  };
+
+  return (
+    <Modal.Backdrop isOpen={open} onOpenChange={handleOpenChange} variant="blur" isDismissable>
+      <Modal.Container placement="center" size="md" scroll="inside">
+        <Modal.Dialog className="border-ad-border rounded-[18px] border p-[18px]">
+          <Modal.CloseTrigger />
+          <Modal.Header className="pb-[8px]">
+            <Modal.Heading className="text-ad-fg flex items-center gap-[8px] text-[15px] font-semibold">
+              {title}
+            </Modal.Heading>
+          </Modal.Header>
+          <Separator />
+          <Modal.Body className="aether-scroll flex flex-col gap-[12px] py-[14px]">
+            {children}
+          </Modal.Body>
+          {footer ? (
+            <>
+              <Separator />
+              <Modal.Footer className="justify-between pt-[12px]">{footer}</Modal.Footer>
+            </>
+          ) : null}
+        </Modal.Dialog>
+      </Modal.Container>
+    </Modal.Backdrop>
+  );
+}
+
+export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const deviceName = useAetherStore((s) => s.config.device_name);
+  const relayUrl = useAetherStore((s) => s.config.relay_url);
+  const setRelayUrl = useAetherStore((s) => s.setRelayUrl);
+  const hostStatus = useAetherStore((s) => s.hostStatus);
+  const endpointId = useAetherStore((s) => s.agentHub.local_endpoint_id) || DEMO_LOCAL_ENDPOINT_ID;
+  const upsertSavedHost = useAetherStore((s) => s.upsertSavedHost);
+  const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
+
+  const [qrDataUrl, setQrDataUrl] = useState<string>("");
+  const [pairInput, setPairInput] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [errorMsg, setErrorMsg] = useState("");
+
+  const directAddr = hostStatus.state === "listening" ? (hostStatus.direct_addrs[0] ?? "") : "";
+
+  const hasValidEndpointId = /^[0-9a-fA-F]{64}$/.test(endpointId);
+  const shareUri = hasValidEndpointId
+    ? buildPairUri({
+        endpoint_id: endpointId,
+        label: deviceName,
+        direct_addr: directAddr,
+        relay_url: relayUrl,
+        mac_address: "",
+      })
+    : "";
+
+  useEffect(() => {
+    if (!open || !shareUri) return;
+    let active = true;
+    void QRCode.toDataURL(shareUri, { width: 128, margin: 1 }).then((url) => {
+      if (active) setQrDataUrl(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [open, shareUri]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(shareUri);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(true);
+    }
+  };
+
+  const handleImportUri = () => {
+    const trimmed = pairInput.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = parsePairUri(trimmed);
+      if (parsed.relay_url && !relayUrl) {
+        setRelayUrl(parsed.relay_url);
+      }
+      upsertSavedHost({
+        id: parsed.endpoint_id,
+        label: parsed.label || `Peer ${parsed.endpoint_id.slice(0, 6)}`,
+        direct_addr: parsed.direct_addr ?? "",
+        mac_address: parsed.mac_address ?? "",
+        last_os: "Desktop",
+        viewer_overrides: {},
+        agent_discovery_enabled: true,
+      });
+      setSelectedHostId(parsed.endpoint_id);
+      setPairInput("");
+      setErrorMsg("");
+      onClose();
+      blurRestoredPointerFocus();
+    } catch {
+      setErrorMsg("请输入有效的 aether://connect?... 共享配对链接");
+    }
+  };
+
+  return (
+    <AetherModal
+      open={open}
+      onClose={onClose}
+      title={
+        <>
+          <QrCode size={17} weight="regular" className="text-ad-accent" />
+          添加设备与扫码共享配对
+        </>
+      }
+      footer={
+        <>
+          <Button size="sm" variant="secondary" onPress={handleCopy}>
+            {copied ? <Check size={14} weight="regular" /> : <Copy size={14} weight="regular" />}
+            {copied ? "已复制共享链接" : "复制本机配对链接"}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            onPress={() => {
+              onClose();
+              blurRestoredPointerFocus();
+            }}
+          >
+            完成
+          </Button>
+        </>
+      }
+    >
+      <div className="flex items-center gap-[14px]">
+        <Card className="border-ad-border flex h-[116px] w-[116px] shrink-0 items-center justify-center rounded-[14px] border bg-white p-[8px]">
+          {qrDataUrl ? (
+            <img src={qrDataUrl} alt="AetherDesk 本机配对二维码" className="h-full w-full" />
+          ) : (
+            <BrandLogo size={36} />
+          )}
+        </Card>
+        <div className="flex min-w-0 flex-1 flex-col gap-[6px]">
+          <div className="text-ad-fg text-[13.5px] font-semibold">本机零信任共享二维码</div>
+          <p className="text-ad-muted m-0 text-[12px]">
+            使用手机端扫码或在其他桌面端粘贴下方链接即可建立 Ed25519 公钥白名单信任。
+          </p>
+          <Card
+            variant="secondary"
+            className="tabular-telemetry text-ad-fg-2 rounded-[9px] p-[8px] text-[10.5px] break-all"
+          >
+            {shareUri}
+          </Card>
+        </div>
+      </div>
+
+      <Separator />
+
+      <div className="flex flex-col gap-[8px]">
+        <label htmlFor="pair-uri-input" className="text-ad-fg text-[12.5px] font-medium">
+          粘贴对方共享链接添加设备
+        </label>
+        <div className="flex items-center gap-[8px]">
+          <Input
+            id="pair-uri-input"
+            value={pairInput}
+            onChange={(e) => setPairInput(e.target.value)}
+            placeholder="aether://connect?id=..."
+            className="flex-1"
+          />
+          <Button size="md" variant="primary" onPress={handleImportUri}>
+            <Plus size={14} weight="regular" />
+            添加
+          </Button>
+        </div>
+        {errorMsg ? <span className="text-ad-danger text-[11.5px]">{errorMsg}</span> : null}
+      </div>
+    </AetherModal>
+  );
+}
+
+export function ControlCenterModal({
+  bridge,
+  open,
+  onClose,
+}: {
+  bridge?: RuntimeBridge;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const config = useAetherStore((s) => s.config);
+  const selectedHostId = useAetherStore((s) => s.selectedHostId);
+  const activeViewer = useAetherStore((s) => s.activeViewer);
+  const immersiveMinimalDot = useAetherStore((s) => s.immersiveMinimalDot);
+  const setImmersiveMinimalDot = useAetherStore((s) => s.setImmersiveMinimalDot);
+  const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
+  const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
+  const clearHostViewerOverrides = useAetherStore((s) => s.clearHostViewerOverrides);
+
+  const hostId = activeViewer?.host_id ?? selectedHostId ?? config.saved_hosts[0]?.id ?? "";
+  const host = config.saved_hosts.find((h) => h.id === hostId);
+  if (!host) return null;
+
+  const eff = resolveEffectiveViewerSettings(
+    extractDefaultViewerSettings(config),
+    host.viewer_overrides,
+  );
+  const hasOv = hasAnyHostOverride(host.viewer_overrides);
+
+  const applyOverride = (patch: Partial<typeof host.viewer_overrides>) => {
+    updateHostViewerOverrides(host.id, patch);
+    if (activeViewer && activeViewer.host_id === host.id) {
+      void bridge?.updateSessionOverrides?.({ ...host.viewer_overrides, ...patch });
+    }
+  };
+
+  return (
+    <AetherModal
+      open={open}
+      onClose={onClose}
+      title={
+        <>
+          <SlidersHorizontal size={17} weight="regular" className="text-ad-accent" />
+          控制中心 · {host.label}
+        </>
+      }
+      footer={
+        <>
+          {hasOv ? (
+            <Button size="sm" variant="secondary" onPress={() => clearHostViewerOverrides(host.id)}>
+              恢复沿用被控默认
+            </Button>
+          ) : (
+            <span className="text-ad-muted text-[11.5px]">当前完全沿用被控端默认配置</span>
+          )}
+          <Button
+            size="sm"
+            variant="primary"
+            onPress={() => {
+              onClose();
+              blurRestoredPointerFocus();
+            }}
+          >
+            完成
+          </Button>
+        </>
+      }
+    >
+      <div className="flex items-center justify-between gap-[8px]">
+        <span className="text-ad-muted text-[12px]">
+          修改仅保存于控制端单机覆写记录，绝不篡改被控端原始配置
+        </span>
+        <Chip size="sm" variant="soft" color={hasOv ? "accent" : "default"}>
+          {hasOv ? "单机覆写中" : "被控默认"}
+        </Chip>
+      </div>
+
+      <div className="flex items-center justify-between gap-[8px]">
+        <span className="text-ad-fg text-[13px]">远控顶栏形态</span>
+        <ToggleButtonGroup
+          size="sm"
+          selectionMode="single"
+          disallowEmptySelection
+          selectedKeys={new Set([immersiveMinimalDot ? "dot" : "bar"])}
+          onSelectionChange={(keys) => {
+            const k = Array.from(keys)[0];
+            if (k === "dot" || k === "bar") setImmersiveMinimalDot(k === "dot");
+          }}
+        >
+          <ToggleButton id="bar">36px 切屏顶栏</ToggleButton>
+          <ToggleButton id="dot">极简悬浮微点</ToggleButton>
+        </ToggleButtonGroup>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <span className="text-ad-fg text-[13px]">防窥黑屏（锁定远端物理键鼠）</span>
+        <Switch
+          isSelected={eff.privacy_screen}
+          onChange={(v) => applyOverride({ privacy_screen: v })}
+          aria-label="防窥黑屏"
+        >
+          <Switch.Control>
+            <Switch.Thumb />
+          </Switch.Control>
+        </Switch>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <span className="text-ad-fg text-[13px]">只读观察模式</span>
+        <Switch
+          isSelected={eff.view_only}
+          onChange={(v) => applyOverride({ view_only: v })}
+          aria-label="只读观察模式"
+        >
+          <Switch.Control>
+            <Switch.Thumb />
+          </Switch.Control>
+        </Switch>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <span className="text-ad-fg text-[13px]">右下角 8 行鼠标穿透遥测面板</span>
+        <Switch
+          isSelected={config.show_live_stats_overlay}
+          onChange={setShowLiveStatsOverlay}
+          aria-label="右下角遥测面板"
+        >
+          <Switch.Control>
+            <Switch.Thumb />
+          </Switch.Control>
+        </Switch>
+      </div>
+
+      <div className="flex items-center justify-between gap-[8px]">
+        <span className="text-ad-fg text-[13px]">画质预设</span>
+        <ToggleButtonGroup
+          size="sm"
+          selectionMode="single"
+          disallowEmptySelection
+          selectedKeys={new Set([eff.quality_preset])}
+          onSelectionChange={(keys) => {
+            const q = Array.from(keys)[0] as QualityPreset | undefined;
+            if (q) applyOverride({ quality_preset: q });
+          }}
+        >
+          <ToggleButton id="Smooth">流畅</ToggleButton>
+          <ToggleButton id="CodingSharp">锐利</ToggleButton>
+          <ToggleButton id="BandwidthSaver">省流</ToggleButton>
+        </ToggleButtonGroup>
+      </div>
+    </AetherModal>
+  );
+}
+
+export function SafetyOrbModal({
+  bridge,
+  open,
+  onClose,
+  onForceDisconnect,
+}: {
+  bridge?: RuntimeBridge;
+  open: boolean;
+  onClose: () => void;
+  onForceDisconnect: () => void;
+}) {
+  const showOrb = useAetherStore((s) => s.config.show_host_floating_orb);
+  const setShowHostFloatingOrb = useAetherStore((s) => s.setShowHostFloatingOrb);
+
+  return (
+    <AetherModal
+      open={open}
+      onClose={onClose}
+      title={
+        <>
+          <ShieldCheck size={17} weight="regular" className="text-ad-success" />
+          46pt 被控端本机独享安全小浮窗
+        </>
+      }
+      footer={
+        <>
+          <div className="flex items-center gap-[6px]">
+            <Button
+              size="sm"
+              variant="secondary"
+              onPress={() => {
+                void bridge?.hostDisablePrivacy?.();
+              }}
+            >
+              解除防窥黑屏
+            </Button>
+            <Button
+              size="sm"
+              variant="danger-soft"
+              onPress={() => {
+                onForceDisconnect();
+                onClose();
+                blurRestoredPointerFocus();
+              }}
+            >
+              <Power size={14} weight="regular" />
+              本机强制断开远控
+            </Button>
+          </div>
+          <Button
+            size="sm"
+            variant="primary"
+            onPress={() => {
+              onClose();
+              blurRestoredPointerFocus();
+            }}
+          >
+            关闭
+          </Button>
+        </>
+      }
+    >
+      <Card className="surface-always-dark flex-row items-center gap-[14px] rounded-[14px] border border-emerald-400/35 p-[14px]">
+        <div className="flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full border border-emerald-400/65 bg-slate-950/90 shadow-lg">
+          <BrandLogo size={26} />
+        </div>
+        <div className="flex flex-col gap-[4px]">
+          <div className="text-[13px] font-semibold text-slate-100">
+            原生最顶层防拦截浮窗（Local-Only Input）
+          </div>
+          <p className="m-0 text-[12px] text-slate-300">
+            远端控制者发出的鼠标点击会被输入滤层自动拦截；即便处于防窥锁键鼠状态，本机物理鼠标依然可随时改权或一键强断。
+          </p>
+        </div>
+      </Card>
+
+      <div className="flex items-center justify-between">
+        <span className="text-ad-fg text-[13px]">进入被控状态时默认显示 46pt 安全小浮窗</span>
+        <Switch
+          isSelected={showOrb}
+          onChange={setShowHostFloatingOrb}
+          aria-label="显示 46pt 安全小浮窗"
+        >
+          <Switch.Control>
+            <Switch.Thumb />
+          </Switch.Control>
+        </Switch>
+      </div>
+    </AetherModal>
+  );
+}

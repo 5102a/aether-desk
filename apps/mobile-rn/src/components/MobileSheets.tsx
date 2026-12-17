@@ -1,0 +1,634 @@
+import { PeerPermissionsSchema, type QualityPreset } from "@aetherdesk/contracts";
+import {
+  buildPairUri,
+  compactEndpointId,
+  extractDefaultViewerSettings,
+  hasAnyHostOverride,
+  parsePairUri,
+  type RuntimeBridge,
+  resolveEffectiveViewerSettings,
+  useAetherStore,
+} from "@aetherdesk/core";
+import {
+  Alert,
+  BottomSheet,
+  type BottomSheetRef,
+  Button,
+  Card,
+  Chip,
+  Input,
+  ListGroup,
+  Separator,
+  Switch,
+} from "heroui-native";
+import {
+  CaretRightIcon,
+  DesktopIcon,
+  DownloadSimpleIcon,
+  FolderSimpleIcon,
+  KeyIcon,
+  PlugsConnectedIcon,
+  QrCodeIcon,
+  TerminalWindowIcon,
+  TrashIcon,
+} from "phosphor-react-native";
+import { type ComponentRef, Fragment, type ReactNode, useEffect, useRef, useState } from "react";
+import { ScrollView, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useMobileTheme } from "../theme/useMobileTheme";
+import { BrandLogo } from "./BrandLogo";
+
+export type MobileSheetKind = "tools" | "control-center" | "whitelist" | "pair" | null;
+
+interface SheetShellProps {
+  visible: boolean;
+  title: string;
+  subtitle?: string;
+  onClose: () => void;
+  children: ReactNode;
+}
+
+/**
+ * 100% HeroUI Native BottomSheet wrapper backed by native TrueSheet
+ * (UISheetPresentationController on iOS, Material BottomSheet on Android).
+ */
+function SheetShell({ visible, title, subtitle, onClose, children }: SheetShellProps) {
+  const { isDark } = useMobileTheme();
+  const insets = useSafeAreaInsets();
+  const sheetRef = useRef<BottomSheetRef>(null);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const presentedRef = useRef(false);
+
+  useEffect(() => {
+    if (visible && !presentedRef.current) {
+      presentedRef.current = true;
+      void sheetRef.current?.present(0, true)?.catch(() => undefined);
+    } else if (!visible && presentedRef.current) {
+      presentedRef.current = false;
+      void sheetRef.current?.dismiss(true)?.catch(() => undefined);
+    }
+  }, [visible]);
+
+  return (
+    <BottomSheet
+      ref={sheetRef}
+      detents={["auto", 0.85]}
+      grabber
+      dimmed
+      cornerRadius={22}
+      backgroundColor={isDark ? "#182133" : "#FFFFFF"}
+      scrollableRef={scrollRef}
+      onDidDismiss={() => {
+        if (presentedRef.current) {
+          presentedRef.current = false;
+          onClose();
+        }
+      }}
+    >
+      <BottomSheet.Content
+        className="px-[16px]"
+        style={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
+      >
+        <BottomSheet.Header className="mb-[12px] flex-row items-start justify-between gap-[10px]">
+          <View className="flex-1">
+            <BottomSheet.Title className="text-ad-fg text-[15px] font-semibold">
+              {title}
+            </BottomSheet.Title>
+            {subtitle ? (
+              <BottomSheet.Description className="text-ad-muted mt-[2px] text-[11.5px]">
+                {subtitle}
+              </BottomSheet.Description>
+            ) : null}
+          </View>
+          <BottomSheet.Close aria-label="关闭弹窗" />
+        </BottomSheet.Header>
+
+        <BottomSheet.Body>
+          <ScrollView
+            ref={scrollRef}
+            nestedScrollEnabled
+            contentContainerClassName="gap-[12px] pb-[8px]"
+          >
+            {children}
+          </ScrollView>
+        </BottomSheet.Body>
+      </BottomSheet.Content>
+    </BottomSheet>
+  );
+}
+
+interface MobileSheetsHostProps {
+  bridge?: RuntimeBridge;
+  activeSheet: MobileSheetKind;
+  onClose: () => void;
+}
+
+export function MobileSheetsHost({ bridge, activeSheet, onClose }: MobileSheetsHostProps) {
+  const { isDark, palette } = useMobileTheme();
+  const accentIconColor = isDark ? palette.accentCyan : palette.accent;
+  const config = useAetherStore((s) => s.config);
+  const hostStatus = useAetherStore((s) => s.hostStatus);
+  const selectedHostId = useAetherStore((s) => s.selectedHostId);
+  const activeViewer = useAetherStore((s) => s.activeViewer);
+  const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
+  const setRelayUrl = useAetherStore((s) => s.setRelayUrl);
+  const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
+  const clearHostViewerOverrides = useAetherStore((s) => s.clearHostViewerOverrides);
+  const upsertSavedHost = useAetherStore((s) => s.upsertSavedHost);
+  const upsertAllowedPeer = useAetherStore((s) => s.upsertAllowedPeer);
+  const removeAllowedPeer = useAetherStore((s) => s.removeAllowedPeer);
+  const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
+  const localEndpointId = useAetherStore((s) => s.agentHub.local_endpoint_id);
+
+  const [pairUriInput, setPairUriInput] = useState("");
+  const [peerIdInput, setPeerIdInput] = useState("");
+  const [peerLabelInput, setPeerLabelInput] = useState("");
+  const [toolNotice, setToolNotice] = useState<string | null>(null);
+
+  const hostId = activeViewer?.host_id ?? selectedHostId ?? config.saved_hosts[0]?.id ?? "";
+  const host = config.saved_hosts.find((h) => h.id === hostId);
+  const eff = host
+    ? resolveEffectiveViewerSettings(extractDefaultViewerSettings(config), host.viewer_overrides)
+    : null;
+  const hasOv = hasAnyHostOverride(host?.viewer_overrides);
+  const isEditingActiveSession = Boolean(host && activeViewer?.host_id === host.id);
+
+  const directAddr = hostStatus.state === "listening" ? (hostStatus.direct_addrs[0] ?? "") : "";
+
+  const hasValidLocalId = /^[0-9a-fA-F]{64}$/.test(localEndpointId);
+  const shareUri = hasValidLocalId
+    ? buildPairUri({
+        endpoint_id: localEndpointId,
+        label: config.device_name,
+        direct_addr: directAddr,
+        relay_url: config.relay_url,
+        mac_address: "",
+      })
+    : "正在初始化本机 Ed25519 零信任身份…";
+
+  const handleUpdateOverride = (
+    patch: Partial<{ privacy_screen: boolean; view_only: boolean; quality_preset: QualityPreset }>,
+  ) => {
+    if (!host) return;
+    updateHostViewerOverrides(host.id, patch);
+    if (isEditingActiveSession) {
+      void bridge?.updateSessionOverrides?.(patch);
+    }
+  };
+
+  const handleClearOverrides = () => {
+    if (!host) return;
+    clearHostViewerOverrides(host.id);
+    if (isEditingActiveSession) {
+      void bridge?.updateSessionOverrides?.({
+        quality_preset: config.quality_preset,
+        target_fps: config.target_fps,
+        view_only: false,
+        privacy_screen: false,
+      });
+    }
+  };
+
+  const handleImportPair = () => {
+    const clean = pairUriInput.trim();
+    if (!clean) return;
+    try {
+      const parsed = parsePairUri(clean);
+      if (parsed.relay_url && !config.relay_url) {
+        setRelayUrl(parsed.relay_url);
+      }
+      upsertSavedHost({
+        id: parsed.endpoint_id,
+        label: parsed.label || `Peer ${parsed.endpoint_id.slice(0, 6)}`,
+        direct_addr: parsed.direct_addr ?? "",
+        mac_address: parsed.mac_address ?? "",
+        last_os: "Desktop",
+        viewer_overrides: {},
+        agent_discovery_enabled: true,
+      });
+      setSelectedHostId(parsed.endpoint_id);
+      setPairUriInput("");
+      setToolNotice(null);
+      onClose();
+      void (async () => {
+        await bridge?.saveConfig(useAetherStore.getState().config).catch(() => undefined);
+        await bridge?.probeHosts?.();
+      })();
+    } catch {
+      setToolNotice("请输入有效的 aether://connect?... 配对链接");
+    }
+  };
+
+  const handleAddWhitelistPeer = () => {
+    const cleanId = peerIdInput.trim();
+    if (cleanId.length < 16) {
+      setToolNotice("请输入有效的设备 Endpoint ID（至少 16 位十六进制公钥）");
+      return;
+    }
+    upsertAllowedPeer({
+      id: cleanId,
+      label: peerLabelInput.trim() || `Peer ${cleanId.slice(0, 6)}`,
+      permissions: PeerPermissionsSchema.parse({}),
+      granted_at_unix: Math.floor(Date.now() / 1000),
+    });
+    setPeerIdInput("");
+    setPeerLabelInput("");
+    setToolNotice(null);
+  };
+
+  return (
+    <>
+      {/* 1. Converged Low-Frequency Tools Sheet */}
+      <SheetShell
+        visible={activeSheet === "tools"}
+        title="高级工具（低频收纳区）"
+        subtitle="终端、端口转发、远端文件与诊断包统一收纳于此"
+        onClose={() => {
+          setToolNotice(null);
+          onClose();
+        }}
+      >
+        <ListGroup className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border">
+          <ListGroup.Item
+            onPress={() => setToolNotice("已建立无画面 PTY 终端健康探活（0% 丢包）")}
+            className="min-h-[52px] px-[13px] py-[10px]"
+          >
+            <ListGroup.ItemPrefix>
+              <TerminalWindowIcon size={18} weight="regular" color={accentIconColor} />
+            </ListGroup.ItemPrefix>
+            <ListGroup.ItemContent>
+              <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                无画面 PTY 终端
+              </ListGroup.ItemTitle>
+              <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                低功耗直连远端 Shell
+              </ListGroup.ItemDescription>
+            </ListGroup.ItemContent>
+            <ListGroup.ItemSuffix>
+              <CaretRightIcon size={14} weight="regular" color={palette.muted} />
+            </ListGroup.ItemSuffix>
+          </ListGroup.Item>
+
+          <Separator />
+
+          <ListGroup.Item
+            onPress={() => setToolNotice("当前活跃转发：5173 → Lab-4090，41920 → MacBook")}
+            className="min-h-[52px] px-[13px] py-[10px]"
+          >
+            <ListGroup.ItemPrefix>
+              <PlugsConnectedIcon size={18} weight="regular" color={palette.success} />
+            </ListGroup.ItemPrefix>
+            <ListGroup.ItemContent>
+              <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                端口转发隧道
+              </ListGroup.ItemTitle>
+              <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                2 条端到端加密映射活跃中
+              </ListGroup.ItemDescription>
+            </ListGroup.ItemContent>
+            <ListGroup.ItemSuffix>
+              <CaretRightIcon size={14} weight="regular" color={palette.muted} />
+            </ListGroup.ItemSuffix>
+          </ListGroup.Item>
+
+          <Separator />
+
+          <ListGroup.Item
+            onPress={() => setToolNotice("远端零拷贝文件浏览就绪")}
+            className="min-h-[52px] px-[13px] py-[10px]"
+          >
+            <ListGroup.ItemPrefix>
+              <FolderSimpleIcon size={18} weight="regular" color={accentIconColor} />
+            </ListGroup.ItemPrefix>
+            <ListGroup.ItemContent>
+              <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                远端文件传输
+              </ListGroup.ItemTitle>
+              <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                直通 QUIC 双向传文件
+              </ListGroup.ItemDescription>
+            </ListGroup.ItemContent>
+            <ListGroup.ItemSuffix>
+              <CaretRightIcon size={14} weight="regular" color={palette.muted} />
+            </ListGroup.ItemSuffix>
+          </ListGroup.Item>
+
+          <Separator />
+
+          <ListGroup.Item
+            onPress={() => setToolNotice("已生成脱敏诊断包（不含私钥与本机路径）")}
+            className="min-h-[52px] px-[13px] py-[10px]"
+          >
+            <ListGroup.ItemPrefix>
+              <DownloadSimpleIcon size={18} weight="regular" color={palette.warn} />
+            </ListGroup.ItemPrefix>
+            <ListGroup.ItemContent>
+              <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                导出脱敏诊断包与审计日志
+              </ListGroup.ItemTitle>
+              <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                Noise_IK · 16KB 页对齐校验正常
+              </ListGroup.ItemDescription>
+            </ListGroup.ItemContent>
+            <ListGroup.ItemSuffix>
+              <CaretRightIcon size={14} weight="regular" color={palette.muted} />
+            </ListGroup.ItemSuffix>
+          </ListGroup.Item>
+        </ListGroup>
+
+        {toolNotice ? (
+          <Alert status="accent" className="rounded-[10px] p-[10px]">
+            <Alert.Content>
+              <Alert.Description className="text-[12px] font-medium">
+                {toolNotice}
+              </Alert.Description>
+            </Alert.Content>
+          </Alert>
+        ) : null}
+      </SheetShell>
+
+      {/* 2. Per-Host Viewer Overrides Control Center Sheet */}
+      <SheetShell
+        visible={activeSheet === "control-center"}
+        title={host ? `单机覆写 · ${host.label}` : "控制中心"}
+        subtitle="调整仅保存在控制端此设备覆盖记录，绝不修改被控端原始配置"
+        onClose={onClose}
+      >
+        {host && eff ? (
+          <>
+            <ListGroup className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border">
+              <ListGroup.Item disabled className="min-h-[52px] px-[13px] py-[10px]">
+                <ListGroup.ItemContent>
+                  <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                    防窥黑屏
+                  </ListGroup.ItemTitle>
+                  <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                    锁定远端物理键鼠并遮罩屏幕
+                  </ListGroup.ItemDescription>
+                </ListGroup.ItemContent>
+                <ListGroup.ItemSuffix>
+                  <Switch
+                    isSelected={eff.privacy_screen}
+                    onSelectedChange={(v) => handleUpdateOverride({ privacy_screen: v })}
+                  />
+                </ListGroup.ItemSuffix>
+              </ListGroup.Item>
+
+              <Separator />
+
+              <ListGroup.Item disabled className="min-h-[52px] px-[13px] py-[10px]">
+                <ListGroup.ItemContent>
+                  <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                    只读观察模式
+                  </ListGroup.ItemTitle>
+                  <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                    仅观看画面，屏蔽控制输入
+                  </ListGroup.ItemDescription>
+                </ListGroup.ItemContent>
+                <ListGroup.ItemSuffix>
+                  <Switch
+                    isSelected={eff.view_only}
+                    onSelectedChange={(v) => handleUpdateOverride({ view_only: v })}
+                  />
+                </ListGroup.ItemSuffix>
+              </ListGroup.Item>
+
+              <Separator />
+
+              <ListGroup.Item disabled className="min-h-[52px] px-[13px] py-[10px]">
+                <ListGroup.ItemContent>
+                  <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                    右下角 8 行遥测浮层
+                  </ListGroup.ItemTitle>
+                  <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                    半透明不挡触控
+                  </ListGroup.ItemDescription>
+                </ListGroup.ItemContent>
+                <ListGroup.ItemSuffix>
+                  <Switch
+                    isSelected={config.show_live_stats_overlay}
+                    onSelectedChange={setShowLiveStatsOverlay}
+                  />
+                </ListGroup.ItemSuffix>
+              </ListGroup.Item>
+            </ListGroup>
+
+            <View className="gap-[6px]">
+              <Text className="text-ad-muted px-[4px] text-[11px] font-medium">画质编码预设</Text>
+              <View className="flex-row gap-[8px]">
+                {(["Smooth", "CodingSharp", "BandwidthSaver"] as QualityPreset[]).map((q) => (
+                  <Button
+                    key={q}
+                    size="sm"
+                    variant={eff.quality_preset === q ? "primary" : "secondary"}
+                    onPress={() => handleUpdateOverride({ quality_preset: q })}
+                    className="h-[38px] flex-1 rounded-[9px]"
+                  >
+                    <Button.Label>
+                      {q === "Smooth" ? "流畅" : q === "CodingSharp" ? "锐利" : "省流"}
+                    </Button.Label>
+                  </Button>
+                ))}
+              </View>
+            </View>
+
+            {hasOv ? (
+              <Button
+                size="md"
+                variant="secondary"
+                onPress={handleClearOverrides}
+                className="h-[44px] w-full rounded-[11px]"
+              >
+                <Button.Label>清除覆写，恢复沿用被控端默认</Button.Label>
+              </Button>
+            ) : null}
+
+            <Button
+              size="lg"
+              variant="primary"
+              onPress={onClose}
+              className="h-[48px] w-full rounded-[11px]"
+            >
+              <Button.Label>完成</Button.Label>
+            </Button>
+          </>
+        ) : null}
+      </SheetShell>
+
+      {/* 3. Authorized Whitelist Sheet */}
+      <SheetShell
+        visible={activeSheet === "whitelist"}
+        title={`被控授权白名单（${config.allowed_peers.length} 台）`}
+        subtitle="仅列表内已验证 Ed25519 公钥的设备可向本机发起连接"
+        onClose={() => {
+          setToolNotice(null);
+          onClose();
+        }}
+      >
+        {config.allowed_peers.length > 0 ? (
+          <ListGroup className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border">
+            {config.allowed_peers.map((peer, idx) => (
+              <Fragment key={peer.id}>
+                {idx > 0 ? <Separator /> : null}
+                <ListGroup.Item disabled className="min-h-[52px] px-[13px] py-[10px]">
+                  <ListGroup.ItemPrefix>
+                    <DesktopIcon size={18} weight="regular" color={accentIconColor} />
+                  </ListGroup.ItemPrefix>
+                  <ListGroup.ItemContent>
+                    <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                      {peer.label || compactEndpointId(peer.id)}
+                    </ListGroup.ItemTitle>
+                    <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                      {compactEndpointId(peer.id)} ·{" "}
+                      {peer.permissions.input_control ? "允许控制" : "仅观看"}
+                    </ListGroup.ItemDescription>
+                  </ListGroup.ItemContent>
+                  <ListGroup.ItemSuffix className="flex-row items-center gap-[6px]">
+                    <Chip size="sm" variant="soft" color="success">
+                      <Chip.Label className="text-[11px]">已授权</Chip.Label>
+                    </Chip>
+                    <Button
+                      isIconOnly
+                      size="sm"
+                      variant="ghost"
+                      aria-label="移除白名单设备"
+                      onPress={() => removeAllowedPeer(peer.id)}
+                      className="h-[28px] w-[28px] rounded-[7px]"
+                    >
+                      <TrashIcon size={14} weight="regular" color={palette.danger} />
+                    </Button>
+                  </ListGroup.ItemSuffix>
+                </ListGroup.Item>
+              </Fragment>
+            ))}
+          </ListGroup>
+        ) : (
+          <Alert status="default" className="rounded-[12px] p-[10px]">
+            <Alert.Content>
+              <Alert.Description className="text-[12px]">
+                白名单为空，外部设备当前无法连接本机。可从已保存设备一键授权或粘贴公钥。
+              </Alert.Description>
+            </Alert.Content>
+          </Alert>
+        )}
+
+        {config.saved_hosts.some((h) => !config.allowed_peers.some((p) => p.id === h.id)) ? (
+          <View className="gap-[6px]">
+            <Text className="text-ad-muted px-[4px] text-[11px] font-medium">
+              从已保存设备快速授权
+            </Text>
+            <View className="flex-row flex-wrap gap-[6px]">
+              {config.saved_hosts
+                .filter((h) => !config.allowed_peers.some((p) => p.id === h.id))
+                .map((h) => (
+                  <Button
+                    key={h.id}
+                    size="sm"
+                    variant="secondary"
+                    onPress={() =>
+                      upsertAllowedPeer({
+                        id: h.id,
+                        label: h.label,
+                        permissions: PeerPermissionsSchema.parse({}),
+                        granted_at_unix: Math.floor(Date.now() / 1000),
+                      })
+                    }
+                    className="h-[32px] rounded-[8px] px-[10px]"
+                  >
+                    <Button.Label className="text-[11.5px]">+ {h.label}</Button.Label>
+                  </Button>
+                ))}
+            </View>
+          </View>
+        ) : null}
+
+        <View className="gap-[8px]">
+          <Input
+            value={peerIdInput}
+            onChangeText={setPeerIdInput}
+            placeholder="粘贴对方 64 位 Ed25519 Endpoint ID…"
+            className="h-[42px] rounded-[9px]"
+          />
+          <Input
+            value={peerLabelInput}
+            onChangeText={setPeerLabelInput}
+            placeholder="备注名称（可选，如 Windows 工作站）"
+            className="h-[42px] rounded-[9px]"
+          />
+          {toolNotice ? (
+            <Alert status="danger" className="rounded-[10px] p-[10px]">
+              <Alert.Content>
+                <Alert.Description className="text-[11.5px]">{toolNotice}</Alert.Description>
+              </Alert.Content>
+            </Alert>
+          ) : null}
+          <Button
+            size="md"
+            variant="secondary"
+            onPress={handleAddWhitelistPeer}
+            className="h-[42px] w-full rounded-[10px]"
+          >
+            <Button.Label>添加到白名单</Button.Label>
+          </Button>
+        </View>
+
+        <Button
+          size="lg"
+          variant="primary"
+          onPress={onClose}
+          className="h-[48px] w-full flex-row items-center justify-center gap-[6px] rounded-[11px]"
+        >
+          <KeyIcon size={16} weight="regular" color="#FFFFFF" />
+          <Button.Label>完成管理</Button.Label>
+        </Button>
+      </SheetShell>
+
+      {/* 4. QR Share & Pair Sheet */}
+      <SheetShell
+        visible={activeSheet === "pair"}
+        title="扫码配对与本机名片"
+        subtitle="支持 aether://connect?... 零信任共享链接配对"
+        onClose={() => {
+          setToolNotice(null);
+          onClose();
+        }}
+      >
+        <Card className="border-ad-border bg-ad-surface flex-row items-center gap-[12px] rounded-[14px] border p-[14px]">
+          <BrandLogo size={42} />
+          <View className="flex-1">
+            <Text className="text-ad-fg text-[13.5px] font-semibold">{config.device_name}</Text>
+            <Text className="text-ad-muted mt-[2px] text-[10.5px]" numberOfLines={2}>
+              {shareUri}
+            </Text>
+          </View>
+          <QrCodeIcon size={24} weight="regular" color={accentIconColor} />
+        </Card>
+
+        <View className="gap-[8px]">
+          <Text className="text-ad-fg text-[12.5px] font-medium">粘贴对方配对链接添加设备</Text>
+          <Input
+            value={pairUriInput}
+            onChangeText={setPairUriInput}
+            placeholder="aether://connect?id=..."
+            className="h-[44px] rounded-[9px]"
+          />
+          {toolNotice ? (
+            <Alert status="danger" className="rounded-[10px] p-[10px]">
+              <Alert.Content>
+                <Alert.Description className="text-[11.5px]">{toolNotice}</Alert.Description>
+              </Alert.Content>
+            </Alert>
+          ) : null}
+          <Button
+            size="lg"
+            variant="primary"
+            onPress={handleImportPair}
+            className="h-[48px] w-full rounded-[11px]"
+          >
+            <Button.Label>添加信任设备</Button.Label>
+          </Button>
+        </View>
+      </SheetShell>
+    </>
+  );
+}

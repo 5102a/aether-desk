@@ -7,12 +7,16 @@ members = [
     "crates/aether-platform",
     "crates/aether-renderer",
     "crates/aether-core",
+    "crates/aether-desk-runtime",
     "crates/aether-mobile-ffi",
     "crates/aether-c-abi",
     "apps/aether-desk",
     "apps/aether-host",
     "apps/aether-viewer",
     "tools/uniffi-bindgen",
+]
+exclude = [
+    "apps/desktop-tauri",
 ]
 
 [workspace.package]
@@ -86,6 +90,7 @@ aether-media = { path = "crates/aether-media" }
 aether-platform = { path = "crates/aether-platform" }
 aether-renderer = { path = "crates/aether-renderer" }
 aether-core = { path = "crates/aether-core" }
+aether-desk-runtime = { path = "crates/aether-desk-runtime" }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -1,0 +1,39 @@
+apply plugin: "com.android.library"
+apply plugin: "org.jetbrains.kotlin.android"
+
+def sdkRoot = file("../../../../android/aether-client-sdk")
+
+android {
+    namespace "com.aetherdesk.rn"
+    compileSdk rootProject.ext.compileSdkVersion
+
+    defaultConfig {
+        minSdk 26
+        consumerProguardFiles file("${sdkRoot}/consumer-rules.pro")
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += [file("${sdkRoot}/src/main/java")]
+            jniLibs.srcDirs += [file("${sdkRoot}/src/main/jniLibs")]
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
+dependencies {
+    implementation("com.facebook.react:react-android")
+    api("net.java.dev.jna:jna:5.17.0@aar")
+    api("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("androidx.annotation:annotation:1.8.2")
+}
