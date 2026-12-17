@@ -5,6 +5,19 @@ All notable changes to AetherDesk will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-18
+
+### Added
+- Unified **AetherDesk Fusion · Spatial Bento Glass v2.0** multiplatform UI architecture across Desktop (`apps/desktop-tauri` + HeroUI v3 + `@aetherdesk/web-desktop`) and Mobile (`apps/mobile-rn` + HeroUI Native + Uniwind), sharing synchronized design tokens (`@aetherdesk/tokens`), Zod contracts (`@aetherdesk/contracts`), store/protocol core (`@aetherdesk/core`), and shared view models (`@aetherdesk/ui-shared`) (#49).
+- Real native runtime bridges on Desktop (`aether-desktop-tauri` invoking `aether-desk-runtime` + `aether-host` / `aether-viewer`) and Mobile (`:aether-native` JNI / UniFFI bridge with 16 KB page-aligned `libaether_mobile_ffi.so` + hardware `AetherVideoSurfaceView`) (#49).
+- Mobile Agent Hub QUIC FFI (`agent_hub_ffi.rs`) and Android client facade (`AetherAgentHubClient.kt`) for cross-device agent discovery and task dispatch (#50).
+- Native mobile camera QR code scanner (`QrCameraScannerModal` via `expo-camera`, camera-only permission without microphone) and expandable self device QR business card (`QrMatrixSvg` via `qrcode` + `react-native-svg` + `expo-clipboard` copy/share) (#52).
+- Production Android prebuild config plugin (`withAetherNative.js`) for fail-closed CI release signing, React Native 0.89 `MainActivity.kt` compatibility, and Light/Dark edge-to-edge system bar contrast styling (#52).
+
+### Changed
+- Polished desktop HeroUI v3 controls (replaced native HTML selects with HeroUI `Select`, removed pointer focus-ring retention on modal close, unified macOS-style thin overlay scrollbars) and mobile top/bottom safe-area & status/navigation bar contrast adaptation (#49).
+- Release pipeline now builds and ships the unified HeroUI Tauri Desktop app across Windows / macOS (arm64 & x64) / Linux and the signed 16 KB-aligned HeroUI Mobile RN Android APK alongside `aether-client-sdk` AAR (#51).
+
 ## [0.7.0] - 2026-12-13
 
 ### Added

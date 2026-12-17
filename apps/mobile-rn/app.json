@@ -2,7 +2,7 @@
   "expo": {
     "name": "AetherDesk",
     "slug": "aetherdesk",
-    "version": "0.7.0",
+    "version": "0.8.0",
     "scheme": "aether",
     "icon": "./assets/icon.png",
     "orientation": "default",
@@ -14,7 +14,7 @@
     },
     "android": {
       "package": "com.aetherdesk",
-      "versionCode": 71,
+      "versionCode": 80,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0A0E17"
