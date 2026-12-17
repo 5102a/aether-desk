@@ -25,6 +25,15 @@
       "expo-font",
       "expo-secure-store",
       "expo-localization",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "AetherDesk 需要使用相机扫描设备配对二维码。",
+          "microphonePermission": false,
+          "recordAudioAndroid": false,
+          "barcodeScannerEnabled": true
+        }
+      ],
       "./plugins/withAetherNative"
     ]
   }

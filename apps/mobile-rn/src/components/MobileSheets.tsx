@@ -9,6 +9,7 @@ import {
   resolveEffectiveViewerSettings,
   useAetherStore,
 } from "@aetherdesk/core";
+import * as Clipboard from "expo-clipboard";
 import {
   Alert,
   BottomSheet,
@@ -22,23 +23,31 @@ import {
   Switch,
 } from "heroui-native";
 import {
+  CameraIcon,
+  CaretDownIcon,
   CaretRightIcon,
+  CaretUpIcon,
+  CheckIcon,
+  CopyIcon,
   DesktopIcon,
   DownloadSimpleIcon,
   FolderSimpleIcon,
   KeyIcon,
   PlugsConnectedIcon,
   QrCodeIcon,
+  ShareNetworkIcon,
   TerminalWindowIcon,
   TrashIcon,
 } from "phosphor-react-native";
 import { type ComponentRef, Fragment, type ReactNode, useEffect, useRef, useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { ScrollView, Share, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useMobileTheme } from "../theme/useMobileTheme";
+import { MONO_TEXT_STYLE, useMobileTheme } from "../theme/useMobileTheme";
 import { BrandLogo } from "./BrandLogo";
+import { QrCameraScannerModal } from "./QrCameraScannerModal";
+import { QrMatrixSvg } from "./QrMatrixSvg";
 
-export type MobileSheetKind = "tools" | "control-center" | "whitelist" | "pair" | null;
+export type MobileSheetKind = "tools" | "control-center" | "whitelist" | "pair" | "my-card" | null;
 
 interface SheetShellProps {
   visible: boolean;
@@ -120,10 +129,18 @@ function SheetShell({ visible, title, subtitle, onClose, children }: SheetShellP
 interface MobileSheetsHostProps {
   bridge?: RuntimeBridge;
   activeSheet: MobileSheetKind;
+  onOpenSheet?: (sheet: MobileSheetKind) => void;
+  onPairSuccess?: (hostLabel: string) => void;
   onClose: () => void;
 }
 
-export function MobileSheetsHost({ bridge, activeSheet, onClose }: MobileSheetsHostProps) {
+export function MobileSheetsHost({
+  bridge,
+  activeSheet,
+  onOpenSheet,
+  onPairSuccess,
+  onClose,
+}: MobileSheetsHostProps) {
   const { isDark, palette } = useMobileTheme();
   const accentIconColor = isDark ? palette.accentCyan : palette.accent;
   const config = useAetherStore((s) => s.config);
@@ -144,6 +161,19 @@ export function MobileSheetsHost({ bridge, activeSheet, onClose }: MobileSheetsH
   const [peerIdInput, setPeerIdInput] = useState("");
   const [peerLabelInput, setPeerLabelInput] = useState("");
   const [toolNotice, setToolNotice] = useState<string | null>(null);
+  const [cardQrExpanded, setCardQrExpanded] = useState(false);
+  const [copiedUri, setCopiedUri] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+
+  const isPairSheetVisible = activeSheet === "pair" || activeSheet === "my-card";
+
+  useEffect(() => {
+    if (activeSheet === "my-card") {
+      setCardQrExpanded(true);
+    } else if (activeSheet === "pair") {
+      setCardQrExpanded(false);
+    }
+  }, [activeSheet]);
 
   const hostId = activeViewer?.host_id ?? selectedHostId ?? config.saved_hosts[0]?.id ?? "";
   const host = config.saved_hosts.find((h) => h.id === hostId);
@@ -189,17 +219,18 @@ export function MobileSheetsHost({ bridge, activeSheet, onClose }: MobileSheetsH
     }
   };
 
-  const handleImportPair = () => {
-    const clean = pairUriInput.trim();
-    if (!clean) return;
+  const importPairUri = (rawUri: string): boolean => {
+    const clean = rawUri.trim();
+    if (!clean) return false;
     try {
       const parsed = parsePairUri(clean);
+      const label = parsed.label || `Peer ${parsed.endpoint_id.slice(0, 6)}`;
       if (parsed.relay_url && !config.relay_url) {
         setRelayUrl(parsed.relay_url);
       }
       upsertSavedHost({
         id: parsed.endpoint_id,
-        label: parsed.label || `Peer ${parsed.endpoint_id.slice(0, 6)}`,
+        label,
         direct_addr: parsed.direct_addr ?? "",
         mac_address: parsed.mac_address ?? "",
         last_os: "Desktop",
@@ -209,14 +240,45 @@ export function MobileSheetsHost({ bridge, activeSheet, onClose }: MobileSheetsH
       setSelectedHostId(parsed.endpoint_id);
       setPairUriInput("");
       setToolNotice(null);
+      setScannerOpen(false);
       onClose();
+      onPairSuccess?.(label);
       void (async () => {
         await bridge?.saveConfig(useAetherStore.getState().config).catch(() => undefined);
         await bridge?.probeHosts?.();
       })();
+      return true;
     } catch {
       setToolNotice("请输入有效的 aether://connect?... 配对链接");
+      return false;
     }
+  };
+
+  const handleImportPair = () => {
+    importPairUri(pairUriInput);
+  };
+
+  const handleCopyShareUri = async () => {
+    if (!hasValidLocalId) return;
+    await Clipboard.setStringAsync(shareUri).catch(() => undefined);
+    setCopiedUri(true);
+    setTimeout(() => setCopiedUri(false), 1800);
+  };
+
+  const handleShareUri = async () => {
+    if (!hasValidLocalId) return;
+    await Share.share({
+      title: `${config.device_name} · AetherDesk 配对名片`,
+      message: shareUri,
+    }).catch(() => undefined);
+  };
+
+  const handleLaunchCameraScanner = () => {
+    setToolNotice(null);
+    onClose();
+    setTimeout(() => {
+      setScannerOpen(true);
+    }, 180);
   };
 
   const handleAddWhitelistPeer = () => {
@@ -585,27 +647,123 @@ export function MobileSheetsHost({ bridge, activeSheet, onClose }: MobileSheetsH
 
       {/* 4. QR Share & Pair Sheet */}
       <SheetShell
-        visible={activeSheet === "pair"}
+        visible={isPairSheetVisible}
         title="扫码配对与本机名片"
-        subtitle="支持 aether://connect?... 零信任共享链接配对"
+        subtitle="展示本机二维码供对方扫描，或使用相机扫描添加设备"
         onClose={() => {
           setToolNotice(null);
           onClose();
         }}
       >
-        <Card className="border-ad-border bg-ad-surface flex-row items-center gap-[12px] rounded-[14px] border p-[14px]">
-          <BrandLogo size={42} />
-          <View className="flex-1">
-            <Text className="text-ad-fg text-[13.5px] font-semibold">{config.device_name}</Text>
-            <Text className="text-ad-muted mt-[2px] text-[10.5px]" numberOfLines={2}>
-              {shareUri}
-            </Text>
-          </View>
-          <QrCodeIcon size={24} weight="regular" color={accentIconColor} />
+        {/* Expandable Self Business Card with crisp vector QR code */}
+        <Card className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border p-0">
+          <ListGroup className="bg-transparent">
+            <ListGroup.Item
+              onPress={() => setCardQrExpanded((prev) => !prev)}
+              className="min-h-[64px] px-[14px] py-[11px]"
+            >
+              <ListGroup.ItemPrefix>
+                <BrandLogo size={38} />
+              </ListGroup.ItemPrefix>
+              <ListGroup.ItemContent>
+                <ListGroup.ItemTitle className="text-ad-fg text-[13.5px] font-semibold">
+                  {config.device_name}
+                </ListGroup.ItemTitle>
+                <ListGroup.ItemDescription
+                  style={MONO_TEXT_STYLE}
+                  className="text-ad-muted mt-[2px] text-[10.5px]"
+                >
+                  {hasValidLocalId
+                    ? `${compactEndpointId(localEndpointId)} · ${cardQrExpanded ? "点击收起二维码" : "点击展开本机二维码"}`
+                    : "正在初始化本机 Ed25519 零信任身份…"}
+                </ListGroup.ItemDescription>
+              </ListGroup.ItemContent>
+              <ListGroup.ItemSuffix>
+                <View className="flex-row items-center gap-[4px]">
+                  <QrCodeIcon size={20} weight="regular" color={accentIconColor} />
+                  {cardQrExpanded ? (
+                    <CaretUpIcon size={14} weight="regular" color={palette.muted} />
+                  ) : (
+                    <CaretDownIcon size={14} weight="regular" color={palette.muted} />
+                  )}
+                </View>
+              </ListGroup.ItemSuffix>
+            </ListGroup.Item>
+          </ListGroup>
+
+          {cardQrExpanded ? (
+            <View className="gap-[10px] px-[14px] pb-[14px]">
+              <Separator />
+              <View className="items-center pt-[4px]">
+                <View className="border-ad-border items-center justify-center rounded-[14px] border bg-white p-[12px]">
+                  {hasValidLocalId ? (
+                    <QrMatrixSvg value={shareUri} size={196} />
+                  ) : (
+                    <View className="h-[196px] w-[196px] items-center justify-center gap-[8px]">
+                      <BrandLogo size={44} />
+                      <Text className="text-[11.5px] text-slate-500">身份初始化中…</Text>
+                    </View>
+                  )}
+                </View>
+                <Text
+                  style={MONO_TEXT_STYLE}
+                  className="text-ad-muted mt-[8px] text-center text-[10px]"
+                  numberOfLines={2}
+                >
+                  {shareUri}
+                </Text>
+              </View>
+
+              <View className="flex-row gap-[8px]">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={!hasValidLocalId}
+                  onPress={() => void handleCopyShareUri()}
+                  className="h-[36px] flex-1 flex-row items-center justify-center gap-[5px] rounded-[9px]"
+                >
+                  {copiedUri ? (
+                    <CheckIcon size={14} weight="regular" color={palette.success} />
+                  ) : (
+                    <CopyIcon size={14} weight="regular" color={accentIconColor} />
+                  )}
+                  <Button.Label className="text-[12px] font-medium">
+                    {copiedUri ? "已复制链接" : "复制配对链接"}
+                  </Button.Label>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={!hasValidLocalId}
+                  onPress={() => void handleShareUri()}
+                  className="h-[36px] flex-1 flex-row items-center justify-center gap-[5px] rounded-[9px]"
+                >
+                  <ShareNetworkIcon size={14} weight="regular" color={accentIconColor} />
+                  <Button.Label className="text-[12px] font-medium">系统分享</Button.Label>
+                </Button>
+              </View>
+            </View>
+          ) : null}
         </Card>
 
+        {/* Primary Camera QR Scanner CTA */}
+        <Button
+          size="lg"
+          variant="primary"
+          onPress={handleLaunchCameraScanner}
+          className="h-[48px] w-full flex-row items-center justify-center gap-[7px] rounded-[11px]"
+        >
+          <CameraIcon size={18} weight="regular" color="#FFFFFF" />
+          <Button.Label>打开相机扫描设备二维码</Button.Label>
+        </Button>
+
+        <Separator />
+
+        {/* Fallback Manual Link Input */}
         <View className="gap-[8px]">
-          <Text className="text-ad-fg text-[12.5px] font-medium">粘贴对方配对链接添加设备</Text>
+          <Text className="text-ad-fg text-[12.5px] font-medium">
+            或手动粘贴对方配对链接添加设备
+          </Text>
           <Input
             value={pairUriInput}
             onChangeText={setPairUriInput}
@@ -620,15 +778,30 @@ export function MobileSheetsHost({ bridge, activeSheet, onClose }: MobileSheetsH
             </Alert>
           ) : null}
           <Button
-            size="lg"
-            variant="primary"
+            size="md"
+            variant="secondary"
             onPress={handleImportPair}
-            className="h-[48px] w-full rounded-[11px]"
+            className="h-[44px] w-full rounded-[10px]"
           >
-            <Button.Label>添加信任设备</Button.Label>
+            <Button.Label>通过链接添加信任设备</Button.Label>
           </Button>
         </View>
       </SheetShell>
+
+      {/* Full-Screen Native Camera QR Scanner Modal (mounted outside TrueSheet to avoid Android z-order issues) */}
+      <QrCameraScannerModal
+        visible={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onShowMyCard={() => {
+          setScannerOpen(false);
+          setTimeout(() => {
+            onOpenSheet?.("my-card");
+          }, 160);
+        }}
+        onScannedUri={(uri) => {
+          importPairUri(uri);
+        }}
+      />
     </>
   );
 }
