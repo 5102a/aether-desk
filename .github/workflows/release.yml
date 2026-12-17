@@ -169,7 +169,25 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libasound2-dev libx11-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
-            libwayland-dev libvulkan-dev
+            libwayland-dev libvulkan-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+            libayatana-appindicator3-dev libssl-dev
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Build HeroUI desktop frontend bundle (@aetherdesk/web-desktop)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm exec turbo run build --filter=@aetherdesk/web-desktop...
 
       - name: Install Rust toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@stable
@@ -179,13 +197,26 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.artifact_target }}-v2
+          key: release-${{ matrix.artifact_target }}-v3
+          workspaces: |
+            .
+            apps/desktop-tauri -> apps/desktop-tauri/target
 
-      - name: Build release binaries (AetherDesk GUI + CLI tools)
+      - name: Build release binaries (HeroUI Tauri GUI + CLI tools)
         shell: bash
         run: |
+          set -euo pipefail
           export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
-          cargo build --release --locked --target ${{ matrix.rust_target }} -p aether-desk -p aether-host -p aether-viewer
+          cargo build --release --locked --target ${{ matrix.rust_target }} -p aether-host -p aether-viewer
+          cargo build --release --locked --manifest-path apps/desktop-tauri/Cargo.toml --features custom-protocol --target ${{ matrix.rust_target }}
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cp "apps/desktop-tauri/target/${{ matrix.rust_target }}/release/aether-desktop-tauri.exe" \
+               "target/${{ matrix.rust_target }}/release/AetherDesk.exe"
+          else
+            cp "apps/desktop-tauri/target/${{ matrix.rust_target }}/release/aether-desktop-tauri" \
+               "target/${{ matrix.rust_target }}/release/AetherDesk"
+            chmod +x "target/${{ matrix.rust_target }}/release/AetherDesk"
+          fi
 
       - name: Download pre-generated third-party notices
         uses: actions/download-artifact@v4
@@ -344,9 +375,9 @@ jobs:
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
           if [ ! -d "${NDK_DIR}" ] || [ ! -d "${SDK_ROOT}/platforms/android-35" ] || [ ! -d "${SDK_ROOT}/build-tools/35.0.0" ]; then
-            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-            yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
             "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           fi
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
@@ -430,19 +461,47 @@ jobs:
           test -s "$RUNNER_TEMP/aetherdesk-release.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/aetherdesk-release.jks" >> "$GITHUB_ENV"
 
-      - name: Build Android Release APK
+      - name: Build Android Client SDK AAR (Release)
         working-directory: apps/android
+        run: gradle :aether-client-sdk:assembleRelease --no-daemon
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Build HeroUI Mobile RN Release APK (arm64-v8a)
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @aetherdesk/tokens build
+          pnpm --filter @aetherdesk/contracts build
+          pnpm --filter @aetherdesk/core build
+          pnpm --filter @aetherdesk/ui-shared build
+          pnpm --filter @aetherdesk/mobile-rn exec expo prebuild --platform android --clean --no-install
+          mkdir -p apps/mobile-rn/android/app/src/main/assets/licenses
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.txt \
+            apps/mobile-rn/android/app/src/main/assets/licenses/
+          cd apps/mobile-rn/android
+          chmod +x gradlew
+          ./gradlew assembleRelease \
+            -PreactNativeArchitectures=arm64-v8a \
+            -Pandroid.enableMinifyInReleaseBuilds=false \
+            --no-daemon
 
       - name: Verify 16 KB ELF alignment, APK signature & stage release APK
         run: |
           set -euo pipefail
 
-          APK_SRC="apps/android/app/build/outputs/apk/release/app-release.apk"
+          APK_SRC="apps/mobile-rn/android/app/build/outputs/apk/release/app-release.apk"
           test -s "$APK_SRC"
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           TMP_UNZIP="$(mktemp -d)"

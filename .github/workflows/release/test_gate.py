@@ -32,6 +32,9 @@ class ReleaseTests(unittest.TestCase):
         gradle = Path("apps/android/app/build.gradle.kts")
         gradle.parent.mkdir(parents=True)
         gradle.write_text('versionCode = 123\nversionName = "1.2.3"\n')
+        rn_app = Path("apps/mobile-rn/app.json")
+        rn_app.parent.mkdir(parents=True)
+        rn_app.write_text(json.dumps({"expo": {"version": "1.2.3", "android": {"versionCode": 123}}}))
         for name in gate.LICENSES:
             Path(name).write_text("notice")
         self.root = Path("incoming")
@@ -88,6 +91,11 @@ class ReleaseTests(unittest.TestCase):
             with patch.dict(os.environ, ANDROID_PREVIOUS_VERSION_CODE=previous):
                 with self.assertRaises(ValueError):
                     gate.check_android_version(TAG)
+        Path("apps/mobile-rn/app.json").write_text(
+            json.dumps({"expo": {"version": "1.2.3", "android": {"versionCode": 999}}})
+        )
+        with self.assertRaisesRegex(ValueError, "Mobile RN app.json"):
+            gate.check_android_version(TAG)
 
     def test_missing_secrets(self):
         config = dict(ANDROID_CERT_SHA256=PIN, ANDROID_KEYSTORE_BASE64="fixture",
