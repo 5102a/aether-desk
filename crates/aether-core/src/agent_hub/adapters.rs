@@ -41,6 +41,75 @@ pub struct AdapterExecResult {
     pub stderr_summary: String,
 }
 
+/// Optional per-request model and reasoning-effort overrides extracted from A2A `message.metadata`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentExecOverrides {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+impl AgentExecOverrides {
+    /// Safely extract validated `model` and `reasoningEffort` overrides from A2A metadata.
+    pub fn from_metadata(meta: Option<&Value>) -> Self {
+        let Some(obj) = meta.and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let exec_cfg = obj.get("executionConfig").and_then(Value::as_object);
+
+        let raw_model = obj.get("model").and_then(Value::as_str).or_else(|| {
+            exec_cfg
+                .and_then(|c| c.get("model"))
+                .and_then(Value::as_str)
+        });
+        let model = raw_model.and_then(sanitize_model_id);
+
+        let raw_effort = obj
+            .get("reasoningEffort")
+            .or_else(|| obj.get("reasoning_effort"))
+            .or_else(|| obj.get("effort"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                exec_cfg
+                    .and_then(|c| {
+                        c.get("reasoningEffort")
+                            .or_else(|| c.get("reasoning_effort"))
+                            .or_else(|| c.get("effort"))
+                    })
+                    .and_then(Value::as_str)
+            });
+        let reasoning_effort = raw_effort.and_then(sanitize_reasoning_effort);
+
+        Self {
+            model,
+            reasoning_effort,
+        }
+    }
+}
+
+fn sanitize_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('-') {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn sanitize_reasoning_effort(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
+            Some(raw.trim().to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
 /// Probe a single registered local agent configuration.
 pub fn probe_local_agent(cfg: &LocalAgentConfig) -> LocalAgentProbe {
     match cfg.adapter {
@@ -279,6 +348,7 @@ fn build_spawn_command(
 pub async fn execute_cli_agent(
     cfg: &LocalAgentConfig,
     prompt: &str,
+    overrides: &AgentExecOverrides,
     timeout: Duration,
     mut cancel_rx: watch::Receiver<bool>,
     chunk_tx: mpsc::UnboundedSender<String>,
@@ -297,7 +367,7 @@ pub async fn execute_cli_agent(
         Some(expand_tilde(&cfg.default_cwd))
     };
 
-    let (args, pipe_prompt_stdin) = build_adapter_args(cfg, prompt, cwd_path.as_deref());
+    let (args, pipe_prompt_stdin) = build_adapter_args(cfg, prompt, cwd_path.as_deref(), overrides);
     let mut cmd = build_spawn_command(&binary, &args, cwd_path.as_deref());
     let mut child = cmd.spawn().map_err(|e| {
         CoreError::Tunnel(format!(
@@ -516,7 +586,21 @@ fn build_adapter_args(
     cfg: &LocalAgentConfig,
     prompt: &str,
     cwd: Option<&Path>,
+    overrides: &AgentExecOverrides,
 ) -> (Vec<String>, bool) {
+    let effective_model = overrides
+        .model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            let trimmed = cfg.model.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+    let effective_effort = overrides.reasoning_effort.as_deref();
     let mut args = Vec::new();
     match cfg.adapter {
         LocalAgentAdapter::CodexCli => {
@@ -527,9 +611,18 @@ fn build_adapter_args(
                 args.push("--cd".to_string());
                 args.push(dir.display().to_string());
             }
-            if !cfg.model.trim().is_empty() {
+            if let Some(model) = effective_model {
                 args.push("--model".to_string());
-                args.push(cfg.model.trim().to_string());
+                args.push(model.to_string());
+            }
+            if let Some(effort) = effective_effort {
+                let codex_effort = match effort {
+                    "none" => "low",
+                    "max" => "xhigh",
+                    other => other,
+                };
+                args.push("-c".to_string());
+                args.push(format!("model_reasoning_effort={codex_effort}"));
             }
             args.extend(cfg.extra_args.iter().cloned());
             // `-` reads prompt cleanly from stdin (avoids OS argv length/quoting pitfalls).
@@ -541,9 +634,14 @@ fn build_adapter_args(
             args.push("--output-format".to_string());
             args.push("stream-json".to_string());
             args.push("--verbose".to_string());
-            if !cfg.model.trim().is_empty() {
+            if let Some(model) = effective_model {
                 args.push("--model".to_string());
-                args.push(cfg.model.trim().to_string());
+                args.push(model.to_string());
+            }
+            if let Some(effort) = effective_effort {
+                let claude_effort = if effort == "none" { "low" } else { effort };
+                args.push("--effort".to_string());
+                args.push(claude_effort.to_string());
             }
             if cfg.auto_approve && !cfg.extra_args.iter().any(|a| a.contains("permission")) {
                 args.push("--permission-mode".to_string());
@@ -557,9 +655,13 @@ fn build_adapter_args(
             // cleanly from stdin instead (also avoids Windows argv length/quoting limits).
             args.push("--output-format".to_string());
             args.push("stream-json".to_string());
-            if !cfg.model.trim().is_empty() {
+            if let Some(model) = effective_model {
                 args.push("--model".to_string());
-                args.push(cfg.model.trim().to_string());
+                args.push(model.to_string());
+            }
+            if let Some(effort) = effective_effort {
+                args.push("--effort".to_string());
+                args.push(effort.to_string());
             }
             if cfg.auto_approve {
                 if !cfg.extra_args.iter().any(|a| a == "--mode") {
@@ -970,27 +1072,72 @@ mod tests {
 
     #[test]
     fn builds_expected_cli_args() {
+        let none = AgentExecOverrides::default();
         let mut codex = LocalAgentConfig::preset_codex();
         codex.model = "o3".into();
-        let (args, stdin) = build_adapter_args(&codex, "fix bug", None);
+        let (args, stdin) = build_adapter_args(&codex, "fix bug", None, &none);
         assert!(stdin);
         assert!(args.contains(&"exec".to_string()));
         assert!(args.contains(&"--json".to_string()));
         assert!(args.contains(&"o3".to_string()));
 
         let claude = LocalAgentConfig::preset_claude();
-        let (cargs, cstdin) = build_adapter_args(&claude, "review pr", None);
+        let (cargs, cstdin) = build_adapter_args(&claude, "review pr", None, &none);
         assert!(cstdin);
         assert!(cargs.contains(&"--print".to_string()));
         assert!(cargs.contains(&"stream-json".to_string()));
 
         let agy = LocalAgentConfig::preset_agy();
-        let (aargs, astdin) = build_adapter_args(&agy, "summarize", None);
+        let (aargs, astdin) = build_adapter_args(&agy, "summarize", None, &none);
         assert!(astdin);
         assert!(!aargs.contains(&"--print".to_string()));
         assert!(aargs.contains(&"--output-format".to_string()));
         assert!(aargs.contains(&"stream-json".to_string()));
         assert!(aargs.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn applies_validated_metadata_model_and_effort_overrides() {
+        let meta = serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "reasoningEffort": "max"
+        });
+        let ov = AgentExecOverrides::from_metadata(Some(&meta));
+        assert_eq!(ov.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(ov.reasoning_effort.as_deref(), Some("max"));
+
+        let codex = LocalAgentConfig::preset_codex();
+        let (codex_args, _) = build_adapter_args(&codex, "task", None, &ov);
+        assert!(codex_args.contains(&"--model".to_string()));
+        assert!(codex_args.contains(&"gpt-6.3-astra".to_string()));
+        assert!(codex_args.contains(&"model_reasoning_effort=xhigh".to_string()));
+
+        let claude_meta = serde_json::json!({
+            "executionConfig": { "model": "claude-opus-5.5", "reasoningEffort": "high" }
+        });
+        let claude_ov = AgentExecOverrides::from_metadata(Some(&claude_meta));
+        let claude = LocalAgentConfig::preset_claude();
+        let (claude_args, _) = build_adapter_args(&claude, "task", None, &claude_ov);
+        assert!(claude_args.contains(&"claude-opus-5.5".to_string()));
+        assert!(claude_args.contains(&"--effort".to_string()));
+        assert!(claude_args.contains(&"high".to_string()));
+
+        let agy_meta = serde_json::json!({ "model": "gemini-4-neon", "reasoningEffort": "xhigh" });
+        let agy_ov = AgentExecOverrides::from_metadata(Some(&agy_meta));
+        let agy = LocalAgentConfig::preset_agy();
+        let (agy_args, _) = build_adapter_args(&agy, "task", None, &agy_ov);
+        assert!(agy_args.contains(&"gemini-4-neon".to_string()));
+        assert!(agy_args.contains(&"--effort".to_string()));
+        assert!(agy_args.contains(&"xhigh".to_string()));
+
+        // Reject flag injection and invalid effort values
+        let bad_meta = serde_json::json!({
+            "model": "--evil-flag;rm -rf /",
+            "reasoningEffort": "ultra-hack"
+        });
+        let bad_ov = AgentExecOverrides::from_metadata(Some(&bad_meta));
+        assert_eq!(bad_ov.model, None);
+        assert_eq!(bad_ov.reasoning_effort, None);
     }
 
     #[test]

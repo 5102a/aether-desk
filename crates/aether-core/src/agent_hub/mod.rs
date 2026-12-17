@@ -40,7 +40,8 @@ use crate::agent_hub::a2a::{
     JsonRpcRequest, JsonRpcResponse, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use crate::agent_hub::adapters::{
-    execute_cli_agent, probe_local_agent, probe_local_agents, proxy_http_a2a, LocalAgentProbe,
+    execute_cli_agent, probe_local_agent, probe_local_agents, proxy_http_a2a, AgentExecOverrides,
+    LocalAgentProbe,
 };
 use crate::agent_hub::artifacts::{ArtifactStore, StagedArtifact};
 use crate::app_config::{
@@ -858,8 +859,17 @@ impl AgentHubService {
             rolling
         });
 
+        let exec_overrides = AgentExecOverrides::from_metadata(msg.metadata.as_ref());
         let timeout = Duration::from_secs(hub_cfg.task_timeout_secs.max(30));
-        let exec_res = execute_cli_agent(&agent_cfg, &prompt, timeout, cancel_rx, chunk_tx).await;
+        let exec_res = execute_cli_agent(
+            &agent_cfg,
+            &prompt,
+            &exec_overrides,
+            timeout,
+            cancel_rx,
+            chunk_tx,
+        )
+        .await;
         let _ = stream_pump.await;
 
         let final_task = match exec_res {
