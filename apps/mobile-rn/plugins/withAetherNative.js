@@ -1,12 +1,19 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const {
+  withAndroidManifest,
   withAppBuildGradle,
   withDangerousMod,
   withMainActivity,
   withMainApplication,
   withSettingsGradle,
 } = require("expo/config-plugins");
+
+const UPDATE_FILE_PROVIDER_PATHS_XML = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <cache-path name="updates" path="updates/" />
+</paths>
+`;
 
 const LIGHT_STYLES_XML = `<resources xmlns:tools="http://schemas.android.com/tools">
   <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
@@ -123,16 +130,59 @@ function withAetherNative(config) {
     return cfg;
   });
 
+  next = withAndroidManifest(next, (cfg) => {
+    const manifest = cfg.modResults.manifest;
+    const usesPermissions = manifest["uses-permission"] ?? [];
+    const installPerm = "android.permission.REQUEST_INSTALL_PACKAGES";
+    if (!usesPermissions.some((item) => item?.$?.["android:name"] === installPerm)) {
+      usesPermissions.push({ $: { "android:name": installPerm } });
+    }
+    manifest["uses-permission"] = usesPermissions;
+
+    const app = manifest.application?.[0];
+    if (app) {
+      const providers = app.provider ?? [];
+      const authority = `${"$"}{applicationId}.update_fileprovider`;
+      if (!providers.some((p) => p?.$?.["android:authorities"] === authority)) {
+        providers.push({
+          $: {
+            "android:name": "androidx.core.content.FileProvider",
+            "android:authorities": authority,
+            "android:exported": "false",
+            "android:grantUriPermissions": "true",
+          },
+          "meta-data": [
+            {
+              $: {
+                "android:name": "android.support.FILE_PROVIDER_PATHS",
+                "android:resource": "@xml/aether_update_paths",
+              },
+            },
+          ],
+        });
+      }
+      app.provider = providers;
+    }
+    return cfg;
+  });
+
   next = withDangerousMod(next, [
     "android",
     async (cfg) => {
       const resRoot = path.join(cfg.modRequest.platformProjectRoot, "app", "src", "main", "res");
       const lightDir = path.join(resRoot, "values");
       const nightDir = path.join(resRoot, "values-night");
+      const xmlDir = path.join(resRoot, "xml");
       fs.mkdirSync(lightDir, { recursive: true });
       fs.mkdirSync(nightDir, { recursive: true });
+      fs.mkdirSync(xmlDir, { recursive: true });
       fs.writeFileSync(path.join(lightDir, "styles.xml"), LIGHT_STYLES_XML, "utf8");
       fs.writeFileSync(path.join(nightDir, "styles.xml"), NIGHT_STYLES_XML, "utf8");
+      fs.writeFileSync(
+        path.join(xmlDir, "aether_update_paths.xml"),
+        UPDATE_FILE_PROVIDER_PATHS_XML,
+        "utf8",
+      );
       return cfg;
     },
   ]);

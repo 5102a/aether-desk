@@ -126,14 +126,27 @@ pub async fn download_and_stage_release(
     asset: &ReleaseAssetInfo,
     stage_dir: &Path,
 ) -> Result<PathBuf, CoreError> {
+    download_and_stage_release_with_progress(asset, stage_dir, |_, _| {}).await
+}
+
+/// Streaming variant of [`download_and_stage_release`] that reports `(downloaded_bytes, total_bytes)`
+/// while downloading the release archive, before verifying SHA-256 and extracting binaries.
+pub async fn download_and_stage_release_with_progress<F>(
+    asset: &ReleaseAssetInfo,
+    stage_dir: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, CoreError>
+where
+    F: FnMut(u64, Option<u64>),
+{
     ensure_tls_provider();
     let client = reqwest::Client::builder()
         .user_agent(format!("AetherDesk/{APP_VERSION}"))
-        .timeout(std::time::Duration::from_secs(180))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| CoreError::Tunnel(format!("failed building download client: {e}")))?;
 
-    let resp =
+    let mut resp =
         client.get(&asset.archive_url).send().await.map_err(|e| {
             CoreError::Tunnel(format!("download failed ({}): {e}", asset.archive_url))
         })?;
@@ -146,10 +159,20 @@ pub async fn download_and_stage_release(
         )));
     }
 
-    let bytes = resp
-        .bytes()
+    let total_bytes = resp.content_length();
+    let mut bytes = Vec::with_capacity(total_bytes.unwrap_or(0).min(64 * 1024 * 1024) as usize);
+    let mut downloaded: u64 = 0;
+    on_progress(0, total_bytes);
+
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| CoreError::Tunnel(format!("failed reading release archive body: {e}")))?;
+        .map_err(|e| CoreError::Tunnel(format!("failed reading release archive chunk: {e}")))?
+    {
+        bytes.extend_from_slice(&chunk);
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        on_progress(downloaded, total_bytes);
+    }
 
     verify_and_extract_tar_gz(&bytes, &asset.archive_sha256, stage_dir)?;
     Ok(stage_dir.to_path_buf())
@@ -302,6 +325,40 @@ pub fn spawn_self_update_helper_with_mode(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
+        let current_exe_name = current_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("AetherDesk.exe");
+        let is_dev_tauri_name = current_exe_name.eq_ignore_ascii_case("aether-desktop-tauri.exe");
+        let gui_relaunch_path = if is_dev_tauri_name {
+            current_exe.clone()
+        } else {
+            install_dir.join("AetherDesk.exe")
+        };
+        let extra_dev_swap = if is_dev_tauri_name {
+            format!(
+                "$srcGui = Join-Path '{}' 'AetherDesk.exe'\n\
+                 $dstDev = '{}'\n\
+                 if (Test-Path $srcGui) {{\n\
+                   for ($r = 0; $r -lt 12; $r++) {{\n\
+                     try {{ Copy-Item -Force $srcGui $dstDev -ErrorAction Stop; break }} catch {{\n\
+                       if (Test-Path $dstDev) {{\n\
+                         try {{\n\
+                           Remove-Item -Force \"$dstDev.old\" -ErrorAction SilentlyContinue\n\
+                           Move-Item -Force $dstDev \"$dstDev.old\" -ErrorAction Stop\n\
+                           Copy-Item -Force $srcGui $dstDev -ErrorAction Stop\n\
+                           break\n\
+                         }} catch {{ Start-Sleep -Milliseconds 350 }}\n\
+                       }} else {{ Start-Sleep -Milliseconds 350 }}\n\
+                     }}\n\
+                   }}\n\
+                 }}\n",
+                ps_escape(&stage_dir.display().to_string()),
+                ps_escape(&current_exe.display().to_string()),
+            )
+        } else {
+            String::new()
+        };
         let notice_names = UPDATE_NOTICE_FILES
             .map(|name| format!("'{name}'"))
             .join(", ");
@@ -311,8 +368,8 @@ pub fn spawn_self_update_helper_with_mode(
         let relaunch_line = match relaunch_mode {
             UpdateRelaunchMode::Gui => format!(
                 "if (Test-Path '{}') {{ Start-Process -FilePath '{}' }}",
-                ps_escape(&install_dir.join("AetherDesk.exe").display().to_string()),
-                ps_escape(&install_dir.join("AetherDesk.exe").display().to_string()),
+                ps_escape(&gui_relaunch_path.display().to_string()),
+                ps_escape(&gui_relaunch_path.display().to_string()),
             ),
             UpdateRelaunchMode::HeadlessDaemon => format!(
                 "if (-not $hasSvc -and (Test-Path '{}')) {{ Start-Process -WindowStyle Hidden -FilePath '{}' -ArgumentList 'daemon' }}",
@@ -341,6 +398,7 @@ pub fn spawn_self_update_helper_with_mode(
                }}\n\
              }}\n\
              Get-Process -Name 'AetherDesk' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\n\
+             Get-Process -Name 'aether-desktop-tauri' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\n\
              if (-not $hasSvc) {{\n\
                Get-Process -Name 'aether-host' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\n\
              }}\n\
@@ -364,6 +422,7 @@ pub fn spawn_self_update_helper_with_mode(
                  }}\n\
                }}\n\
              }}\n\
+             {extra_dev_swap}\
              foreach ($notice in @({notice_names})) {{\n\
                $src = Join-Path '{notice_stage}' $notice\n\
                if (Test-Path -LiteralPath $src) {{ Copy-Item -LiteralPath $src -Destination (Join-Path '{notice_target}' $notice) -Force }}\n\
@@ -499,7 +558,11 @@ pub fn spawn_self_update_helper_with_mode(
         let notice_target = install_dir.display();
         let script_path = std::env::temp_dir().join(format!("aether-self-update-{pid}.sh"));
         let relaunch = match relaunch_mode {
-            UpdateRelaunchMode::HeadlessDaemon | UpdateRelaunchMode::Gui => format!(
+            UpdateRelaunchMode::Gui => format!(
+                "if [ -x \"{0}/AetherDesk\" ]; then nohup \"{0}/AetherDesk\" </dev/null >/dev/null 2>&1 & elif [ -x \"{0}/aether-host\" ]; then nohup \"{0}/aether-host\" daemon </dev/null >/dev/null 2>&1 & fi",
+                install_dir.display()
+            ),
+            UpdateRelaunchMode::HeadlessDaemon => format!(
                 "nohup \"{}/aether-host\" daemon </dev/null >/dev/null 2>&1 &",
                 install_dir.display()
             ),

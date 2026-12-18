@@ -1,5 +1,7 @@
 import { useAetherStore } from "@aetherdesk/core";
 import { shouldShowPcDeviceInspector } from "@aetherdesk/ui-shared";
+import { Button, Card, Chip } from "@heroui/react";
+import { DownloadSimple, X } from "@phosphor-icons/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -38,6 +40,15 @@ function AetherShell() {
   const appendTaskStreamDelta = useAetherStore((s) => s.appendTaskStreamDelta);
   const enqueueToolApproval = useAetherStore((s) => s.enqueueToolApproval);
   const disconnectViewerSession = useAetherStore((s) => s.disconnectViewerSession);
+  const setSettingsRoleTab = useAetherStore((s) => s.setSettingsRoleTab);
+  const updateInfo = useAetherStore((s) => s.updateInfo);
+  const updateProgress = useAetherStore((s) => s.updateProgress);
+  const updateBusy = useAetherStore((s) => s.updateBusy);
+  const updateDismissedTag = useAetherStore((s) => s.updateDismissedTag);
+  const setUpdateInfo = useAetherStore((s) => s.setUpdateInfo);
+  const setUpdateProgress = useAetherStore((s) => s.setUpdateProgress);
+  const setUpdateBusy = useAetherStore((s) => s.setUpdateBusy);
+  const dismissUpdateTag = useAetherStore((s) => s.dismissUpdateTag);
 
   const [hydrated, setHydrated] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -59,6 +70,7 @@ function AetherShell() {
         disconnectViewerSession();
         if (reason) setViewerError(reason);
       },
+      onUpdateProgress: (progress) => setUpdateProgress(progress),
     });
     return () => unsubscribe?.();
   }, [
@@ -70,7 +82,20 @@ function AetherShell() {
     setLiveTelemetry,
     disconnectViewerSession,
     setViewerError,
+    setUpdateProgress,
   ]);
+
+  // Silent background check for new releases shortly after launch (never blocks startup)
+  useEffect(() => {
+    if (!isTauriRuntime() || !bridge.checkForUpdate) return;
+    const timer = setTimeout(() => {
+      void bridge
+        .checkForUpdate?.()
+        .then((res) => setUpdateInfo(res))
+        .catch(() => undefined);
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [bridge, setUpdateInfo]);
 
   useEffect(() => {
     void (async () => {
@@ -149,6 +174,33 @@ function AetherShell() {
     disconnectViewerSession();
   };
 
+  const handleQuickInstallUpdate = async () => {
+    if (!updateInfo?.update_available || !bridge.installUpdate || updateBusy) return;
+    setActiveTab("settings");
+    setSettingsRoleTab("app");
+    setUpdateBusy(true);
+    try {
+      const outcome = await bridge.installUpdate(updateInfo, (p) => setUpdateProgress(p));
+      setUpdateProgress({
+        stage: outcome.status === "restarting" ? "restarting" : "installing",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: 100,
+        message: outcome.message,
+      });
+    } catch (err) {
+      setUpdateProgress({
+        stage: "error",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: null,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
   // Full-Window App-Wide Immersive Remote Mode (hides TitleBar, Sidebar, Workbench, Inspector!)
   if (activeViewer) {
     return (
@@ -192,6 +244,40 @@ function AetherShell() {
         <SidebarNav bridge={bridge} onOpenSafetyOrb={() => setSafetyOrbOpen(true)} />
 
         <main className="aether-scroll min-w-0 flex-1 overflow-y-auto px-[20px] py-[18px]">
+          {updateInfo?.update_available && updateDismissedTag !== updateInfo.latest_tag ? (
+            <Card className="border-ad-accent/35 bg-ad-accent-soft/45 mb-[14px] flex flex-row items-center justify-between gap-[12px] rounded-[14px] border px-[14px] py-[10px]">
+              <div className="flex min-w-0 flex-1 items-center gap-[10px]">
+                <Chip size="sm" variant="soft" color="accent">
+                  <Chip.Label>发现新版本 {updateInfo.latest_tag}</Chip.Label>
+                </Chip>
+                <span className="text-ad-fg truncate text-[12.5px]">
+                  {updateProgress?.stage === "downloading" || updateProgress?.stage === "verifying"
+                    ? updateProgress.message
+                    : `当前 v${updateInfo.current_version}，支持 SHA-256 校验后应用内一键原地升级`}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-[6px]">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  isDisabled={updateBusy}
+                  onPress={() => void handleQuickInstallUpdate()}
+                >
+                  <DownloadSimple size={14} weight="regular" />
+                  {updateBusy ? "正在升级…" : "立即应用内升级"}
+                </Button>
+                <Button
+                  isIconOnly
+                  size="sm"
+                  variant="ghost"
+                  aria-label="稍后提醒更新"
+                  onPress={() => dismissUpdateTag(updateInfo.latest_tag)}
+                >
+                  <X size={14} weight="regular" />
+                </Button>
+              </div>
+            </Card>
+          ) : null}
           {normalizedRoute === "workbench" ? (
             <WorkbenchView bridge={bridge} onOpenPairModal={() => setPairModalOpen(true)} />
           ) : null}
