@@ -8,6 +8,9 @@
 //! - Hot-paths kept native: hardware video decode (`aether-desk-runtime` / `aether-media`),
 //!   binary IPC frame drain (`tauri::ipc::Response`), real QUIC Host/Viewer/A2A Agent Hub.
 
+#[cfg(windows)]
+mod install_version;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1516,6 +1519,10 @@ fn main() {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            #[cfg(windows)]
+            if let Err(error) = install_version::sync() {
+                tracing::warn!(%error, "could not refresh per-user installation version");
+            }
             if should_start_gateway {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

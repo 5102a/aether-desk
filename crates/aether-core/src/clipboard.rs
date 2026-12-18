@@ -3,7 +3,7 @@
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::time::Duration;
@@ -44,38 +44,62 @@ fn hash_image(width: u32, height: u32, rgba: &[u8]) -> [u8; 32] {
 
 #[allow(dead_code)]
 enum ClipboardCmd {
-    ApplyRemote(Box<ControlMessage>),
+    Refresh,
+    ApplyRemote(usize, Box<ControlMessage>),
     Stop,
 }
 
 /// Handle to a background OS clipboard sync thread (`arboard` runs on a dedicated thread so
 /// native Win32/AppKit clipboard calls never stall Tokio async workers).
 pub struct ClipboardSyncHandle {
-    enabled: Arc<AtomicBool>,
+    // Odd generations are enabled. Never reuse queued updates after a disable/enable cycle.
+    generation: Arc<AtomicUsize>,
     cmd_tx: std::sync::mpsc::Sender<ClipboardCmd>,
 }
 
 impl ClipboardSyncHandle {
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        let mut current = self.generation.load(Ordering::Acquire);
+        while (current & 1 == 1) != enabled {
+            match self.generation.compare_exchange_weak(
+                current,
+                current.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let _ = self.cmd_tx.send(ClipboardCmd::Refresh);
+                    break;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn is_current(&self, generation: usize) -> bool {
+        generation & 1 == 1 && self.generation.load(Ordering::Acquire) == generation
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.generation.load(Ordering::Acquire) & 1 == 1
     }
 
     /// Apply a remote `ClipboardText` or `ClipboardImage` message to the local OS clipboard
     /// while recording its BLAKE3 hash to prevent echo loops.
     pub fn apply_remote(&self, msg: ControlMessage) {
-        if !self.is_enabled() {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation & 1 == 0 {
             return;
         }
-        let _ = self.cmd_tx.send(ClipboardCmd::ApplyRemote(Box::new(msg)));
+        let _ = self
+            .cmd_tx
+            .send(ClipboardCmd::ApplyRemote(generation, Box::new(msg)));
     }
 }
 
 impl Drop for ClipboardSyncHandle {
     fn drop(&mut self) {
+        self.set_enabled(false);
         let _ = self.cmd_tx.send(ClipboardCmd::Stop);
     }
 }
@@ -85,92 +109,142 @@ impl Drop for ClipboardSyncHandle {
 /// Outgoing local clipboard changes are emitted to `outbound_tx` (`ControlMessage::ClipboardText`
 /// or `ControlMessage::ClipboardImage`). Initial clipboard contents at startup are hashed without
 /// being sent so connecting never overwrites the remote peer's existing clipboard.
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub fn spawn_clipboard_sync(
-    initial_enabled: bool,
-    _outbound_tx: mpsc::Sender<ControlMessage>,
-) -> ClipboardSyncHandle {
-    let enabled = Arc::new(AtomicBool::new(initial_enabled));
-    let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<ClipboardCmd>();
-    ClipboardSyncHandle { enabled, cmd_tx }
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn spawn_clipboard_sync(
     initial_enabled: bool,
     outbound_tx: mpsc::Sender<ControlMessage>,
 ) -> ClipboardSyncHandle {
-    let enabled = Arc::new(AtomicBool::new(initial_enabled));
-    let enabled_thread = Arc::clone(&enabled);
+    spawn_worker(initial_enabled, outbound_tx, |_, msg| msg)
+}
+
+/// Preserve the generation across backpressure until the transport is ready.
+pub fn spawn_tagged_clipboard_sync(
+    initial_enabled: bool,
+    outbound_tx: mpsc::Sender<(usize, ControlMessage)>,
+) -> ClipboardSyncHandle {
+    spawn_worker(initial_enabled, outbound_tx, |generation, msg| {
+        (generation, msg)
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn spawn_worker<T>(
+    initial_enabled: bool,
+    _outbound_tx: mpsc::Sender<T>,
+    _wrap: fn(usize, ControlMessage) -> T,
+) -> ClipboardSyncHandle {
+    let generation = Arc::new(AtomicUsize::new(usize::from(initial_enabled)));
+    let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel::<ClipboardCmd>();
+    ClipboardSyncHandle { generation, cmd_tx }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn spawn_worker<T: Send + 'static>(
+    initial_enabled: bool,
+    outbound_tx: mpsc::Sender<T>,
+    wrap: fn(usize, ControlMessage) -> T,
+) -> ClipboardSyncHandle {
+    let generation = Arc::new(AtomicUsize::new(usize::from(initial_enabled)));
+    let worker_generation = Arc::clone(&generation);
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<ClipboardCmd>();
 
     let _ = std::thread::Builder::new()
         .name("aether-clipboard-sync".to_string())
         .spawn(move || {
-            let mut board = match arboard::Clipboard::new() {
-                Ok(b) => b,
-                Err(e) => {
-                    debug!(error = %e, "OS clipboard unavailable; clipboard sync inactive");
-                    return;
-                }
-            };
-
-            let mut last_hash: Option<[u8; 32]> = snapshot_current_hash(&mut board);
+            let mut active = None;
             let poll_interval = Duration::from_millis(400);
-
             loop {
-                match cmd_rx.recv_timeout(poll_interval) {
+                let generation = worker_generation.load(Ordering::Acquire);
+                if generation & 1 == 0 {
+                    active = None;
+                } else if !matches!(active, Some((current, _, _)) if current == generation) {
+                    // Treat contents copied while disabled like contents present at startup.
+                    let mut board = match arboard::Clipboard::new() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            debug!(error = %e, "OS clipboard unavailable; retrying");
+                            match cmd_rx.recv_timeout(poll_interval) {
+                                Ok(ClipboardCmd::Stop)
+                                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                _ => continue,
+                            }
+                        }
+                    };
+                    if worker_generation.load(Ordering::Acquire) != generation {
+                        continue;
+                    }
+                    let baseline = snapshot_current_hash(&mut board);
+                    active = Some((generation, board, baseline));
+                }
+
+                let cmd = match cmd_rx.recv_timeout(poll_interval) {
                     Ok(ClipboardCmd::Stop)
-                    | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        break;
+                    | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(ClipboardCmd::Refresh) => continue,
+                    Ok(ClipboardCmd::ApplyRemote(epoch, msg)) if epoch == generation => Some(msg),
+                    Ok(ClipboardCmd::ApplyRemote(..)) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                };
+                let Some((_, board, last_hash)) = active.as_mut() else {
+                    continue;
+                };
+                if worker_generation.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                if outbound_tx.is_closed() {
+                    break;
+                }
+                if last_hash.is_err() {
+                    // Never publish the first readable value after a transient failure.
+                    *last_hash = snapshot_current_hash(board);
+                    if cmd.is_none() {
+                        continue;
                     }
-                    Ok(ClipboardCmd::ApplyRemote(msg)) => {
-                        apply_remote_message(&mut board, &msg, &mut last_hash);
-                        // Drain any queued remote updates before polling local state.
-                        while let Ok(next) = cmd_rx.try_recv() {
-                            match next {
-                                ClipboardCmd::Stop => return,
-                                ClipboardCmd::ApplyRemote(m) => {
-                                    apply_remote_message(&mut board, &m, &mut last_hash);
-                                }
-                            }
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if !enabled_thread.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        if outbound_tx.is_closed() {
-                            break;
-                        }
-                        if let Some((hash, msg)) = poll_local_change(&mut board, last_hash) {
-                            last_hash = Some(hash);
-                            if outbound_tx.try_send(msg).is_err() && outbound_tx.is_closed() {
-                                break;
-                            }
-                        }
+                }
+                let Ok(baseline) = last_hash else { continue };
+                if let Some(msg) = cmd {
+                    apply_remote_message(board, &msg, baseline, || {
+                        worker_generation.load(Ordering::Acquire) == generation
+                    });
+                } else if let Some((hash, msg)) = poll_local_change(board, *baseline) {
+                    if worker_generation.load(Ordering::Acquire) == generation
+                        && outbound_tx.try_send(wrap(generation, msg)).is_ok()
+                    {
+                        *baseline = Some(hash);
                     }
                 }
             }
         });
 
-    ClipboardSyncHandle { enabled, cmd_tx }
+    ClipboardSyncHandle { generation, cmd_tx }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn snapshot_current_hash(board: &mut arboard::Clipboard) -> Option<[u8; 32]> {
-    if let Ok(text) = board.get_text() {
-        if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-            return Some(hash_text(&text));
+fn snapshot_current_hash(
+    board: &mut arboard::Clipboard,
+) -> Result<Option<[u8; 32]>, arboard::Error> {
+    match board.get_text() {
+        Ok(text) if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES => {
+            return Ok(Some(hash_text(&text)))
         }
-    }
-    if let Ok(img) = board.get_image() {
-        let pixels = img.width.saturating_mul(img.height);
-        if pixels > 0 && pixels <= MAX_CLIPBOARD_IMAGE_PIXELS {
-            return Some(hash_image(img.width as u32, img.height as u32, &img.bytes));
+        Ok(_) => {}
+        Err(arboard::Error::ContentNotAvailable) => {
+            #[cfg(windows)]
+            if aether_platform::has_clipboard_text() {
+                // arboard also maps a failed get_string to ContentNotAvailable.
+                return Err(arboard::Error::ContentNotAvailable);
+            }
         }
+        Err(err) => return Err(err),
     }
-    None
+    match board.get_image() {
+        Ok(img) => {
+            let pixels = img.width.saturating_mul(img.height);
+            Ok((pixels > 0 && pixels <= MAX_CLIPBOARD_IMAGE_PIXELS)
+                .then(|| hash_image(img.width as u32, img.height as u32, &img.bytes)))
+        }
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -217,6 +291,7 @@ fn apply_remote_message(
     board: &mut arboard::Clipboard,
     msg: &ControlMessage,
     last_hash: &mut Option<[u8; 32]>,
+    still_current: impl Fn() -> bool,
 ) {
     match msg {
         ControlMessage::ClipboardText(text) => {
@@ -227,7 +302,8 @@ fn apply_remote_message(
             if *last_hash == Some(h) {
                 return;
             }
-            if board.set_text(text.clone()).is_ok() {
+            let value = text.clone();
+            if still_current() && board.set_text(value).is_ok() {
                 *last_hash = Some(h);
                 debug!(bytes = text.len(), "applied remote clipboard text");
             }
@@ -251,7 +327,7 @@ fn apply_remote_message(
                 height: h_px as usize,
                 bytes: Cow::Owned(rgba),
             };
-            if board.set_image(img_data).is_ok() {
+            if still_current() && board.set_image(img_data).is_ok() {
                 *last_hash = Some(h);
                 debug!(width = w, height = h_px, "applied remote clipboard image");
             }
@@ -263,6 +339,28 @@ fn apply_remote_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_toggle_invalidates_pending_updates_only_on_real_transitions() {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let sync = ClipboardSyncHandle {
+            generation: Arc::new(AtomicUsize::new(0)),
+            cmd_tx,
+        };
+        sync.apply_remote(ControlMessage::ClipboardText("disabled".into()));
+        assert!(cmd_rx.try_recv().is_err());
+        sync.set_enabled(true);
+        sync.set_enabled(true);
+        assert!(matches!(cmd_rx.try_recv(), Ok(ClipboardCmd::Refresh)));
+        sync.apply_remote(ControlMessage::ClipboardText("old".into()));
+        sync.set_enabled(false);
+        sync.set_enabled(true);
+        let Ok(ClipboardCmd::ApplyRemote(previous, _)) = cmd_rx.try_recv() else {
+            panic!("expected a queued clipboard message");
+        };
+        assert!(!sync.is_current(previous));
+        assert!(sync.is_enabled());
+    }
 
     #[test]
     fn clipboard_qoi_rgba_payload_roundtrips_with_alpha_and_stable_hash() {

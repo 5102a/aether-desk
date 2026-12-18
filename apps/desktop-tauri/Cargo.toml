@@ -2,7 +2,7 @@
 
 [package]
 name = "aether-desktop-tauri"
-version = "0.8.3"
+version = "0.8.4"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
@@ -21,6 +21,9 @@ tauri = { version = "2", features = ["tray-icon"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

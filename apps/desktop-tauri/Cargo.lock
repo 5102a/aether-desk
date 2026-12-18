@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aether-core"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "aether-media",
  "aether-platform",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "aether-desk-runtime"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "aether-core",
  "anyhow",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "aether-desktop-tauri"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "aether-core",
  "aether-desk-runtime",
@@ -100,11 +100,12 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "winreg 0.56.0",
 ]
 
 [[package]]
 name = "aether-media"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "aether-protocol",
  "bytes",
@@ -114,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "aether-platform"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "aether-media",
  "aether-protocol",
@@ -128,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "aether-protocol"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "bytes",
  "postcard",
@@ -138,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "aether-transport"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "aether-protocol",
  "blake3",
