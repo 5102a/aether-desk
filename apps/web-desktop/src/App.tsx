@@ -23,6 +23,13 @@ import { WorkbenchView } from "./views/WorkbenchView";
 const queryClient = new QueryClient();
 
 function AetherShell() {
+  const [viewerNotice, setViewerNotice] = useState("");
+  const [privacyActive, setPrivacyActive] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!viewerNotice) return;
+    const timer = window.setTimeout(() => setViewerNotice(""), 7000);
+    return () => window.clearTimeout(timer);
+  }, [viewerNotice]);
   const bridge = useMemo(() => createDesktopRuntimeBridge(), []);
   const config = useAetherStore((s) => s.config);
   const activeTab = useAetherStore((s) => s.activeTab);
@@ -68,11 +75,27 @@ function AetherShell() {
         setViewerError(null);
         setActiveViewer(info);
       },
+      onViewerPrivacy: (status) => {
+        setPrivacyActive(status.active);
+        setViewerNotice(
+          status.error ||
+            (status.active
+              ? status.blocking_local_input
+                ? "防窥已开启，本机键鼠已锁定"
+                : "防窥已开启"
+              : "防窥已关闭"),
+        );
+      },
+      onViewerNotice: ({ message }) => setViewerNotice(message),
       onViewerDisplays: (displays) => updateActiveViewerDisplays(displays),
       onViewerTelemetry: (telemetry) => setLiveTelemetry(telemetry),
       onViewerDisconnected: (reason) => {
+        setViewerNotice("");
+        setPrivacyActive(null);
         disconnectViewerSession();
-        if (reason) setViewerError(reason);
+        setControlCenterOpen(false);
+        if (reason && reason !== "已主动断开连接" && reason !== "已取消连接")
+          setViewerError(reason);
       },
       onUpdateProgress: (progress) => setUpdateProgress(progress),
     });
@@ -185,8 +208,6 @@ function AetherShell() {
 
   const handleForceDisconnectHost = async () => {
     await bridge.hostDisconnectActivePeer?.();
-    await bridge.disconnectViewer();
-    disconnectViewerSession();
   };
 
   const handleQuickInstallUpdate = async () => {
@@ -221,6 +242,9 @@ function AetherShell() {
     return (
       <>
         <ImmersiveRemoteView
+          privacyActive={privacyActive}
+          viewerNotice={viewerNotice}
+          inputBlocked={controlCenterOpen || safetyOrbOpen}
           bridge={bridge}
           onOpenControlCenter={() => setControlCenterOpen(true)}
           onOpenSafetyOrb={() => setSafetyOrbOpen(true)}

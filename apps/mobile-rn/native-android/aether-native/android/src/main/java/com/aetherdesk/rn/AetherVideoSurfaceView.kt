@@ -4,18 +4,77 @@ import android.content.Context
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.widget.FrameLayout
 import com.aetherdesk.sdk.AetherMouseButton
 import com.facebook.react.uimanager.SimpleViewManager
 import com.facebook.react.uimanager.ThemedReactContext
 import com.facebook.react.uimanager.annotations.ReactProp
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+
+internal data class VideoViewport(val left: Int, val top: Int, val width: Int, val height: Int)
+
+internal fun fitVideo(w: Int, h: Int, videoWidth: Int, videoHeight: Int): VideoViewport {
+    val scale = minOf(w.toDouble() / videoWidth.coerceAtLeast(1), h.toDouble() / videoHeight.coerceAtLeast(1))
+    val width = (videoWidth * scale).roundToInt().coerceIn(0, w)
+    val height = (videoHeight * scale).roundToInt().coerceIn(0, h)
+    return VideoViewport((w - width) / 2, (h - height) / 2, width, height)
+}
+
+// RN owns the outer bounds. Only the actual image receives touches, in surface-local coordinates.
+class AetherVideoSurfaceView(context: Context) : FrameLayout(context) {
+    private val video = VideoSurface(context)
+    private val slot = AetherRuntimeHolder.getMainSlot(context)
+    private var resizeJob: Job? = null
+    var touchMode: String
+        get() = video.touchMode
+        set(value) { video.touchMode = value }
+
+    init { addView(video) }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        resizeJob = CoroutineScope(Dispatchers.Main.immediate).launch {
+            slot.state.map { it.displayWidth to it.displayHeight }.distinctUntilChanged().collect {
+                layoutVideo()
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        resizeJob?.cancel()
+        resizeJob = null
+        super.onDetachedFromWindow()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        layoutVideo()
+    }
+
+    private fun layoutVideo() {
+        if (width <= 0 || height <= 0) return
+        val state = slot.state.value
+        val box = fitVideo(width, height, state.displayWidth, state.displayHeight)
+        video.measure(
+            MeasureSpec.makeMeasureSpec(box.width, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(box.height, MeasureSpec.EXACTLY),
+        )
+        video.layout(box.left, box.top, box.left + box.width, box.top + box.height)
+    }
+}
 
 /**
  * Zero-copy native hardware decoder [SurfaceView] wired straight to `:aether-client-sdk`'s
  * [com.aetherdesk.sdk.AetherStreamSlot] (`MediaCodec -> Surface`) with native touch-to-pointer
  * hot-path (supporting both `trackpad` relative cursor and `direct` absolute mapping).
  */
-class AetherVideoSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+private class VideoSurface(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     var touchMode: String = "trackpad"
 
     private var downX = 0f
@@ -49,6 +108,7 @@ class AetherVideoSurfaceView(context: Context) : SurfaceView(context), SurfaceHo
         val h = height.coerceAtLeast(1).toFloat()
 
         if (event.pointerCount >= 2) {
+            moved = true
             val avgY = (event.getY(0) + event.getY(1)) * 0.5f
             when (event.actionMasked) {
                 MotionEvent.ACTION_POINTER_DOWN -> twoFingerLastY = avgY
@@ -73,6 +133,7 @@ class AetherVideoSurfaceView(context: Context) : SurfaceView(context), SurfaceHo
                 moved = false
                 if (touchMode == "direct") {
                     val (nx, ny) = slot.mapViewportPoint(event.x, event.y, w, h)
+                    slot.sendPointerMove(nx, ny)
                     slot.sendMouseButton(nx, ny, AetherMouseButton.LEFT, true)
                 }
             }

@@ -10,10 +10,10 @@ import {
   XIcon,
 } from "phosphor-react-native";
 import { useMemo, useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { Alert, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { type MobileSheetKind, MobileSheetsHost } from "../src/components/MobileSheets";
-import { getMobileRuntimeBridge } from "../src/native/AetherNativeBridge";
+import { getMobileRuntimeBridge, mobileSessionStats } from "../src/native/AetherNativeBridge";
 import { useMobileTheme } from "../src/theme/useMobileTheme";
 
 /**
@@ -24,8 +24,9 @@ import { useMobileTheme } from "../src/theme/useMobileTheme";
 export default function MobileSessionsScreen() {
   const { isDark, palette } = useMobileTheme();
   const bridge = useMemo(() => getMobileRuntimeBridge(), []);
+  const telemetry = useAetherStore((s) => s.liveTelemetry);
   const suspendedSessions = useAetherStore((s) => s.suspendedSessions);
-  const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
+  const resumeViewerSession = useAetherStore((s) => s.resumeViewerSession);
   const closeSuspendedSession = useAetherStore((s) => s.closeSuspendedSession);
   const [activeSheet, setActiveSheet] = useState<MobileSheetKind>(null);
 
@@ -59,12 +60,18 @@ export default function MobileSessionsScreen() {
                   )}
                   <Chip.Label className="text-[11px]">{pod.badge}</Chip.Label>
                 </Chip>
-                <Text className="text-ad-muted text-[11px]">{pod.meta}</Text>
+                <Text className="text-ad-muted text-[11px]">
+                  {pod.kind === "remote" ? mobileSessionStats(telemetry) : pod.meta}
+                </Text>
               </View>
 
               <View>
                 <Text className="text-ad-fg text-[14px] font-semibold">{pod.title}</Text>
-                <Text className="text-ad-muted mt-[2px] text-[11.5px]">{pod.subtitle}</Text>
+                <Text className="text-ad-muted mt-[2px] text-[11.5px]">
+                  {pod.kind === "remote" && pod.sessionInfo
+                    ? `${pod.sessionInfo.codec} · ${pod.sessionInfo.display_width}×${pod.sessionInfo.display_height}`
+                    : pod.subtitle}
+                </Text>
               </View>
 
               <View className="flex-row gap-[8px]">
@@ -73,8 +80,7 @@ export default function MobileSessionsScreen() {
                   variant="primary"
                   onPress={() => {
                     if (pod.kind === "remote" && pod.sessionInfo) {
-                      setActiveViewer(pod.sessionInfo);
-                      router.navigate("/");
+                      if (resumeViewerSession(pod.hostId)) router.navigate("/");
                     } else {
                       router.navigate("/agents");
                     }
@@ -90,9 +96,15 @@ export default function MobileSessionsScreen() {
                 <Button
                   size="md"
                   variant="danger-soft"
-                  onPress={() => {
+                  onPress={async () => {
                     if (pod.kind === "remote") {
-                      void bridge.disconnectViewer();
+                      try {
+                        await bridge.disconnectViewer();
+                        useAetherStore.getState().disconnectViewerSession();
+                      } catch (error) {
+                        Alert.alert("断开失败", String(error));
+                      }
+                      return;
                     }
                     closeSuspendedSession(pod.id);
                   }}

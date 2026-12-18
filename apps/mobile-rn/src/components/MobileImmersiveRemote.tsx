@@ -9,7 +9,7 @@ import {
   SlidersHorizontalIcon,
 } from "phosphor-react-native";
 import { useState } from "react";
-import { Platform, Text, View } from "react-native";
+import { Alert, Platform, Text, View } from "react-native";
 import { MONO_TEXT_STYLE, useMobileTheme } from "../theme/useMobileTheme";
 import { NativeVideoCanvas } from "./NativeVideoCanvas";
 
@@ -43,20 +43,34 @@ export function MobileImmersiveRemote({
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [textDraft, setTextDraft] = useState("");
 
+  const [switching, setSwitching] = useState(false);
+  const viewOnly = useAetherStore(
+    (s) =>
+      s.config.saved_hosts.find((h) => h.id === viewer?.host_id)?.viewer_overrides?.view_only ??
+      false,
+  );
   if (!viewer) return null;
+  const reportFailure = (error: unknown) => Alert.alert("远控操作失败", String(error));
 
-  const handleSendText = () => {
+  const handleSendText = async () => {
     const payload = textDraft;
     if (!payload) return;
-    setTextDraft("");
-    void bridge.sendText?.(payload);
+    if (viewOnly || !bridge.sendText) return;
+    try {
+      await bridge.sendText(payload);
+      setTextDraft((current) => (current === payload ? "" : current));
+    } catch (error) {
+      reportFailure(error);
+    }
   };
 
   return (
     <View className="flex-1 gap-[10px]">
       {/* Always-Dark Native Video Surface + Floating Pill Top Controls */}
-      <View className="relative min-h-[380px] flex-1 overflow-hidden rounded-[16px] border border-white/15 bg-[#08101e]">
-        <NativeVideoCanvas sessionHostName={viewer.host_name} touchMode={mobileTouchMode} />
+      <View className="relative min-h-0 flex-1 overflow-hidden rounded-[16px] border border-white/15 bg-[#08101e]">
+        <View className="flex-1" pointerEvents={viewOnly ? "none" : "auto"}>
+          <NativeVideoCanvas sessionHostName={viewer.host_name} touchMode={mobileTouchMode} />
+        </View>
 
         {/* Top Floating Capsule Pill */}
         <Surface
@@ -81,9 +95,19 @@ export function MobileImmersiveRemote({
                   key={disp.id}
                   size="sm"
                   variant={active ? "secondary" : "ghost"}
-                  onPress={() => {
-                    setActiveDisplayIndex(idx);
-                    void bridge.selectDisplay?.(disp.id);
+                  isDisabled={switching}
+                  onPress={async () => {
+                    if (!bridge.selectDisplay || switching) return;
+                    setSwitching(true);
+                    try {
+                      await bridge.selectDisplay(disp.id);
+                      if (useAetherStore.getState().activeViewer === viewer)
+                        setActiveDisplayIndex(idx);
+                    } catch (error) {
+                      reportFailure(error);
+                    } finally {
+                      setSwitching(false);
+                    }
                   }}
                   className={
                     active
@@ -126,7 +150,7 @@ export function MobileImmersiveRemote({
             <Text style={MONO_TEXT_STYLE} className="text-[10px] font-medium text-emerald-400">
               {liveTelemetry
                 ? `${liveTelemetry.path_mode === "RelayFallback" ? "QUIC Relay" : "UDP P2P"} · ${liveTelemetry.rtt_ms.toFixed(1)} ms`
-                : "QUIC E2EE · 连接就绪"}
+                : "已连接"}
             </Text>
             <Text style={MONO_TEXT_STYLE} className="text-[10px] font-medium text-slate-200">
               {liveTelemetry
@@ -135,15 +159,15 @@ export function MobileImmersiveRemote({
             </Text>
             <Text style={MONO_TEXT_STYLE} className="text-[9.5px] font-normal text-slate-400">
               {liveTelemetry
-                ? `${viewer.codec} HW · ${liveTelemetry.packet_loss_pct.toFixed(1)}% 丢包`
-                : `${viewer.codec} HW · 零拷贝硬解`}
+                ? `${viewer.codec} · ${liveTelemetry.packet_loss_pct.toFixed(1)}% 丢包`
+                : `${viewer.codec}`}
             </Text>
           </Surface>
         ) : null}
       </View>
 
       {/* Optional Remote Text Input Bar */}
-      {keyboardOpen ? (
+      {keyboardOpen && !viewOnly ? (
         <View className="flex-row items-center gap-[6px]">
           <Input
             value={textDraft}
@@ -169,7 +193,8 @@ export function MobileImmersiveRemote({
         <Button
           size="sm"
           variant="secondary"
-          onPress={() => void bridge.sendVirtualShortcut?.("esc")}
+          isDisabled={viewOnly}
+          onPress={() => void bridge.sendVirtualShortcut?.("esc").catch(reportFailure)}
           className="h-[44px] flex-1 flex-col items-center justify-center rounded-[10px] px-[4px]"
         >
           <Button.Label className="text-[11px] font-medium">Esc</Button.Label>
@@ -177,7 +202,8 @@ export function MobileImmersiveRemote({
         <Button
           size="sm"
           variant="secondary"
-          onPress={() => void bridge.sendVirtualShortcut?.("alt_tab")}
+          isDisabled={viewOnly}
+          onPress={() => void bridge.sendVirtualShortcut?.("alt_tab").catch(reportFailure)}
           className="h-[44px] flex-1 flex-col items-center justify-center rounded-[10px] px-[4px]"
         >
           <Button.Label className="text-[11px] font-medium">
@@ -187,17 +213,19 @@ export function MobileImmersiveRemote({
         <Button
           size="sm"
           variant="primary"
+          isDisabled={viewOnly}
           onPress={toggleMobileTouchMode}
           className="h-[44px] flex-1 flex-col items-center justify-center gap-[2px] rounded-[10px] px-[4px]"
         >
           <HandPointingIcon size={14} weight="regular" color="#FFFFFF" />
           <Button.Label className="text-[10px] font-medium text-white">
-            {mobileTouchMode === "trackpad" ? "触控板" : "直点"}
+            {viewOnly ? "仅观看" : mobileTouchMode === "trackpad" ? "触控板" : "直点"}
           </Button.Label>
         </Button>
         <Button
           size="sm"
           variant={keyboardOpen ? "primary" : "secondary"}
+          isDisabled={viewOnly}
           onPress={() => setKeyboardOpen((v) => !v)}
           className="h-[44px] flex-1 flex-col items-center justify-center gap-[2px] rounded-[10px] px-[4px]"
         >

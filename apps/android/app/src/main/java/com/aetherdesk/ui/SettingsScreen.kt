@@ -28,6 +28,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +46,7 @@ import com.aetherdesk.data.ToastTone
 import com.aetherdesk.data.TouchInputMode
 import com.aetherdesk.ffi.sdkVersion
 import com.aetherdesk.host.AetherAccessibilityService
+import com.aetherdesk.host.AetherHostProjectionService
 import com.aetherdesk.theme.AetherMonoFont
 import com.aetherdesk.theme.AetherSpacing
 import com.aetherdesk.theme.AetherWeights
@@ -142,7 +144,7 @@ fun SettingsScreen(
                         tint = if (hostUi.projectionActive) c.success else c.warning,
                         bg = if (hostUi.projectionActive) c.successSoft else c.warningSoft,
                     )
-                    val accessibilityOn = AetherAccessibilityService.connectedState || hostUi.accessibilityActive
+                    val accessibilityOn by AetherAccessibilityService.connectedState.collectAsState()
                     StatusPill(
                         text = if (accessibilityOn) "远程触控已开启" else "未开无障碍触控",
                         tint = if (accessibilityOn) c.success else c.warning,
@@ -157,7 +159,7 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                         onClick = {
                             val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                            projectionLauncher.launch(mgr.createScreenCaptureIntent())
+                            projectionLauncher.launch(AetherHostProjectionService.consentIntent(mgr))
                         },
                     )
                     SecondaryGlassButton(

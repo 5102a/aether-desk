@@ -10,8 +10,16 @@ export function TelemetryOverlay() {
   const telemetry = useAetherStore((s) => s.liveTelemetry);
   const viewer = useAetherStore((s) => s.activeViewer);
 
-  if (!show || !telemetry) {
-    return null;
+  if (!show || !viewer) return null;
+  if (!telemetry) {
+    return (
+      <aside
+        role="status"
+        className={`fixed right-[18px] bottom-[18px] z-40 text-[11px] text-slate-100 ${telemetryOverlay()}`}
+      >
+        等待会话遥测
+      </aside>
+    );
   }
 
   const rows: Array<[string, string]> = [
@@ -20,7 +28,7 @@ export function TelemetryOverlay() {
       "DELIVERY",
       telemetry.delivery_mode === "P2pDatagramFec" ? "QUIC DG + FEC" : "Cancellable Stream",
     ],
-    ["CODEC", viewer ? `${viewer.codec} · ${viewer.bit_depth} · ${viewer.chroma}` : "HEVC"],
+    ["CODEC", `${viewer.codec} · ${viewer.bit_depth} · ${viewer.chroma}`],
     ["RTT", `${telemetry.rtt_ms.toFixed(1)} ms`],
     ["FPS", `${telemetry.fps.toFixed(0)} fps`],
     ["BITRATE", formatBitrateKbps(telemetry.bitrate_kbps)],

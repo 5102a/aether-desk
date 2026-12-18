@@ -5,6 +5,14 @@ All notable changes to AetherDesk will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-18
+
+### Fixed
+- Request local network access for Android 17 LAN sessions. Show the actual sharing and input permission state, and use a single outline around the expanded pairing card.
+- Connect Android screen sharing and touch controls to the authorized desktop session. Keep unrelated tunnel probes and failed handshakes from interrupting the session.
+- Correct pointer mapping on letterboxed video, release input on focus changes, and restore live preferences when clearing device overrides.
+- Resume or end suspended desktop sessions from the workbench and clear disconnected sessions.
+
 ## [0.8.2] - 2026-12-18
 
 ### Fixed

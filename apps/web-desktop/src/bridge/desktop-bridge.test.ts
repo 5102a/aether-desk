@@ -80,5 +80,12 @@ describe("desktop-bridge (web fallback & helpers)", () => {
     expect(meta.online).toBe(true);
     expect(meta.pathLabel).toBe("UDP P2P");
     expect(meta.rttMs).toBe(3.4);
+    expect(meta).toMatchObject({
+      fps: null,
+      bitrateKbps: null,
+      codecLabel: null,
+      displays: [],
+      status: "探测在线",
+    });
   });
 });

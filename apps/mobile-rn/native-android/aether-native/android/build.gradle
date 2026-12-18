@@ -14,7 +14,8 @@ android {
 
     sourceSets {
         main {
-            java.srcDirs += [file("${sdkRoot}/src/main/java")]
+            java.srcDirs += [file("${sdkRoot}/src/main/java"),
+                             file("${sdkRoot}/../app/src/main/java/com/aetherdesk/host")]
             jniLibs.srcDirs += [file("${sdkRoot}/src/main/jniLibs")]
         }
     }
@@ -32,6 +33,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("com.facebook.react:react-android")
     implementation("androidx.core:core-ktx:1.15.0")
     api("net.java.dev.jna:jna:5.17.0@aar")

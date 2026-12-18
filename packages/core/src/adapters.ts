@@ -85,6 +85,13 @@ export interface RuntimeBridgeEventHandlers {
   onViewerConnected?: (info: ViewerSessionInfo) => void;
   onViewerDisplays?: (displays: DisplayDescriptor[]) => void;
   onViewerTelemetry?: (telemetry: ViewerLiveTelemetry) => void;
+  onViewerPrivacy?: (status: {
+    active: boolean;
+    blocking_local_input: boolean;
+    mode_summary: string;
+    error: string | null;
+  }) => void;
+  onViewerNotice?: (notice: { level: string; message: string }) => void;
   onViewerFrameReady?: () => void;
   onViewerDisconnected?: (reason: string) => void;
   onAgentDelta?: (taskId: string, delta: string) => void;

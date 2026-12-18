@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_core::audit::{
@@ -36,6 +36,7 @@ use aether_core::protocol::media::{
 };
 use aether_core::protocol::tunnel::{
     ExecEvent, ExecRequest, PtyOpenRequest, PtyServerMessage, TunnelCapabilities,
+    TunnelPingRequest, TunnelPingResponse, TunnelStreamKind,
 };
 use aether_core::protocol::wire::{
     decode_datagram_payload, DatagramHeader, DatagramKind, PingProbePayload,
@@ -46,14 +47,14 @@ use aether_core::transport::direct_p2p::DirectPunchPrepared;
 use aether_core::transport::fec::{FecFrameDescriptor, FecReassembler, ReassembleOutcome};
 use aether_core::transport::identity::{load_or_generate_secret_key, parse_endpoint_id};
 use aether_core::transport::iroh_backend::{
-    is_terminal_peer_close, read_uni_channel, AetherConnection, AetherEndpoint,
-    DesktopSessionState, IncomingUniChannel,
+    is_terminal_peer_close, read_framed_message, read_uni_channel, write_framed_message,
+    AetherConnection, AetherEndpoint, DesktopSessionState, IncomingUniChannel,
 };
 use aether_core::transport::session::TransportConfig;
-use aether_core::transport::{EndpointAddr, RelayUrl, SecretKey};
+use aether_core::transport::{EndpointAddr, RelayUrl, SecretKey, TransportError};
 use aether_core::tunnel::{
-    contains_dsr_cursor_query, serve_tunnel_connection, strip_ansi_escapes, ActiveLocalForward,
-    ActiveReverseForward, PtyClientWriter, TunnelClient, TunnelHostContext,
+    contains_dsr_cursor_query, strip_ansi_escapes, ActiveLocalForward, ActiveReverseForward,
+    PtyClientWriter, TunnelClient,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -952,7 +953,12 @@ impl AetherMobileCore {
             transport,
             prevent_sleep: false,
             enable_virtual_display: false,
-            tunnel_capabilities: TunnelCapabilities::default(),
+            tunnel_capabilities: TunnelCapabilities {
+                allow_port_forward: false,
+                allow_lan_forward_targets: false,
+                allow_remote_terminal: false,
+                allow_file_transfer: false,
+            },
         };
         let (stop_tx, stop_rx) = watch::channel(false);
         let shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>> = Arc::new(Mutex::new(None));
@@ -1128,6 +1134,21 @@ pub struct MobileHostSession {
 
 #[uniffi::export]
 impl MobileHostSession {
+    /// Snapshot of the live transport's direct socket addresses, empty before bind or after stop.
+    pub fn direct_addrs(&self) -> Vec<String> {
+        let Ok(guard) = self.shared_endpoint.lock() else {
+            return Vec::new();
+        };
+        let Some(endpoint) = guard.as_ref() else {
+            return Vec::new();
+        };
+        endpoint
+            .endpoint_addr()
+            .ip_addrs()
+            .map(|addr| addr.to_string())
+            .collect()
+    }
+
     /// Feed a hardware-encoded Annex-B H.264 / HEVC frame from Android `MediaCodec` (or iOS
     /// `ReplayKit`) directly to the currently connected Windows/macOS Viewer.
     pub fn push_encoded_video_frame(
@@ -1185,6 +1206,51 @@ impl MobileHostSession {
     }
 }
 
+async fn accept_mobile_peer<F, Fut>(mut accept: F) -> Result<AetherConnection, TransportError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<AetherConnection, TransportError>>,
+{
+    loop {
+        match accept().await {
+            Err(TransportError::Connection(error)) => {
+                // An aborted incoming handshake belongs to one peer, not the listener.
+                warn!(%error, "mobile host incoming handshake failed");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+// Desktop authorization permits liveness checks only. Never dispatch these streams
+// to the general tunnel service, including future operations introduced there.
+async fn serve_mobile_probes(conn: &AetherConnection, device_name: &str) {
+    while let Ok((mut send, mut recv)) = conn.accept_raw_bi().await {
+        let probe = async {
+            let mut tag = [0];
+            if recv.read_exact(&mut tag).await.is_err() || tag[0] != TunnelStreamKind::Ping as u8 {
+                return;
+            }
+            // The only payload is a single u64 timestamp.
+            let Ok(Some(request)) = read_framed_message::<TunnelPingRequest>(&mut recv, 16).await
+            else {
+                return;
+            };
+            let reply = TunnelPingResponse {
+                echoed_client_unix_us: request.client_unix_us,
+                host_unix_us: now_us(),
+                device_name: device_name.to_owned(),
+                os: mobile_os_kind(),
+                privacy_active: false,
+            };
+            let _ = write_framed_message(&mut send, &reply).await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(6), probe).await;
+        let _ = send.finish();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_mobile_host_loop(
     pool: Arc<EndpointPool>,
@@ -1227,13 +1293,7 @@ async fn run_mobile_host_loop(
         },
     );
 
-    let tunnel_ctx = TunnelHostContext::new(
-        host_cfg.device_name.clone(),
-        Arc::new(RwLock::new(host_cfg.tunnel_capabilities)),
-        None,
-    );
     let desktop_gate = Arc::new(tokio::sync::Mutex::new(()));
-    let mut active_desktop_stop: Option<watch::Sender<DesktopSessionState>> = None;
     // The listener may be stopped while outbound windows still own this endpoint.
     let mut inbound = tokio::task::JoinSet::new();
     let (host_lifetime, _) = watch::channel(());
@@ -1244,7 +1304,7 @@ async fn run_mobile_host_loop(
         let conn = tokio::select! {
             biased;
             _ = wait_mobile_stop(&mut stop_rx) => break,
-            accepted = endpoint.accept_authorized() => {
+            accepted = accept_mobile_peer(|| endpoint.accept_authorized()) => {
                 match accepted {
                     Ok(c) => c,
                     Err(e) => {
@@ -1256,41 +1316,35 @@ async fn run_mobile_host_loop(
         };
 
         if conn.is_tunnel() {
-            let peer_id = conn.remote_id().to_string();
-            cb.on_peer_connected(peer_id, "桌面工作台".to_string(), "Desktop".to_string());
-            let ctx_c = tunnel_ctx.clone();
+            // The capture callbacks identify the desktop controller. Concurrent tunnel
+            // probes must never replace that identity between peer and capture callbacks.
+            let name = host_cfg.device_name.clone();
             let mut shutdown = host_lifetime.subscribe();
             inbound.spawn(async move {
                 tokio::select! {
-                    _ = serve_tunnel_connection(conn.clone(), ctx_c) => {},
+                    _ = serve_mobile_probes(&conn, &name) => {},
                     _ = shutdown.changed() => conn.close(0, b"mobile host stopped"),
                 }
             });
             continue;
         }
 
-        if let Some(prev) = active_desktop_stop.take() {
-            let _ = prev.send_if_modified(DesktopSessionState::replace_if_running);
-        }
-        let (sess_stop_tx, sess_stop_rx) = watch::channel(DesktopSessionState::Running);
-        if let Ok(mut g) = active_peer_stop.lock() {
-            *g = Some(sess_stop_tx.clone());
-        }
-        active_desktop_stop = Some(sess_stop_tx);
-
+        let shutdown = host_lifetime.subscribe();
+        let active = Arc::clone(&active_peer_stop);
         let gate_c = Arc::clone(&desktop_gate);
         let cfg_c = host_cfg.clone();
         let video_slot = Arc::clone(&active_video_tx);
         let input_flag = Arc::clone(&input_enabled);
         let cb_c = Arc::clone(&cb);
         inbound.spawn(async move {
-            let _guard = gate_c.lock().await;
             run_mobile_desktop_host_session(
                 conn,
                 cfg_c,
                 screen_w,
                 screen_h,
-                sess_stop_rx,
+                shutdown,
+                active,
+                gate_c,
                 video_slot,
                 input_flag,
                 relay_online,
@@ -1300,14 +1354,16 @@ async fn run_mobile_host_loop(
         });
     }
 
-    if let Some(prev) = active_desktop_stop.take() {
-        let _ = prev.send(DesktopSessionState::Stopped);
+    drop(host_lifetime);
+    if let Ok(mut active) = active_peer_stop.lock() {
+        if let Some(prev) = active.take() {
+            let _ = prev.send(DesktopSessionState::Stopped);
+        }
     }
     if let Ok(mut g) = shared_endpoint.lock() {
         *g = None;
     }
     endpoint.set_allowed_peer_ids(Vec::new());
-    drop(host_lifetime);
     let drained = tokio::time::timeout(Duration::from_secs(5), async {
         while inbound.join_next().await.is_some() {}
     })
@@ -1349,7 +1405,9 @@ async fn run_mobile_desktop_host_session(
     host_cfg: HostConfig,
     screen_w: u32,
     screen_h: u32,
-    mut stop_rx: watch::Receiver<DesktopSessionState>,
+    mut shutdown: watch::Receiver<()>,
+    active_peer_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
+    desktop_gate: Arc<tokio::sync::Mutex<()>>,
     active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
     input_enabled: Arc<AtomicBool>,
     relay_online: bool,
@@ -1373,9 +1431,12 @@ async fn run_mobile_desktop_host_session(
     };
     let session = tokio::select! {
         biased;
-        _ = stop_rx.changed() => {
-            let state = *stop_rx.borrow();
-            conn.close(state.close_code(), b"mobile host session ended");
+        _ = shutdown.changed() => {
+            conn.close(0, b"mobile host stopped");
+            return;
+        }
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            conn.close(1, b"desktop handshake timeout");
             return;
         }
         result = host_perform_handshake(&conn, &host_cfg, &host_caps, vec![display], None) => match result {
@@ -1388,6 +1449,27 @@ async fn run_mobile_desktop_host_session(
         },
     };
 
+    // A successful desktop handshake is required before taking ownership. Serialize
+    // the swap with host shutdown, then wait for all old capture/input callbacks.
+    let (stop_tx, mut stop_rx) = watch::channel(DesktopSessionState::Running);
+    {
+        let Ok(mut active) = active_peer_stop.lock() else {
+            return;
+        };
+        if shutdown.has_changed().is_err() {
+            conn.close(0, b"mobile host stopped");
+            return;
+        }
+        if let Some(prev) = active.replace(stop_tx) {
+            prev.send_if_modified(DesktopSessionState::replace_if_running);
+        }
+    }
+    let _guard = desktop_gate.lock().await;
+    let state = *stop_rx.borrow();
+    if state != DesktopSessionState::Running {
+        conn.close(state.close_code(), b"mobile host session ended");
+        return;
+    }
     let peer_id = conn.remote_id().to_string();
     let client_name = session.client_device_name.clone();
     let client_os = os_kind_label(session.client_os);
@@ -1487,13 +1569,15 @@ async fn run_mobile_desktop_host_session(
     let cb_uni = Arc::clone(&cb);
     let gate_uni = Arc::clone(&host_input);
     let input_uni = Arc::clone(&input_enabled);
-    let uni_task = tokio::spawn(async move {
+    let mut input_streams = tokio::task::JoinSet::new();
+    let accept_input = async {
         while let Ok(ch) = conn_uni.accept_uni_channel().await {
+            while input_streams.try_join_next().is_some() {}
             if let IncomingUniChannel::ReliableInput(mut rx) = ch {
                 let cb_in = Arc::clone(&cb_uni);
                 let gate_in = Arc::clone(&gate_uni);
                 let input_in = Arc::clone(&input_uni);
-                tokio::spawn(async move {
+                input_streams.spawn(async move {
                     while let Ok(Some(ev)) = rx.recv().await {
                         let Ok(mut gate) = gate_in.lock() else { break };
                         if !gate.allowed(&input_in)
@@ -1541,7 +1625,8 @@ async fn run_mobile_desktop_host_session(
                 });
             }
         }
-    });
+        std::future::pending::<()>().await;
+    };
 
     // 4. Control stream handler (DirectUpgradeOffer, RequestKeyframe, SystemShortcut).
     let (mut ctrl_tx, mut ctrl_rx) = session.control.split();
@@ -1612,6 +1697,7 @@ async fn run_mobile_desktop_host_session(
     });
 
     tokio::select! {
+        _ = accept_input => {}
         _ = conn.closed() => {}
         _ = stop_rx.changed() => {
             let state = *stop_rx.borrow();
@@ -1626,12 +1712,18 @@ async fn run_mobile_desktop_host_session(
     if let Ok(mut g) = active_video_tx.lock() {
         *g = None;
     }
-    cb.on_capture_stop();
+    // Hold the desktop gate until every old input callback has returned. A detached
+    // stream could otherwise deliver events under the next controller's permissions.
     video_task.abort();
     dg_task.abort();
-    uni_task.abort();
     ctrl_send_task.abort();
     ctrl_recv_task.abort();
+    input_streams.shutdown().await;
+    let _ = tokio::join!(video_task, dg_task, ctrl_send_task, ctrl_recv_task);
+    if let Ok(mut gate) = host_input.lock() {
+        gate.reset(cb.as_ref());
+    }
+    cb.on_capture_stop();
     cb.on_status_changed(
         true,
         relay_online,
@@ -2120,6 +2212,23 @@ async fn run_mobile_viewer_pipeline(
     final_result
 }
 
+fn mobile_viewer_caps() -> ClientCapabilities {
+    // Prefer 8-bit H.264 / HEVC so every Android MediaCodec & Apple VideoToolbox Surface decodes
+    // smoothly with zero 10-bit format mismatch.
+    ClientCapabilities {
+        protocol_version: PROTOCOL_VERSION,
+        os: mobile_os_kind(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+        supported_chroma: vec![ChromaSubsampling::Yuv420],
+        supported_bit_depths: vec![BitDepth::Bit8],
+        supports_still_rgb_refinement: false,
+        max_width: 2560,
+        max_height: 1600,
+        max_fps: 60,
+    }
+}
+
 // reason: internal single-connection mobile viewer cycle sharing router handles across handovers
 #[allow(clippy::too_many_arguments)]
 async fn run_mobile_viewer_single_connection(
@@ -2145,20 +2254,7 @@ async fn run_mobile_viewer_single_connection(
 ) -> anyhow::Result<MobileViewerCycleOutcome> {
     let target_id_text = target_addr.id.to_string();
 
-    // Prefer 8-bit H.264 / HEVC so every Android MediaCodec & Apple VideoToolbox Surface decodes
-    // smoothly with zero 10-bit format mismatch.
-    let caps = ClientCapabilities {
-        protocol_version: PROTOCOL_VERSION,
-        os: mobile_os_kind(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
-        supported_chroma: vec![ChromaSubsampling::Yuv420],
-        supported_bit_depths: vec![BitDepth::Bit8],
-        supports_still_rgb_refinement: false,
-        max_width: 2560,
-        max_height: 1600,
-        max_fps: 60,
-    };
+    let caps = mobile_viewer_caps();
 
     let session = tokio::select! {
         _ = wait_mobile_stop(stop_rx) => {
@@ -3176,6 +3272,194 @@ impl MobileTunnelSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CaptureEvents(mpsc::UnboundedSender<String>);
+
+    impl MobileHostCallback for CaptureEvents {
+        fn on_status_changed(&self, _: bool, _: bool, _: Option<String>, _: String) {}
+        fn on_peer_connected(&self, id: String, _: String, _: String) {
+            self.0.send(id).unwrap();
+        }
+        fn on_capture_start(&self, _: u32, _: u32, _: u16, _: u32) {
+            self.0.send("start".into()).unwrap();
+        }
+        fn on_capture_stop(&self) {
+            self.0.send("stop".into()).unwrap();
+        }
+        fn on_request_keyframe(&self) {}
+        fn on_pointer_event(&self, _: String, _: f32, _: f32, _: String, _: bool, _: f32) {}
+        fn on_key_event(&self, hid: u16, pressed: bool) {
+            self.0.send(format!("{hid}:{pressed}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn tunnel_cannot_replace_capture_peer_and_keys_release_before_handover() {
+        let (rt, pool) = EndpointPool::for_identity(&SecretKey::generate()).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let cfg = TransportConfig::loopback();
+                let first = AetherEndpoint::bind(cfg.clone(), None).await.unwrap();
+                let second = AetherEndpoint::bind(cfg.clone(), None).await.unwrap();
+                let mut transport = cfg;
+                transport.allowed_peer_ids = vec![
+                    first.endpoint_id().to_string(),
+                    second.endpoint_id().to_string(),
+                ];
+                let (stop, rx) = watch::channel(false);
+                let (tx, mut events) = mpsc::unbounded_channel();
+                let shared = Arc::new(Mutex::new(None));
+                let host = tokio::spawn(run_mobile_host_loop(
+                    pool,
+                    HostConfig {
+                        transport,
+                        ..Default::default()
+                    },
+                    720,
+                    1280,
+                    rx,
+                    shared.clone(),
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(CaptureEvents(tx)),
+                ));
+                let addr = loop {
+                    if let Some(ep) = shared.lock().unwrap().as_ref() {
+                        break ep.endpoint_addr();
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let dial = |ep: AetherEndpoint| {
+                    let target = addr.clone();
+                    async move {
+                        let conn = ep.connect(target).await.unwrap();
+                        let session = viewer_perform_handshake(
+                            &conn,
+                            &ViewerConfig::default(),
+                            mobile_viewer_caps(),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                        (conn, session)
+                    }
+                };
+                let (conn, _session) = dial(first.clone()).await;
+                assert_eq!(
+                    events.recv().await.unwrap(),
+                    first.endpoint_id().to_string()
+                );
+                assert_eq!(events.recv().await.unwrap(), "start");
+                let probe = second.connect_tunnel(addr.clone()).await.unwrap();
+                // Send only the operation tag. Denial must precede reading a body or
+                // invoking any file, terminal, forwarding or Agent Hub operation.
+                for kind in [
+                    TunnelStreamKind::Exec,
+                    TunnelStreamKind::PtyShell,
+                    TunnelStreamKind::FilePush,
+                    TunnelStreamKind::FilePull,
+                    TunnelStreamKind::FsList,
+                    TunnelStreamKind::TcpForward,
+                    TunnelStreamKind::AgentRpc,
+                ] {
+                    let (mut send, mut recv) = probe.open_raw_bi().await.unwrap();
+                    send.write_all(&[kind as u8]).await.unwrap();
+                    assert_eq!(recv.read(&mut [0]).await.unwrap(), None, "{kind:?}");
+                }
+                let tunnel = TunnelClient::new(probe);
+                tunnel.ping().await.unwrap();
+                let info_denied = tunnel.info().await.is_err();
+                let version_denied = tunnel.version().await.is_err();
+                tunnel.ping().await.unwrap();
+                tunnel.close();
+                let rejected = second.connect(addr.clone()).await.unwrap();
+                let mut invalid = rejected.open_control_stream().await.unwrap();
+                invalid
+                    .send(&ControlMessage::SetInputMode {
+                        relative_mouse: false,
+                        view_only: true,
+                    })
+                    .await
+                    .unwrap();
+                rejected.closed().await;
+                assert!(
+                    info_denied && version_denied,
+                    "desktop grants must only allow ping"
+                );
+                let mut input = conn.open_reliable_input_stream().await.unwrap();
+                input
+                    .send(&ReliableInputEvent::Key {
+                        hid_usage: 4,
+                        state: KeyState::Pressed,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(events.recv().await.unwrap(), "4:true");
+                let _replacement = dial(second.clone()).await;
+                assert_eq!(events.recv().await.unwrap(), "4:false");
+                assert_eq!(events.recv().await.unwrap(), "stop");
+                assert_eq!(
+                    events.recv().await.unwrap(),
+                    second.endpoint_id().to_string()
+                );
+                assert_eq!(events.recv().await.unwrap(), "start");
+                stop.send(true).unwrap();
+                host.await.unwrap().unwrap();
+                assert_eq!(events.recv().await.unwrap(), "stop");
+                assert!(events.recv().await.is_none());
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn mobile_host_reports_only_live_endpoint_addresses() {
+        let (rt, _pool) = EndpointPool::for_identity(&SecretKey::generate()).unwrap();
+        let host = MobileHostSession {
+            _runtime: rt.clone(),
+            stop_tx: watch::channel(false).0,
+            shared_endpoint: Arc::new(Mutex::new(None)),
+            active_video_tx: Arc::new(Mutex::new(None)),
+            active_peer_stop: Arc::new(Mutex::new(None)),
+            input_enabled: Arc::new(AtomicBool::new(true)),
+            frame_seq: Arc::new(AtomicU32::new(1)),
+        };
+        assert!(host.direct_addrs().is_empty());
+        rt.block_on(async {
+            let endpoint = AetherEndpoint::bind(TransportConfig::loopback(), None)
+                .await
+                .unwrap();
+            let addr = endpoint.endpoint_addr();
+            *host.shared_endpoint.lock().unwrap() = Some(endpoint);
+            let direct = host.direct_addrs();
+            assert!(!direct.is_empty());
+            for socket in direct {
+                let socket = socket.parse::<SocketAddr>().unwrap();
+                assert_ne!(socket.port(), 0);
+                assert!(addr.ip_addrs().any(|bound| *bound == socket));
+            }
+            host.shared_endpoint.lock().unwrap().take();
+            assert!(host.direct_addrs().is_empty());
+        });
+    }
+
+    #[tokio::test]
+    async fn mobile_host_retries_failed_handshake_until_closed() {
+        let mut attempts = 0;
+        let result = accept_mobile_peer(|| {
+            attempts += 1;
+            std::future::ready(Err(if attempts == 1 {
+                TransportError::Connection("interrupted handshake".into())
+            } else {
+                TransportError::EndpointClosed
+            }))
+        })
+        .await;
+        assert!(matches!(result, Err(TransportError::EndpointClosed)));
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn mobile_host_requires_both_local_permission_and_viewer_input_mode() {

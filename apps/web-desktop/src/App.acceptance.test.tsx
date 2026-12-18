@@ -47,6 +47,7 @@ describe("web-desktop Final Edition UI Acceptance", () => {
   it("renders Workbench with pure 36px search titlebar, 2-column preview grid, and right 3-tab Inspector", () => {
     const html = renderToStaticMarkup(<App />);
 
+    expect(html).toContain('role="switch"');
     // Pure 36px chrome with global Ctrl+K search and contextual inspector toggle
     expect(html).toContain("Ctrl+K");
     expect(html).toContain("收起配置");

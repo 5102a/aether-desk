@@ -1,4 +1,4 @@
-import type { QualityPreset } from "@aetherdesk/contracts";
+import type { PerHostViewerOverrides, QualityPreset } from "@aetherdesk/contracts";
 import {
   buildPairUri,
   extractDefaultViewerSettings,
@@ -29,7 +29,7 @@ import {
   SlidersHorizontal,
 } from "@phosphor-icons/react";
 import QRCode from "qrcode";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { DEMO_LOCAL_ENDPOINT_ID } from "../bridge/desktop-bridge";
 import { BrandLogo } from "./BrandLogo";
 
@@ -276,6 +276,47 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
   );
 }
 
+// null explicitly restores the baseline. A preference update is a full snapshot,
+// while privacy and input mode are separate commands with physical side effects.
+export async function applyControlCenterOverride(
+  hostId: string,
+  patch: PerHostViewerOverrides | null,
+  bridge?: Pick<RuntimeBridge, "updateSessionOverrides">,
+) {
+  const store = useAetherStore.getState();
+  const host = store.config.saved_hosts.find((item) => item.id === hostId);
+  if (!host) throw new Error("设备不存在");
+  if (store.activeViewer?.host_id === hostId) {
+    if (!bridge?.updateSessionOverrides) throw new Error("当前会话不支持实时调整");
+    const previous = host.viewer_overrides;
+    const defaults = extractDefaultViewerSettings(store.config);
+    const next = patch ? { ...previous, ...patch } : {};
+    const effective = resolveEffectiveViewerSettings(defaults, next);
+    const preferences: PerHostViewerOverrides = {
+      quality_preset: effective.quality_preset,
+      target_fps: effective.target_fps,
+      enable_audio: effective.enable_audio,
+      enable_clipboard_sync: effective.enable_clipboard_sync,
+    };
+    if (patch ? patch.view_only != null : previous.view_only != null) {
+      preferences.view_only = effective.view_only;
+    }
+    if (
+      patch
+        ? patch.privacy_screen != null
+        : previous.privacy_screen != null && previous.privacy_screen !== defaults.privacy_screen
+    ) {
+      preferences.privacy_screen = effective.privacy_screen;
+    }
+    await bridge.updateSessionOverrides(preferences);
+    if (useAetherStore.getState().activeViewer?.host_id !== hostId) {
+      throw new Error("远控会话已切换，未保存覆写");
+    }
+  }
+  if (patch) store.updateHostViewerOverrides(hostId, patch);
+  else store.clearHostViewerOverrides(hostId);
+}
+
 export function ControlCenterModal({
   bridge,
   open,
@@ -291,8 +332,11 @@ export function ControlCenterModal({
   const immersiveMinimalDot = useAetherStore((s) => s.immersiveMinimalDot);
   const setImmersiveMinimalDot = useAetherStore((s) => s.setImmersiveMinimalDot);
   const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
-  const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
-  const clearHostViewerOverrides = useAetherStore((s) => s.clearHostViewerOverrides);
+  const busy = useRef(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const supported = !activeViewer || !!bridge?.updateSessionOverrides;
+  const disabled = pending || !supported;
 
   const hostId = activeViewer?.host_id ?? selectedHostId ?? config.saved_hosts[0]?.id ?? "";
   const host = config.saved_hosts.find((h) => h.id === hostId);
@@ -304,10 +348,18 @@ export function ControlCenterModal({
   );
   const hasOv = hasAnyHostOverride(host.viewer_overrides);
 
-  const applyOverride = (patch: Partial<typeof host.viewer_overrides>) => {
-    updateHostViewerOverrides(host.id, patch);
-    if (activeViewer && activeViewer.host_id === host.id) {
-      void bridge?.updateSessionOverrides?.({ ...host.viewer_overrides, ...patch });
+  const applyOverride = async (patch: PerHostViewerOverrides | null) => {
+    if (busy.current || !supported) return;
+    busy.current = true;
+    setPending(true);
+    setError("");
+    try {
+      await applyControlCenterOverride(hostId, patch, bridge);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      busy.current = false;
+      setPending(false);
     }
   };
 
@@ -326,8 +378,16 @@ export function ControlCenterModal({
       footer={
         <>
           {hasOv ? (
-            <Button size="sm" variant="secondary" onPress={() => clearHostViewerOverrides(host.id)}>
-              恢复沿用被控默认
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={disabled}
+              onPress={() => void applyOverride(null)}
+            >
+              {host.viewer_overrides.privacy_screen === false &&
+              config.privacy_screensaver.auto_enable_on_connect
+                ? "恢复默认并开启防窥锁定"
+                : "恢复沿用被控默认"}
             </Button>
           ) : (
             <span className="text-ad-muted text-[11.5px]">当前完全沿用被控端默认配置</span>
@@ -345,10 +405,14 @@ export function ControlCenterModal({
         </>
       }
     >
+      {error && (
+        <p role="alert" className="text-danger text-[12px]">
+          {error}
+        </p>
+      )}
+      {!supported && <p className="text-ad-muted text-[12px]">当前会话不支持实时调整</p>}
       <div className="flex items-center justify-between gap-[8px]">
-        <span className="text-ad-muted text-[12px]">
-          修改仅保存于控制端单机覆写记录，绝不篡改被控端原始配置
-        </span>
+        <span className="text-ad-muted text-[12px]">仅在本机保存此设备的偏好</span>
         <Chip size="sm" variant="soft" color={hasOv ? "accent" : "default"}>
           {hasOv ? "单机覆写中" : "被控默认"}
         </Chip>
@@ -374,28 +438,82 @@ export function ControlCenterModal({
       <div className="flex items-center justify-between">
         <span className="text-ad-fg text-[13px]">防窥黑屏（锁定远端物理键鼠）</span>
         <Switch
+          isDisabled={disabled}
           isSelected={eff.privacy_screen}
           onChange={(v) => applyOverride({ privacy_screen: v })}
           aria-label="防窥黑屏"
         >
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
         </Switch>
       </div>
 
       <div className="flex items-center justify-between">
         <span className="text-ad-fg text-[13px]">只读观察模式</span>
         <Switch
+          isDisabled={disabled}
           isSelected={eff.view_only}
           onChange={(v) => applyOverride({ view_only: v })}
           aria-label="只读观察模式"
         >
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
         </Switch>
       </div>
+
+      {supported && (
+        <>
+          {(
+            [
+              ["enable_audio", "远端音频"],
+              ["enable_clipboard_sync", "剪贴板同步"],
+            ] as const
+          ).map(([field, label]) => (
+            <div key={field} className="flex items-center justify-between">
+              <span className="text-ad-fg text-[13px]">{label}</span>
+              <Switch
+                isDisabled={pending}
+                aria-label={label}
+                isSelected={eff[field]}
+                onChange={(value) => void applyOverride({ [field]: value })}
+              >
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
+              </Switch>
+            </div>
+          ))}
+          <div className="flex items-center justify-between gap-[8px]">
+            <span className="text-ad-fg text-[13px]">目标帧率</span>
+            <ToggleButtonGroup
+              size="sm"
+              aria-label="目标帧率"
+              isDisabled={pending}
+              selectionMode="single"
+              disallowEmptySelection
+              selectedKeys={new Set([String(eff.target_fps)])}
+              onSelectionChange={(keys) => {
+                const fps = Number(Array.from(keys)[0]);
+                if ([30, 60, 90, 120].includes(fps)) void applyOverride({ target_fps: fps });
+              }}
+            >
+              {[30, 60, 90, 120].map((fps) => (
+                <ToggleButton className="tabular-telemetry" key={fps} id={String(fps)}>
+                  {fps}
+                </ToggleButton>
+              ))}
+            </ToggleButtonGroup>
+          </div>
+        </>
+      )}
 
       <div className="flex items-center justify-between">
         <span className="text-ad-fg text-[13px]">右下角 8 行鼠标穿透遥测面板</span>
@@ -404,9 +522,11 @@ export function ControlCenterModal({
           onChange={setShowLiveStatsOverlay}
           aria-label="右下角遥测面板"
         >
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
         </Switch>
       </div>
 
@@ -416,6 +536,7 @@ export function ControlCenterModal({
           size="sm"
           selectionMode="single"
           disallowEmptySelection
+          isDisabled={disabled}
           selectedKeys={new Set([eff.quality_preset])}
           onSelectionChange={(keys) => {
             const q = Array.from(keys)[0] as QualityPreset | undefined;
@@ -514,9 +635,11 @@ export function SafetyOrbModal({
           onChange={setShowHostFloatingOrb}
           aria-label="显示 46pt 安全小浮窗"
         >
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
         </Switch>
       </div>
     </AetherModal>

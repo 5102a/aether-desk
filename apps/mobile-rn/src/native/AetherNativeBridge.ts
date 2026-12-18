@@ -22,10 +22,86 @@ import {
   type UpdateCheckResult,
   type UpdateProgressEvent,
 } from "@aetherdesk/core";
-import { Linking, NativeEventEmitter, NativeModules, Platform } from "react-native";
+import {
+  Linking,
+  NativeEventEmitter,
+  NativeModules,
+  PermissionsAndroid,
+  Platform,
+  ToastAndroid,
+} from "react-native";
 import mobileAppJson from "../../app.json";
 
+function isLocalAddress(address: string) {
+  const authority =
+    address
+      .trim()
+      .toLowerCase()
+      .replace(/^[a-z]+:\/\//, "")
+      .split("/")[0] ?? "";
+  const host =
+    (authority.startsWith("[")
+      ? authority.slice(1).split("]")[0]
+      : authority.includes("::")
+        ? authority
+        : authority.split(":")[0]
+    )?.replace(/^::ffff:/, "") ?? "";
+  return (
+    /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.|(?:fc|fd)[a-f0-9]{2}:|fe[89ab][a-f0-9]:)/.test(
+      host,
+    ) || host.endsWith(".local")
+  );
+}
+
+async function allowLocalNetwork(relayUrl: string, interactive = true) {
+  if (Platform.OS !== "android" || Number(Platform.Version) < 37) return true;
+  const permission = "android.permission.ACCESS_LOCAL_NETWORK" as Parameters<
+    typeof PermissionsAndroid.check
+  >[0];
+  if (await PermissionsAndroid.check(permission)) return true;
+  if (!interactive) return false;
+  if ((await PermissionsAndroid.request(permission)) === PermissionsAndroid.RESULTS.GRANTED)
+    return true;
+  if (relayUrl.trim() && !isLocalAddress(relayUrl)) {
+    ToastAndroid.show("未获局域网权限，将尝试通过中继连接", ToastAndroid.LONG);
+    return false;
+  }
+  throw new Error(
+    "未获局域网访问权限。请在系统设置的 AetherDesk 应用权限中允许访问本地网络后重试。",
+  );
+}
+
+export const accessLabels = {
+  invalid: "公钥无效",
+  expired: "授权已过期",
+  bound: "无法验证绑定网卡",
+  denied: "禁止观看",
+  control: "允许控制",
+  view: "仅观看",
+} as const;
+
+export function desktopAccess(peer: DeskAppConfig["allowed_peers"][number]) {
+  if (Platform.OS === "android") {
+    if (!/^[a-f0-9]{64}$/i.test(peer.id.trim())) return "invalid";
+    if (peer.expires_at_unix != null && peer.expires_at_unix <= Date.now() / 1000) return "expired";
+    if (peer.bound_nic_mac?.trim()) return "bound";
+  }
+  if (peer.permissions.desktop_view !== true) return "denied";
+  return peer.permissions.input_control === true ? "control" : "view";
+}
+
+export interface HostPermissions {
+  projectionActive: boolean;
+  accessibilityActive: boolean;
+}
+
+export function androidHostModule() {
+  return Platform.OS === "android" ? getNativeModule() : null;
+}
+
 interface AetherNativeModuleShape {
+  openHostAccessibilitySettings(): Promise<boolean>;
+  getHostPermissions(): Promise<HostPermissions>;
   getLocalIdentity(): Promise<{
     endpoint_id: string;
     short_id: string;
@@ -133,11 +209,9 @@ export interface MobileNativeCapabilities {
 
 export interface MobileHostMeta {
   online: boolean;
-  pathLabel: "UDP P2P" | "QUIC Relay" | "Standby";
+  status: string;
+  pathLabel: "UDP P2P" | "QUIC Relay" | null;
   rttMs: number | null;
-  fps: number;
-  codecLabel: string;
-  primaryDisplay: string;
 }
 
 const HOST_MACBOOK = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -182,76 +256,25 @@ export function getMobileHostMeta(
   const peer = snapshot.remote_peers.find((p) => p.endpoint_id === host.id);
   const probe = probes?.[host.id];
 
-  if (probe) {
-    const pathLabel: "UDP P2P" | "QUIC Relay" | "Standby" = !probe.online
-      ? "Standby"
-      : probe.path_mode === "RelayFallback"
-        ? "QUIC Relay"
-        : "UDP P2P";
-    return {
-      online: probe.online,
-      pathLabel,
-      rttMs: probe.rtt_ms,
-      fps: probe.online ? 60 : 0,
-      codecLabel: "HEVC HW",
-      primaryDisplay: probe.online
-        ? `屏 1 · ${probe.os || host.last_os || "Desktop"}`
-        : "屏 1 · 离线待机",
-    };
-  }
-
-  if (isNativeMobileRuntime()) {
-    const online = peer?.online ?? false;
-    return {
-      online,
-      pathLabel: online ? "UDP P2P" : "Standby",
-      rttMs: peer?.rtt_ms ?? null,
-      fps: online ? 60 : 0,
-      codecLabel: "HEVC HW",
-      primaryDisplay: online
-        ? `屏 1 · ${host.last_os || "Desktop"}`
-        : host.direct_addr || "未探测到心跳（可尝试直连）",
-    };
-  }
-
-  if (host.id === HOST_STANDBY) {
-    return {
-      online: peer?.online ?? false,
-      pathLabel: "Standby",
-      rttMs: null,
-      fps: 0,
-      codecLabel: "HEVC HW",
-      primaryDisplay: "屏 1 · 待机休眠",
-    };
-  }
-  if (host.id === HOST_LINUX_GPU) {
-    return {
-      online: peer?.online ?? true,
-      pathLabel: "UDP P2P",
-      rttMs: peer?.rtt_ms ?? 6.2,
-      fps: 60,
-      codecLabel: "AV1 HW",
-      primaryDisplay: "屏 1 · 4K 144Hz DP-1",
-    };
-  }
-  if (host.id === HOST_THINKPAD) {
-    return {
-      online: peer?.online ?? true,
-      pathLabel: "QUIC Relay",
-      rttMs: peer?.rtt_ms ?? 18.4,
-      fps: 45,
-      codecLabel: "H.264 HW",
-      primaryDisplay: "屏 1 · 2880×1800 OLED",
-    };
-  }
+  const online = probe?.online ?? peer?.online ?? false;
+  const path = probe?.online ? probe.path_mode : null;
   return {
-    online: peer?.online ?? true,
-    pathLabel: "UDP P2P",
-    rttMs: peer?.rtt_ms ?? 4.8,
-    fps: 60,
-    codecLabel: "HEVC HW",
-    primaryDisplay: "屏 1 · Liquid Retina 3456×2234",
+    online,
+    status: probe
+      ? probe.online
+        ? "探测在线"
+        : "探测未响应"
+      : peer?.online
+        ? "Agent 在线"
+        : "待探测",
+    pathLabel: path === "DirectP2p" ? "UDP P2P" : path === "RelayFallback" ? "QUIC Relay" : null,
+    rttMs: !online ? null : probe ? probe.rtt_ms : (peer?.rtt_ms ?? null),
   };
+}
+
+export function mobileSessionStats(telemetry: ViewerLiveTelemetry | null) {
+  if (!telemetry) return "等待会话遥测";
+  return `${telemetry.rtt_ms.toFixed(1)} ms · ${Math.round(telemetry.fps)} fps · ${(telemetry.bitrate_kbps / 1000).toFixed(2)} Mbps`;
 }
 
 export function createInitialMobileApprovals(): ToolApprovalRequest[] {
@@ -295,19 +318,25 @@ export function createDemoMobileSavedHosts(): SavedHost[] {
   ];
 }
 
-let sharedNativeBridge: RuntimeBridge | null = null;
+interface MobileRuntimeBridge extends RuntimeBridge {
+  probeHosts?(interactive?: boolean): Promise<void>;
+}
+
+let sharedNativeBridge: MobileRuntimeBridge | null = null;
 let sharedFallbackBridge: RuntimeBridge | null = null;
 
-export function getMobileRuntimeBridge(): RuntimeBridge {
+export function getMobileRuntimeBridge(): MobileRuntimeBridge {
   return createMobileRuntimeBridge();
 }
 
-export function createMobileRuntimeBridge(): RuntimeBridge {
+export function createMobileRuntimeBridge(): MobileRuntimeBridge {
   const nativeMod = getNativeModule();
 
   if (nativeMod) {
     if (sharedNativeBridge) return sharedNativeBridge;
     let cachedConfig: DeskAppConfig = DeskAppConfigSchema.parse({});
+    let liveQuality = cachedConfig.quality_preset;
+    let liveFps = cachedConfig.target_fps;
     let pendingSave = Promise.resolve();
     const emitter = new NativeEventEmitter(nativeMod as unknown as never);
 
@@ -322,7 +351,18 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
         const raw = await nativeMod.loadConfigJson();
         if (raw && raw.trim().length > 0) {
           try {
-            const parsed = DeskAppConfigSchema.safeParse(JSON.parse(raw));
+            const stored = JSON.parse(raw);
+            // Shared defaults grant both permissions. A legacy Android entry must explicitly grant each.
+            if (Platform.OS === "android" && Array.isArray(stored?.allowed_peers)) {
+              for (const peer of stored.allowed_peers) {
+                peer.permissions = {
+                  ...peer.permissions,
+                  desktop_view: peer.permissions?.desktop_view === true,
+                  input_control: peer.permissions?.input_control === true,
+                };
+              }
+            }
+            const parsed = DeskAppConfigSchema.safeParse(stored);
             if (parsed.success) {
               cachedConfig = {
                 ...parsed.data,
@@ -356,15 +396,33 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
         pendingSave = save.catch(() => undefined);
         await save;
       },
-      async probeHosts() {
+      async probeHosts(interactive = false) {
         const hosts = cachedConfig.saved_hosts;
         const relayUrl = cachedConfig.relay_url ?? "";
-        await Promise.allSettled(
-          hosts.map((h) => nativeMod.probeHost(h.id, h.direct_addr ?? "", relayUrl, "")),
-        );
+        const needsLan = (host: SavedHost) => isLocalAddress(host.direct_addr || relayUrl);
+        const probe = (host: SavedHost) =>
+          nativeMod.probeHost(host.id, host.direct_addr ?? "", relayUrl, "");
+        const publicChecks = Promise.allSettled(hosts.filter((h) => !needsLan(h)).map(probe));
+        const local = hosts.filter(needsLan);
+        if (local.length && (await allowLocalNetwork("", interactive))) {
+          await Promise.allSettled(local.map(probe));
+        }
+        await publicChecks;
       },
       async startHost(): Promise<HostStatus> {
-        const peers = cachedConfig.allowed_peers.map((p) => p.id);
+        let peers = cachedConfig.allowed_peers.map((p) => p.id);
+        if (Platform.OS === "android") {
+          const ids = peers.map((id) => id.trim().toLowerCase());
+          if (new Set(ids).size !== ids.length) throw new Error("请移除白名单中的重复公钥");
+          peers = cachedConfig.allowed_peers
+            .filter((peer) => {
+              const access = desktopAccess(peer);
+              return access === "control" || access === "view";
+            })
+            .map((peer) => peer.id.trim().toLowerCase());
+          if (!peers.length) throw new Error("请先在白名单中添加有观看权限的有效设备公钥");
+        }
+        await allowLocalNetwork(cachedConfig.relay_url ?? "");
         return nativeMod.startHost(cachedConfig.relay_url ?? "", "", peers);
       },
       async stopHost(): Promise<HostStatus> {
@@ -385,9 +443,16 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
         const effViewOnly = overrides?.view_only ?? saved?.viewer_overrides?.view_only ?? false;
         const effPrivacy =
           overrides?.privacy_screen ?? saved?.viewer_overrides?.privacy_screen ?? false;
-        return nativeMod.connectViewer(
+        let address = directAddr ?? saved?.direct_addr ?? "";
+        const relay = cachedConfig.relay_url ?? "";
+        if (
+          (isLocalAddress(address) || (!address && isLocalAddress(relay))) &&
+          !(await allowLocalNetwork(relay))
+        )
+          address = "";
+        const session = await nativeMod.connectViewer(
           hostId,
-          directAddr ?? saved?.direct_addr ?? "",
+          address,
           cachedConfig.relay_url ?? "",
           "",
           effQuality,
@@ -395,35 +460,41 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
           effViewOnly,
           effPrivacy,
         );
+        liveQuality = effQuality;
+        liveFps = effFps;
+        return session;
       },
       async disconnectViewer() {
-        await nativeMod.disconnectViewer();
+        if (!(await nativeMod.disconnectViewer())) throw new Error("远控断开失败");
       },
       async selectDisplay(displayId: number) {
-        await nativeMod.selectDisplay(displayId);
+        if (!(await nativeMod.selectDisplay(displayId))) throw new Error("切换显示器失败");
       },
       async updateSessionOverrides(overrides: PerHostViewerOverrides) {
         if (overrides.quality_preset || overrides.target_fps) {
-          await nativeMod.updateQuality(
-            overrides.quality_preset ?? cachedConfig.quality_preset,
-            overrides.target_fps ?? cachedConfig.target_fps,
-          );
+          const quality = overrides.quality_preset ?? liveQuality;
+          const fps = overrides.target_fps ?? liveFps;
+          if (!(await nativeMod.updateQuality(quality, fps))) throw new Error("画质或帧率调整失败");
+          liveQuality = quality;
+          liveFps = fps;
         }
         if (typeof overrides.view_only === "boolean") {
-          await nativeMod.setViewOnly(overrides.view_only);
+          if (!(await nativeMod.setViewOnly(overrides.view_only)))
+            throw new Error("只读模式切换失败");
         }
         if (typeof overrides.privacy_screen === "boolean") {
-          await nativeMod.setPrivacyScreen(overrides.privacy_screen);
+          if (!(await nativeMod.setPrivacyScreen(overrides.privacy_screen)))
+            throw new Error("防窥模式切换失败");
         }
       },
       async sendPowerAction(_hostId: string, action: RemotePowerAction) {
         await nativeMod.sendPowerAction(action);
       },
       async sendVirtualShortcut(name: string) {
-        await nativeMod.sendVirtualShortcut(name);
+        if (!(await nativeMod.sendVirtualShortcut(name))) throw new Error("快捷键发送失败");
       },
       async sendText(text: string) {
-        await nativeMod.sendText(text);
+        if (!(await nativeMod.sendText(text))) throw new Error("文字发送失败");
       },
       async discoverAgents(): Promise<AgentHubSnapshot> {
         const identity = await nativeMod.getLocalIdentity();

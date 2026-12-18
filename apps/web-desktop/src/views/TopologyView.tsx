@@ -2,7 +2,7 @@ import { type RuntimeBridge, useAetherStore } from "@aetherdesk/core";
 import { Button, Card, Chip, Tabs } from "@heroui/react";
 import { Desktop, DeviceMobile, Laptop, Monitor, Robot } from "@phosphor-icons/react";
 import { useState } from "react";
-import { getHostPreviewMeta } from "../bridge/desktop-bridge";
+import { useHostPreview } from "../bridge/desktop-bridge";
 import { BrandLogo } from "../components/BrandLogo";
 
 interface TopologyViewProps {
@@ -28,9 +28,11 @@ export function TopologyView({ bridge }: TopologyViewProps) {
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
   const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
   const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
-  const setLiveTelemetry = useAetherStore((s) => s.setLiveTelemetry);
+  const remote = useAetherStore((s) => s.suspendedSessions.find((item) => item.kind === "remote"));
+  const [connecting, setConnecting] = useState(false);
+  const [error, setError] = useState("");
   const agentHub = useAetherStore((s) => s.agentHub);
-  const hostProbes = useAetherStore((s) => s.hostProbes);
+  const previewFor = useHostPreview();
   const pendingApprovals = useAetherStore((s) => s.pendingApprovals);
 
   const [filter, setFilter] = useState<TopoFilter>("all");
@@ -38,41 +40,38 @@ export function TopologyView({ bridge }: TopologyViewProps) {
   const activeHost = savedHosts.find((h) => h.id === selectedHostId) ?? savedHosts[0] ?? null;
 
   const visibleHosts = savedHosts.filter((host) => {
-    const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+    const meta = previewFor(host);
     const peer = agentHub.remote_peers.find((p) => p.endpoint_id === host.id);
     if (filter === "online") return meta.online;
     if (filter === "agent") return (peer?.agents.length ?? 0) > 0;
     return true;
   });
 
-  const onlineCount = savedHosts.filter(
-    (h) => getHostPreviewMeta(h, agentHub, hostProbes).online,
-  ).length;
+  const onlineCount = savedHosts.filter((h) => previewFor(h).online).length;
 
   const handleConnectSelected = async () => {
-    if (!activeHost) return;
-    const meta = getHostPreviewMeta(activeHost, agentHub, hostProbes);
-    if (!meta.online) return;
-    const session = await bridge.connectViewer(
-      activeHost.id,
-      activeHost.direct_addr,
-      activeHost.viewer_overrides,
-    );
-    setActiveViewer(session);
-    setLiveTelemetry({
-      path_mode: meta.pathLabel === "UDP P2P" ? "DirectP2p" : "RelayFallback",
-      delivery_mode: meta.pathLabel === "UDP P2P" ? "P2pDatagramFec" : "RelayCancellableStream",
-      rtt_ms: meta.rttMs ?? 6.0,
-      fps: meta.fps,
-      bitrate_kbps: meta.bitrateKbps,
-      decode_ms: 1.9,
-      packet_loss_pct: 0,
-      fec_recoveries: 0,
-      still_frames: 0,
-    });
+    if (!activeHost || connecting) return;
+    if (remote) {
+      useAetherStore.getState().resumeViewerSession(activeHost.id);
+      return;
+    }
+    setConnecting(true);
+    setError("");
+    try {
+      const session = await bridge.connectViewer(
+        activeHost.id,
+        activeHost.direct_addr,
+        activeHost.viewer_overrides,
+      );
+      setActiveViewer(session);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnecting(false);
+    }
   };
 
-  const activeMeta = activeHost ? getHostPreviewMeta(activeHost, agentHub, hostProbes) : null;
+  const activeMeta = activeHost ? previewFor(activeHost) : null;
 
   return (
     <section className="flex h-full flex-col gap-[14px]">
@@ -82,7 +81,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
             节点路由拓扑
           </h1>
           <p className="text-ad-muted mt-[2px] mb-0 text-[12px]">
-            实时展示跨局域网 / 公网加密链路与 Agent 归属 · 点选节点联动右侧配置
+            展示设备探测、远控会话与 Agent 归属 · 点选节点联动右侧配置
           </p>
         </div>
 
@@ -121,7 +120,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
           </span>
           <span className="flex items-center gap-[5px]">
             <span className="inline-block w-[12px] border-t border-dotted border-slate-500" />
-            待机
+            路径未知
           </span>
         </div>
 
@@ -151,9 +150,9 @@ export function TopologyView({ bridge }: TopologyViewProps) {
           {visibleHosts.slice(0, 4).map((host, idx) => {
             const pos = NODE_LAYOUT[idx];
             if (!pos) return null;
-            const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+            const meta = previewFor(host);
             const isSel = host.id === activeHost?.id;
-            const stroke = !meta.online
+            const stroke = !meta.pathLabel
               ? "rgba(100,116,139,0.42)"
               : meta.pathLabel === "UDP P2P"
                 ? isSel
@@ -162,7 +161,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
                 : isSel
                   ? "#38BDF8"
                   : "rgba(56,189,248,0.58)";
-            const dash = !meta.online
+            const dash = !meta.pathLabel
               ? "1 1.4"
               : meta.pathLabel === "UDP P2P"
                 ? undefined
@@ -184,7 +183,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
         {visibleHosts.slice(0, 4).map((host, idx) => {
           const pos = NODE_LAYOUT[idx];
           if (!pos) return null;
-          const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+          const meta = previewFor(host);
           return (
             <div
               key={`${host.id}-edge`}
@@ -202,13 +201,11 @@ export function TopologyView({ bridge }: TopologyViewProps) {
                 size="sm"
                 variant="soft"
                 color={
-                  !meta.online ? "default" : meta.pathLabel === "UDP P2P" ? "success" : "accent"
+                  !meta.pathLabel ? "default" : meta.pathLabel === "UDP P2P" ? "success" : "accent"
                 }
                 className="tabular-telemetry bg-ad-surface-elevated whitespace-nowrap"
               >
-                {meta.online && meta.rttMs !== null
-                  ? `${meta.pathLabel === "UDP P2P" ? "P2P" : "Relay"} · ${meta.rttMs.toFixed(1)}ms`
-                  : "待机"}
+                {meta.previewLine1}
               </Chip>
             </div>
           );
@@ -225,7 +222,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
         {visibleHosts.slice(0, 4).map((host, idx) => {
           const pos = NODE_LAYOUT[idx];
           if (!pos) return null;
-          const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+          const meta = previewFor(host);
           const isSel = host.id === activeHost?.id;
           const peer = agentHub.remote_peers.find((p) => p.endpoint_id === host.id);
           const hasPending = pendingApprovals.some(
@@ -286,7 +283,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
                       : "text-ad-meta tabular-telemetry"
                   }
                 >
-                  {meta.online ? meta.codecLabel.split(" ")[0] : "离线"}
+                  {meta.codecLabel ?? meta.status}
                 </span>
               </div>
             </Button>
@@ -294,6 +291,11 @@ export function TopologyView({ bridge }: TopologyViewProps) {
         })}
       </Card>
 
+      {error ? (
+        <div role="alert" className="text-ad-danger text-[12px] [overflow-wrap:anywhere]">
+          {error}
+        </div>
+      ) : null}
       {/* Selected Topology Node Quick Action Strip — HeroUI Card + Button */}
       {activeHost && activeMeta ? (
         <Card className="border-ad-border flex-row flex-wrap items-center justify-between gap-[10px] rounded-[14px] border px-[14px] py-[10px]">
@@ -313,7 +315,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
                 {activeHost.label}
               </div>
               <div className="tabular-telemetry text-ad-muted truncate text-[11px]">
-                {activeMeta.displays.length} 屏幕 · {activeMeta.pathLabel} · {activeMeta.codecLabel}
+                {activeMeta.previewLine1} · {activeMeta.previewLine2}
               </div>
             </div>
           </div>
@@ -321,11 +323,20 @@ export function TopologyView({ bridge }: TopologyViewProps) {
           <Button
             size="md"
             variant="primary"
-            isDisabled={!activeMeta.online}
+            isPending={connecting}
+            isDisabled={
+              connecting || (remote ? remote.hostId !== activeHost.id : !activeMeta.online)
+            }
             onPress={() => void handleConnectSelected()}
           >
             <Monitor size={15} weight="regular" />
-            {activeMeta.online ? "全屏远控此节点" : "设备离线"}
+            {remote
+              ? remote.hostId === activeHost.id
+                ? "继续远控"
+                : "请先结束已有会话"
+              : activeMeta.online
+                ? "全屏远控此节点"
+                : "设备离线"}
           </Button>
         </Card>
       ) : null}

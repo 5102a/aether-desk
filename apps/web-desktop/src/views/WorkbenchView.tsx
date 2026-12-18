@@ -5,12 +5,13 @@ import {
   DesktopTower,
   Play,
   Plus,
+  Power,
   Sparkle,
   Trash,
   WarningCircle,
 } from "@phosphor-icons/react";
 import { useState } from "react";
-import { createDemoSavedHosts, getHostPreviewMeta, isTauriRuntime } from "../bridge/desktop-bridge";
+import { createDemoSavedHosts, isTauriRuntime, useHostPreview } from "../bridge/desktop-bridge";
 import { HostScreenPreview } from "../components/HostScreenPreview";
 import { AetherModal } from "../components/Modals";
 
@@ -31,10 +32,11 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
   const upsertSavedHost = useAetherStore((s) => s.upsertSavedHost);
   const removeSavedHost = useAetherStore((s) => s.removeSavedHost);
+  const remote = useAetherStore((s) => s.suspendedSessions.find((item) => item.kind === "remote"));
+  const [ending, setEnding] = useState(false);
   const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
-  const setLiveTelemetry = useAetherStore((s) => s.setLiveTelemetry);
   const agentHub = useAetherStore((s) => s.agentHub);
-  const hostProbes = useAetherStore((s) => s.hostProbes);
+  const previewFor = useHostPreview();
   const viewerError = useAetherStore((s) => s.viewerError);
   const setViewerError = useAetherStore((s) => s.setViewerError);
 
@@ -55,10 +57,36 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
     }
   };
 
+  const handleEndRemote = async () => {
+    if (ending || !remote) return;
+    setEnding(true);
+    setViewerError(null);
+    try {
+      await bridge.disconnectViewer();
+      const state = useAetherStore.getState();
+      if (
+        state.suspendedSessions.some(
+          (item) => item.kind === "remote" && item.hostId === remote.hostId,
+        )
+      ) {
+        state.disconnectViewerSession();
+      }
+    } catch (err) {
+      setViewerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEnding(false);
+    }
+  };
+
   const handleEnterRemote = async (hostId: string) => {
+    if (ending || connectingHostId) return;
+    if (remote) {
+      useAetherStore.getState().resumeViewerSession(hostId);
+      return;
+    }
     const host = savedHosts.find((h) => h.id === hostId);
     if (!host) return;
-    const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+    const meta = previewFor(host);
     if (!meta.online && !isTauriRuntime()) return;
     setSelectedHostId(host.id);
     setViewerError(null);
@@ -66,19 +94,6 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
     try {
       const session = await bridge.connectViewer(host.id, host.direct_addr, host.viewer_overrides);
       setActiveViewer(session);
-      if (!isTauriRuntime()) {
-        setLiveTelemetry({
-          path_mode: meta.pathLabel === "UDP P2P" ? "DirectP2p" : "RelayFallback",
-          delivery_mode: meta.pathLabel === "UDP P2P" ? "P2pDatagramFec" : "RelayCancellableStream",
-          rtt_ms: meta.rttMs ?? 6.0,
-          fps: meta.fps,
-          bitrate_kbps: meta.bitrateKbps,
-          decode_ms: 1.9,
-          packet_loss_pct: 0.0,
-          fec_recoveries: 0,
-          still_frames: 0,
-        });
-      }
     } catch (err) {
       setViewerError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -94,7 +109,9 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
             工作台
           </h1>
           <p className="text-ad-muted mt-[2px] mb-0 text-[12px]">
-            选中设备查看配置、遥测和 Agent，点击「全屏远控」开始连接。
+            {remote
+              ? "结束后台远控后，可连接其他设备或删除当前设备。"
+              : "选中设备查看配置、遥测和 Agent，点击「全屏远控」开始连接。"}
           </p>
         </div>
 
@@ -166,12 +183,16 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
       ) : (
         <div className="grid grid-cols-1 gap-[12px] @min-[660px]:grid-cols-2">
           {savedHosts.map((host) => {
-            const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+            const meta = previewFor(host);
             const isSelected = host.id === activeHostId;
             const hasOv = hasAnyHostOverride(host.viewer_overrides);
             const peer = agentHub.remote_peers.find((p) => p.endpoint_id === host.id);
             const agentCount = peer?.agents.length ?? 0;
-            const canConnect = meta.online || isTauriRuntime();
+            const canResume = remote?.hostId === host.id;
+            const canConnect =
+              !ending &&
+              !connectingHostId &&
+              (remote ? canResume : meta.online || isTauriRuntime());
             const isConnecting = connectingHostId === host.id;
 
             return (
@@ -217,7 +238,9 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                       color={meta.online ? "success" : "default"}
                       className="tabular-telemetry"
                     >
-                      {meta.online && meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "待机"}
+                      {meta.online && meta.rttMs !== null
+                        ? `${meta.rttMs.toFixed(1)} ms`
+                        : meta.status}
                     </Chip>
                   </div>
 
@@ -238,17 +261,29 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                   </div>
 
                   <div className="ml-auto flex flex-wrap justify-end gap-[8px]">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-ad-danger"
-                      aria-label={`删除设备 ${host.label}（${host.id}）`}
-                      isDisabled={isConnecting}
-                      onPress={() => setDeleteId(host.id)}
-                    >
-                      <Trash size={14} weight="regular" />
-                      删除
-                    </Button>
+                    {canResume ? (
+                      <Button
+                        size="sm"
+                        variant="danger-soft"
+                        isPending={ending}
+                        onPress={() => void handleEndRemote()}
+                      >
+                        <Power size={14} weight="regular" />
+                        结束远控
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-ad-danger"
+                        aria-label={`删除设备 ${host.label}（${host.id}）`}
+                        isDisabled={!!connectingHostId}
+                        onPress={() => setDeleteId(host.id)}
+                      >
+                        <Trash size={14} weight="regular" />
+                        删除
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant={meta.online ? "primary" : "secondary"}
@@ -257,13 +292,15 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                       onPress={() => void handleEnterRemote(host.id)}
                     >
                       <Play size={13} weight="regular" />
-                      {isConnecting
-                        ? "连接中…"
-                        : meta.online
-                          ? "全屏远控"
-                          : isTauriRuntime()
-                            ? "尝试连接"
-                            : "离线待机"}
+                      {canResume
+                        ? "继续远控"
+                        : isConnecting
+                          ? "连接中…"
+                          : meta.online
+                            ? "全屏远控"
+                            : isTauriRuntime()
+                              ? "尝试连接"
+                              : "离线待机"}
                     </Button>
                   </div>
                 </Card.Footer>
