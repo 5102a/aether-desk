@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - End mobile update checks after 20 seconds if the server stalls before or during the manifest download. Cancel the request and let the user retry without restarting the app.
+- Enforce audio, clipboard and lock-screen permissions when preferences or shortcuts change during a session. Preserve input blocking for the host's configured privacy curtain.
+- Leave disabled clipboards untouched and skip data copied before synchronization resumes.
+- Refresh the per-user Windows installer version on startup when the running executable matches the registered installation.
 
 ## [0.8.3] - 2026-12-18
 

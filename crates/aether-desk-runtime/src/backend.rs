@@ -161,11 +161,17 @@ impl HostHandle {
     }
 }
 
+#[derive(Default)]
+struct ViewerClipboard {
+    enabled: bool,
+    worker: std::sync::Weak<aether_core::clipboard::ClipboardSyncHandle>,
+}
+
 pub struct ViewerSessionHandle {
     pub reliable_tx: mpsc::UnboundedSender<ReliableInputEvent>,
     pub pointer_tx: mpsc::UnboundedSender<PointerMoveDatagram>,
     ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
-    clipboard_enabled: Arc<AtomicBool>,
+    clipboard: Arc<Mutex<ViewerClipboard>>,
     audio_enabled: Arc<AtomicBool>,
     latest_frame: LatestFrameSlot,
     stop_tx: watch::Sender<bool>,
@@ -177,11 +183,18 @@ impl ViewerSessionHandle {
     }
 
     pub fn send_control(&self, msg: ControlMessage) {
+        if let ControlMessage::UpdatePreference(pref) = &msg {
+            self.set_clipboard_sync(pref.enable_clipboard_sync);
+        }
         let _ = self.ctrl_cmd_tx.send(msg);
     }
 
     pub fn set_clipboard_sync(&self, enabled: bool) {
-        self.clipboard_enabled.store(enabled, Ordering::Relaxed);
+        let mut clipboard = self.clipboard.lock().unwrap_or_else(|err| err.into_inner());
+        clipboard.enabled = enabled;
+        if let Some(worker) = clipboard.worker.upgrade() {
+            worker.set_enabled(enabled);
+        }
     }
 
     pub fn set_audio_enabled(&self, enabled: bool) {
@@ -709,14 +722,17 @@ pub fn start_viewer_session(
     let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
     let (pointer_tx, pointer_rx) = mpsc::unbounded_channel();
     let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::unbounded_channel();
-    let clipboard_enabled = Arc::new(AtomicBool::new(cfg.enable_clipboard_sync));
+    let clipboard = Arc::new(Mutex::new(ViewerClipboard {
+        enabled: cfg.enable_clipboard_sync,
+        worker: Default::default(),
+    }));
     let audio_enabled = Arc::new(AtomicBool::new(cfg.enable_audio));
     let latest_frame = LatestFrameSlot::new();
     let (stop_tx, stop_rx) = watch::channel(false);
 
     let viewer_cfg = cfg.build_viewer_config();
     let latest_frame_task = latest_frame.clone();
-    let clip_flag_task = Arc::clone(&clipboard_enabled);
+    let clip_flag_task = Arc::clone(&clipboard);
     let audio_flag_task = Arc::clone(&audio_enabled);
     rt.spawn(async move {
         let result = run_viewer_pipeline(
@@ -749,7 +765,7 @@ pub fn start_viewer_session(
         reliable_tx,
         pointer_tx,
         ctrl_cmd_tx,
-        clipboard_enabled,
+        clipboard,
         audio_enabled,
         latest_frame,
         stop_tx,
@@ -833,7 +849,7 @@ async fn run_viewer_pipeline(
     mut reliable_rx: mpsc::UnboundedReceiver<ReliableInputEvent>,
     mut pointer_rx: mpsc::UnboundedReceiver<PointerMoveDatagram>,
     mut ctrl_cmd_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    clipboard_enabled: Arc<AtomicBool>,
+    clipboard: Arc<Mutex<ViewerClipboard>>,
     audio_enabled: Arc<AtomicBool>,
     latest_frame: LatestFrameSlot,
     mut stop_rx: watch::Receiver<bool>,
@@ -956,7 +972,7 @@ async fn run_viewer_pipeline(
             &mut saved_privacy_cmd,
             &mut saved_input_mode,
             &mut saved_viewport_resize,
-            &clipboard_enabled,
+            &clipboard,
             &audio_enabled,
             &latest_frame,
             &mut stop_rx,
@@ -1058,7 +1074,7 @@ async fn run_viewer_single_connection(
     saved_privacy_cmd: &mut Option<ControlMessage>,
     saved_input_mode: &mut Option<ControlMessage>,
     saved_viewport_resize: &mut Option<ControlMessage>,
-    clipboard_enabled: &Arc<AtomicBool>,
+    clipboard: &Arc<Mutex<ViewerClipboard>>,
     audio_enabled: &Arc<AtomicBool>,
     latest_frame: &LatestFrameSlot,
     stop_rx: &mut watch::Receiver<bool>,
@@ -1185,14 +1201,34 @@ async fn run_viewer_single_connection(
         });
     }
     let direct_offer_tx = spawn_viewer_direct_upgrade(conn.clone(), ctrl_out_tx.clone());
-    let clipboard_sync = aether_core::clipboard::spawn_clipboard_sync(
-        clipboard_enabled.load(Ordering::Relaxed),
-        ctrl_out_tx.clone(),
-    );
+    let (clip_tx, mut clip_rx) = mpsc::channel(8);
+    let clipboard_sync = {
+        let mut state = clipboard.lock().unwrap_or_else(|err| err.into_inner());
+        let worker = Arc::new(aether_core::clipboard::spawn_tagged_clipboard_sync(
+            state.enabled,
+            clip_tx,
+        ));
+        state.worker = Arc::downgrade(&worker);
+        worker
+    };
     let audio_player =
         aether_core::audio_out::RemoteAudioPlayer::start(!audio_enabled.load(Ordering::Relaxed));
+    let active_worker = Arc::downgrade(&clipboard_sync);
     let ctrl_tx_task = tokio::spawn(async move {
-        while let Some(msg) = ctrl_out_rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                cmd = ctrl_out_rx.recv() => match cmd {
+                    Some(ControlMessage::ClipboardText(_) | ControlMessage::ClipboardImage(_)) => continue,
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+                Some((generation, clip)) = clip_rx.recv() => {
+                    if !active_worker.upgrade().is_some_and(|worker| worker.is_current(generation)) {
+                        continue;
+                    }
+                    clip
+                }
+            };
             if ctrl_sender.send(&msg).await.is_err() {
                 break;
             }
@@ -1790,7 +1826,6 @@ async fn run_viewer_single_connection(
                         }
                         _ => {}
                     }
-                    clipboard_sync.set_enabled(clipboard_enabled.load(Ordering::Relaxed));
                     if let Some(player) = &audio_player {
                         player.set_muted(!audio_enabled.load(Ordering::Relaxed));
                     }
@@ -1799,7 +1834,6 @@ async fn run_viewer_single_connection(
             }
             maybe_ctrl = ctrl_rx.recv() => {
                 last_peer_activity = Instant::now();
-                clipboard_sync.set_enabled(clipboard_enabled.load(Ordering::Relaxed));
                 match maybe_ctrl {
                     Some(Some(ControlMessage::DirectUpgradeOffer(host_offer))) => {
                         let _ = direct_offer_tx.try_send(host_offer);

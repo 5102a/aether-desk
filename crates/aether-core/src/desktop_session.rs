@@ -655,6 +655,43 @@ mod host_runtime {
     }
 
     impl HostSessionPolicy {
+        pub(super) fn restrict_preference(
+            &self,
+            pref: &mut aether_protocol::control::SessionPreference,
+        ) {
+            pref.enable_clipboard_sync &= self.peer_permissions.clipboard;
+            pref.enable_audio &= self.peer_permissions.audio;
+        }
+
+        pub(super) fn power_allowed(&self) -> bool {
+            self.allow_power_control.load(Ordering::Relaxed) && self.peer_permissions.power_control
+        }
+
+        pub(super) fn shortcut_allowed(&self, shortcut: SystemShortcut) -> bool {
+            self.peer_permissions.input_control
+                && !self.view_only_flag.load(Ordering::Relaxed)
+                && (shortcut != SystemShortcut::LockScreen || self.power_allowed())
+        }
+
+        pub(super) fn apply_privacy_defaults(&self, cfg: &mut PrivacyScreenConfig) {
+            if !cfg.enabled {
+                return;
+            }
+            if let Some(host) = self
+                .host_default_privacy
+                .as_ref()
+                .and_then(|lock| lock.read().ok())
+            {
+                cfg.block_local_input |= host.block_local_input;
+                if matches!(
+                    cfg.mode,
+                    aether_protocol::control::PrivacyScreenMode::SolidBlack
+                ) {
+                    cfg.mode = host.mode.clone();
+                }
+            }
+        }
+
         pub(super) fn set_view_only(&self, requested: bool) {
             let blocked = requested || !self.peer_permissions.input_control;
             let was_blocked = self.view_only_flag.swap(blocked, Ordering::AcqRel);
@@ -802,7 +839,7 @@ mod host_runtime {
             control,
             negotiated,
             negotiated_features,
-            preference,
+            mut preference,
             client_max_width,
             client_max_height,
             ..
@@ -821,11 +858,9 @@ mod host_runtime {
             .lock()
             .map(|g| g.current_bitrate_kbps)
             .unwrap_or(14_000);
-        let initial_clipboard_enabled =
-            preference.enable_clipboard_sync && policy.peer_permissions.clipboard;
-        let audio_enabled = Arc::new(AtomicBool::new(
-            preference.enable_audio && policy.peer_permissions.audio,
-        ));
+        policy.restrict_preference(&mut preference);
+        let initial_clipboard_enabled = preference.enable_clipboard_sync;
+        let audio_enabled = Arc::new(AtomicBool::new(preference.enable_audio));
         let audio_stop = Arc::new(AtomicBool::new(false));
 
         let (ctrl_tx, ctrl_rx) = control.split();
@@ -1524,7 +1559,7 @@ mod host_runtime {
                                 None
                             }
                             Some(clip_msg) = clip_out_rx.recv() => {
-                                if ctrl_tx.send(&clip_msg).await.is_err() {
+                                if clipboard_sync.is_enabled() && ctrl_tx.send(&clip_msg).await.is_err() {
                                     break;
                                 }
                                 None
@@ -1668,7 +1703,7 @@ mod host_runtime {
                                 None
                             }
                             Some(clip_msg) = clip_out_rx.recv() => {
-                                if ctrl_tx.send(&clip_msg).await.is_err() {
+                                if clipboard_sync.is_enabled() && ctrl_tx.send(&clip_msg).await.is_err() {
                                     break;
                                 }
                                 None
@@ -1768,8 +1803,12 @@ mod host_runtime {
                             }
                         }
                     }
-                    ControlMessage::UpdatePreference(pref) => {
+                    ControlMessage::UpdatePreference(mut pref) => {
+                        policy.restrict_preference(&mut pref);
                         clipboard_sync.set_enabled(pref.enable_clipboard_sync);
+                        if !pref.enable_clipboard_sync {
+                            while clip_out_rx.try_recv().is_ok() {}
+                        }
                         audio_enabled.store(pref.enable_audio, Ordering::Relaxed);
                         if let Some(rt) = &display_switch_rt {
                             if let Ok(mut g) = rt.preference.lock() {
@@ -1879,26 +1918,7 @@ mod host_runtime {
                                 error: Some("peer ACL forbids privacy screen control".into()),
                             }
                         } else {
-                            // If the Viewer sent a generic SolidBlack toggle (e.g., mobile one-tap
-                            // privacy button), honor the Host's custom configured wallpaper / text!
-                            if cfg.enabled
-                                && matches!(
-                                    cfg.mode,
-                                    aether_protocol::control::PrivacyScreenMode::SolidBlack
-                                )
-                            {
-                                if let Some(ref lock) = policy.host_default_privacy {
-                                    if let Ok(host_cfg) = lock.read() {
-                                        if !matches!(
-                                            host_cfg.mode,
-                                            aether_protocol::control::PrivacyScreenMode::SolidBlack
-                                        ) {
-                                            cfg.mode = host_cfg.mode.clone();
-                                            cfg.block_local_input |= host_cfg.block_local_input;
-                                        }
-                                    }
-                                }
-                            }
+                            policy.apply_privacy_defaults(&mut cfg);
                             policy.privacy.apply(cfg)
                         };
                         if let Some(logger) = &policy.audit_logger {
@@ -1914,9 +1934,7 @@ mod host_runtime {
                             .await;
                     }
                     ControlMessage::PowerAction(action) => {
-                        let allowed = policy.allow_power_control.load(Ordering::Relaxed)
-                            && policy.peer_permissions.power_control;
-                        if allowed {
+                        if policy.power_allowed() {
                             match execute_power_action(action) {
                                 Ok(msg) => {
                                     info!(?action, %msg, "executed remote power action");
@@ -1951,9 +1969,7 @@ mod host_runtime {
                         }
                     }
                     ControlMessage::SendSystemShortcut(shortcut) => {
-                        if policy.peer_permissions.input_control
-                            && !policy.view_only_flag.load(Ordering::Relaxed)
-                        {
+                        if policy.shortcut_allowed(shortcut) {
                             if let Some(disp) = &policy.shortcut_dispatcher {
                                 disp.send(shortcut);
                             }
@@ -2202,6 +2218,72 @@ mod tests {
     use crate::config::{HostConfig, ViewerConfig};
     use crate::negotiation::HostMediaCapabilities;
     use crate::session::{host_perform_handshake, viewer_perform_handshake};
+
+    #[test]
+    fn preference_updates_respect_independent_audio_and_clipboard_permissions() {
+        let mut policy = HostSessionPolicy::default();
+        for mask in 0u8..16 {
+            policy.peer_permissions.clipboard = mask & 1 != 0;
+            policy.peer_permissions.audio = mask & 2 != 0;
+            let mut pref = ViewerConfig::default().default_preference;
+            pref.enable_clipboard_sync = mask & 4 != 0;
+            pref.enable_audio = mask & 8 != 0;
+            policy.restrict_preference(&mut pref);
+            assert_eq!(pref.enable_clipboard_sync, mask & 5 == 5);
+            assert_eq!(pref.enable_audio, mask & 10 == 10);
+        }
+    }
+
+    #[test]
+    fn lock_shortcut_requires_both_power_and_input_permissions() {
+        let mut policy = HostSessionPolicy::default();
+        policy.peer_permissions.input_control = true;
+        for global in [false, true] {
+            policy.allow_power_control.store(global, Ordering::Relaxed);
+            for peer in [false, true] {
+                policy.peer_permissions.power_control = peer;
+                assert_eq!(
+                    policy.shortcut_allowed(SystemShortcut::LockScreen),
+                    global && peer
+                );
+                assert!(policy.shortcut_allowed(SystemShortcut::ShowDesktop));
+            }
+        }
+        policy.set_view_only(true);
+        assert!(!policy.shortcut_allowed(SystemShortcut::LockScreen));
+        policy.set_view_only(false);
+        policy.peer_permissions.input_control = false;
+        assert!(!policy.shortcut_allowed(SystemShortcut::LockScreen));
+    }
+
+    #[test]
+    fn privacy_input_lock_is_independent_of_curtain_style() {
+        use aether_protocol::control::PrivacyScreenMode;
+        let policy = HostSessionPolicy {
+            host_default_privacy: Some(Arc::new(std::sync::RwLock::new(PrivacyScreenConfig {
+                enabled: true,
+                block_local_input: true,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let mut cfg = PrivacyScreenConfig::default();
+        policy.apply_privacy_defaults(&mut cfg);
+        assert!(!cfg.block_local_input);
+        for mode in [
+            PrivacyScreenMode::SolidBlack,
+            PrivacyScreenMode::CustomColor { r: 1, g: 2, b: 3 },
+        ] {
+            let mut request = PrivacyScreenConfig {
+                enabled: true,
+                mode: mode.clone(),
+                block_local_input: false,
+            };
+            policy.apply_privacy_defaults(&mut request);
+            assert!(request.block_local_input);
+            assert_eq!(request.mode, mode);
+        }
+    }
 
     #[test]
     fn control_first_releases_held_inputs_and_preserves_host_permissions() {

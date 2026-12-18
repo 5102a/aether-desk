@@ -65,3 +65,14 @@ pub const fn current_os() -> OsKind {
         OsKind::Ios
     }
 }
+
+#[cfg(windows)]
+pub fn has_clipboard_text() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: This query takes only a predefined Win32 format ID and no pointers.
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
+}
