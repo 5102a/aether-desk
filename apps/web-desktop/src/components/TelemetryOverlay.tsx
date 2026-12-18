@@ -10,8 +10,16 @@ export function TelemetryOverlay() {
   const telemetry = useAetherStore((s) => s.liveTelemetry);
   const viewer = useAetherStore((s) => s.activeViewer);
 
-  if (!show || !telemetry || !viewer) {
-    return null;
+  if (!show || !viewer) return null;
+  if (!telemetry) {
+    return (
+      <aside
+        role="status"
+        className={`fixed right-[18px] bottom-[18px] z-40 text-[11px] text-slate-100 ${telemetryOverlay()}`}
+      >
+        等待会话遥测
+      </aside>
+    );
   }
 
   const rows: Array<[string, string]> = [

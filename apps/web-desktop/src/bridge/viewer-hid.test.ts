@@ -32,7 +32,12 @@ function setup() {
   );
   const pointer = (type: string, clientY: number) =>
     canvas.dispatchEvent(
-      Object.assign(new Event(type), { pointerId: 6, button: 2, clientX: 420, clientY }),
+      Object.assign(new Event(type, { cancelable: true }), {
+        pointerId: 6,
+        button: 2,
+        clientX: 420,
+        clientY,
+      }),
     );
   const key = (type: string, repeat = false) =>
     keyboard.dispatchEvent(Object.assign(new Event(type), { code: "KeyA", repeat }));
@@ -58,7 +63,7 @@ it("ignores bars, captures a drag and releases its original button at the edge",
   pointer("pointerup", 436);
   expect(bridge.sendMouseWheel).not.toHaveBeenCalled();
   expect(bridge.sendMouseButton).not.toHaveBeenCalled();
-  pointer("pointerdown", 436);
+  expect(pointer("pointerdown", 436)).toBe(false);
   expect(canvas.setPointerCapture).toHaveBeenCalledWith(6);
   expect(bridge.sendMouseButton).toHaveBeenCalledWith(7, 0.5, 0.5, "right", true);
   pointer("pointerup", 900);
@@ -70,7 +75,8 @@ it.each(["pointercancel", "lostpointercapture"])("clears held input on %s", (nam
   const { pointer, bridge, cleanup } = setup();
   pointer("pointerdown", 436);
   pointer(name, 436);
-  expect(bridge.sendMouseButton).toHaveBeenLastCalledWith(7, 0.5, 0.5, "right", false);
+  expect(bridge.sendMouseButton).toHaveBeenCalledTimes(1);
+  expect(bridge.sendMouseButton).toHaveBeenCalledWith(7, 0.5, 0.5, "right", true);
   cleanup();
   expect(bridge.releaseAllKeys).toHaveBeenCalledTimes(1);
 });

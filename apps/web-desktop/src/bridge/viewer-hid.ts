@@ -26,20 +26,13 @@ export function bindViewerInput(
   const controller = new AbortController();
   const { signal } = controller;
   const keys = new Set<number>();
-  let drag: { id: number; button: number; point: [number, number] } | undefined;
+  let drag: { id: number; button: number } | undefined;
 
   function release() {
     const pointer = drag;
     drag = undefined;
-    if (pointer) {
-      bridge.sendMouseButton?.(
-        displayId,
-        ...pointer.point,
-        domButtonToPointerButton(pointer.button),
-        false,
-      );
-      if (canvas.hasPointerCapture(pointer.id)) canvas.releasePointerCapture(pointer.id);
-    }
+    // A regular mouse-up commits a tap or a swipe on Android. Cancel the gesture instead.
+    if (pointer && canvas.hasPointerCapture(pointer.id)) canvas.releasePointerCapture(pointer.id);
     if (pointer || keys.size) bridge.releaseAllKeys?.();
     keys.clear();
   }
@@ -61,6 +54,7 @@ export function bindViewerInput(
   window.addEventListener("keyup", key, { signal });
   window.addEventListener("blur", release, { signal });
   document.addEventListener("visibilitychange", release, { signal });
+  canvas.addEventListener("auxclick", (e) => e.preventDefault(), { signal });
   canvas.addEventListener(
     "pointerdown",
     (e) => {
@@ -71,7 +65,7 @@ export function bindViewerInput(
       e.preventDefault();
       canvas.focus({ preventScroll: true });
       canvas.setPointerCapture(e.pointerId);
-      drag = { id: e.pointerId, button: e.button, point };
+      drag = { id: e.pointerId, button: e.button };
       bridge.sendMouseButton(displayId, ...point, domButtonToPointerButton(e.button), true);
     },
     { signal },
@@ -81,7 +75,6 @@ export function bindViewerInput(
     (e) => {
       if (drag && e.pointerId !== drag.id) return;
       const point = framePoint(canvas, e, !!drag);
-      if (point && drag) drag.point = point;
       if (point) bridge.sendPointerMove?.(displayId, ...point, e.movementX, e.movementY);
     },
     { signal },

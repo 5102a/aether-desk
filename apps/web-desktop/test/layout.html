@@ -106,6 +106,10 @@ async function verify(width) {
   if (!selectedName || selectedName.clientHeight > 24) errors.push("拓扑底栏设备名换行");
   await click(all("nav button")[3]);
   await click(all("main [role=tab]")[0]);
+  // Wait for the active indicator to finish moving from the previous tab.
+  await Promise.all(all("main [role=tab]").flatMap((tab) =>
+    tab.getAnimations({ subtree: true }).filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))
+  ));
   check("长名称设置");
   await click(all("nav button")[0]);
   await click(target());

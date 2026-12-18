@@ -204,15 +204,17 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                 return (
                   <div className="flex flex-col gap-[14px]">
                     <div className="flex flex-wrap items-center justify-between gap-[8px]">
-                      <div className="flex items-center gap-[8px]">
-                        <Monitor size={17} weight="regular" className="text-ad-accent" />
-                        <div>
+                      <div className="flex min-w-0 flex-1 items-center gap-[8px]">
+                        <Monitor size={17} weight="regular" className="text-ad-accent shrink-0" />
+                        <div className="min-w-0">
                           <div className="text-ad-fg text-[14px] font-semibold">
                             控制端单机覆写（PerHostViewerOverrides）
                           </div>
-                          <div className="text-ad-muted text-[11.5px] [overflow-wrap:anywhere]">
-                            当前编辑目标：{activeHost.label} ·
-                            修改仅保存于控制端，绝不篡改被控端默认
+                          <div className="text-ad-muted flex items-center gap-[6px] text-[11.5px]">
+                            <span className="min-w-0 truncate" title={activeHost.label}>
+                              {activeHost.label}
+                            </span>
+                            <span className="shrink-0">仅在本机保存</span>
                           </div>
                         </div>
                       </div>

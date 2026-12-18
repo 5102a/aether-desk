@@ -445,7 +445,7 @@ export default function MobileConnectScreen() {
           ) : null}
 
           {/* Pair Success Banner */}
-          {pairNotice ? (
+          {roleMode === "connect" && pairNotice ? (
             <Alert status="success" className="rounded-[12px] px-[12px] py-[10px]">
               <Alert.Content className="flex-row items-center justify-between gap-[8px]">
                 <Alert.Description className="flex-1 text-[11.5px]">{pairNotice}</Alert.Description>
@@ -462,7 +462,7 @@ export default function MobileConnectScreen() {
           ) : null}
 
           {/* Live Runtime Error Banner */}
-          {viewerError ? (
+          {roleMode === "connect" && viewerError ? (
             <Alert status="danger" className="rounded-[12px] px-[12px] py-[10px]">
               <Alert.Content className="flex-row items-center justify-between gap-[8px]">
                 <Alert.Description className="flex-1 text-[11.5px]">

@@ -156,7 +156,7 @@ class AetherNativeModule(
                         st.connectionState == AetherConnectionState.DISCONNECTED) &&
                     lastConnState != st.connectionState
                 ) {
-                    val reason = st.lastError ?: "远控连接已断开"
+                    val reason = st.lastError ?: if (st.connectionState == AetherConnectionState.ERROR) "远控连接失败" else ""
                     if (lastConnState == AetherConnectionState.CONNECTED ||
                         lastConnState == AetherConnectionState.CONNECTING
                     ) {
