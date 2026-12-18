@@ -297,7 +297,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
       {/* Selected Topology Node Quick Action Strip — HeroUI Card + Button */}
       {activeHost && activeMeta ? (
         <Card className="border-ad-border flex-row flex-wrap items-center justify-between gap-[10px] rounded-[14px] border px-[14px] py-[10px]">
-          <div className="flex items-center gap-[10px]">
+          <div className="flex min-w-0 flex-1 items-center gap-[10px]">
             <span
               className={
                 activeMeta.online
@@ -305,11 +305,14 @@ export function TopologyView({ bridge }: TopologyViewProps) {
                   : "bg-ad-meta h-[8px] w-[8px] rounded-full"
               }
             />
-            <div>
-              <div className="text-ad-fg text-[13px] font-semibold [overflow-wrap:anywhere]">
+            <div className="min-w-0">
+              <div
+                className="text-ad-fg truncate text-[13px] font-semibold"
+                title={activeHost.label}
+              >
                 {activeHost.label}
               </div>
-              <div className="tabular-telemetry text-ad-muted text-[11px]">
+              <div className="tabular-telemetry text-ad-muted truncate text-[11px]">
                 {activeMeta.displays.length} 屏幕 · {activeMeta.pathLabel} · {activeMeta.codecLabel}
               </div>
             </div>

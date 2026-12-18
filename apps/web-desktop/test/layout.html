@@ -102,6 +102,8 @@ async function verify(width) {
   check("长设备名");
   await click(all("nav button")[1]);
   check("长名称拓扑");
+  const selectedName = all("main [title]").find((e) => e.title === name);
+  if (!selectedName || selectedName.clientHeight > 24) errors.push("拓扑底栏设备名换行");
   await click(all("nav button")[3]);
   await click(all("main [role=tab]")[0]);
   check("长名称设置");

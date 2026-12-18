@@ -94,7 +94,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
             工作台
           </h1>
           <p className="text-ad-muted mt-[2px] mb-0 text-[12px]">
-            单击卡片选中设备并联动右侧「覆写 · 遥测 · Agent」配置 · 点「全屏远控」进入沉浸画面
+            选中设备查看配置、遥测和 Agent，点击「全屏远控」开始连接。
           </p>
         </div>
 
@@ -294,7 +294,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
             </>
           }
         >
-          <div className="min-w-0 [overflow-wrap:anywhere]">
+          <div className="min-w-0 break-all">
             <div className="text-ad-fg text-[13px] font-semibold">{deleteHost.label}</div>
             <div className="tabular-telemetry text-ad-muted text-[12px]">{deleteHost.id}</div>
           </div>
