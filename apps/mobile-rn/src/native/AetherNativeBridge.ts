@@ -325,6 +325,38 @@ interface MobileRuntimeBridge extends RuntimeBridge {
 let sharedNativeBridge: MobileRuntimeBridge | null = null;
 let sharedFallbackBridge: RuntimeBridge | null = null;
 
+type MobileUpdateManifest = {
+  version?: string;
+  tag?: string;
+  published_at?: string;
+  notes_url?: string;
+  assets?: Record<string, ReleaseAssetInfo>;
+};
+
+async function readUpdateManifest(url: string): Promise<MobileUpdateManifest> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Bound both the connection and body read, even if native fetch ignores cancellation.
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("连接更新服务超时，请检查网络后重试"));
+      controller.abort();
+    }, 20_000);
+  });
+  try {
+    const request = fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return (await response.json()) as MobileUpdateManifest;
+    });
+    return await Promise.race([request, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function getMobileRuntimeBridge(): MobileRuntimeBridge {
   return createMobileRuntimeBridge();
 }
@@ -654,17 +686,7 @@ export function createMobileRuntimeBridge(): MobileRuntimeBridge {
             // Fallback to bundled app.json version
           }
         }
-        const resp = await fetch(url, { headers: { Accept: "application/json" } });
-        if (!resp.ok) {
-          throw new Error(`检查更新失败（HTTP ${resp.status}）`);
-        }
-        const manifest = (await resp.json()) as {
-          version?: string;
-          tag?: string;
-          published_at?: string;
-          notes_url?: string;
-          assets?: Record<string, ReleaseAssetInfo>;
-        };
+        const manifest = await readUpdateManifest(url);
         const latestVersion = manifest.version ?? currentVersion;
         const releaseTarget = Platform.OS === "ios" ? "ios-arm64" : "android-arm64";
         const asset = manifest.assets?.[releaseTarget] ?? null;
@@ -876,15 +898,7 @@ export function createMobileRuntimeBridge(): MobileRuntimeBridge {
     async checkForUpdate(manifestUrlOverride?: string): Promise<UpdateCheckResult> {
       const url = manifestUrlOverride?.trim() || DEFAULT_UPDATE_MANIFEST_URL;
       const currentVersion = mobileAppJson.expo.version;
-      const resp = await fetch(url, { headers: { Accept: "application/json" } });
-      if (!resp.ok) throw new Error(`检查更新失败（HTTP ${resp.status}）`);
-      const manifest = (await resp.json()) as {
-        version?: string;
-        tag?: string;
-        published_at?: string;
-        notes_url?: string;
-        assets?: Record<string, ReleaseAssetInfo>;
-      };
+      const manifest = await readUpdateManifest(url);
       const latestVersion = manifest.version ?? currentVersion;
       const releaseTarget = Platform.OS === "ios" ? "ios-arm64" : "android-arm64";
       return {

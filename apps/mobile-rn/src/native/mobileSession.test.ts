@@ -197,3 +197,26 @@ it("skips blocked LAN probes in background and requests once on manual refresh",
   expect(native.probeHost).toHaveBeenCalledWith("local", "192.168.1.3:1234", "", "");
   native.platform.Version = 36;
 });
+
+it("times out a stalled manifest body, aborts it and allows a fresh check", async () => {
+  vi.useFakeTimers();
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce({ ok: true, json: () => new Promise(() => {}) })
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ version: "1.0.0", tag: "v1.0.0" }) });
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    const pending = expect(bridge.checkForUpdate?.()).rejects.toThrow(/超时.*重试/);
+    await vi.advanceTimersByTimeAsync(20000);
+    await pending;
+    expect(fetcher.mock.calls[0]?.[1].signal.aborted).toBe(true);
+    await expect(bridge.checkForUpdate?.()).resolves.toMatchObject({
+      latest_tag: "v1.0.0",
+      update_available: true,
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
