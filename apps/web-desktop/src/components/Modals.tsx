@@ -104,8 +104,8 @@ export function AetherModal({ open, onClose, title, children, footer }: AetherMo
       <Modal.Container placement="center" size="md" scroll="inside">
         <Modal.Dialog className="border-ad-border rounded-[18px] border p-[18px]">
           <Modal.CloseTrigger />
-          <Modal.Header className="pb-[8px]">
-            <Modal.Heading className="text-ad-fg flex items-center gap-[8px] text-[15px] font-semibold">
+          <Modal.Header className="min-w-0 pr-[28px] pb-[8px]">
+            <Modal.Heading className="text-ad-fg flex min-w-0 items-center gap-[8px] text-[15px] font-semibold">
               {title}
             </Modal.Heading>
           </Modal.Header>

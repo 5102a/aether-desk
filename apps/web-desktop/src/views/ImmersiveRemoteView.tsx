@@ -237,7 +237,7 @@ export function ImmersiveRemoteView({
           </div>
 
           {/* Multi-Screen Switcher Tabs (HeroUI Buttons) */}
-          <div className="flex h-full flex-1 items-center gap-[4px] overflow-x-auto px-[8px]">
+          <div className="@container flex h-full min-w-0 flex-1 [scrollbar-width:none] items-center gap-[4px] overflow-x-auto overflow-y-hidden px-[8px]">
             {viewer.displays.map((disp, idx) => {
               const active = idx === activeDisplayIndex;
               return (
@@ -253,10 +253,16 @@ export function ImmersiveRemoteView({
                   }
                 >
                   <Monitor size={12} weight="regular" />
-                  <span className="max-w-[140px] truncate" title={disp.name}>
+                  <span className="@min-[480px]:hidden" title={disp.name}>
+                    屏 {idx + 1}
+                  </span>
+                  <span
+                    className="hidden max-w-[140px] truncate @min-[480px]:inline"
+                    title={disp.name}
+                  >
                     {disp.name}
                   </span>
-                  <span className="tabular-telemetry text-[10px] opacity-70">
+                  <span className="tabular-telemetry hidden text-[10px] opacity-80 @min-[320px]:inline">
                     {disp.width}×{disp.height}
                   </span>
                 </Button>
@@ -266,7 +272,12 @@ export function ImmersiveRemoteView({
 
           <div className="flex items-center gap-[6px]">
             {liveTelemetry ? (
-              <Chip size="sm" variant="soft" color="success" className="tabular-telemetry">
+              <Chip
+                size="sm"
+                variant="soft"
+                color="success"
+                className="tabular-telemetry text-emerald-300"
+              >
                 {liveTelemetry.rtt_ms.toFixed(1)} ms · {Math.round(liveTelemetry.fps)} fps
               </Chip>
             ) : null}
@@ -296,7 +307,7 @@ export function ImmersiveRemoteView({
               size="sm"
               variant="danger-soft"
               onPress={() => void handleExit()}
-              className="h-[26px] gap-[5px] rounded-[7px] px-[9px] text-[11.5px]"
+              className="h-[26px] gap-[5px] rounded-[7px] px-[9px] text-[11.5px] text-red-300"
             >
               <Power size={13} weight="regular" />
               <span>退出</span>
@@ -337,7 +348,7 @@ export function ImmersiveRemoteView({
                 size="sm"
                 variant={idx === activeDisplayIndex ? "secondary" : "ghost"}
                 onPress={() => handleSelectDisplay(idx, disp.id)}
-                className="h-[24px] rounded-full px-[8px] text-[11px]"
+                className={`h-[24px] rounded-full px-[8px] text-[11px] ${idx === activeDisplayIndex ? "bg-sky-100 text-slate-950" : "text-slate-200 hover:bg-white/10"}`}
               >
                 屏{idx + 1}
               </Button>
@@ -367,7 +378,7 @@ export function ImmersiveRemoteView({
               isIconOnly
               onPress={() => void handleExit()}
               aria-label="退出远控"
-              className="h-[24px] w-[24px] rounded-full"
+              className="h-[24px] w-[24px] rounded-full text-red-300"
             >
               <Power size={12} weight="regular" />
             </Button>

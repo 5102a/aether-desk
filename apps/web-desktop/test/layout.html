@@ -121,6 +121,25 @@ async function verify(width) {
   await pause(420);
   if (target() || deletes().length !== count - 1) throw Error("Removal failed");
   check("删除后");
+  await click(button("全屏远控"));
+  const hud = doc.querySelector("aside.pointer-events-none");
+  if (!hud || frame.contentWindow.getComputedStyle(hud).backgroundColor === "rgba(0, 0, 0, 0)")
+    errors.push("遥测背景缺失");
+  const strip = doc.querySelector("header .overflow-x-auto");
+  if (
+    !strip ||
+    strip.scrollHeight > strip.clientHeight + 1 ||
+    strip.scrollWidth > strip.clientWidth + 1
+  )
+    errors.push("双屏顶栏溢出");
+  check("远控");
+  await click(button("覆写中") || button("控制"));
+  await pause(260);
+  check("控制中心");
+  await click(button("完成"));
+  await pause(480);
+  await click(button("收起顶栏"));
+  check("悬浮顶栏");
   return { width, views: views.length, errors };
 }
 const output = document.querySelector("pre");

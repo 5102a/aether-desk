@@ -2,7 +2,7 @@
 @import "@heroui/styles";
 @import "@aetherdesk/tokens/theme.css";
 
-@source "../../../packages/ui-shared/src/**/*.{ts,tsx}";
+@source "../../../../packages/ui-shared/src/**/*.{ts,tsx}";
 
 :root {
   color-scheme: light dark;
