@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       prerelease:
-        description: "Mark GitHub Release as prerelease and publish npm under @canary dist-tag"
+        description: "Mark GitHub Release as prerelease"
         required: false
         type: boolean
         default: false
@@ -20,14 +20,6 @@ on:
         required: false
         type: boolean
         default: true
-      publish_npm:
-        description: "Attempt npm registry publish (OIDC Trusted Publishing or NPM_TOKEN)"
-        required: false
-        type: boolean
-        default: false
-    secrets:
-      NPM_TOKEN:
-        required: false
   workflow_dispatch:
     inputs:
       tag:
@@ -35,7 +27,7 @@ on:
         required: true
         type: string
       prerelease:
-        description: "Mark GitHub Release as prerelease and publish npm under @canary dist-tag"
+        description: "Mark GitHub Release as prerelease"
         required: false
         type: boolean
         default: false
@@ -44,11 +36,6 @@ on:
         required: false
         type: boolean
         default: true
-      publish_npm:
-        description: "Attempt npm registry publish (OIDC Trusted Publishing or NPM_TOKEN)"
-        required: false
-        type: boolean
-        default: false
 
 concurrency:
   group: sdk-release-${{ inputs.tag || github.ref_name }}
@@ -590,9 +577,6 @@ jobs:
     needs: source
     name: Build & Verify npm SDK (@5102a/aetherdesk-sdk)
     runs-on: ubuntu-24.04
-    outputs:
-      has_npm: ${{ steps.pack.outputs.has_npm }}
-      tarball: ${{ steps.pack.outputs.tarball }}
     steps:
       - name: Checkout release source
         uses: actions/checkout@v4
@@ -638,7 +622,6 @@ jobs:
 
           (cd dist/npm && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
           echo "has_npm=true" >> "$GITHUB_OUTPUT"
-          echo "tarball=${OUT_NAME}" >> "$GITHUB_OUTPUT"
       - name: Upload npm SDK artifact
         if: steps.pack.outputs.has_npm == 'true'
         uses: actions/upload-artifact@v4
@@ -703,7 +686,7 @@ jobs:
           - Apple Swift Package (iOS 16+ / iPadOS 16+ / macOS 13+ Universal XCFramework): \`AetherClientSDK-${TAG}-apple-xcframework.zip\`
           - Windows x86_64 C99 ABI + Python SDK: \`AetherClientSDK-${TAG}-windows-x86_64.zip\`
           - Linux x86_64 C99 ABI + Python SDK: \`AetherClientSDK-${TAG}-linux-x86_64.tar.gz\`
-          - TypeScript / Node.js SDK + CLI/MCP (\`@5102a/aetherdesk-sdk\`): \`AetherClientSDK-${TAG}-npm.tgz\` (published to npmjs.com via OIDC Trusted Publishing or \`NPM_TOKEN\` when \`ENABLE_NPM_PUBLISH=true\`)
+          - TypeScript / Node.js SDK + CLI/MCP (\`@5102a/aetherdesk-sdk\`): \`AetherClientSDK-${TAG}-npm.tgz\` (registry publishing is handled separately by auto-release.yml)
 
           See \`SHA256SUMS.txt\`, \`LICENSE-MIT\`, \`LICENSE-APACHE\`, and the platform third-party notice files.
           EOF
@@ -718,54 +701,3 @@ jobs:
           fi
           gh release create "$TAG" release-assets/* --verify-tag --latest=false "${EXTRA_FLAGS[@]}" \
             --title "AetherDesk SDK $TAG" --notes-file release-notes.md
-
-  publish-npm:
-    name: Publish @5102a/aetherdesk-sdk to npm (OIDC or Token)
-    needs: [source, build-npm-sdk]
-    if: >-
-      needs.build-npm-sdk.outputs.has_npm == 'true' &&
-      (inputs.publish_npm == true ||
-       (github.event_name == 'push' && vars.ENABLE_NPM_PUBLISH == 'true'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-      - name: Download verified npm SDK artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: sdk-npm
-          path: dist/npm
-      - name: Verify tarball SHA256 checksum
-        env:
-          TARBALL: ${{ needs.build-npm-sdk.outputs.tarball }}
-        run: (cd dist/npm && sha256sum -c "${TARBALL}.sha256")
-      - name: Publish tarball to npm registry (OIDC Trusted Publishing or NPM_TOKEN)
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
-          IS_PRERELEASE: ${{ needs.source.outputs.prerelease }}
-          NPM_VERSION: ${{ needs.source.outputs.npm_version }}
-          TARBALL: ${{ needs.build-npm-sdk.outputs.tarball }}
-        run: |
-          set -euo pipefail
-          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${NPM_TRUSTED_PUBLISHING:-}" != "true" ]; then
-            echo "Neither NPM_TOKEN secret nor NPM_TRUSTED_PUBLISHING=true is configured; skipping npm publish." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${NPM_TRUSTED_PUBLISHING:-}" = "true" ]; then
-            unset NPM_CONFIG_USERCONFIG
-          fi
-          DIST_TAG="latest"
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            DIST_TAG="canary"
-          fi
-          npm --version
-          npm publish "./dist/npm/${TARBALL}" --registry https://registry.npmjs.org --access public --provenance --tag "$DIST_TAG"
-          echo "Published @5102a/aetherdesk-sdk@${NPM_VERSION} to npmjs.com (dist-tag: ${DIST_TAG})." >> "$GITHUB_STEP_SUMMARY"

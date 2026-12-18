@@ -14,6 +14,55 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[3]
 
 
+class NpmPublisherRegression(unittest.TestCase):
+    def test_trusted_workflow(self):
+        workflows = ROOT / ".github/workflows"
+        auto = (workflows / "auto-release.yml").read_text(encoding="utf-8")
+        sdk = (workflows / "sdk-release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("npm publish ", sdk)
+        self.assertNotIn("publish_npm:", sdk + auto)
+        self.assertIn("npm pack", sdk)
+        self.assertNotIn("pull_request", auto)
+        job = auto.split("  publish-npm-direct:", 1)[1].split("\n  publish-sdk:", 1)[0]
+        self.assertIn("github.ref == 'refs/heads/main'", job)
+        self.assertIn("vars.ENABLE_NPM_PUBLISH == 'true'", job)
+        self.assertIn("id-token: write", job)
+        self.assertIn("--provenance", job)
+        self.assertNotIn("secrets.NPM_TOKEN", job.split("Publish verified SDK", 1)[0])
+
+    def test_auth_and_tag_selection(self):
+        auto = (ROOT / ".github/workflows/auto-release.yml").read_text(encoding="utf-8")
+        step = auto.split("Publish verified SDK to npm", 1)[1].split("\n  publish-sdk:", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        # Execute the real release step with a shell function that never contacts npm.
+        stub = """
+        npm() {
+            echo "auth=${NODE_AUTH_TOKEN:-oidc} config=${NPM_CONFIG_USERCONFIG:-none} $*"
+            return "$FAIL"
+        }
+        """
+        cases = [
+            ("true", "unused", "false", 0, "auth=oidc config=none publish ./sdk.tgz", "latest"),
+            ("false", "fixture", "true", 0, "auth=fixture config=config publish ./sdk.tgz", "canary"),
+            ("true", "unused", "false", 1, "Allow npm publish", "latest"),
+            ("false", "", "false", 1, "without authentication", None),
+        ]
+        for oidc, token, pre, failure, message, tag in cases:
+            with self.subTest(oidc=oidc, pre=pre, failure=failure):
+                env = dict(os.environ, NODE_AUTH_TOKEN=token, NPM_CONFIG_USERCONFIG="config",
+                           NPM_TRUSTED_PUBLISHING=oidc, IS_PRERELEASE=pre, PACKED="sdk.tgz",
+                           NPM_VERSION="1.0.0", GITHUB_REPOSITORY="owner/repo",
+                           GITHUB_STEP_SUMMARY="/dev/null", FAIL=str(failure))
+                result = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-c", stub + script], env=env,
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, failure, result.stderr)
+                self.assertIn(message, result.stdout)
+                self.assertNotIn("unused", result.stdout)
+                self.assertEqual(result.stdout.count("auth="), int(tag is not None))
+                if tag:
+                    self.assertIn(f"--tag {tag}", result.stdout)
+
+
 class AndroidPackageRegression(unittest.TestCase):
     def check_package(self, workflow, apk_ffi, *, sdk=False, aar_ffi=None, omit_aar=False):
         text = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
