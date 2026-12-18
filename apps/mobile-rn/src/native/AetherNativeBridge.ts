@@ -308,6 +308,7 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
   if (nativeMod) {
     if (sharedNativeBridge) return sharedNativeBridge;
     let cachedConfig: DeskAppConfig = DeskAppConfigSchema.parse({});
+    let pendingSave = Promise.resolve();
     const emitter = new NativeEventEmitter(nativeMod as unknown as never);
 
     sharedNativeBridge = {
@@ -345,8 +346,15 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
       },
       async saveConfig(next: DeskAppConfig) {
         const parsed = DeskAppConfigSchema.parse(next);
-        cachedConfig = parsed;
-        await nativeMod.saveConfigJson(JSON.stringify(parsed));
+        // Android AtomicFile requires callers to serialize writes.
+        const save = pendingSave.then(async () => {
+          if (!(await nativeMod.saveConfigJson(JSON.stringify(parsed)))) {
+            throw new Error("保存配置失败");
+          }
+          cachedConfig = parsed;
+        });
+        pendingSave = save.catch(() => undefined);
+        await save;
       },
       async probeHosts() {
         const hosts = cachedConfig.saved_hosts;
@@ -566,7 +574,7 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
       },
       async checkForUpdate(manifestUrlOverride?: string): Promise<UpdateCheckResult> {
         const url = manifestUrlOverride?.trim() || DEFAULT_UPDATE_MANIFEST_URL;
-        let currentVersion = mobileAppJson.expo.version || "0.8.0";
+        let currentVersion = mobileAppJson.expo.version;
         if (nativeMod.getAppVersion) {
           try {
             const ver = await nativeMod.getAppVersion();
@@ -796,7 +804,7 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
     },
     async checkForUpdate(manifestUrlOverride?: string): Promise<UpdateCheckResult> {
       const url = manifestUrlOverride?.trim() || DEFAULT_UPDATE_MANIFEST_URL;
-      const currentVersion = mobileAppJson.expo.version || "0.8.0";
+      const currentVersion = mobileAppJson.expo.version;
       const resp = await fetch(url, { headers: { Accept: "application/json" } });
       if (!resp.ok) throw new Error(`检查更新失败（HTTP ${resp.status}）`);
       const manifest = (await resp.json()) as {

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aether-client-sdk"
-version = "0.8.0"
+version = "0.8.1"
 description = "Cross-platform Python SDK for AetherDesk remote desktop streaming and headless tunnels (Windows / Linux / macOS)"
 readme = "README.md"
 requires-python = ">=3.10"

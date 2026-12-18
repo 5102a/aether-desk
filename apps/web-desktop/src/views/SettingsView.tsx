@@ -32,6 +32,7 @@ import {
   TerminalWindow,
 } from "@phosphor-icons/react";
 import { useState } from "react";
+import { version as desktopVersion } from "../../package.json";
 import { WorkspaceView } from "./WorkspaceView";
 
 interface SettingsViewProps {
@@ -209,7 +210,7 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                           <div className="text-ad-fg text-[14px] font-semibold">
                             控制端单机覆写（PerHostViewerOverrides）
                           </div>
-                          <div className="text-ad-muted text-[11.5px]">
+                          <div className="text-ad-muted text-[11.5px] [overflow-wrap:anywhere]">
                             当前编辑目标：{activeHost.label} ·
                             修改仅保存于控制端，绝不篡改被控端默认
                           </div>
@@ -449,7 +450,7 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                   <div>
                     <div className="text-ad-fg text-[14px] font-semibold">版本与应用内自动更新</div>
                     <div className="text-ad-muted tabular-telemetry text-[11.5px]">
-                      当前版本 v{updateInfo?.current_version ?? "0.8.0"}
+                      当前版本 v{updateInfo?.current_version ?? desktopVersion}
                       {updateInfo?.current_git_sha ? ` (${updateInfo.current_git_sha})` : ""}
                       {updateInfo?.release_target ? ` · ${updateInfo.release_target}` : ""}
                     </div>

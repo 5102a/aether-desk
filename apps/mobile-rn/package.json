@@ -1,6 +1,6 @@
 {
   "name": "@aetherdesk/mobile-rn",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "main": "expo-router/entry",
   "scripts": {
@@ -8,7 +8,7 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node -e \"console.log('mobile-rn static contract check ok')\"",
+    "test": "vitest run",
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {

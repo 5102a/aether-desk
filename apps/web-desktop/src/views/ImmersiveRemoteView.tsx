@@ -228,11 +228,16 @@ export function ImmersiveRemoteView({
             </Button>
             <Separator orientation="vertical" className="h-[14px] bg-white/15" />
             <span className="h-[7px] w-[7px] rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
-            <span className="text-[12px] font-semibold text-white">{viewer.host_name}</span>
+            <span
+              className="max-w-[180px] truncate text-[12px] font-semibold text-white"
+              title={viewer.host_name}
+            >
+              {viewer.host_name}
+            </span>
           </div>
 
           {/* Multi-Screen Switcher Tabs (HeroUI Buttons) */}
-          <div className="flex h-full flex-1 items-center gap-[4px] overflow-x-auto px-[8px]">
+          <div className="@container flex h-full min-w-0 flex-1 [scrollbar-width:none] items-center gap-[4px] overflow-x-auto overflow-y-hidden px-[8px]">
             {viewer.displays.map((disp, idx) => {
               const active = idx === activeDisplayIndex;
               return (
@@ -248,8 +253,16 @@ export function ImmersiveRemoteView({
                   }
                 >
                   <Monitor size={12} weight="regular" />
-                  <span>{disp.name}</span>
-                  <span className="tabular-telemetry text-[10px] opacity-70">
+                  <span className="@min-[480px]:hidden" title={disp.name}>
+                    屏 {idx + 1}
+                  </span>
+                  <span
+                    className="hidden max-w-[140px] truncate @min-[480px]:inline"
+                    title={disp.name}
+                  >
+                    {disp.name}
+                  </span>
+                  <span className="tabular-telemetry hidden text-[10px] opacity-80 @min-[320px]:inline">
                     {disp.width}×{disp.height}
                   </span>
                 </Button>
@@ -259,7 +272,12 @@ export function ImmersiveRemoteView({
 
           <div className="flex items-center gap-[6px]">
             {liveTelemetry ? (
-              <Chip size="sm" variant="soft" color="success" className="tabular-telemetry">
+              <Chip
+                size="sm"
+                variant="soft"
+                color="success"
+                className="tabular-telemetry text-emerald-300"
+              >
                 {liveTelemetry.rtt_ms.toFixed(1)} ms · {Math.round(liveTelemetry.fps)} fps
               </Chip>
             ) : null}
@@ -289,7 +307,7 @@ export function ImmersiveRemoteView({
               size="sm"
               variant="danger-soft"
               onPress={() => void handleExit()}
-              className="h-[26px] gap-[5px] rounded-[7px] px-[9px] text-[11.5px]"
+              className="h-[26px] gap-[5px] rounded-[7px] px-[9px] text-[11.5px] text-red-300"
             >
               <Power size={13} weight="regular" />
               <span>退出</span>
@@ -330,7 +348,7 @@ export function ImmersiveRemoteView({
                 size="sm"
                 variant={idx === activeDisplayIndex ? "secondary" : "ghost"}
                 onPress={() => handleSelectDisplay(idx, disp.id)}
-                className="h-[24px] rounded-full px-[8px] text-[11px]"
+                className={`h-[24px] rounded-full px-[8px] text-[11px] ${idx === activeDisplayIndex ? "bg-sky-100 text-slate-950" : "text-slate-200 hover:bg-white/10"}`}
               >
                 屏{idx + 1}
               </Button>
@@ -360,7 +378,7 @@ export function ImmersiveRemoteView({
               isIconOnly
               onPress={() => void handleExit()}
               aria-label="退出远控"
-              className="h-[24px] w-[24px] rounded-full"
+              className="h-[24px] w-[24px] rounded-full text-red-300"
             >
               <Power size={12} weight="regular" />
             </Button>
@@ -372,9 +390,11 @@ export function ImmersiveRemoteView({
           <div className="grid w-full max-w-[960px] grid-cols-1 gap-[14px] p-[24px] md:grid-cols-2">
             <Card className="rounded-[14px] border border-white/12 bg-slate-950/75 p-[18px]">
               <div className="flex items-center justify-between gap-[8px]">
-                <span className="flex items-center gap-[6px] text-[13.5px] font-semibold text-white">
+                <span className="flex min-w-0 items-center gap-[6px] text-[13.5px] font-semibold text-white">
                   <Monitor size={15} weight="regular" className="text-sky-400" />
-                  全应用沉浸远控中 · {viewer.host_name}
+                  <span className="truncate" title={viewer.host_name}>
+                    全应用沉浸远控中 · {viewer.host_name}
+                  </span>
                 </span>
                 <Chip
                   size="sm"

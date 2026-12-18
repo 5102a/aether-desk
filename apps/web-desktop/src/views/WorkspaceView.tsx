@@ -60,8 +60,10 @@ export function WorkspaceView() {
               variant="secondary"
               className="border-ad-border flex-row items-center justify-between rounded-[10px] border px-[12px] py-[8px]"
             >
-              <span className="text-ad-fg text-[13px] font-medium">{h.label}</span>
-              <span className="tabular-telemetry text-ad-muted text-[11px]">
+              <span className="text-ad-fg min-w-0 truncate text-[13px] font-medium" title={h.label}>
+                {h.label}
+              </span>
+              <span className="tabular-telemetry text-ad-muted shrink-0 text-[11px]">
                 {compactEndpointId(h.id)}
               </span>
             </Card>

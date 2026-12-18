@@ -33,7 +33,7 @@ export function TelemetryOverlay() {
       <div className="space-y-[3px]">
         {rows.map(([label, value]) => (
           <div key={label} className="flex items-center justify-between gap-[10px]">
-            <span className="text-[10.5px] font-normal text-slate-400">{label}</span>
+            <span className="text-[10.5px] font-normal text-slate-100">{label}</span>
             <span className="text-[11px] font-medium text-slate-100">{value}</span>
           </div>
         ))}

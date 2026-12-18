@@ -25,6 +25,7 @@ import {
 } from "@aetherdesk/core";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { version as desktopVersion } from "../../package.json";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -613,8 +614,8 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         notes_url?: string;
         assets?: Record<string, UpdateCheckResult["asset"]>;
       };
-      const latestVersion = manifest.version ?? "0.8.0";
-      const currentVersion = "0.8.0";
+      const latestVersion = manifest.version ?? desktopVersion;
+      const currentVersion = desktopVersion;
       return {
         current_version: currentVersion,
         current_git_sha: "web",

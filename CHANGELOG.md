@@ -5,6 +5,12 @@ All notable changes to AetherDesk will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-18
+
+### Fixed
+- Keep desktop settings and topology tabs on one line. Prevent topology labels and device actions from overlapping in compact windows.
+- Allow removing saved devices on desktop and mobile with confirmation. Preserve existing peer authorizations and handle failed saves.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added

@@ -2,7 +2,7 @@
 @import "@heroui/styles";
 @import "@aetherdesk/tokens/theme.css";
 
-@source "../../../packages/ui-shared/src/**/*.{ts,tsx}";
+@source "../../../../packages/ui-shared/src/**/*.{ts,tsx}";
 
 :root {
   color-scheme: light dark;
@@ -88,6 +88,13 @@ h3 {
 /* Keep HeroUI Select trigger text vertically centered at all compact heights */
 .select__trigger {
   align-items: center;
+}
+
+/* Let longer labels claim their intrinsic width before sharing spare space. */
+.tabs__list[data-orientation="horizontal"] > .tabs__tab {
+  width: auto;
+  flex: 1 0 auto;
+  white-space: nowrap;
 }
 
 /* macOS-inspired slim, quiet scrollbars (standards-first with WebKit fallback) */

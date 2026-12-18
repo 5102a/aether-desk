@@ -56,7 +56,7 @@ describe("web-desktop Final Edition UI Acceptance", () => {
     expect(html).toContain("Agent 协作");
     expect(html).toContain("角色偏好");
     // 2-column balanced preview grid
-    expect(html).toContain("lg:grid-cols-2");
+    expect(html).toContain("@min-[660px]:grid-cols-2");
     expect(html).toContain("Studio MacBook Pro M4");
     expect(html).toContain("Lab-4090 Ubuntu Workstation");
     expect(html).toContain("设备离线待机");

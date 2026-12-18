@@ -66,6 +66,36 @@ describe("@aetherdesk/core", () => {
     expect(hostDefaults.privacy_screen).toBe(true);
   });
 
+  it("forgets the last device, including its probe, and ignores late results", () => {
+    const store = useAetherStore.getState();
+    const id = SAMPLE_ENDPOINT_ID;
+    store.hydrateConfig({
+      ...store.config,
+      saved_hosts: [
+        {
+          id,
+          label: "Desk",
+          direct_addr: "",
+          mac_address: "",
+          last_os: "Windows",
+          viewer_overrides: { view_only: true },
+          agent_discovery_enabled: true,
+        },
+      ],
+    });
+    const probe = { id, online: true, rtt_ms: 3 };
+    store.upsertHostProbe(probe);
+    expect(useAetherStore.getState().hostProbes[id]).toEqual(probe);
+    const peers = useAetherStore.getState().config.allowed_peers;
+    store.removeSavedHost(id);
+    store.upsertHostProbe(probe);
+    const after = useAetherStore.getState();
+    expect(after.hostProbes[id]).toBeUndefined();
+    expect(after.selectedHostId).toBeNull();
+    expect(after.config.saved_hosts).toEqual([]);
+    expect(after.config.allowed_peers).toBe(peers);
+  });
+
   it("stores per-host viewer overrides cleanly without touching other saved hosts", () => {
     const store = useAetherStore.getState();
     store.upsertSavedHost({

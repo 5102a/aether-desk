@@ -6,11 +6,13 @@ import {
   Play,
   Plus,
   Sparkle,
+  Trash,
   WarningCircle,
 } from "@phosphor-icons/react";
 import { useState } from "react";
 import { createDemoSavedHosts, getHostPreviewMeta, isTauriRuntime } from "../bridge/desktop-bridge";
 import { HostScreenPreview } from "../components/HostScreenPreview";
+import { AetherModal } from "../components/Modals";
 
 interface WorkbenchViewProps {
   bridge: RuntimeBridge;
@@ -28,6 +30,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
   const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
   const upsertSavedHost = useAetherStore((s) => s.upsertSavedHost);
+  const removeSavedHost = useAetherStore((s) => s.removeSavedHost);
   const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
   const setLiveTelemetry = useAetherStore((s) => s.setLiveTelemetry);
   const agentHub = useAetherStore((s) => s.agentHub);
@@ -36,6 +39,8 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   const setViewerError = useAetherStore((s) => s.setViewerError);
 
   const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const deleteHost = savedHosts.find((host) => host.id === deleteId);
   const [probing, setProbing] = useState(false);
 
   const activeHostId = selectedHostId ?? savedHosts[0]?.id ?? null;
@@ -82,14 +87,14 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   };
 
   return (
-    <section className="flex flex-col gap-[16px]">
+    <section className="@container flex flex-col gap-[16px]">
       <div className="flex flex-wrap items-center justify-between gap-[10px]">
         <div>
           <h1 className="text-ad-fg m-0 text-[20px] leading-[1.25] font-semibold tracking-[-0.02em]">
             工作台
           </h1>
           <p className="text-ad-muted mt-[2px] mb-0 text-[12px]">
-            单击卡片选中设备并联动右侧「覆写 · 遥测 · Agent」配置 · 点「全屏远控」进入沉浸画面
+            选中设备查看配置、遥测和 Agent，点击「全屏远控」开始连接。
           </p>
         </div>
 
@@ -159,7 +164,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
           </EmptyState>
         </Card>
       ) : (
-        <div className="grid grid-cols-1 gap-[12px] lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-[12px] @min-[660px]:grid-cols-2">
           {savedHosts.map((host) => {
             const meta = getHostPreviewMeta(host, agentHub, hostProbes);
             const isSelected = host.id === activeHostId;
@@ -222,7 +227,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                 </Button>
 
                 {/* Card Action Footer */}
-                <Card.Footer className="justify-between gap-[8px] pt-[2px]">
+                <Card.Footer className="flex-wrap justify-between gap-[8px] pt-[2px]">
                   <div className="flex min-w-0 items-center gap-[6px]">
                     <Chip size="sm" variant="soft" color={isSelected ? "accent" : "default"}>
                       {isSelected ? "右侧配置中" : hasOv ? "单机覆写" : "默认配置"}
@@ -232,28 +237,72 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                     </span>
                   </div>
 
-                  <Button
-                    size="sm"
-                    variant={meta.online ? "primary" : "secondary"}
-                    isDisabled={!canConnect}
-                    isPending={isConnecting}
-                    onPress={() => void handleEnterRemote(host.id)}
-                  >
-                    <Play size={13} weight="regular" />
-                    {isConnecting
-                      ? "连接中…"
-                      : meta.online
-                        ? "全屏远控"
-                        : isTauriRuntime()
-                          ? "尝试连接"
-                          : "离线待机"}
-                  </Button>
+                  <div className="ml-auto flex flex-wrap justify-end gap-[8px]">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-ad-danger"
+                      aria-label={`删除设备 ${host.label}（${host.id}）`}
+                      isDisabled={isConnecting}
+                      onPress={() => setDeleteId(host.id)}
+                    >
+                      <Trash size={14} weight="regular" />
+                      删除
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={meta.online ? "primary" : "secondary"}
+                      isDisabled={!canConnect}
+                      isPending={isConnecting}
+                      onPress={() => void handleEnterRemote(host.id)}
+                    >
+                      <Play size={13} weight="regular" />
+                      {isConnecting
+                        ? "连接中…"
+                        : meta.online
+                          ? "全屏远控"
+                          : isTauriRuntime()
+                            ? "尝试连接"
+                            : "离线待机"}
+                    </Button>
+                  </div>
                 </Card.Footer>
               </Card>
             );
           })}
         </div>
       )}
+      {deleteHost ? (
+        <AetherModal
+          open
+          title="删除设备？"
+          onClose={() => setDeleteId(null)}
+          footer={
+            <>
+              <Button variant="secondary" onPress={() => setDeleteId(null)}>
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                onPress={() => {
+                  removeSavedHost(deleteHost.id);
+                  setDeleteId(null);
+                }}
+              >
+                确认删除
+              </Button>
+            </>
+          }
+        >
+          <div className="min-w-0 break-all">
+            <div className="text-ad-fg text-[13px] font-semibold">{deleteHost.label}</div>
+            <div className="tabular-telemetry text-ad-muted text-[12px]">{deleteHost.id}</div>
+          </div>
+          <p className="text-ad-fg m-0 text-[13px] leading-[1.48]">
+            将从本机删除这台设备及其专属覆写设置。远端设备和已有授权不受影响。
+          </p>
+        </AetherModal>
+      ) : null}
     </section>
   );
 }
