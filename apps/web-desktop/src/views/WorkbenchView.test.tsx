@@ -46,6 +46,24 @@ it("offers resume and end only for the suspended viewer", async () => {
     renderToStaticMarkup(<WorkbenchView bridge={bridge} onOpenPairModal={vi.fn()} />);
   expect(render().match(/继续远控/g)).toHaveLength(1);
   expect(render()).toContain("结束远控");
+  expect(render()).toContain("等待遥测");
+  store.setLiveTelemetry({
+    path_mode: "RelayFallback",
+    delivery_mode: "RelayCancellableStream",
+    rtt_ms: 12.5,
+    fps: 37,
+    bitrate_kbps: 2300,
+    decode_ms: 1,
+    packet_loss_pct: 0,
+    fec_recoveries: 0,
+    still_frames: 0,
+  });
+  expect(render().match(/37 fps/g)).toHaveLength(1);
   store.disconnectViewerSession();
   expect(render()).not.toContain("继续远控");
+  store.upsertHostProbe({ id: host.id, online: true, rtt_ms: 9.3 });
+  const probed = render();
+  expect(probed).toContain("探测在线");
+  expect(probed).toContain("9.3 ms");
+  expect(probed).not.toMatch(/LIVE|\d+ fps|HEVC|UDP P2P|QUIC Relay/i);
 });

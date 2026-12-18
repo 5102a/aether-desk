@@ -150,7 +150,7 @@ export function MobileImmersiveRemote({
             <Text style={MONO_TEXT_STYLE} className="text-[10px] font-medium text-emerald-400">
               {liveTelemetry
                 ? `${liveTelemetry.path_mode === "RelayFallback" ? "QUIC Relay" : "UDP P2P"} · ${liveTelemetry.rtt_ms.toFixed(1)} ms`
-                : "QUIC E2EE · 连接就绪"}
+                : "已连接"}
             </Text>
             <Text style={MONO_TEXT_STYLE} className="text-[10px] font-medium text-slate-200">
               {liveTelemetry
@@ -159,8 +159,8 @@ export function MobileImmersiveRemote({
             </Text>
             <Text style={MONO_TEXT_STYLE} className="text-[9.5px] font-normal text-slate-400">
               {liveTelemetry
-                ? `${viewer.codec} HW · ${liveTelemetry.packet_loss_pct.toFixed(1)}% 丢包`
-                : `${viewer.codec} HW · 零拷贝硬解`}
+                ? `${viewer.codec} · ${liveTelemetry.packet_loss_pct.toFixed(1)}% 丢包`
+                : `${viewer.codec}`}
             </Text>
           </Surface>
         ) : null}

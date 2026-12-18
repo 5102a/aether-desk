@@ -232,9 +232,11 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                         }
                         aria-label="防窥黑屏"
                       >
-                        <Switch.Control>
-                          <Switch.Thumb />
-                        </Switch.Control>
+                        <Switch.Content>
+                          <Switch.Control>
+                            <Switch.Thumb />
+                          </Switch.Control>
+                        </Switch.Content>
                       </Switch>
                     </div>
 
@@ -245,9 +247,11 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                         onChange={(v) => updateHostViewerOverrides(activeHost.id, { view_only: v })}
                         aria-label="只读观察模式"
                       >
-                        <Switch.Control>
-                          <Switch.Thumb />
-                        </Switch.Control>
+                        <Switch.Content>
+                          <Switch.Control>
+                            <Switch.Thumb />
+                          </Switch.Control>
+                        </Switch.Content>
                       </Switch>
                     </div>
 
@@ -341,9 +345,11 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                   }
                   aria-label="启用本机被控服务"
                 >
-                  <Switch.Control>
-                    <Switch.Thumb />
-                  </Switch.Control>
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
                 </Switch>
               </div>
 
@@ -363,9 +369,11 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                     onChange={setShowHostFloatingOrb}
                     aria-label="被控安全小浮窗"
                   >
-                    <Switch.Control>
-                      <Switch.Thumb />
-                    </Switch.Control>
+                    <Switch.Content>
+                      <Switch.Control>
+                        <Switch.Thumb />
+                      </Switch.Control>
+                    </Switch.Content>
                   </Switch>
                 </div>
               </div>
@@ -382,9 +390,11 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                   onChange={setHitlStrictApproval}
                   aria-label="高危工具人工审批"
                 >
-                  <Switch.Control>
-                    <Switch.Thumb />
-                  </Switch.Control>
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
                 </Switch>
               </div>
             </div>
@@ -426,9 +436,11 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                   onChange={setShowLiveStatsOverlay}
                   aria-label="右下角遥测面板"
                 >
-                  <Switch.Control>
-                    <Switch.Thumb />
-                  </Switch.Control>
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
                 </Switch>
               </div>
 

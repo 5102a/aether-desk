@@ -10,7 +10,7 @@ export function TelemetryOverlay() {
   const telemetry = useAetherStore((s) => s.liveTelemetry);
   const viewer = useAetherStore((s) => s.activeViewer);
 
-  if (!show || !telemetry) {
+  if (!show || !telemetry || !viewer) {
     return null;
   }
 
@@ -20,7 +20,7 @@ export function TelemetryOverlay() {
       "DELIVERY",
       telemetry.delivery_mode === "P2pDatagramFec" ? "QUIC DG + FEC" : "Cancellable Stream",
     ],
-    ["CODEC", viewer ? `${viewer.codec} · ${viewer.bit_depth} · ${viewer.chroma}` : "HEVC"],
+    ["CODEC", `${viewer.codec} · ${viewer.bit_depth} · ${viewer.chroma}`],
     ["RTT", `${telemetry.rtt_ms.toFixed(1)} ms`],
     ["FPS", `${telemetry.fps.toFixed(0)} fps`],
     ["BITRATE", formatBitrateKbps(telemetry.bitrate_kbps)],

@@ -412,9 +412,7 @@ export function ControlCenterModal({
       )}
       {!supported && <p className="text-ad-muted text-[12px]">当前会话不支持实时调整</p>}
       <div className="flex items-center justify-between gap-[8px]">
-        <span className="text-ad-muted text-[12px]">
-          修改仅保存于控制端单机覆写记录，绝不篡改被控端原始配置
-        </span>
+        <span className="text-ad-muted text-[12px]">仅在本机保存此设备的偏好</span>
         <Chip size="sm" variant="soft" color={hasOv ? "accent" : "default"}>
           {hasOv ? "单机覆写中" : "被控默认"}
         </Chip>
@@ -445,9 +443,11 @@ export function ControlCenterModal({
           onChange={(v) => applyOverride({ privacy_screen: v })}
           aria-label="防窥黑屏"
         >
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
         </Switch>
       </div>
 
@@ -459,9 +459,11 @@ export function ControlCenterModal({
           onChange={(v) => applyOverride({ view_only: v })}
           aria-label="只读观察模式"
         >
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
         </Switch>
       </div>
 
@@ -481,9 +483,11 @@ export function ControlCenterModal({
                 isSelected={eff[field]}
                 onChange={(value) => void applyOverride({ [field]: value })}
               >
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
               </Switch>
             </div>
           ))}
@@ -518,9 +522,11 @@ export function ControlCenterModal({
           onChange={setShowLiveStatsOverlay}
           aria-label="右下角遥测面板"
         >
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
         </Switch>
       </div>
 
@@ -629,9 +635,11 @@ export function SafetyOrbModal({
           onChange={setShowHostFloatingOrb}
           aria-label="显示 46pt 安全小浮窗"
         >
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
         </Switch>
       </div>
     </AetherModal>

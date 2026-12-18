@@ -1,7 +1,6 @@
 import {
   compactEndpointId,
   extractDefaultViewerSettings,
-  hasAnyHostOverride,
   resolveEffectiveViewerSettings,
   useAetherStore,
 } from "@aetherdesk/core";
@@ -33,6 +32,7 @@ import {
   getMobileHostMeta,
   getMobileRuntimeBridge,
   isNativeMobileRuntime,
+  mobileSessionStats,
 } from "../src/native/AetherNativeBridge";
 import { MONO_TEXT_STYLE, useMobileTheme } from "../src/theme/useMobileTheme";
 
@@ -42,7 +42,7 @@ import { MONO_TEXT_STYLE, useMobileTheme } from "../src/theme/useMobileTheme";
  * - Explicit top actions: "工具" (converged low-freq tools) & "扫码".
  * - Symmetric "连接远端" <-> "本机被控" primary switch via HeroUI Native Tabs.
  * - Live background remote session resume strip ("后台保持 · 继续").
- * - Large live preview Hero card + 48dp CTA + "预览中" highlighted node list.
+ * - Large live preview Hero card + 48dp CTA + "已选中" highlighted node list.
  */
 export default function MobileConnectScreen() {
   const { isDark, palette } = useMobileTheme();
@@ -210,7 +210,7 @@ export default function MobileConnectScreen() {
         previewHost.viewer_overrides,
       )
     : null;
-  const previewHasOv = hasAnyHostOverride(previewHost?.viewer_overrides);
+  const telemetry = useAetherStore((s) => s.liveTelemetry);
   const hostOnline = hostStatus.state === "listening" || hostStatus.state === "connected";
   const remotePod = suspendedSessions.find((s) => s.kind === "remote");
 
@@ -493,7 +493,7 @@ export default function MobileConnectScreen() {
                   </Text>
                 </View>
                 <Text className="text-ad-muted text-[10.5px]" numberOfLines={1}>
-                  {remotePod.meta}
+                  {mobileSessionStats(telemetry)}
                 </Text>
               </View>
               <Button
@@ -595,11 +595,15 @@ export default function MobileConnectScreen() {
                       <Text className="text-ad-muted mt-[2px] text-[11px]" numberOfLines={2}>
                         {previewConnected
                           ? "已连接 · 后台保持"
-                          : previewMeta.online
-                            ? `${previewMeta.pathLabel} · ${previewMeta.rttMs !== null ? `${previewMeta.rttMs.toFixed(1)} ms` : "直连就绪"} · ${previewHasOv ? "单机覆写" : "默认画质"}`
-                            : previewHost.direct_addr
-                              ? `未收到探测心跳 · ${previewHost.direct_addr}`
-                              : "尚未确认在线状态"}
+                          : [
+                              previewMeta.status,
+                              previewMeta.pathLabel,
+                              previewMeta.rttMs != null
+                                ? `${previewMeta.rttMs.toFixed(1)} ms`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
                       </Text>
                     </View>
                     <Button
@@ -621,7 +625,7 @@ export default function MobileConnectScreen() {
                         className="min-w-0 flex-1 text-[11px] font-medium text-sky-300"
                         numberOfLines={1}
                       >
-                        {previewConnected ? remotePod?.badge : previewMeta.primaryDisplay}
+                        {previewConnected ? remotePod?.badge : previewHost.last_os || "设备"}
                       </Text>
                       <Chip
                         size="sm"
@@ -640,20 +644,14 @@ export default function MobileConnectScreen() {
                               : "text-[10.5px] text-slate-300"
                           }
                         >
-                          {previewConnected
-                            ? "已连接"
-                            : previewMeta.online
-                              ? `${previewMeta.fps} fps`
-                              : "未确认"}
+                          {previewConnected ? "已连接" : "未连接"}
                         </Chip.Label>
                       </Chip>
                     </View>
                     <Text className="text-[11px] text-slate-300">
                       {previewConnected
-                        ? remotePod?.meta
-                        : previewMeta.online
-                          ? `${previewMeta.codecLabel} · 实时未连接缩略预览`
-                          : "未确认在线状态，可尝试连接"}
+                        ? mobileSessionStats(telemetry)
+                        : previewHost.direct_addr || previewHost.id}
                     </Text>
                   </View>
 
@@ -708,12 +706,12 @@ export default function MobileConnectScreen() {
                 </Card>
               )}
 
-              {/* All Connectable Nodes with explicit "预览中" Indicator via HeroUI Native ListGroup */}
+              {/* All Connectable Nodes with explicit "已选中" Indicator via HeroUI Native ListGroup */}
               {savedHosts.length > 0 ? (
                 <View className="gap-[6px]">
                   <View className="flex-row items-center justify-between px-[4px]">
                     <Text className="text-ad-muted text-[11px] font-medium">
-                      全部设备 · 点名称预览
+                      全部设备 · 点名称查看
                     </Text>
                     <Button
                       size="sm"
@@ -764,7 +762,7 @@ export default function MobileConnectScreen() {
                                 </ListGroup.ItemTitle>
                                 {isPreviewing ? (
                                   <Chip size="sm" variant="soft" color="accent">
-                                    <Chip.Label className="text-[10px]">预览中</Chip.Label>
+                                    <Chip.Label className="text-[10px]">已选中</Chip.Label>
                                   </Chip>
                                 ) : null}
                               </View>
@@ -775,7 +773,7 @@ export default function MobileConnectScreen() {
                                 {connected
                                   ? "已连接 · 后台保持"
                                   : meta.online
-                                    ? `${meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "在线"} · ${host.last_os || "Desktop"}`
+                                    ? `${meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "在线"} · ${meta.status}`
                                     : host.direct_addr || "未确认在线状态"}
                               </ListGroup.ItemDescription>
                             </ListGroup.ItemContent>

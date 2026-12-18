@@ -1,6 +1,10 @@
 import { DeskAppConfigSchema } from "@aetherdesk/contracts";
 import { expect, it, vi } from "vitest";
-import { getMobileRuntimeBridge } from "./AetherNativeBridge";
+import {
+  getMobileHostMeta,
+  getMobileRuntimeBridge,
+  mobileSessionStats,
+} from "./AetherNativeBridge";
 
 const native = vi.hoisted(() => ({
   getLocalIdentity: async () => ({ device_name: "test" }),
@@ -29,6 +33,43 @@ vi.mock("react-native", () => ({
   ToastAndroid: { show: native.toast, LONG: 1 },
 }));
 const bridge = getMobileRuntimeBridge();
+
+it("keeps online probes separate from viewer measurements", () => {
+  const host = DeskAppConfigSchema.parse({
+    saved_hosts: [{ id: "peer", label: "Desk", direct_addr: "192.0.2.3" }],
+  }).saved_hosts[0];
+  if (!host) throw new Error("Missing host");
+  const meta = getMobileHostMeta(
+    host,
+    {
+      enabled: true,
+      local_endpoint_id: "self",
+      local_device_name: "Phone",
+      gateway_url: null,
+      local_agents: [],
+      remote_peers: [],
+      recent_tasks: [],
+    },
+    { peer: { id: "peer", online: true, rtt_ms: 4.5 } },
+  );
+  expect(meta).toMatchObject({ online: true, rttMs: 4.5, status: "探测在线", pathLabel: null });
+  expect(meta).not.toHaveProperty("fps");
+  expect(meta).not.toHaveProperty("codecLabel");
+  expect(mobileSessionStats(null)).toBe("等待会话遥测");
+  expect(
+    mobileSessionStats({
+      path_mode: "DirectP2p",
+      delivery_mode: "P2pDatagramFec",
+      rtt_ms: 6.7,
+      fps: 37,
+      bitrate_kbps: 3200,
+      decode_ms: 0,
+      packet_loss_pct: 0,
+      fec_recoveries: 0,
+      still_frames: 0,
+    }),
+  ).toBe("6.7 ms · 37 fps · 3.20 Mbps");
+});
 
 it("preserves the other live quality parameter on partial changes", async () => {
   await bridge.connectViewer("peer", "", { target_fps: 30 });

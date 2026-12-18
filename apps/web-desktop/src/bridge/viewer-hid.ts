@@ -26,12 +26,20 @@ export function bindViewerInput(
   const controller = new AbortController();
   const { signal } = controller;
   const keys = new Set<number>();
-  let drag: { id: number; button: number } | undefined;
+  let drag: { id: number; button: number; point: [number, number] } | undefined;
 
   function release() {
     const pointer = drag;
     drag = undefined;
-    if (pointer && canvas.hasPointerCapture(pointer.id)) canvas.releasePointerCapture(pointer.id);
+    if (pointer) {
+      bridge.sendMouseButton?.(
+        displayId,
+        ...pointer.point,
+        domButtonToPointerButton(pointer.button),
+        false,
+      );
+      if (canvas.hasPointerCapture(pointer.id)) canvas.releasePointerCapture(pointer.id);
+    }
     if (pointer || keys.size) bridge.releaseAllKeys?.();
     keys.clear();
   }
@@ -59,9 +67,11 @@ export function bindViewerInput(
       if (drag || !bridge.sendMouseButton || e.button < 0 || e.button > 4) return;
       const point = framePoint(canvas, e);
       if (!point) return;
+      // Prevent WebView middle-click autoscroll from taking pointer capture.
+      e.preventDefault();
       canvas.focus({ preventScroll: true });
       canvas.setPointerCapture(e.pointerId);
-      drag = { id: e.pointerId, button: e.button };
+      drag = { id: e.pointerId, button: e.button, point };
       bridge.sendMouseButton(displayId, ...point, domButtonToPointerButton(e.button), true);
     },
     { signal },
@@ -71,6 +81,7 @@ export function bindViewerInput(
     (e) => {
       if (drag && e.pointerId !== drag.id) return;
       const point = framePoint(canvas, e, !!drag);
+      if (point && drag) drag.point = point;
       if (point) bridge.sendPointerMove?.(displayId, ...point, e.movementX, e.movementY);
     },
     { signal },

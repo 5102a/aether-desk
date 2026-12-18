@@ -11,7 +11,7 @@ import {
   WarningCircle,
 } from "@phosphor-icons/react";
 import { useState } from "react";
-import { createDemoSavedHosts, getHostPreviewMeta, isTauriRuntime } from "../bridge/desktop-bridge";
+import { createDemoSavedHosts, isTauriRuntime, useHostPreview } from "../bridge/desktop-bridge";
 import { HostScreenPreview } from "../components/HostScreenPreview";
 import { AetherModal } from "../components/Modals";
 
@@ -35,9 +35,8 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   const remote = useAetherStore((s) => s.suspendedSessions.find((item) => item.kind === "remote"));
   const [ending, setEnding] = useState(false);
   const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
-  const setLiveTelemetry = useAetherStore((s) => s.setLiveTelemetry);
   const agentHub = useAetherStore((s) => s.agentHub);
-  const hostProbes = useAetherStore((s) => s.hostProbes);
+  const previewFor = useHostPreview();
   const viewerError = useAetherStore((s) => s.viewerError);
   const setViewerError = useAetherStore((s) => s.setViewerError);
 
@@ -87,7 +86,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
     }
     const host = savedHosts.find((h) => h.id === hostId);
     if (!host) return;
-    const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+    const meta = previewFor(host);
     if (!meta.online && !isTauriRuntime()) return;
     setSelectedHostId(host.id);
     setViewerError(null);
@@ -95,19 +94,6 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
     try {
       const session = await bridge.connectViewer(host.id, host.direct_addr, host.viewer_overrides);
       setActiveViewer(session);
-      if (!isTauriRuntime()) {
-        setLiveTelemetry({
-          path_mode: meta.pathLabel === "UDP P2P" ? "DirectP2p" : "RelayFallback",
-          delivery_mode: meta.pathLabel === "UDP P2P" ? "P2pDatagramFec" : "RelayCancellableStream",
-          rtt_ms: meta.rttMs ?? 6.0,
-          fps: meta.fps,
-          bitrate_kbps: meta.bitrateKbps,
-          decode_ms: 1.9,
-          packet_loss_pct: 0.0,
-          fec_recoveries: 0,
-          still_frames: 0,
-        });
-      }
     } catch (err) {
       setViewerError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -197,7 +183,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
       ) : (
         <div className="grid grid-cols-1 gap-[12px] @min-[660px]:grid-cols-2">
           {savedHosts.map((host) => {
-            const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+            const meta = previewFor(host);
             const isSelected = host.id === activeHostId;
             const hasOv = hasAnyHostOverride(host.viewer_overrides);
             const peer = agentHub.remote_peers.find((p) => p.endpoint_id === host.id);
@@ -252,7 +238,9 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                       color={meta.online ? "success" : "default"}
                       className="tabular-telemetry"
                     >
-                      {meta.online && meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "待机"}
+                      {meta.online && meta.rttMs !== null
+                        ? `${meta.rttMs.toFixed(1)} ms`
+                        : meta.status}
                     </Chip>
                   </div>
 

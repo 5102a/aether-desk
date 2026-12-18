@@ -108,9 +108,11 @@ export function SidebarNav({ bridge, onOpenSafetyOrb }: SidebarNavProps) {
             onChange={handleToggleHost}
             aria-label="开关本机被控服务"
           >
-            <Switch.Control>
-              <Switch.Thumb />
-            </Switch.Control>
+            <Switch.Content>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+            </Switch.Content>
           </Switch>
         </div>
 

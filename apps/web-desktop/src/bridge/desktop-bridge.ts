@@ -22,6 +22,7 @@ import {
   type RuntimeBridgeEventHandlers,
   type UpdateCheckResult,
   type UpdateProgressEvent,
+  useAetherStore,
 } from "@aetherdesk/core";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -36,11 +37,13 @@ export const DEMO_LOCAL_ENDPOINT_ID =
 
 export interface HostPreviewMeta {
   online: boolean;
-  pathLabel: "UDP P2P" | "QUIC Relay" | "Standby";
+  pathLabel: "UDP P2P" | "QUIC Relay" | null;
+  status: string;
+  connected: boolean;
   rttMs: number | null;
-  fps: number;
-  bitrateKbps: number;
-  codecLabel: string;
+  fps: number | null;
+  bitrateKbps: number | null;
+  codecLabel: string | null;
   displays: string[];
   previewTag: string;
   previewLine1: string;
@@ -56,108 +59,63 @@ export function getHostPreviewMeta(
   host: SavedHost,
   snapshot: AgentHubSnapshot,
   probes?: Record<string, HostOnlineProbe>,
+  session?: ViewerSessionInfo,
+  telemetry?: ViewerLiveTelemetry | null,
 ): HostPreviewMeta {
   const peer = snapshot.remote_peers.find((p) => p.endpoint_id === host.id);
   const probe = probes?.[host.id];
-
-  // Real runtime probe takes highest precedence whenever present.
-  if (probe) {
-    const pathLabel: "UDP P2P" | "QUIC Relay" | "Standby" = !probe.online
-      ? "Standby"
-      : probe.path_mode === "RelayFallback"
-        ? "QUIC Relay"
-        : "UDP P2P";
-    const osText = probe.os || host.last_os || "Desktop";
-    return {
-      online: probe.online,
-      pathLabel,
-      rttMs: probe.rtt_ms,
-      fps: probe.online ? 60 : 0,
-      bitrateKbps: probe.online ? 4800 : 0,
-      codecLabel: "HEVC HW",
-      displays: ["屏 1 · 主显示器"],
-      previewTag: osText,
-      previewLine1: probe.online
-        ? `${pathLabel} · ${probe.rtt_ms != null ? `${probe.rtt_ms.toFixed(1)} ms` : "已联通"}`
-        : "离线待机",
-      previewLine2: host.direct_addr || "QUIC / Relay 自动寻址",
-    };
-  }
-
-  // In real Tauri desktop runtime, never fabricate fake online metrics for real saved devices.
-  if (isTauriRuntime()) {
-    const online = peer?.online ?? false;
-    return {
-      online,
-      pathLabel: online ? "UDP P2P" : "Standby",
-      rttMs: peer?.rtt_ms ?? null,
-      fps: online ? 60 : 0,
-      bitrateKbps: online ? 4800 : 0,
-      codecLabel: "HEVC HW",
-      displays: ["屏 1 · 主显示器"],
-      previewTag: host.last_os || "Desktop",
-      previewLine1: online ? "已在线 · 点击进入全屏远控" : "未探测到在线心跳（可点击尝试直连）",
-      previewLine2: host.direct_addr || "等待 P2P / Relay 寻址",
-    };
-  }
-
-  if (host.id === HOST_ID_PIXEL) {
-    return {
-      online: peer?.online ?? false,
-      pathLabel: peer?.online ? "UDP P2P" : "Standby",
-      rttMs: peer?.rtt_ms ?? null,
-      fps: peer?.online ? 60 : 0,
-      bitrateKbps: peer?.online ? 2800 : 0,
-      codecLabel: "HEVC HW",
-      displays: ["屏 1 · 1280×2856 OLED"],
-      previewTag: "Android 移动节点",
-      previewLine1: "MediaProjection · 16KB 对齐",
-      previewLine2: "离线休眠待机",
-    };
-  }
-
-  if (host.id === HOST_ID_LINUX_GPU) {
-    return {
-      online: peer?.online ?? true,
-      pathLabel: "UDP P2P",
-      rttMs: peer?.rtt_ms ?? 6.2,
-      fps: 60,
-      bitrateKbps: 6410,
-      codecLabel: "AV1 HW",
-      displays: ["屏 1 · 4K 144Hz DP-1", "屏 2 · 2K Vertical DP-2"],
-      previewTag: "GPU Workstation",
-      previewLine1: "RTX 4090 · 18.4 / 24 GB VRAM",
-      previewLine2: "Codex CLI · 4 worktrees ok",
-    };
-  }
-
-  if (host.id === HOST_ID_THINKPAD) {
-    return {
-      online: peer?.online ?? true,
-      pathLabel: "QUIC Relay",
-      rttMs: peer?.rtt_ms ?? 18.4,
-      fps: 45,
-      bitrateKbps: 2650,
-      codecLabel: "H.264 HW",
-      displays: ["屏 1 · 2880×1800 OLED"],
-      previewTag: "Windows 11 办公",
-      previewLine1: "Aether Gateway Policy · E2EE",
-      previewLine2: "Antigravity CLI · Relay 18.4ms",
-    };
-  }
-
+  const viewer = session?.host_id === host.id ? session : undefined;
+  const live = viewer ? telemetry : null;
+  const online = !!viewer || (probe?.online ?? peer?.online ?? false);
+  const status = viewer
+    ? "后台远控"
+    : probe
+      ? probe.online
+        ? "探测在线"
+        : "探测未响应"
+      : peer
+        ? peer.online
+          ? "Agent 在线"
+          : "设备离线待机"
+        : "待探测";
+  const path = viewer ? live?.path_mode : probe?.online ? probe.path_mode : null;
+  const pathLabel =
+    path === "RelayFallback" ? "QUIC Relay" : path === "DirectP2p" ? "UDP P2P" : null;
+  const rttMs = viewer
+    ? (live?.rtt_ms ?? null)
+    : !online
+      ? null
+      : probe
+        ? probe.rtt_ms
+        : (peer?.rtt_ms ?? null);
   return {
-    online: peer?.online ?? true,
-    pathLabel: "UDP P2P",
-    rttMs: peer?.rtt_ms ?? 4.8,
-    fps: 60,
-    bitrateKbps: 4820,
-    codecLabel: "HEVC HW",
-    displays: ["屏 1 · Liquid Retina 3456×2234", "屏 2 · Studio Display 5K"],
-    previewTag: "IDE + Design Studio",
-    previewLine1: "packages/tokens/src/theme.css",
-    previewLine2: "HeroUI v3 · 60fps Zero-Copy",
+    online,
+    status,
+    connected: !!viewer,
+    pathLabel,
+    rttMs,
+    fps: live?.fps ?? null,
+    bitrateKbps: live?.bitrate_kbps ?? null,
+    codecLabel: viewer?.codec ?? null,
+    displays: viewer?.displays.map((d) => d.name) ?? [],
+    previewTag: probe?.os || host.last_os || "设备",
+    previewLine1: [status, pathLabel, rttMs != null ? `${rttMs.toFixed(1)} ms` : null]
+      .filter(Boolean)
+      .join(" · "),
+    previewLine2: viewer
+      ? `${viewer.display_width}×${viewer.display_height} · ${viewer.codec}`
+      : host.direct_addr || host.id,
   };
+}
+
+export function useHostPreview() {
+  const hub = useAetherStore((s) => s.agentHub);
+  const probes = useAetherStore((s) => s.hostProbes);
+  const session = useAetherStore(
+    (s) => s.suspendedSessions.find((item) => item.kind === "remote")?.sessionInfo,
+  );
+  const telemetry = useAetherStore((s) => s.liveTelemetry);
+  return (host: SavedHost) => getHostPreviewMeta(host, hub, probes, session, telemetry);
 }
 
 export function createInitialDemoApprovals(): ToolApprovalRequest[] {

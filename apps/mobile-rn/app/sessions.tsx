@@ -13,7 +13,7 @@ import { useMemo, useState } from "react";
 import { Alert, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { type MobileSheetKind, MobileSheetsHost } from "../src/components/MobileSheets";
-import { getMobileRuntimeBridge } from "../src/native/AetherNativeBridge";
+import { getMobileRuntimeBridge, mobileSessionStats } from "../src/native/AetherNativeBridge";
 import { useMobileTheme } from "../src/theme/useMobileTheme";
 
 /**
@@ -24,6 +24,7 @@ import { useMobileTheme } from "../src/theme/useMobileTheme";
 export default function MobileSessionsScreen() {
   const { isDark, palette } = useMobileTheme();
   const bridge = useMemo(() => getMobileRuntimeBridge(), []);
+  const telemetry = useAetherStore((s) => s.liveTelemetry);
   const suspendedSessions = useAetherStore((s) => s.suspendedSessions);
   const resumeViewerSession = useAetherStore((s) => s.resumeViewerSession);
   const closeSuspendedSession = useAetherStore((s) => s.closeSuspendedSession);
@@ -59,12 +60,18 @@ export default function MobileSessionsScreen() {
                   )}
                   <Chip.Label className="text-[11px]">{pod.badge}</Chip.Label>
                 </Chip>
-                <Text className="text-ad-muted text-[11px]">{pod.meta}</Text>
+                <Text className="text-ad-muted text-[11px]">
+                  {pod.kind === "remote" ? mobileSessionStats(telemetry) : pod.meta}
+                </Text>
               </View>
 
               <View>
                 <Text className="text-ad-fg text-[14px] font-semibold">{pod.title}</Text>
-                <Text className="text-ad-muted mt-[2px] text-[11.5px]">{pod.subtitle}</Text>
+                <Text className="text-ad-muted mt-[2px] text-[11.5px]">
+                  {pod.kind === "remote" && pod.sessionInfo
+                    ? `${pod.sessionInfo.codec} · ${pod.sessionInfo.display_width}×${pod.sessionInfo.display_height}`
+                    : pod.subtitle}
+                </Text>
               </View>
 
               <View className="flex-row gap-[8px]">

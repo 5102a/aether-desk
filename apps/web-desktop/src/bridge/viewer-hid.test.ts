@@ -70,6 +70,7 @@ it.each(["pointercancel", "lostpointercapture"])("clears held input on %s", (nam
   const { pointer, bridge, cleanup } = setup();
   pointer("pointerdown", 436);
   pointer(name, 436);
+  expect(bridge.sendMouseButton).toHaveBeenLastCalledWith(7, 0.5, 0.5, "right", false);
   cleanup();
   expect(bridge.releaseAllKeys).toHaveBeenCalledTimes(1);
 });

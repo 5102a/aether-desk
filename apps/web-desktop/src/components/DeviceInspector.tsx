@@ -28,7 +28,7 @@ import {
   ShieldCheck,
   Sparkle,
 } from "@phosphor-icons/react";
-import { getHostPreviewMeta } from "../bridge/desktop-bridge";
+import { useHostPreview } from "../bridge/desktop-bridge";
 
 interface DeviceInspectorProps {
   onOpenSafetyOrb: () => void;
@@ -62,14 +62,13 @@ export function DeviceInspector({
   const inspectorTab = useAetherStore((s) => s.pcInspectorTab);
   const setInspectorTab = useAetherStore((s) => s.setPcInspectorTab);
   const activeDisplayIndex = useAetherStore((s) => s.activeDisplayIndex);
-  const setActiveDisplayIndex = useAetherStore((s) => s.setActiveDisplayIndex);
   const immersiveMinimalDot = useAetherStore((s) => s.immersiveMinimalDot);
   const setImmersiveMinimalDot = useAetherStore((s) => s.setImmersiveMinimalDot);
   const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
   const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
   const clearHostViewerOverrides = useAetherStore((s) => s.clearHostViewerOverrides);
   const agentHub = useAetherStore((s) => s.agentHub);
-  const hostProbes = useAetherStore((s) => s.hostProbes);
+  const previewFor = useHostPreview();
   const pendingApprovals = useAetherStore((s) => s.pendingApprovals);
   const resolveToolApproval = useAetherStore((s) => s.resolveToolApproval);
 
@@ -86,7 +85,7 @@ export function DeviceInspector({
     );
   }
 
-  const meta = getHostPreviewMeta(host, agentHub, hostProbes);
+  const meta = previewFor(host);
   const effective = resolveEffectiveViewerSettings(
     extractDefaultViewerSettings(config),
     host.viewer_overrides,
@@ -184,9 +183,11 @@ export function DeviceInspector({
                 onChange={(v) => updateHostViewerOverrides(host.id, { privacy_screen: v })}
                 aria-label="防窥黑屏"
               >
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
               </Switch>
             </div>
 
@@ -197,9 +198,11 @@ export function DeviceInspector({
                 onChange={(v) => updateHostViewerOverrides(host.id, { view_only: v })}
                 aria-label="只读观察模式"
               >
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
               </Switch>
             </div>
 
@@ -210,9 +213,11 @@ export function DeviceInspector({
                 onChange={(v) => updateHostViewerOverrides(host.id, { enable_audio: v })}
                 aria-label="远端音频回传"
               >
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
               </Switch>
             </div>
 
@@ -223,9 +228,11 @@ export function DeviceInspector({
                 onChange={(v) => updateHostViewerOverrides(host.id, { enable_clipboard_sync: v })}
                 aria-label="双向剪贴板"
               >
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
               </Switch>
             </div>
 
@@ -283,31 +290,44 @@ export function DeviceInspector({
           <div className="flex flex-col gap-[10px] text-[11.5px]">
             <Card className="surface-always-dark tabular-telemetry gap-[5px] rounded-[12px] border border-white/12 p-[11px] text-[11px]">
               <div className="flex justify-between">
-                <span className="text-slate-400">链路模式</span>
-                <span className="text-emerald-400">{meta.pathLabel}</span>
+                <span className="text-slate-400">状态</span>
+                <span>{meta.status}</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">端到端 RTT</span>
-                <span>{meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "--"}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">渲染帧率</span>
-                <span>
-                  {meta.fps} / {effective.target_fps} fps
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">实时码率</span>
-                <span>{formatBitrateKbps(meta.bitrateKbps)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">硬件编解码</span>
-                <span>{meta.codecLabel}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">加密握手</span>
-                <span className="text-sky-400">Noise_IK · E2EE</span>
-              </div>
+              {!meta.connected && <span className="truncate">{meta.previewLine2}</span>}
+              {meta.pathLabel && (
+                <div className="flex justify-between">
+                  <span className="text-slate-400">{meta.connected ? "会话路径" : "探测路径"}</span>
+                  <span>{meta.pathLabel}</span>
+                </div>
+              )}
+              {meta.rttMs != null && (
+                <div className="flex justify-between">
+                  <span className="text-slate-400">RTT</span>
+                  <span>{meta.rttMs.toFixed(1)} ms</span>
+                </div>
+              )}
+              {meta.connected && (
+                <>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">视频编码</span>
+                    <span>{meta.codecLabel}</span>
+                  </div>
+                  {meta.fps == null ? (
+                    <span>等待会话遥测</span>
+                  ) : (
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">帧率</span>
+                      <span>{Math.round(meta.fps)} fps</span>
+                    </div>
+                  )}
+                  {meta.bitrateKbps != null && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">码率</span>
+                      <span>{formatBitrateKbps(meta.bitrateKbps)}</span>
+                    </div>
+                  )}
+                </>
+              )}
             </Card>
 
             <div className="flex items-center justify-between">
@@ -317,41 +337,30 @@ export function DeviceInspector({
                 onChange={setShowLiveStatsOverlay}
                 aria-label="显示右下角遥测卡"
               >
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
               </Switch>
             </div>
 
             <Separator />
 
-            <div className="flex flex-col gap-[6px]">
-              <span className="text-ad-muted text-[11px]">可用屏幕 ({meta.displays.length})</span>
-              <ToggleButtonGroup
-                fullWidth
-                orientation="vertical"
-                isDetached
-                size="sm"
-                selectionMode="single"
-                disallowEmptySelection
-                selectedKeys={new Set([String(activeDisplayIndex)])}
-                onSelectionChange={(keys) => {
-                  const v = Number(Array.from(keys)[0]);
-                  if (!Number.isNaN(v)) setActiveDisplayIndex(v);
-                }}
-              >
+            {meta.displays.length > 0 && (
+              <div className="flex flex-col gap-[6px]">
+                <span className="text-ad-muted text-[11px]">会话屏幕 ({meta.displays.length})</span>
                 {meta.displays.map((label, idx) => (
-                  <ToggleButton
-                    key={label}
-                    id={String(idx)}
-                    className="h-[28px] justify-start gap-[6px] rounded-[8px] px-[8px] text-[11px]"
-                  >
+                  <span key={label} className="flex items-center gap-[6px]">
                     <Monitor size={13} weight="regular" />
-                    <span className="truncate">{label}</span>
-                  </ToggleButton>
+                    <span className="truncate">
+                      {label}
+                      {activeDisplayIndex === idx ? " · 当前" : ""}
+                    </span>
+                  </span>
                 ))}
-              </ToggleButtonGroup>
-            </div>
+              </div>
+            )}
 
             <Button size="sm" variant="secondary" fullWidth onPress={onOpenSafetyOrb}>
               <ShieldCheck size={14} weight="regular" />

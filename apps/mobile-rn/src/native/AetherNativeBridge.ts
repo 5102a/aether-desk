@@ -209,11 +209,9 @@ export interface MobileNativeCapabilities {
 
 export interface MobileHostMeta {
   online: boolean;
-  pathLabel: "UDP P2P" | "QUIC Relay" | "Standby";
+  status: string;
+  pathLabel: "UDP P2P" | "QUIC Relay" | null;
   rttMs: number | null;
-  fps: number;
-  codecLabel: string;
-  primaryDisplay: string;
 }
 
 const HOST_MACBOOK = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -258,76 +256,25 @@ export function getMobileHostMeta(
   const peer = snapshot.remote_peers.find((p) => p.endpoint_id === host.id);
   const probe = probes?.[host.id];
 
-  if (probe) {
-    const pathLabel: "UDP P2P" | "QUIC Relay" | "Standby" = !probe.online
-      ? "Standby"
-      : probe.path_mode === "RelayFallback"
-        ? "QUIC Relay"
-        : "UDP P2P";
-    return {
-      online: probe.online,
-      pathLabel,
-      rttMs: probe.rtt_ms,
-      fps: probe.online ? 60 : 0,
-      codecLabel: "HEVC HW",
-      primaryDisplay: probe.online
-        ? `屏 1 · ${probe.os || host.last_os || "Desktop"}`
-        : "屏 1 · 未收到心跳",
-    };
-  }
-
-  if (isNativeMobileRuntime()) {
-    const online = peer?.online ?? false;
-    return {
-      online,
-      pathLabel: online ? "UDP P2P" : "Standby",
-      rttMs: peer?.rtt_ms ?? null,
-      fps: online ? 60 : 0,
-      codecLabel: "HEVC HW",
-      primaryDisplay: online
-        ? `屏 1 · ${host.last_os || "Desktop"}`
-        : host.direct_addr || "未探测到心跳（可尝试直连）",
-    };
-  }
-
-  if (host.id === HOST_STANDBY) {
-    return {
-      online: peer?.online ?? false,
-      pathLabel: "Standby",
-      rttMs: null,
-      fps: 0,
-      codecLabel: "HEVC HW",
-      primaryDisplay: "屏 1 · 待机休眠",
-    };
-  }
-  if (host.id === HOST_LINUX_GPU) {
-    return {
-      online: peer?.online ?? true,
-      pathLabel: "UDP P2P",
-      rttMs: peer?.rtt_ms ?? 6.2,
-      fps: 60,
-      codecLabel: "AV1 HW",
-      primaryDisplay: "屏 1 · 4K 144Hz DP-1",
-    };
-  }
-  if (host.id === HOST_THINKPAD) {
-    return {
-      online: peer?.online ?? true,
-      pathLabel: "QUIC Relay",
-      rttMs: peer?.rtt_ms ?? 18.4,
-      fps: 45,
-      codecLabel: "H.264 HW",
-      primaryDisplay: "屏 1 · 2880×1800 OLED",
-    };
-  }
+  const online = probe?.online ?? peer?.online ?? false;
+  const path = probe?.online ? probe.path_mode : null;
   return {
-    online: peer?.online ?? true,
-    pathLabel: "UDP P2P",
-    rttMs: peer?.rtt_ms ?? 4.8,
-    fps: 60,
-    codecLabel: "HEVC HW",
-    primaryDisplay: "屏 1 · Liquid Retina 3456×2234",
+    online,
+    status: probe
+      ? probe.online
+        ? "探测在线"
+        : "探测未响应"
+      : peer?.online
+        ? "Agent 在线"
+        : "待探测",
+    pathLabel: path === "DirectP2p" ? "UDP P2P" : path === "RelayFallback" ? "QUIC Relay" : null,
+    rttMs: !online ? null : probe ? probe.rtt_ms : (peer?.rtt_ms ?? null),
   };
+}
+
+export function mobileSessionStats(telemetry: ViewerLiveTelemetry | null) {
+  if (!telemetry) return "等待会话遥测";
+  return `${telemetry.rtt_ms.toFixed(1)} ms · ${Math.round(telemetry.fps)} fps · ${(telemetry.bitrate_kbps / 1000).toFixed(2)} Mbps`;
 }
 
 export function createInitialMobileApprovals(): ToolApprovalRequest[] {
