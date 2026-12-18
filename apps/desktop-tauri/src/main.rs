@@ -1281,6 +1281,140 @@ fn export_diagnostic_bundle_command(
     Ok(path.display().to_string())
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgressPayload {
+    stage: &'static str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    percent: Option<u8>,
+    message: String,
+}
+
+fn emit_update_progress(
+    app: &AppHandle,
+    stage: &'static str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    message: impl Into<String>,
+) {
+    let percent = total_bytes
+        .and_then(|total| downloaded_bytes.saturating_mul(100).checked_div(total))
+        .map(|p| p.min(100) as u8);
+    let _ = app.emit(
+        "aether://update-progress",
+        UpdateProgressPayload {
+            stage,
+            downloaded_bytes,
+            total_bytes,
+            percent,
+            message: message.into(),
+        },
+    );
+}
+
+#[tauri::command]
+async fn check_for_update_command(
+    manifest_url_override: Option<String>,
+) -> Result<aether_core::updater::UpdateCheckResult, String> {
+    aether_core::updater::check_for_update(manifest_url_override.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_update_command(
+    asset: aether_core::updater::ReleaseAssetInfo,
+    app: AppHandle,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<String, String> {
+    if asset.archive_url.trim().is_empty() || asset.archive_sha256.trim().len() != 64 {
+        return Err("更新清单缺少有效的安装包地址或 SHA-256 校验摘要".to_string());
+    }
+
+    let stage_dir =
+        std::env::temp_dir().join(format!("aether-self-update-stage-{}", std::process::id()));
+
+    emit_update_progress(
+        &app,
+        "downloading",
+        0,
+        None,
+        "正在连接发布镜像并下载更新包…",
+    );
+
+    let mut last_emitted_pct: Option<u8> = None;
+    let mut last_emitted_bytes: u64 = 0;
+    let app_for_progress = app.clone();
+    aether_core::updater::download_and_stage_release_with_progress(
+        &asset,
+        &stage_dir,
+        move |downloaded, total| {
+            let pct = total
+                .and_then(|t| downloaded.saturating_mul(100).checked_div(t))
+                .map(|p| p.min(100) as u8);
+            let should_emit = downloaded == 0
+                || pct != last_emitted_pct
+                || downloaded.saturating_sub(last_emitted_bytes) >= 512 * 1024;
+            if should_emit {
+                last_emitted_pct = pct;
+                last_emitted_bytes = downloaded;
+                let msg = match (pct, total) {
+                    (Some(p), Some(t)) => format!(
+                        "正在下载更新包 {:.1} MB / {:.1} MB ({p}%)",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        t as f64 / (1024.0 * 1024.0),
+                    ),
+                    _ => format!(
+                        "正在下载更新包 {:.1} MB…",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                    ),
+                };
+                emit_update_progress(&app_for_progress, "downloading", downloaded, total, msg);
+            }
+        },
+    )
+    .await
+    .map_err(|e| {
+        emit_update_progress(&app, "error", 0, None, format!("更新包下载或校验失败: {e}"));
+        e.to_string()
+    })?;
+
+    emit_update_progress(
+        &app,
+        "verifying",
+        0,
+        None,
+        "SHA-256 完整性校验与解包完成，正在准备原子替换并重启…",
+    );
+
+    if let Ok(mut guard) = state.viewer_handle.lock() {
+        if let Some(prev) = guard.take() {
+            let _ = prev.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
+            prev.disconnect();
+        }
+    }
+    if let Ok(mut guard) = state.host_handle.lock() {
+        if let Some(handle) = guard.take() {
+            handle.stop();
+        }
+    }
+
+    aether_core::updater::spawn_self_update_helper(&stage_dir, true).map_err(|e| {
+        emit_update_progress(&app, "error", 0, None, format!("启动热替换助手失败: {e}"));
+        e.to_string()
+    })?;
+
+    emit_update_progress(&app, "restarting", 0, None, "即将自动重启并切换至新版本…");
+
+    let app_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        app_exit.exit(0);
+    });
+
+    Ok("restarting".to_string())
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1367,6 +1501,8 @@ fn main() {
             cancel_agent_task_command,
             set_launch_at_startup_command,
             export_diagnostic_bundle_command,
+            check_for_update_command,
+            install_update_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AetherDesk Tauri desktop shell");

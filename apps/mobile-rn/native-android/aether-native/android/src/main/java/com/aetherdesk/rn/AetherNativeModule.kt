@@ -1,9 +1,13 @@
 package com.aetherdesk.rn
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.util.AtomicFile
 import android.util.Log
+import androidx.core.content.FileProvider
 import com.aetherdesk.ffi.MobileHostCallback
 import com.aetherdesk.ffi.MobileHostSession
 import com.aetherdesk.ffi.parsePairUri as rustParsePairUri
@@ -30,9 +34,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 /**
  * React Native NativeModule bridging `apps/mobile-rn` directly to Rust `aether-mobile-ffi`
@@ -734,5 +743,223 @@ class AetherNativeModule(
         } catch (_: Exception) {
             null
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Native In-App Update Metadata, SHA-256 Verified APK Download & Install
+    // -------------------------------------------------------------------------
+
+    @ReactMethod
+    fun getAppVersion(promise: Promise) {
+        try {
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                reactCtx.packageManager.getPackageInfo(
+                    reactCtx.packageName,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                reactCtx.packageManager.getPackageInfo(reactCtx.packageName, 0)
+            }
+            val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pkgInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.versionCode.toLong()
+            }
+            val map = Arguments.createMap()
+            map.putString("version_name", pkgInfo.versionName ?: "0.0.0")
+            map.putDouble("version_code", versionCode.toDouble())
+            map.putString("package_name", reactCtx.packageName)
+            promise.resolve(map)
+        } catch (e: Exception) {
+            promise.reject("APP_VERSION_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun canRequestPackageInstalls(promise: Promise) {
+        val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            reactCtx.packageManager.canRequestPackageInstalls()
+        promise.resolve(allowed)
+    }
+
+    @ReactMethod
+    fun downloadAndInstallApk(url: String, expectedSha256: String, fileName: String, promise: Promise) {
+        val expectedNorm = expectedSha256.trim().lowercase()
+        if (!Regex("^[0-9a-f]{64}$").matches(expectedNorm)) {
+            promise.reject("UPDATE_INVALID_SHA256", "更新包 SHA-256 摘要无效，已拒绝下载")
+            return
+        }
+        val safeName = fileName.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
+
+        scope.launch {
+            try {
+                val updatesDir = File(reactCtx.cacheDir, "updates").apply { mkdirs() }
+                val targetFile = File(updatesDir, safeName)
+
+                val cachedValid = targetFile.isFile && targetFile.length() > 0 &&
+                    computeFileSha256(targetFile) == expectedNorm
+
+                if (!cachedValid) {
+                    emitUpdateProgress("downloading", 0L, null, "正在连接发布服务器下载 APK…")
+                    val partFile = File(updatesDir, "$safeName.part")
+                    if (partFile.exists()) partFile.delete()
+
+                    val conn = openFollowingRedirects(url)
+                    try {
+                        val code = conn.responseCode
+                        if (code !in 200..299) {
+                            throw IllegalStateException("更新包下载失败（HTTP $code）")
+                        }
+                        val totalBytes = conn.contentLengthLong.takeIf { it > 0L }
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        var downloaded = 0L
+                        var lastPct = -1
+                        var lastBytes = 0L
+
+                        conn.inputStream.use { input ->
+                            FileOutputStream(partFile).use { output ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    output.write(buf, 0, read)
+                                    digest.update(buf, 0, read)
+                                    downloaded += read
+                                    val pct = totalBytes?.let { ((downloaded * 100L) / it).toInt().coerceIn(0, 100) }
+                                    if ((pct != null && pct != lastPct) || downloaded - lastBytes >= 512 * 1024L) {
+                                        lastPct = pct ?: lastPct
+                                        lastBytes = downloaded
+                                        val msg = if (pct != null && totalBytes != null) {
+                                            "正在下载更新包 %.1f MB / %.1f MB (%d%%)".format(
+                                                downloaded / (1024.0 * 1024.0),
+                                                totalBytes / (1024.0 * 1024.0),
+                                                pct,
+                                            )
+                                        } else {
+                                            "正在下载更新包 %.1f MB…".format(downloaded / (1024.0 * 1024.0))
+                                        }
+                                        emitUpdateProgress("downloading", downloaded, totalBytes, msg)
+                                    }
+                                }
+                                output.flush()
+                            }
+                        }
+
+                        emitUpdateProgress("verifying", downloaded, totalBytes, "正在校验 APK SHA-256 完整性…")
+                        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (actualSha != expectedNorm) {
+                            partFile.delete()
+                            emitUpdateProgress("error", 0L, null, "SHA-256 校验不匹配，已删除损坏文件")
+                            promise.reject(
+                                "UPDATE_SHA256_MISMATCH",
+                                "APK SHA-256 校验失败：期望 $expectedNorm，实际 $actualSha",
+                            )
+                            return@launch
+                        }
+
+                        if (targetFile.exists()) targetFile.delete()
+                        if (!partFile.renameTo(targetFile)) {
+                            partFile.copyTo(targetFile, overwrite = true)
+                            partFile.delete()
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                } else {
+                    emitUpdateProgress("verifying", targetFile.length(), targetFile.length(), "已复用通过 SHA-256 校验的本地安装包")
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !reactCtx.packageManager.canRequestPackageInstalls()
+                ) {
+                    val settingsIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${reactCtx.packageName}"),
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    reactCtx.startActivity(settingsIntent)
+                    val msg = "请在系统设置中开启「允许来自此来源的应用」，返回后点击「继续安装」即可免重下直接升级"
+                    emitUpdateProgress("permission_required", targetFile.length(), targetFile.length(), msg)
+                    val res = Arguments.createMap()
+                    res.putString("status", "permission_required")
+                    res.putString("message", msg)
+                    promise.resolve(res)
+                    return@launch
+                }
+
+                val authority = "${reactCtx.packageName}.update_fileprovider"
+                val contentUri = FileProvider.getUriForFile(reactCtx, authority, targetFile)
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                reactCtx.startActivity(installIntent)
+                val msg = "已完成 SHA-256 校验并调起系统安装器原地升级"
+                emitUpdateProgress("installing", targetFile.length(), targetFile.length(), msg)
+                val res = Arguments.createMap()
+                res.putString("status", "installer_launched")
+                res.putString("message", msg)
+                promise.resolve(res)
+            } catch (e: Exception) {
+                emitUpdateProgress("error", 0L, null, "应用内升级失败：${e.message ?: "未知错误"}")
+                promise.reject("UPDATE_INSTALL_ERROR", e.message, e)
+            }
+        }
+    }
+
+    private fun openFollowingRedirects(startUrl: String): HttpURLConnection {
+        var current = startUrl
+        repeat(6) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 20_000
+                readTimeout = 60_000
+                setRequestProperty("User-Agent", "AetherDesk-Android")
+            }
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IllegalStateException("重定向缺少 Location 头")
+                current = URL(URL(current), loc).toString()
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("更新包下载重定向次数过多")
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun emitUpdateProgress(stage: String, downloaded: Long, total: Long?, message: String) {
+        val map = Arguments.createMap()
+        map.putString("stage", stage)
+        map.putDouble("downloaded_bytes", downloaded.toDouble())
+        if (total != null && total > 0L) {
+            map.putDouble("total_bytes", total.toDouble())
+            map.putInt("percent", ((downloaded * 100L) / total).toInt().coerceIn(0, 100))
+        } else {
+            map.putNull("total_bytes")
+            map.putNull("percent")
+        }
+        map.putString("message", message)
+        emitEvent("aether://update-progress", map)
     }
 }

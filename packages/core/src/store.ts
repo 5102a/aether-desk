@@ -14,7 +14,7 @@ import {
   type ViewerSessionInfo,
 } from "@aetherdesk/contracts";
 import { create } from "zustand";
-import type { HostOnlineProbe } from "./adapters";
+import type { HostOnlineProbe, UpdateCheckResult, UpdateProgressEvent } from "./adapters";
 
 export type PrimaryNavTab =
   "workbench" | "topology" | "agents" | "settings" | "home" | "devices" | "workspace";
@@ -53,6 +53,10 @@ export interface AetherStoreState {
   agentHub: AgentHubSnapshot;
   pendingApprovals: ToolApprovalRequest[];
   taskStreamOutputs: Record<string, string>;
+  updateInfo: UpdateCheckResult | null;
+  updateProgress: UpdateProgressEvent | null;
+  updateBusy: boolean;
+  updateDismissedTag: string | null;
 
   setActiveTab: (tab: PrimaryNavTab) => void;
   setSettingsRoleTab: (tab: SettingsRoleTab) => void;
@@ -92,6 +96,10 @@ export interface AetherStoreState {
   appendTaskStreamDelta: (taskId: string, delta: string) => void;
   enqueueToolApproval: (req: ToolApprovalRequest) => void;
   resolveToolApproval: (requestId: string, decision: "approved" | "denied") => void;
+  setUpdateInfo: (info: UpdateCheckResult | null) => void;
+  setUpdateProgress: (progress: UpdateProgressEvent | null) => void;
+  setUpdateBusy: (busy: boolean) => void;
+  dismissUpdateTag: (tag: string | null) => void;
 }
 
 const initialConfig = DeskAppConfigSchema.parse({});
@@ -126,6 +134,10 @@ export const useAetherStore = create<AetherStoreState>((set) => ({
   agentHub: initialAgentHub,
   pendingApprovals: [],
   taskStreamOutputs: {},
+  updateInfo: null,
+  updateProgress: null,
+  updateBusy: false,
+  updateDismissedTag: null,
 
   setActiveTab: (activeTab) => set({ activeTab }),
   setSettingsRoleTab: (settingsRoleTab) => set({ settingsRoleTab }),
@@ -380,4 +392,9 @@ export const useAetherStore = create<AetherStoreState>((set) => ({
         item.request_id === requestId ? { ...item, status: decision } : item,
       ),
     })),
+
+  setUpdateInfo: (updateInfo) => set({ updateInfo }),
+  setUpdateProgress: (updateProgress) => set({ updateProgress }),
+  setUpdateBusy: (updateBusy) => set({ updateBusy }),
+  dismissUpdateTag: (updateDismissedTag) => set({ updateDismissedTag }),
 }));

@@ -10,13 +10,20 @@ import {
   type ViewerLiveTelemetry,
   type ViewerSessionInfo,
 } from "@aetherdesk/contracts";
-import type {
-  AgentDispatchPayload,
-  HostOnlineProbe,
-  RuntimeBridge,
-  RuntimeBridgeEventHandlers,
+import {
+  type AgentDispatchPayload,
+  DEFAULT_UPDATE_MANIFEST_URL,
+  type HostOnlineProbe,
+  type InstallUpdateOutcome,
+  isNewerSemver,
+  type ReleaseAssetInfo,
+  type RuntimeBridge,
+  type RuntimeBridgeEventHandlers,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
 } from "@aetherdesk/core";
-import { NativeEventEmitter, NativeModules, Platform } from "react-native";
+import { Linking, NativeEventEmitter, NativeModules, Platform } from "react-native";
+import mobileAppJson from "../../app.json";
 
 interface AetherNativeModuleShape {
   getLocalIdentity(): Promise<{
@@ -92,6 +99,17 @@ interface AetherNativeModuleShape {
     prompt: string,
     taskId: string,
   ): Promise<{ task_id: string; output: string }>;
+  getAppVersion?(): Promise<{
+    version_name: string;
+    version_code: number;
+    package_name: string;
+  }>;
+  canRequestPackageInstalls?(): Promise<boolean>;
+  downloadAndInstallApk?(
+    url: string,
+    expectedSha256: string,
+    fileName: string,
+  ): Promise<{ status: string; message: string }>;
   addListener(eventName: string): void;
   removeListeners(count: number): void;
 }
@@ -533,9 +551,94 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
             }),
           );
         }
+        if (handlers.onUpdateProgress) {
+          subs.push(
+            emitter.addListener("aether://update-progress", (raw: unknown) => {
+              if (raw && typeof raw === "object") {
+                handlers.onUpdateProgress?.(raw as UpdateProgressEvent);
+              }
+            }),
+          );
+        }
         return () => {
           for (const s of subs) s.remove();
         };
+      },
+      async checkForUpdate(manifestUrlOverride?: string): Promise<UpdateCheckResult> {
+        const url = manifestUrlOverride?.trim() || DEFAULT_UPDATE_MANIFEST_URL;
+        let currentVersion = mobileAppJson.expo.version || "0.8.0";
+        if (nativeMod.getAppVersion) {
+          try {
+            const ver = await nativeMod.getAppVersion();
+            if (ver?.version_name) currentVersion = ver.version_name;
+          } catch {
+            // Fallback to bundled app.json version
+          }
+        }
+        const resp = await fetch(url, { headers: { Accept: "application/json" } });
+        if (!resp.ok) {
+          throw new Error(`检查更新失败（HTTP ${resp.status}）`);
+        }
+        const manifest = (await resp.json()) as {
+          version?: string;
+          tag?: string;
+          published_at?: string;
+          notes_url?: string;
+          assets?: Record<string, ReleaseAssetInfo>;
+        };
+        const latestVersion = manifest.version ?? currentVersion;
+        const releaseTarget = Platform.OS === "ios" ? "ios-arm64" : "android-arm64";
+        const asset = manifest.assets?.[releaseTarget] ?? null;
+        return {
+          current_version: currentVersion,
+          current_git_sha: Platform.OS,
+          release_target: releaseTarget,
+          latest_version: latestVersion,
+          latest_tag: manifest.tag ?? `v${latestVersion}`,
+          published_at: manifest.published_at ?? "",
+          notes_url: manifest.notes_url ?? "https://github.com/5102a/aether-desk/releases",
+          update_available: isNewerSemver(currentVersion, latestVersion),
+          asset,
+        };
+      },
+      async installUpdate(
+        update: UpdateCheckResult,
+        onProgress?: (progress: UpdateProgressEvent) => void,
+      ): Promise<InstallUpdateOutcome> {
+        if (Platform.OS === "ios") {
+          const targetUrl = update.notes_url || "https://github.com/5102a/aether-desk/releases";
+          await Linking.openURL(targetUrl).catch(() => undefined);
+          return {
+            status: "opened_external",
+            message: "已打开发布页，请通过 TestFlight / App Store 完成 iOS 更新",
+          };
+        }
+        const asset = update.asset;
+        if (!asset?.archive_url || !asset?.archive_sha256) {
+          throw new Error("当前发布清单尚未包含 Android 签名 APK 资产");
+        }
+        if (!nativeMod.downloadAndInstallApk) {
+          throw new Error("当前安装包未包含原生应用内升级模块");
+        }
+        const sub = onProgress
+          ? emitter.addListener("aether://update-progress", (raw: unknown) => {
+              if (raw && typeof raw === "object") {
+                onProgress(raw as UpdateProgressEvent);
+              }
+            })
+          : null;
+        try {
+          const res = await nativeMod.downloadAndInstallApk(
+            asset.archive_url,
+            asset.archive_sha256,
+            asset.archive_name || `AetherDesk-${update.latest_tag}-android-arm64.apk`,
+          );
+          const status =
+            res.status === "permission_required" ? "permission_required" : "installer_launched";
+          return { status, message: res.message };
+        } finally {
+          sub?.remove();
+        }
       },
     };
     return sharedNativeBridge;
@@ -690,6 +793,40 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
       const output = `[QUIC Mobile FFI -> ${payload.agentId}] 已通过端到端加密通道派发：${payload.prompt}`;
       onDelta?.(output);
       return { taskId, output };
+    },
+    async checkForUpdate(manifestUrlOverride?: string): Promise<UpdateCheckResult> {
+      const url = manifestUrlOverride?.trim() || DEFAULT_UPDATE_MANIFEST_URL;
+      const currentVersion = mobileAppJson.expo.version || "0.8.0";
+      const resp = await fetch(url, { headers: { Accept: "application/json" } });
+      if (!resp.ok) throw new Error(`检查更新失败（HTTP ${resp.status}）`);
+      const manifest = (await resp.json()) as {
+        version?: string;
+        tag?: string;
+        published_at?: string;
+        notes_url?: string;
+        assets?: Record<string, ReleaseAssetInfo>;
+      };
+      const latestVersion = manifest.version ?? currentVersion;
+      const releaseTarget = Platform.OS === "ios" ? "ios-arm64" : "android-arm64";
+      return {
+        current_version: currentVersion,
+        current_git_sha: Platform.OS,
+        release_target: releaseTarget,
+        latest_version: latestVersion,
+        latest_tag: manifest.tag ?? `v${latestVersion}`,
+        published_at: manifest.published_at ?? "",
+        notes_url: manifest.notes_url ?? "https://github.com/5102a/aether-desk/releases",
+        update_available: isNewerSemver(currentVersion, latestVersion),
+        asset: manifest.assets?.[releaseTarget] ?? null,
+      };
+    },
+    async installUpdate(update: UpdateCheckResult): Promise<InstallUpdateOutcome> {
+      const targetUrl = update.notes_url || "https://github.com/5102a/aether-desk/releases";
+      await Linking.openURL(targetUrl).catch(() => undefined);
+      return {
+        status: "opened_external",
+        message: "已打开发布页，请在真机原生客户端内使用直装升级",
+      };
     },
   };
   return sharedFallbackBridge;

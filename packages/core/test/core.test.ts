@@ -3,6 +3,7 @@ import {
   buildPairUri,
   compactEndpointId,
   hasAnyHostOverride,
+  isNewerSemver,
   parsePairUri,
   resolveEffectiveViewerSettings,
   useAetherStore,
@@ -144,5 +145,13 @@ describe("@aetherdesk/core", () => {
     store.disconnectViewerSession();
     expect(useAetherStore.getState().activeViewer).toBeNull();
     expect(useAetherStore.getState().suspendedSessions.length).toBe(0);
+  });
+
+  it("compares semver versions accurately for in-app updates", () => {
+    expect(isNewerSemver("0.8.0", "0.8.1")).toBe(true);
+    expect(isNewerSemver("0.8.0", "v0.9.0")).toBe(true);
+    expect(isNewerSemver("0.8.0", "1.0.0")).toBe(true);
+    expect(isNewerSemver("0.8.0", "0.8.0")).toBe(false);
+    expect(isNewerSemver("0.8.0", "0.7.9")).toBe(false);
   });
 });

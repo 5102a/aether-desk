@@ -64,6 +64,14 @@ export default function MobileConnectScreen() {
   const upsertSavedHost = useAetherStore((s) => s.upsertSavedHost);
   const setAgentHubSnapshot = useAetherStore((s) => s.setAgentHubSnapshot);
   const enqueueToolApproval = useAetherStore((s) => s.enqueueToolApproval);
+  const updateInfo = useAetherStore((s) => s.updateInfo);
+  const updateProgress = useAetherStore((s) => s.updateProgress);
+  const updateBusy = useAetherStore((s) => s.updateBusy);
+  const updateDismissedTag = useAetherStore((s) => s.updateDismissedTag);
+  const setUpdateInfo = useAetherStore((s) => s.setUpdateInfo);
+  const setUpdateProgress = useAetherStore((s) => s.setUpdateProgress);
+  const setUpdateBusy = useAetherStore((s) => s.setUpdateBusy);
+  const dismissUpdateTag = useAetherStore((s) => s.dismissUpdateTag);
 
   const [roleMode, setRoleMode] = useState<MobilePrimaryRole>("connect");
   const [activeSheet, setActiveSheet] = useState<MobileSheetKind>(null);
@@ -85,6 +93,7 @@ export default function MobileConnectScreen() {
         disconnectViewerSession();
         if (reason) setViewerError(reason);
       },
+      onUpdateProgress: (progress) => setUpdateProgress(progress),
     });
 
     void (async () => {
@@ -116,6 +125,10 @@ export default function MobileConnectScreen() {
           .then((hub) => setAgentHubSnapshot(hub))
           .catch(() => undefined);
         void bridge.probeHosts?.();
+        void bridge
+          .checkForUpdate?.()
+          .then((res) => setUpdateInfo(res))
+          .catch(() => undefined);
       } catch (err) {
         setViewerError(err instanceof Error ? err.message : String(err));
       }
@@ -136,7 +149,39 @@ export default function MobileConnectScreen() {
     disconnectViewerSession,
     setViewerError,
     enqueueToolApproval,
+    setUpdateInfo,
+    setUpdateProgress,
   ]);
+
+  const handleQuickInstallUpdate = async () => {
+    if (!updateInfo?.update_available || !bridge.installUpdate || updateBusy) return;
+    setUpdateBusy(true);
+    try {
+      const outcome = await bridge.installUpdate(updateInfo, (p) => setUpdateProgress(p));
+      setUpdateProgress({
+        stage:
+          outcome.status === "permission_required"
+            ? "permission_required"
+            : outcome.status === "installer_launched"
+              ? "installing"
+              : "up_to_date",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: outcome.status === "installer_launched" ? 100 : null,
+        message: outcome.message,
+      });
+    } catch (err) {
+      setUpdateProgress({
+        stage: "error",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: null,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!hydratedRef.current) return;
@@ -300,6 +345,53 @@ export default function MobileConnectScreen() {
               </Tabs.Trigger>
             </Tabs.List>
           </Tabs>
+
+          {/* Auto-detected New Version In-App Upgrade Banner */}
+          {updateInfo?.update_available && updateDismissedTag !== updateInfo.latest_tag ? (
+            <Alert status="accent" className="rounded-[12px] px-[12px] py-[10px]">
+              <Alert.Content className="gap-[8px]">
+                <View className="flex-row items-center justify-between gap-[8px]">
+                  <View className="flex-1">
+                    <Alert.Title className="text-[12.5px] font-semibold">
+                      发现新版本 {updateInfo.latest_tag}
+                    </Alert.Title>
+                    <Alert.Description className="text-[11px]">
+                      {updateProgress?.stage === "downloading" ||
+                      updateProgress?.stage === "verifying" ||
+                      updateProgress?.stage === "permission_required"
+                        ? updateProgress.message
+                        : `当前 v${updateInfo.current_version}，支持 SHA-256 校验后应用内直接升级`}
+                    </Alert.Description>
+                  </View>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => dismissUpdateTag(updateInfo.latest_tag)}
+                    className="h-[26px] rounded-[6px] px-[8px]"
+                  >
+                    <Button.Label className="text-[11px]">稍后</Button.Label>
+                  </Button>
+                </View>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  isDisabled={updateBusy}
+                  onPress={() => void handleQuickInstallUpdate()}
+                  className="h-[34px] w-full rounded-[8px]"
+                >
+                  <Button.Label className="text-[12px]">
+                    {updateBusy
+                      ? updateProgress?.percent != null
+                        ? `正在下载 ${updateProgress.percent}%…`
+                        : "正在准备更新…"
+                      : updateProgress?.stage === "permission_required"
+                        ? "继续安装（已校验缓存）"
+                        : "立即应用内升级"}
+                  </Button.Label>
+                </Button>
+              </Alert.Content>
+            </Alert>
+          ) : null}
 
           {/* Pair Success Banner */}
           {pairNotice ? (

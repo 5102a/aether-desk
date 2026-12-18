@@ -19,7 +19,10 @@ import {
   ToggleButtonGroup,
 } from "@heroui/react";
 import {
+  ArrowSquareOut,
+  ArrowsClockwise,
   Broadcast,
+  CheckCircle,
   DownloadSimple,
   Monitor,
   Pulse,
@@ -64,9 +67,77 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
   const setHitlStrictApproval = useAetherStore((s) => s.setHitlStrictApproval);
   const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
   const clearHostViewerOverrides = useAetherStore((s) => s.clearHostViewerOverrides);
+  const updateInfo = useAetherStore((s) => s.updateInfo);
+  const updateProgress = useAetherStore((s) => s.updateProgress);
+  const updateBusy = useAetherStore((s) => s.updateBusy);
+  const setUpdateInfo = useAetherStore((s) => s.setUpdateInfo);
+  const setUpdateProgress = useAetherStore((s) => s.setUpdateProgress);
+  const setUpdateBusy = useAetherStore((s) => s.setUpdateBusy);
+  const dismissUpdateTag = useAetherStore((s) => s.dismissUpdateTag);
 
   const [showTunnelTools, setShowTunnelTools] = useState(false);
   const [diagExported, setDiagExported] = useState(false);
+
+  const handleCheckForUpdate = async () => {
+    if (!bridge.checkForUpdate || updateBusy) return;
+    setUpdateBusy(true);
+    setUpdateProgress({
+      stage: "checking",
+      downloaded_bytes: 0,
+      total_bytes: null,
+      percent: null,
+      message: "正在连接 GitHub Releases 检查最新版本…",
+    });
+    try {
+      const res = await bridge.checkForUpdate();
+      setUpdateInfo(res);
+      dismissUpdateTag(null);
+      setUpdateProgress({
+        stage: res.update_available ? "checking" : "up_to_date",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: res.update_available ? null : 100,
+        message: res.update_available
+          ? `发现新版本 ${res.latest_tag}（当前 v${res.current_version}），可直接应用内下载并热替换升级`
+          : `当前 v${res.current_version} 已是最新版本（远端最新 ${res.latest_tag}）`,
+      });
+    } catch (err) {
+      setUpdateProgress({
+        stage: "error",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: null,
+        message: `检查更新失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.update_available || !bridge.installUpdate || updateBusy) return;
+    setUpdateBusy(true);
+    try {
+      const outcome = await bridge.installUpdate(updateInfo, (p) => setUpdateProgress(p));
+      setUpdateProgress({
+        stage: outcome.status === "restarting" ? "restarting" : "installing",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: 100,
+        message: outcome.message,
+      });
+    } catch (err) {
+      setUpdateProgress({
+        stage: "error",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: null,
+        message: `应用内升级失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
 
   const activeHost =
     config.saved_hosts.find((h) => h.id === selectedHostId) ?? config.saved_hosts[0];
@@ -366,6 +437,108 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                   <QrCode size={14} weight="regular" />
                   打开配对弹窗
                 </Button>
+              </div>
+            </div>
+          </Card>
+
+          <Card className="border-ad-border mt-[14px] rounded-[16px] border p-[18px]">
+            <div className="flex flex-col gap-[12px]">
+              <div className="flex items-center justify-between gap-[10px]">
+                <div className="flex items-center gap-[8px]">
+                  <DownloadSimple size={17} weight="regular" className="text-ad-accent" />
+                  <div>
+                    <div className="text-ad-fg text-[14px] font-semibold">版本与应用内自动更新</div>
+                    <div className="text-ad-muted tabular-telemetry text-[11.5px]">
+                      当前版本 v{updateInfo?.current_version ?? "0.8.0"}
+                      {updateInfo?.current_git_sha ? ` (${updateInfo.current_git_sha})` : ""}
+                      {updateInfo?.release_target ? ` · ${updateInfo.release_target}` : ""}
+                    </div>
+                  </div>
+                </div>
+                <Chip
+                  size="sm"
+                  variant="soft"
+                  color={
+                    updateProgress?.stage === "error"
+                      ? "danger"
+                      : updateInfo?.update_available
+                        ? "accent"
+                        : "success"
+                  }
+                >
+                  {!updateInfo?.update_available && updateProgress?.stage !== "error" ? (
+                    <CheckCircle size={12} weight="regular" />
+                  ) : null}
+                  <Chip.Label>
+                    {updateProgress?.stage === "downloading"
+                      ? `下载中 ${updateProgress.percent ?? 0}%`
+                      : updateProgress?.stage === "verifying"
+                        ? "校验 SHA-256"
+                        : updateProgress?.stage === "restarting"
+                          ? "正在重启升级"
+                          : updateProgress?.stage === "error"
+                            ? "检查/升级失败"
+                            : updateInfo?.update_available
+                              ? `可升级至 ${updateInfo.latest_tag}`
+                              : "已是最新版本"}
+                  </Chip.Label>
+                </Chip>
+              </div>
+
+              <Separator />
+
+              <div className="text-ad-muted text-[12px]">
+                {updateProgress?.message ??
+                  "启动时自动静默检查新版本；支持下载便携包、校验 SHA-256 摘要并自动原子替换与重启，无需手动重新运行安装向导。"}
+              </div>
+
+              {updateProgress &&
+              (updateProgress.stage === "downloading" ||
+                updateProgress.stage === "verifying" ||
+                updateProgress.stage === "restarting") ? (
+                <div className="bg-ad-surface-2 h-[6px] w-full overflow-hidden rounded-full">
+                  <div
+                    className="bg-ad-accent h-full rounded-full transition-all duration-200"
+                    style={{
+                      width: `${Math.max(6, Math.min(100, updateProgress.percent ?? 35))}%`,
+                    }}
+                  />
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-[8px] pt-[2px]">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={updateBusy || !bridge.checkForUpdate}
+                  onPress={() => void handleCheckForUpdate()}
+                >
+                  <ArrowsClockwise size={14} weight="regular" />
+                  {updateBusy && updateProgress?.stage === "checking" ? "正在检查…" : "检查更新"}
+                </Button>
+                {updateInfo?.update_available && updateInfo.asset ? (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    isDisabled={updateBusy}
+                    onPress={() => void handleInstallUpdate()}
+                  >
+                    <DownloadSimple size={14} weight="regular" />
+                    {updateBusy ? "正在升级…" : `立即应用内升级至 ${updateInfo.latest_tag}`}
+                  </Button>
+                ) : null}
+                {updateInfo?.notes_url ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => {
+                      window.open(updateInfo.notes_url, "_blank", "noopener,noreferrer");
+                    }}
+                  >
+                    <ArrowSquareOut size={14} weight="regular" />
+                    查看发布说明
+                  </Button>
+                ) : null}
               </div>
             </div>
           </Card>

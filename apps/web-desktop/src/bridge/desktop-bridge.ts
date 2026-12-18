@@ -11,12 +11,17 @@ import {
   type ViewerLiveTelemetry,
   type ViewerSessionInfo,
 } from "@aetherdesk/contracts";
-import type {
-  AgentDispatchPayload,
-  HostOnlineProbe,
-  PointerMouseButton,
-  RuntimeBridge,
-  RuntimeBridgeEventHandlers,
+import {
+  type AgentDispatchPayload,
+  DEFAULT_UPDATE_MANIFEST_URL,
+  type HostOnlineProbe,
+  type InstallUpdateOutcome,
+  isNewerSemver,
+  type PointerMouseButton,
+  type RuntimeBridge,
+  type RuntimeBridgeEventHandlers,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
 } from "@aetherdesk/core";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -421,11 +426,40 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         bind<{ task_id: string; delta: string }>("aether://agent-delta", (p) =>
           handlers.onAgentDelta?.(p.task_id, p.delta),
         );
+        bind<UpdateProgressEvent>("aether://update-progress", handlers.onUpdateProgress);
 
         return () => {
           disposed = true;
           for (const u of cleanups) u();
         };
+      },
+      async checkForUpdate(manifestUrlOverride?: string): Promise<UpdateCheckResult> {
+        return invoke<UpdateCheckResult>("check_for_update_command", {
+          manifestUrlOverride: manifestUrlOverride ?? null,
+        });
+      },
+      async installUpdate(
+        update: UpdateCheckResult,
+        onProgress?: (progress: UpdateProgressEvent) => void,
+      ): Promise<InstallUpdateOutcome> {
+        if (!update.asset) {
+          throw new Error(`当前平台 (${update.release_target}) 暂无可用安装包`);
+        }
+        let unlisten: UnlistenFn | null = null;
+        if (onProgress) {
+          unlisten = await listen<UpdateProgressEvent>("aether://update-progress", (ev) => {
+            if (ev.payload) onProgress(ev.payload);
+          });
+        }
+        try {
+          await invoke<string>("install_update_command", { asset: update.asset });
+          return {
+            status: "restarting",
+            message: `更新包 ${update.latest_tag} 校验通过，正在自动重启完成升级…`,
+          };
+        } finally {
+          if (unlisten) unlisten();
+        }
       },
     };
   }
@@ -565,6 +599,42 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         onDelta?.(chunk);
       }
       return { taskId, output };
+    },
+    async checkForUpdate(manifestUrlOverride?: string): Promise<UpdateCheckResult> {
+      const url = manifestUrlOverride?.trim() || DEFAULT_UPDATE_MANIFEST_URL;
+      const resp = await fetch(url, { headers: { Accept: "application/json" } });
+      if (!resp.ok) {
+        throw new Error(`获取更新清单失败（HTTP ${resp.status}）`);
+      }
+      const manifest = (await resp.json()) as {
+        version?: string;
+        tag?: string;
+        published_at?: string;
+        notes_url?: string;
+        assets?: Record<string, UpdateCheckResult["asset"]>;
+      };
+      const latestVersion = manifest.version ?? "0.8.0";
+      const currentVersion = "0.8.0";
+      return {
+        current_version: currentVersion,
+        current_git_sha: "web",
+        release_target: "web",
+        latest_version: latestVersion,
+        latest_tag: manifest.tag ?? `v${latestVersion}`,
+        published_at: manifest.published_at ?? "",
+        notes_url: manifest.notes_url ?? "https://github.com/5102a/aether-desk/releases",
+        update_available: isNewerSemver(currentVersion, latestVersion),
+        asset: null,
+      };
+    },
+    async installUpdate(update: UpdateCheckResult): Promise<InstallUpdateOutcome> {
+      if (typeof window !== "undefined" && update.notes_url) {
+        window.open(update.notes_url, "_blank", "noopener,noreferrer");
+      }
+      return {
+        status: "opened_external",
+        message: "浏览器预览模式已打开发布页，请使用桌面客户端执行应用内原地热升级",
+      };
     },
   };
 }

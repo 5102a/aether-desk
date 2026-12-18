@@ -34,6 +34,51 @@ export interface HostOnlineProbe {
 
 export type PointerMouseButton = "left" | "right" | "middle" | "back" | "forward";
 
+export interface ReleaseAssetInfo {
+  archive_name: string;
+  archive_url: string;
+  archive_sha256: string;
+  installer_name: string;
+  installer_url: string;
+  installer_sha256: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  current_git_sha: string;
+  release_target: string;
+  latest_version: string;
+  latest_tag: string;
+  published_at: string;
+  notes_url: string;
+  update_available: boolean;
+  asset: ReleaseAssetInfo | null;
+}
+
+export type UpdateProgressStage =
+  | "checking"
+  | "downloading"
+  | "verifying"
+  | "extracting"
+  | "installing"
+  | "restarting"
+  | "permission_required"
+  | "up_to_date"
+  | "error";
+
+export interface UpdateProgressEvent {
+  stage: UpdateProgressStage;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  message: string;
+}
+
+export interface InstallUpdateOutcome {
+  status: "restarting" | "installer_launched" | "permission_required" | "opened_external";
+  message: string;
+}
+
 export interface RuntimeBridgeEventHandlers {
   onHostStatus?: (status: HostStatus) => void;
   onHostProbe?: (probe: HostOnlineProbe) => void;
@@ -43,6 +88,7 @@ export interface RuntimeBridgeEventHandlers {
   onViewerFrameReady?: () => void;
   onViewerDisconnected?: (reason: string) => void;
   onAgentDelta?: (taskId: string, delta: string) => void;
+  onUpdateProgress?: (progress: UpdateProgressEvent) => void;
 }
 
 /**
@@ -93,4 +139,9 @@ export interface RuntimeBridge {
   ): Promise<{ taskId: string; output: string }>;
   subscribeTelemetry?(listener: (telemetry: ViewerLiveTelemetry) => void): () => void;
   subscribeEvents?(handlers: RuntimeBridgeEventHandlers): () => void;
+  checkForUpdate?(manifestUrlOverride?: string): Promise<UpdateCheckResult>;
+  installUpdate?(
+    update: UpdateCheckResult,
+    onProgress?: (progress: UpdateProgressEvent) => void,
+  ): Promise<InstallUpdateOutcome>;
 }

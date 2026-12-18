@@ -6,10 +6,12 @@ import {
   useAetherStore,
 } from "@aetherdesk/core";
 import { MOBILE_SETTINGS_GROUPS } from "@aetherdesk/ui-shared";
-import { Button, Card, Chip, ListGroup, Separator, Switch } from "heroui-native";
+import { Alert, Button, Card, Chip, ListGroup, Separator, Switch } from "heroui-native";
 import {
+  ArrowsClockwiseIcon,
   BroadcastIcon,
   CaretRightIcon,
+  DownloadSimpleIcon,
   GraphIcon,
   HandPointingIcon,
   KeyIcon,
@@ -23,8 +25,9 @@ import {
   TerminalWindowIcon,
 } from "phosphor-react-native";
 import { useMemo, useState } from "react";
-import { Platform, ScrollView, Text, View } from "react-native";
+import { Linking, Platform, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import mobileAppJson from "../app.json";
 import { BrandLogo } from "../src/components/BrandLogo";
 import { type MobileSheetKind, MobileSheetsHost } from "../src/components/MobileSheets";
 import { getMobileRuntimeBridge } from "../src/native/AetherNativeBridge";
@@ -50,8 +53,82 @@ export default function MobileSettingsScreen() {
   const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
   const setShowHostFloatingOrb = useAetherStore((s) => s.setShowHostFloatingOrb);
   const setThemeMode = useAetherStore((s) => s.setThemeMode);
+  const updateInfo = useAetherStore((s) => s.updateInfo);
+  const updateProgress = useAetherStore((s) => s.updateProgress);
+  const updateBusy = useAetherStore((s) => s.updateBusy);
+  const setUpdateInfo = useAetherStore((s) => s.setUpdateInfo);
+  const setUpdateProgress = useAetherStore((s) => s.setUpdateProgress);
+  const setUpdateBusy = useAetherStore((s) => s.setUpdateBusy);
+  const dismissUpdateTag = useAetherStore((s) => s.dismissUpdateTag);
 
   const [activeSheet, setActiveSheet] = useState<MobileSheetKind>(null);
+  const currentVersion = updateInfo?.current_version ?? mobileAppJson.expo.version ?? "0.8.0";
+
+  const handleCheckForUpdate = async () => {
+    if (!bridge.checkForUpdate || updateBusy) return;
+    setUpdateBusy(true);
+    setUpdateProgress({
+      stage: "checking",
+      downloaded_bytes: 0,
+      total_bytes: null,
+      percent: null,
+      message: "正在检查 GitHub Releases 最新版本…",
+    });
+    try {
+      const res = await bridge.checkForUpdate();
+      setUpdateInfo(res);
+      dismissUpdateTag(null);
+      setUpdateProgress({
+        stage: res.update_available ? "checking" : "up_to_date",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: res.update_available ? null : 100,
+        message: res.update_available
+          ? `发现新版本 ${res.latest_tag}，可直接应用内下载校验并升级`
+          : `当前 v${res.current_version} 已是最新版本（远端 ${res.latest_tag}）`,
+      });
+    } catch (err) {
+      setUpdateProgress({
+        stage: "error",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: null,
+        message: `检查更新失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.update_available || !bridge.installUpdate || updateBusy) return;
+    setUpdateBusy(true);
+    try {
+      const outcome = await bridge.installUpdate(updateInfo, (p) => setUpdateProgress(p));
+      setUpdateProgress({
+        stage:
+          outcome.status === "permission_required"
+            ? "permission_required"
+            : outcome.status === "installer_launched"
+              ? "installing"
+              : "up_to_date",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: outcome.status === "installer_launched" ? 100 : null,
+        message: outcome.message,
+      });
+    } catch (err) {
+      setUpdateProgress({
+        stage: "error",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: null,
+        message: `应用内升级失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
 
   const handleToggleHost = async (next: boolean) => {
     try {
@@ -118,7 +195,7 @@ export default function MobileSettingsScreen() {
           <Button
             size="sm"
             variant="secondary"
-            onPress={() => setActiveSheet("pair")}
+            onPress={() => setActiveSheet("my-card")}
             className="h-[32px] flex-row items-center gap-[5px] rounded-[8px] px-[10px]"
           >
             <QrCodeIcon size={14} weight="regular" color={accentIconColor} />
@@ -383,13 +460,126 @@ export default function MobileSettingsScreen() {
                 <CaretRightIcon size={14} weight="regular" color={palette.muted} />
               </ListGroup.ItemSuffix>
             </ListGroup.Item>
+
+            <Separator />
+
+            <ListGroup.Item
+              onPress={() => void handleCheckForUpdate()}
+              className="min-h-[54px] px-[13px] py-[10px]"
+            >
+              <ListGroup.ItemPrefix>
+                <DownloadSimpleIcon size={18} weight="regular" color={accentIconColor} />
+              </ListGroup.ItemPrefix>
+              <ListGroup.ItemContent>
+                <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                  检查更新与应用内升级
+                </ListGroup.ItemTitle>
+                <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
+                  当前版本 v{currentVersion} ·{" "}
+                  {updateInfo?.update_available
+                    ? `可升级至 ${updateInfo.latest_tag}`
+                    : "自动检测与 SHA-256 校验直装"}
+                </ListGroup.ItemDescription>
+              </ListGroup.ItemContent>
+              <ListGroup.ItemSuffix className="flex-row items-center gap-[6px]">
+                <Chip
+                  size="sm"
+                  variant="soft"
+                  color={
+                    updateProgress?.stage === "error"
+                      ? "danger"
+                      : updateInfo?.update_available
+                        ? "accent"
+                        : "success"
+                  }
+                >
+                  <Chip.Label className="text-[11px]">
+                    {updateBusy && updateProgress?.stage === "downloading"
+                      ? `${updateProgress.percent ?? 0}%`
+                      : updateBusy && updateProgress?.stage === "checking"
+                        ? "检查中"
+                        : updateInfo?.update_available
+                          ? updateInfo.latest_tag
+                          : "已是最新"}
+                  </Chip.Label>
+                </Chip>
+                <ArrowsClockwiseIcon size={14} weight="regular" color={palette.muted} />
+              </ListGroup.ItemSuffix>
+            </ListGroup.Item>
           </ListGroup>
+
+          {updateProgress || updateInfo?.update_available ? (
+            <Card className="border-ad-border bg-ad-surface gap-[10px] rounded-[14px] border p-[13px]">
+              {updateProgress?.stage === "error" ? (
+                <Alert status="danger" className="rounded-[10px] px-[10px] py-[8px]">
+                  <Alert.Content>
+                    <Alert.Description className="text-[11.5px]">
+                      {updateProgress.message}
+                    </Alert.Description>
+                  </Alert.Content>
+                </Alert>
+              ) : (
+                <Text className="text-ad-muted text-[11.5px]">
+                  {updateProgress?.message ??
+                    `发现新版本 ${updateInfo?.latest_tag}，点击下方按钮即可应用内下载并完成原地升级`}
+                </Text>
+              )}
+
+              {updateProgress &&
+              (updateProgress.stage === "downloading" ||
+                updateProgress.stage === "verifying" ||
+                updateProgress.stage === "installing") ? (
+                <View className="bg-ad-border-soft h-[6px] w-full overflow-hidden rounded-full">
+                  <View
+                    className="bg-ad-accent h-full rounded-full"
+                    style={{
+                      width: `${Math.max(8, Math.min(100, updateProgress.percent ?? 35))}%`,
+                    }}
+                  />
+                </View>
+              ) : null}
+
+              {updateInfo?.update_available ? (
+                <View className="flex-row gap-[8px]">
+                  <Button
+                    size="md"
+                    variant="primary"
+                    isDisabled={updateBusy}
+                    onPress={() => void handleInstallUpdate()}
+                    className="h-[42px] flex-1 flex-row items-center justify-center gap-[6px] rounded-[10px]"
+                  >
+                    <DownloadSimpleIcon size={15} weight="regular" color="#FFFFFF" />
+                    <Button.Label className="text-[12.5px]">
+                      {updateBusy
+                        ? "正在下载校验…"
+                        : updateProgress?.stage === "permission_required"
+                          ? "继续安装（已校验）"
+                          : `升级至 ${updateInfo.latest_tag}`}
+                    </Button.Label>
+                  </Button>
+                  {updateInfo.notes_url ? (
+                    <Button
+                      size="md"
+                      variant="secondary"
+                      onPress={() =>
+                        void Linking.openURL(updateInfo.notes_url).catch(() => undefined)
+                      }
+                      className="h-[42px] rounded-[10px] px-[12px]"
+                    >
+                      <Button.Label className="text-[12px]">日志</Button.Label>
+                    </Button>
+                  ) : null}
+                </View>
+              ) : null}
+            </Card>
+          ) : null}
         </View>
       </ScrollView>
 
       <MobileSheetsHost
         bridge={bridge}
         activeSheet={activeSheet}
+        onOpenSheet={setActiveSheet}
         onClose={() => setActiveSheet(null)}
       />
     </SafeAreaView>
