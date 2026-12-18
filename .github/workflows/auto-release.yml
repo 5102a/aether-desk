@@ -178,6 +178,7 @@ jobs:
     name: Auto-Publish @5102a/aetherdesk-sdk to npm (${{ needs.prepare.outputs.npm_version }})
     needs: prepare
     if: >-
+      github.ref == 'refs/heads/main' &&
       needs.prepare.outputs.publish_npm_sdk == 'true' &&
       vars.ENABLE_NPM_PUBLISH == 'true'
     runs-on: ubuntu-24.04
@@ -196,27 +197,14 @@ jobs:
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
-      - name: Build, verify, and publish @5102a/aetherdesk-sdk via OIDC
+      - name: Build and verify npm SDK
+        id: pack
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
-          IS_PRERELEASE: ${{ needs.prepare.outputs.sdk_prerelease }}
           NPM_VERSION: ${{ needs.prepare.outputs.npm_version }}
         run: |
           set -euo pipefail
-          if [ ! -f "sdk/js/aether-agent-sdk/package.json" ]; then
-            echo "sdk/js/aether-agent-sdk not found; skipping npm publish."
-            exit 0
-          fi
-          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${NPM_TRUSTED_PUBLISHING:-}" != "true" ]; then
-            echo "Neither NPM_TOKEN nor NPM_TRUSTED_PUBLISHING=true is configured; skipping." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${NPM_TRUSTED_PUBLISHING:-}" = "true" ]; then
-            unset NPM_CONFIG_USERCONFIG
-          fi
           cp LICENSE-MIT LICENSE-APACHE sdk/js/aether-agent-sdk/
-          pushd sdk/js/aether-agent-sdk
+          cd sdk/js/aether-agent-sdk
           npm ci --no-audit --no-fund
           if [ "$(node -p "require('./package.json').version")" != "$NPM_VERSION" ]; then
             npm version "$NPM_VERSION" --no-git-tag-version --allow-same-version
@@ -225,13 +213,33 @@ jobs:
           npm run build
           npm test
           PACKED="$(npm pack --silent | tail -n 1)"
+          echo "tarball=$PACKED" >> "$GITHUB_OUTPUT"
+      - name: Publish verified SDK to npm
+        working-directory: sdk/js/aether-agent-sdk
+        env:
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+          NODE_AUTH_TOKEN: ${{ vars.NPM_TRUSTED_PUBLISHING != 'true' && secrets.NPM_TOKEN || '' }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.sdk_prerelease }}
+          NPM_VERSION: ${{ needs.prepare.outputs.npm_version }}
+          PACKED: ${{ steps.pack.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          if [ "$NPM_TRUSTED_PUBLISHING" = "true" ]; then
+            unset NPM_CONFIG_USERCONFIG NODE_AUTH_TOKEN
+          elif [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::npm publishing enabled without authentication. Set NPM_TRUSTED_PUBLISHING=true and configure the npm trusted publisher."
+            exit 1
+          fi
           DIST_TAG="latest"
           if [ "$IS_PRERELEASE" = "true" ]; then
             DIST_TAG="canary"
           fi
-          npm publish "./${PACKED}" --registry https://registry.npmjs.org --access public --provenance --tag "$DIST_TAG"
+          if ! npm publish "./${PACKED}" --registry https://registry.npmjs.org --access public --provenance --tag "$DIST_TAG"; then
+            echo "::error::For OIDC denial check npm package Settings > Trusted Publisher: $GITHUB_REPOSITORY, auto-release.yml, no environment, Allow npm publish. For token mode check NPM_TOKEN."
+            echo 'Check registry version and integrity first. If absent, fix authorization and re-run only the failed npm job in Actions.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           echo "Published @5102a/aetherdesk-sdk@${NPM_VERSION} to npmjs.com (dist-tag: ${DIST_TAG})." >> "$GITHUB_STEP_SUMMARY"
-          popd
 
   publish-sdk:
     name: Auto-Publish Native SDKs (${{ needs.prepare.outputs.sdk_tag }})
@@ -242,5 +250,3 @@ jobs:
       tag: ${{ needs.prepare.outputs.sdk_tag }}
       prerelease: ${{ needs.prepare.outputs.sdk_prerelease == 'true' }}
       publish_native: ${{ needs.prepare.outputs.publish_native_sdk == 'true' }}
-      publish_npm: false
-    secrets: inherit
