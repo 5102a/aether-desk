@@ -450,7 +450,7 @@ export default function MobileSettingsScreen() {
               </ListGroup.ItemPrefix>
               <ListGroup.ItemContent>
                 <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
-                  高级工具（低频收纳）
+                  高级工具
                 </ListGroup.ItemTitle>
                 <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
                   PTY 终端 · 端口转发 · 远程文件 · 诊断包

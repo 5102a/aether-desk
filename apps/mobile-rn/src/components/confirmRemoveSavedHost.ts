@@ -5,7 +5,7 @@ import { Alert } from "react-native";
 export function confirmRemoveSavedHost(host: SavedHost, bridge: RuntimeBridge) {
   Alert.alert(
     "删除已添加设备？",
-    `仅从本机列表删除「${host.label}」及其专属设置，不影响被控授权。\n设备 ID：${host.id}`,
+    `${host.label}\n设备 ID：${host.id}\n\n仅移除本机记录和设置，保留被控授权。`,
     [
       { text: "取消", style: "cancel" },
       {

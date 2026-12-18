@@ -93,7 +93,7 @@ export default function MobileAgentHubScreen() {
           <View className="flex-1">
             <Text className="text-ad-fg text-[20px] font-semibold">Agent 协作中心</Text>
             <Text className="text-ad-muted mt-[2px] text-[11.5px] font-normal">
-              跨设备发现 Codex / Claude / Antigravity 与零信任高危审批
+              发现跨设备 Agent，审批高风险操作
             </Text>
           </View>
           <Button
@@ -170,9 +170,7 @@ export default function MobileAgentHubScreen() {
               <CheckCircleIcon size={16} weight="regular" color={palette.success} />
             </Alert.Indicator>
             <Alert.Content>
-              <Alert.Description className="text-[12px]">
-                零待办高危审批，所有 Agent 安全运行中
-              </Alert.Description>
+              <Alert.Description className="text-[12px]">暂无待审批的高风险操作</Alert.Description>
             </Alert.Content>
           </Alert>
         )}
@@ -188,8 +186,10 @@ export default function MobileAgentHubScreen() {
           <Card.Body className="mt-[10px] gap-[10px]">
             {activePeer ? (
               <View className="flex-row flex-wrap items-center gap-[6px]">
-                <Chip size="sm" variant="soft" color="accent">
-                  <Chip.Label className="text-[11px]">目标：{activePeer.device_name}</Chip.Label>
+                <Chip size="sm" variant="soft" color="accent" className="max-w-full">
+                  <Chip.Label className="min-w-0 shrink text-[11px]" numberOfLines={1}>
+                    目标：{activePeer.device_name}
+                  </Chip.Label>
                 </Chip>
                 {availableAgents.map((ag) => (
                   <Button
@@ -197,9 +197,11 @@ export default function MobileAgentHubScreen() {
                     size="sm"
                     variant={effectiveAgentId === ag.id ? "primary" : "secondary"}
                     onPress={() => setSelectedAgentId(ag.id)}
-                    className="h-[26px] rounded-[7px] px-[8px]"
+                    className="h-[26px] max-w-full rounded-[7px] px-[8px]"
                   >
-                    <Button.Label className="text-[11px]">{ag.name}</Button.Label>
+                    <Button.Label className="min-w-0 shrink text-[11px]" numberOfLines={1}>
+                      {ag.name}
+                    </Button.Label>
                   </Button>
                 ))}
               </View>
@@ -210,7 +212,7 @@ export default function MobileAgentHubScreen() {
               placeholder={
                 activePeer
                   ? `向 ${activePeer.device_name} 的 ${effectiveAgentId} 下发任务…`
-                  : "添加并发现远端设备后可下发跨设备 Agent 任务…"
+                  : "请先配对设备并刷新节点"
               }
               className="h-[44px] rounded-[9px]"
             />
@@ -253,7 +255,7 @@ export default function MobileAgentHubScreen() {
             <Alert status="default" className="rounded-[14px] p-[12px]">
               <Alert.Content>
                 <Alert.Description className="text-[12px]">
-                  暂未发现远端 Agent 节点，请在连接页配对桌面设备后点右上角「刷新节点」
+                  配对桌面设备后，点击「刷新节点」。
                 </Alert.Description>
               </Alert.Content>
             </Alert>
@@ -270,7 +272,10 @@ export default function MobileAgentHubScreen() {
                   }
                 >
                   <View className="flex-row items-center justify-between gap-[8px]">
-                    <Text className="text-ad-fg flex-1 text-[13px] font-semibold">
+                    <Text
+                      className="text-ad-fg min-w-0 flex-1 text-[13px] font-semibold"
+                      numberOfLines={2}
+                    >
                       {peer.device_name}
                     </Text>
                     <View className="flex-row items-center gap-[6px]">

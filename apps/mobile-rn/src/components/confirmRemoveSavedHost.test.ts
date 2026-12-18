@@ -42,7 +42,7 @@ function promptRemoval() {
   const first = state().config.saved_hosts[0];
   if (!first) throw new Error("missing host fixture");
   confirmRemoveSavedHost(first, bridge);
-  expect(alert.mock.calls[0]?.[1]).toContain("first");
+  expect(alert.mock.calls[0]?.[1]).toContain("同名\n设备 ID：first\n\n");
   return alert.mock.calls[0]?.[2] ?? [];
 }
 
