@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>AD 桌面布局与设备管理回归</title>
+<link rel="icon" href="data:,">
+<!-- Run /test/layout.html on the Vite dev server. Uses the browser demo bridge only. -->
+<pre>Running…</pre>
+<script type="module">
+async function verify(width) {
+  const frame = document.createElement("iframe");
+  frame.style.cssText =
+    "position:absolute;top:100px;left:0;transform-origin:top left;transform:scale(.75)";
+  frame.width = width;
+  frame.height = width < 1100 ? 640 : 800;
+  frame.src = "/";
+  const loaded = new Promise((resolve) => {
+    frame.onload = resolve;
+  });
+  document.body.append(frame);
+  await loaded;
+  const doc = frame.contentDocument;
+  const all = (selector) => Array.from(doc.querySelectorAll(selector));
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const button = (name) => all("button").find((e) => e.innerText.trim() === name);
+  const click = async (element) => {
+    if (!element) throw Error("Missing control at " + width);
+    element.click();
+    await pause(180);
+  };
+  const errors = [];
+  const views = [];
+  function check(view) {
+    views.push(view);
+    for (const e of all(
+      "main,aside,.card,.card__footer,button,[role=tab],.tabs__list,.chip,[role=dialog],.select__trigger",
+    )) {
+      if (!e.clientWidth || e.closest('[aria-hidden="true"]')) continue;
+      const label = e.innerText.trim().slice(0, 28);
+      if (
+        e.scrollWidth > e.clientWidth + 2 ||
+        (e.clientHeight <= 44 && e.scrollHeight > e.clientHeight + 1)
+      ) {
+        errors.push(view + " overflow " + label);
+      }
+      if (e.matches("[role=tab]")) {
+        const range = doc.createRange();
+        range.selectNodeContents(e);
+        const lines = Array.from(range.getClientRects()).filter(
+          (r) => r.height > 8 && r.height < 21 && r.width > 3,
+        );
+        if (!lines.length || lines.some((r) => Math.abs(r.top - lines[0].top) > 4))
+          errors.push(view + " wrapped " + label);
+      }
+    }
+  }
+  async function tabs(root, count) {
+    const items = all(root + " [role=tab]");
+    if (items.length !== count) throw Error("Missing tabs in " + root);
+    for (const tab of items) {
+      await click(tab);
+      if (tab.getAttribute("aria-selected") !== "true") throw Error("Inactive " + tab.innerText);
+      check(tab.innerText);
+    }
+  }
+  await pause(420);
+  check("工作台");
+  await tabs("aside", 3);
+  await click(all("nav button")[1]);
+  const boxes = all("main .absolute.z-10,main button.absolute").map((e) =>
+    e.getBoundingClientRect(),
+  );
+  if (boxes.length < 4) throw Error("Topology missing");
+  for (const [i, a] of boxes.entries()) {
+    for (const b of boxes.slice(i + 1)) {
+      if (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top)
+        errors.push("拓扑重叠");
+    }
+  }
+  await tabs("main", 3);
+  await click(all("nav button")[2]);
+  check("Agent");
+  await click(all("nav button")[3]);
+  await tabs("main", 4);
+  await click(all("nav button")[0]);
+  await click(button("添加设备"));
+  await pause(180);
+  check("添加");
+  const input = doc.getElementById("pair-uri-input");
+  const id = "ab".repeat(32);
+  const name = "长设备名" + "Desktop".repeat(14);
+  const setValue = Object.getOwnPropertyDescriptor(
+    frame.contentWindow.HTMLInputElement.prototype,
+    "value",
+  ).set;
+  setValue.call(input, "aether://connect?id=" + id + "&name=" + name);
+  input.dispatchEvent(new frame.contentWindow.Event("input", { bubbles: true }));
+  await click(button("添加"));
+  await pause(300);
+  const deletes = () => all('button[aria-label^="删除设备"]');
+  const target = () => deletes().find((e) => e.getAttribute("aria-label").includes(id));
+  const count = deletes().length;
+  check("长设备名");
+  await click(all("nav button")[1]);
+  check("长名称拓扑");
+  await click(all("nav button")[3]);
+  await click(all("main [role=tab]")[0]);
+  check("长名称设置");
+  await click(all("nav button")[0]);
+  await click(target());
+  await pause(180);
+  check("删除确认");
+  if (!button("确认删除")?.closest("[role=dialog]")?.innerText.includes(id))
+    throw Error("Missing ID");
+  await click(button("取消"));
+  await pause(260);
+  if (!target() || deletes().length !== count) throw Error("Cancel changed devices");
+  await click(target());
+  await click(button("确认删除"));
+  await pause(420);
+  if (target() || deletes().length !== count - 1) throw Error("Removal failed");
+  check("删除后");
+  return { width, views: views.length, errors };
+}
+const output = document.querySelector("pre");
+try {
+  const results = await Promise.all([960, 1024, 1240, 1440].map(verify));
+  output.textContent = JSON.stringify(results);
+  output.id = results.some((r) => r.errors.length) ? "failed" : "passed";
+} catch (error) {
+  output.id = "failed";
+  output.textContent = String(error) + " " + error.stack;
+}
+</script>
+</html>

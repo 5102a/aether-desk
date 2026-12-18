@@ -193,12 +193,11 @@ export const useAetherStore = create<AetherStoreState>((set) => ({
   setHostStatus: (hostStatus) => set({ hostStatus }),
 
   upsertHostProbe: (probe) =>
-    set((s) => ({
-      hostProbes: {
-        ...s.hostProbes,
-        [probe.id]: probe,
-      },
-    })),
+    set((s) => {
+      // A probe may complete after the device has been removed.
+      if (!s.config.saved_hosts.some((host) => host.id === probe.id)) return s;
+      return { hostProbes: { ...s.hostProbes, [probe.id]: probe } };
+    }),
 
   setViewerError: (viewerError) => set({ viewerError }),
 
@@ -309,7 +308,10 @@ export const useAetherStore = create<AetherStoreState>((set) => ({
   removeSavedHost: (hostId) =>
     set((s) => {
       const remaining = s.config.saved_hosts.filter((h) => h.id !== hostId);
+      const hostProbes = { ...s.hostProbes };
+      delete hostProbes[hostId];
       return {
+        hostProbes,
         config: {
           ...s.config,
           saved_hosts: remaining,

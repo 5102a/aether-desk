@@ -62,7 +62,7 @@ export default function MobileSettingsScreen() {
   const dismissUpdateTag = useAetherStore((s) => s.dismissUpdateTag);
 
   const [activeSheet, setActiveSheet] = useState<MobileSheetKind>(null);
-  const currentVersion = updateInfo?.current_version ?? mobileAppJson.expo.version ?? "0.8.0";
+  const currentVersion = updateInfo?.current_version ?? mobileAppJson.expo.version;
 
   const handleCheckForUpdate = async () => {
     if (!bridge.checkForUpdate || updateBusy) return;

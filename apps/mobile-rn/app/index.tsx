@@ -17,11 +17,13 @@ import {
   ShieldCheckIcon,
   SlidersHorizontalIcon,
   TerminalWindowIcon,
+  TrashIcon,
 } from "phosphor-react-native";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { BrandLogo } from "../src/components/BrandLogo";
+import { confirmRemoveSavedHost } from "../src/components/confirmRemoveSavedHost";
 import { MobileImmersiveRemote } from "../src/components/MobileImmersiveRemote";
 import { type MobileSheetKind, MobileSheetsHost } from "../src/components/MobileSheets";
 import {
@@ -79,6 +81,7 @@ export default function MobileConnectScreen() {
   const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
   const hydratedRef = useRef(false);
+  const previousHostCount = useRef(config.saved_hosts.length);
 
   useEffect(() => {
     const unsub = bridge.subscribeEvents?.({
@@ -156,6 +159,7 @@ export default function MobileConnectScreen() {
   const handleQuickInstallUpdate = async () => {
     if (!updateInfo?.update_available || !bridge.installUpdate || updateBusy) return;
     setUpdateBusy(true);
+    setUpdateProgress(null);
     try {
       const outcome = await bridge.installUpdate(updateInfo, (p) => setUpdateProgress(p));
       setUpdateProgress({
@@ -184,8 +188,12 @@ export default function MobileConnectScreen() {
   };
 
   useEffect(() => {
-    if (!hydratedRef.current) return;
+    const removed = config.saved_hosts.length < previousHostCount.current;
+    previousHostCount.current = config.saved_hosts.length;
+    // confirmRemoveSavedHost already saves this snapshot and can roll it back on failure.
+    if (!hydratedRef.current || removed) return;
     const timer = setTimeout(() => {
+      if (config !== useAetherStore.getState().config) return;
       void bridge.saveConfig(config).catch(() => undefined);
     }, 350);
     return () => clearTimeout(timer);
@@ -348,15 +356,19 @@ export default function MobileConnectScreen() {
 
           {/* Auto-detected New Version In-App Upgrade Banner */}
           {updateInfo?.update_available && updateDismissedTag !== updateInfo.latest_tag ? (
-            <Alert status="accent" className="rounded-[12px] px-[12px] py-[10px]">
+            <Alert
+              status={updateProgress?.stage === "error" ? "danger" : "accent"}
+              className="rounded-[12px] px-[12px] py-[10px]"
+            >
               <Alert.Content className="gap-[8px]">
                 <View className="flex-row items-center justify-between gap-[8px]">
-                  <View className="flex-1">
+                  <View className="min-w-0 flex-1">
                     <Alert.Title className="text-[12.5px] font-semibold">
                       发现新版本 {updateInfo.latest_tag}
                     </Alert.Title>
                     <Alert.Description className="text-[11px]">
-                      {updateProgress?.stage === "downloading" ||
+                      {updateProgress?.stage === "error" ||
+                      updateProgress?.stage === "downloading" ||
                       updateProgress?.stage === "verifying" ||
                       updateProgress?.stage === "permission_required"
                         ? updateProgress.message
@@ -367,7 +379,7 @@ export default function MobileConnectScreen() {
                     size="sm"
                     variant="ghost"
                     onPress={() => dismissUpdateTag(updateInfo.latest_tag)}
-                    className="h-[26px] rounded-[6px] px-[8px]"
+                    className="h-[26px] shrink-0 rounded-[6px] px-[8px]"
                   >
                     <Button.Label className="text-[11px]">稍后</Button.Label>
                   </Button>
@@ -441,7 +453,9 @@ export default function MobileConnectScreen() {
                     {remotePod.title}
                   </Text>
                 </View>
-                <Text className="text-ad-muted text-[10.5px]">{remotePod.meta}</Text>
+                <Text className="text-ad-muted text-[10.5px]" numberOfLines={1}>
+                  {remotePod.meta}
+                </Text>
               </View>
               <Button
                 size="sm"
@@ -533,7 +547,7 @@ export default function MobileConnectScreen() {
                       <Text className="text-ad-fg text-[14.5px] font-semibold" numberOfLines={1}>
                         {previewHost.label}
                       </Text>
-                      <Text className="text-ad-muted mt-[2px] text-[11px]">
+                      <Text className="text-ad-muted mt-[2px] text-[11px]" numberOfLines={2}>
                         {previewMeta.online
                           ? `${previewMeta.pathLabel} · ${previewMeta.rttMs !== null ? `${previewMeta.rttMs.toFixed(1)} ms` : "直连就绪"} · ${previewHasOv ? "单机覆写" : "默认画质"}`
                           : previewHost.direct_addr
@@ -556,7 +570,10 @@ export default function MobileConnectScreen() {
                   {/* Always-dark balanced 16:9.5 preview frame */}
                   <View className="h-[116px] justify-between rounded-[12px] border border-white/12 bg-[#0d1c34] p-[11px]">
                     <View className="flex-row items-center justify-between">
-                      <Text className="text-[11px] font-medium text-sky-300">
+                      <Text
+                        className="min-w-0 flex-1 text-[11px] font-medium text-sky-300"
+                        numberOfLines={1}
+                      >
                         {previewMeta.primaryDisplay}
                       </Text>
                       <Chip
@@ -595,12 +612,12 @@ export default function MobileConnectScreen() {
                     <PlugChargingIcon size={17} weight="regular" color="#FFFFFF" />
                     <Button.Label>
                       {connectingHostId === previewHost.id
-                        ? "正在建立 QUIC 加密会话…"
+                        ? "正在加密连接…"
                         : previewMeta.online
-                          ? `进入全屏远控（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
+                          ? `全屏远控（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
                           : nativeRuntime
-                            ? `尝试建立全屏远控（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
-                            : "设备当前离线 · 暂不可连接"}
+                            ? `尝试直连（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
+                            : "设备离线"}
                     </Button.Label>
                   </Button>
                 </Card>
@@ -617,7 +634,7 @@ export default function MobileConnectScreen() {
                       onPress={() => setActiveSheet("pair")}
                       className="h-[44px] flex-1 rounded-[10px]"
                     >
-                      <Button.Label>扫码 / 粘贴链接添加</Button.Label>
+                      <Button.Label>添加设备</Button.Label>
                     </Button>
                     <Button
                       variant="secondary"
@@ -636,7 +653,7 @@ export default function MobileConnectScreen() {
                 <View className="gap-[6px]">
                   <View className="flex-row items-center justify-between px-[4px]">
                     <Text className="text-ad-muted text-[11px] font-medium">
-                      全部设备（点名称切预览 · 点连接进画面）
+                      全部设备 · 点名称预览
                     </Text>
                     <Button
                       size="sm"
@@ -679,10 +696,10 @@ export default function MobileConnectScreen() {
                             <ListGroup.ItemContent>
                               <View className="flex-row items-center gap-[6px]">
                                 <ListGroup.ItemTitle
-                                  className="text-ad-fg text-[13px] font-medium"
+                                  className="text-ad-fg min-w-0 flex-1 text-[13px] font-medium"
                                   numberOfLines={1}
                                 >
-                                  {host.label}
+                                  {host.label || compactEndpointId(host.id)}
                                 </ListGroup.ItemTitle>
                                 {isPreviewing ? (
                                   <Chip size="sm" variant="soft" color="accent">
@@ -690,13 +707,16 @@ export default function MobileConnectScreen() {
                                   </Chip>
                                 ) : null}
                               </View>
-                              <ListGroup.ItemDescription className="text-ad-muted text-[10.5px]">
+                              <ListGroup.ItemDescription
+                                className="text-ad-muted text-[10.5px]"
+                                numberOfLines={1}
+                              >
                                 {meta.online
                                   ? `${meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "在线"} · ${host.last_os || "Desktop"}`
                                   : host.direct_addr || "离线待机"}
                               </ListGroup.ItemDescription>
                             </ListGroup.ItemContent>
-                            <ListGroup.ItemSuffix>
+                            <ListGroup.ItemSuffix className="shrink-0 flex-row items-center gap-[8px]">
                               {meta.online || nativeRuntime ? (
                                 <Button
                                   size="sm"
@@ -714,6 +734,17 @@ export default function MobileConnectScreen() {
                                   <Chip.Label className="text-[11px]">离线</Chip.Label>
                                 </Chip>
                               )}
+                              <Button
+                                isIconOnly
+                                size="sm"
+                                variant="ghost"
+                                aria-label={`删除设备${host.label || host.id}`}
+                                isDisabled={isConnecting}
+                                onPress={() => confirmRemoveSavedHost(host, bridge)}
+                                className="h-[40px] w-[40px] rounded-[11px]"
+                              >
+                                <TrashIcon size={17} weight="regular" color={palette.danger} />
+                              </Button>
                             </ListGroup.ItemSuffix>
                           </ListGroup.Item>
                         </Fragment>

@@ -228,7 +228,12 @@ export function ImmersiveRemoteView({
             </Button>
             <Separator orientation="vertical" className="h-[14px] bg-white/15" />
             <span className="h-[7px] w-[7px] rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
-            <span className="text-[12px] font-semibold text-white">{viewer.host_name}</span>
+            <span
+              className="max-w-[180px] truncate text-[12px] font-semibold text-white"
+              title={viewer.host_name}
+            >
+              {viewer.host_name}
+            </span>
           </div>
 
           {/* Multi-Screen Switcher Tabs (HeroUI Buttons) */}
@@ -248,7 +253,9 @@ export function ImmersiveRemoteView({
                   }
                 >
                   <Monitor size={12} weight="regular" />
-                  <span>{disp.name}</span>
+                  <span className="max-w-[140px] truncate" title={disp.name}>
+                    {disp.name}
+                  </span>
                   <span className="tabular-telemetry text-[10px] opacity-70">
                     {disp.width}×{disp.height}
                   </span>
@@ -372,9 +379,11 @@ export function ImmersiveRemoteView({
           <div className="grid w-full max-w-[960px] grid-cols-1 gap-[14px] p-[24px] md:grid-cols-2">
             <Card className="rounded-[14px] border border-white/12 bg-slate-950/75 p-[18px]">
               <div className="flex items-center justify-between gap-[8px]">
-                <span className="flex items-center gap-[6px] text-[13.5px] font-semibold text-white">
+                <span className="flex min-w-0 items-center gap-[6px] text-[13.5px] font-semibold text-white">
                   <Monitor size={15} weight="regular" className="text-sky-400" />
-                  全应用沉浸远控中 · {viewer.host_name}
+                  <span className="truncate" title={viewer.host_name}>
+                    全应用沉浸远控中 · {viewer.host_name}
+                  </span>
                 </span>
                 <Chip
                   size="sm"

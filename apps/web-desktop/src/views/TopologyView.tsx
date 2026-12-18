@@ -188,7 +188,14 @@ export function TopologyView({ bridge }: TopologyViewProps) {
           return (
             <div
               key={`${host.id}-edge`}
-              style={{ left: `${pos.lx}%`, top: `${pos.ly}%` }}
+              style={{
+                // Leave space for the fixed-size gateway and node cards on small canvases.
+                left: pos.nx < 50 ? `min(${pos.lx}%, 50% - 132px)` : `max(${pos.lx}%, 50% + 132px)`,
+                top:
+                  pos.ny < 50
+                    ? `max(${pos.ly}%, ${pos.ny}% + 62px)`
+                    : `min(${pos.ly}%, ${pos.ny}% - 62px)`,
+              }}
               className="absolute z-10 -translate-x-1/2 -translate-y-1/2"
             >
               <Chip
@@ -241,7 +248,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
               style={{ left: `${pos.nx}%`, top: `${pos.ny}%` }}
               className={`absolute z-20 h-auto w-[178px] -translate-x-1/2 -translate-y-1/2 flex-col items-stretch gap-[4px] rounded-[13px] border p-[10px] text-left font-normal whitespace-normal ${
                 isSel
-                  ? "border-ad-accent bg-ad-accent-soft shadow-[0_0_0_3px_var(--ad-accent-soft),var(--elev-raised)]"
+                  ? "border-ad-accent bg-ad-surface-elevated shadow-[0_0_0_3px_var(--ad-accent-soft),var(--elev-raised)]"
                   : "border-ad-border bg-ad-surface-elevated hover:border-ad-accent/50 shadow-[var(--elev-raised)]"
               }`}
             >
@@ -255,7 +262,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
                     }
                   />
                   <span className="text-ad-fg truncate text-[12px] font-semibold">
-                    {host.label.split(" ")[0]}
+                    {host.label}
                   </span>
                 </span>
                 {hasPending ? (
@@ -299,7 +306,9 @@ export function TopologyView({ bridge }: TopologyViewProps) {
               }
             />
             <div>
-              <div className="text-ad-fg text-[13px] font-semibold">{activeHost.label}</div>
+              <div className="text-ad-fg text-[13px] font-semibold [overflow-wrap:anywhere]">
+                {activeHost.label}
+              </div>
               <div className="tabular-telemetry text-ad-muted text-[11px]">
                 {activeMeta.displays.length} 屏幕 · {activeMeta.pathLabel} · {activeMeta.codecLabel}
               </div>

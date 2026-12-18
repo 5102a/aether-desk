@@ -3,7 +3,7 @@ import { shouldShowPcDeviceInspector } from "@aetherdesk/ui-shared";
 import { Button, Card, Chip } from "@heroui/react";
 import { DownloadSimple, X } from "@phosphor-icons/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   createDesktopRuntimeBridge,
   createInitialDemoApprovals,
@@ -51,6 +51,10 @@ function AetherShell() {
   const dismissUpdateTag = useAetherStore((s) => s.dismissUpdateTag);
 
   const [hydrated, setHydrated] = useState(false);
+  const saveQueue = useRef(Promise.resolve());
+  const previousHosts = useRef(config.saved_hosts);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [retrySave, setRetrySave] = useState(0);
   const [commandOpen, setCommandOpen] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
@@ -147,13 +151,24 @@ function AetherShell() {
 
   useEffect(() => {
     if (!hydrated) return;
-    const timer = setTimeout(() => {
-      void bridge.saveConfig(config).catch((err) => {
-        console.warn("[AetherDesk] saveConfig failed:", err);
+    const removed = previousHosts.current.length > config.saved_hosts.length;
+    previousHosts.current = config.saved_hosts;
+    const save = () => {
+      // A previous write must never finish after a newer device removal.
+      saveQueue.current = saveQueue.current.then(async () => {
+        try {
+          await bridge.saveConfig(config);
+          setSaveFailed(false);
+        } catch (err) {
+          console.warn("[AetherDesk] saveConfig failed:", err);
+          setSaveFailed(true);
+        }
       });
-    }, 350);
+    };
+    if (removed) return save();
+    const timer = setTimeout(save, 350);
     return () => clearTimeout(timer);
-  }, [bridge, config, hydrated]);
+  }, [bridge, config, hydrated, retrySave]);
 
   const handleQuickDispatch = (agentId: string, targetPeerId?: string) => {
     setActiveTab("agents");
@@ -244,6 +259,17 @@ function AetherShell() {
         <SidebarNav bridge={bridge} onOpenSafetyOrb={() => setSafetyOrbOpen(true)} />
 
         <main className="aether-scroll min-w-0 flex-1 overflow-y-auto px-[20px] py-[18px]">
+          {saveFailed ? (
+            <div
+              role="alert"
+              className="text-ad-danger mb-[12px] flex flex-wrap items-center gap-[8px]"
+            >
+              配置保存失败，重启后可能丢失更改。
+              <Button size="sm" variant="secondary" onPress={() => setRetrySave((n) => n + 1)}>
+                重新保存
+              </Button>
+            </div>
+          ) : null}
           {updateInfo?.update_available && updateDismissedTag !== updateInfo.latest_tag ? (
             <Card className="border-ad-accent/35 bg-ad-accent-soft/45 mb-[14px] flex flex-row items-center justify-between gap-[12px] rounded-[14px] border px-[14px] py-[10px]">
               <div className="flex min-w-0 flex-1 items-center gap-[10px]">

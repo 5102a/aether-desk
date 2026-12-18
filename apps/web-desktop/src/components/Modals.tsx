@@ -87,7 +87,7 @@ interface AetherModalProps {
  * Official HeroUI v3 Modal wrapper with blur backdrop, scroll containment,
  * CloseTrigger, and pointer-modality focus cleanup.
  */
-function AetherModal({ open, onClose, title, children, footer }: AetherModalProps) {
+export function AetherModal({ open, onClose, title, children, footer }: AetherModalProps) {
   useEffect(() => {
     ensureModalityTracking();
   }, []);
@@ -318,7 +318,9 @@ export function ControlCenterModal({
       title={
         <>
           <SlidersHorizontal size={17} weight="regular" className="text-ad-accent" />
-          控制中心 · {host.label}
+          <span className="min-w-0 truncate" title={host.label}>
+            控制中心 · {host.label}
+          </span>
         </>
       }
       footer={
@@ -497,7 +499,7 @@ export function SafetyOrbModal({
         </div>
         <div className="flex flex-col gap-[4px]">
           <div className="text-[13px] font-semibold text-slate-100">
-            原生最顶层防拦截浮窗（Local-Only Input）
+            置顶安全浮窗，仅允许本机操作
           </div>
           <p className="m-0 text-[12px] text-slate-300">
             远端控制者发出的鼠标点击会被输入滤层自动拦截；即便处于防窥锁键鼠状态，本机物理鼠标依然可随时改权或一键强断。

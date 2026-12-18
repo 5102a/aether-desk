@@ -74,7 +74,7 @@ export function CommandPalette({
               <Robot size={16} weight="regular" className="text-ad-accent shrink-0" />
               <Command.Input
                 autoFocus
-                placeholder="搜索设备、切换页面、扫码配对，或向在线 Agent 下发指令…"
+                placeholder="搜索设备、页面、配对或 Agent…"
                 className="text-ad-fg placeholder:text-ad-muted w-full bg-transparent text-[13px] font-normal outline-none"
               />
             </div>
@@ -157,9 +157,11 @@ export function CommandPalette({
                       }}
                       className="text-ad-fg aria-selected:bg-ad-accent-soft mt-[4px] flex cursor-pointer items-center justify-between rounded-[9px] px-[10px] py-[8px] text-[13px] font-medium"
                     >
-                      <span className="flex items-center gap-[8px]">
-                        <Desktop size={15} weight="regular" />
-                        {host.label}
+                      <span className="flex min-w-0 items-center gap-[8px] pr-[8px]">
+                        <Desktop size={15} weight="regular" className="shrink-0" />
+                        <span className="truncate" title={host.label}>
+                          {host.label}
+                        </span>
                       </span>
                       <span className="tabular-telemetry text-ad-muted text-[11px]">
                         {host.last_os || "Desktop"}

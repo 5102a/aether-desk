@@ -449,7 +449,11 @@ export function DeviceInspector({
               isDisabled={!meta.online}
               onPress={() => onQuickDispatchHostAgent(peerAgents[0]?.id ?? "codex", host.id)}
             >
-              <Sparkle size={14} weight="regular" />向 {host.label.split(" ")[0]} 派发任务
+              <Sparkle size={14} weight="regular" className="shrink-0" />向{" "}
+              <span className="min-w-0 truncate" title={host.label}>
+                {host.label}
+              </span>{" "}
+              派发任务
             </Button>
           </div>
         </Tabs.Panel>

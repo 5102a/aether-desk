@@ -34,6 +34,7 @@ import {
   FolderSimpleIcon,
   KeyIcon,
   PlugsConnectedIcon,
+  PlusIcon,
   QrCodeIcon,
   ShareNetworkIcon,
   TerminalWindowIcon,
@@ -99,8 +100,8 @@ function SheetShell({ visible, title, subtitle, onClose, children }: SheetShellP
         style={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
       >
         <BottomSheet.Header className="mb-[12px] flex-row items-start justify-between gap-[10px]">
-          <View className="flex-1">
-            <BottomSheet.Title className="text-ad-fg text-[15px] font-semibold">
+          <View className="min-w-0 flex-1">
+            <BottomSheet.Title className="text-ad-fg text-[15px] font-semibold" numberOfLines={2}>
               {title}
             </BottomSheet.Title>
             {subtitle ? (
@@ -412,7 +413,7 @@ export function MobileSheetsHost({
       {/* 2. Per-Host Viewer Overrides Control Center Sheet */}
       <SheetShell
         visible={activeSheet === "control-center"}
-        title={host ? `单机覆写 · ${host.label}` : "控制中心"}
+        title={host ? `单机覆写 · ${host.label || compactEndpointId(host.id)}` : "控制中心"}
         subtitle="调整仅保存在控制端此设备覆盖记录，绝不修改被控端原始配置"
         onClose={onClose}
       >
@@ -537,7 +538,10 @@ export function MobileSheetsHost({
                     <DesktopIcon size={18} weight="regular" color={accentIconColor} />
                   </ListGroup.ItemPrefix>
                   <ListGroup.ItemContent>
-                    <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
+                    <ListGroup.ItemTitle
+                      className="text-ad-fg text-[13px] font-medium"
+                      numberOfLines={1}
+                    >
                       {peer.label || compactEndpointId(peer.id)}
                     </ListGroup.ItemTitle>
                     <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
@@ -595,9 +599,18 @@ export function MobileSheetsHost({
                         granted_at_unix: Math.floor(Date.now() / 1000),
                       })
                     }
-                    className="h-[32px] rounded-[8px] px-[10px]"
+                    aria-label={`授权设备 ${h.label} ${h.id}`}
+                    className="h-[32px] max-w-full flex-row items-center gap-[6px] rounded-[8px] px-[10px]"
                   >
-                    <Button.Label className="text-[11.5px]">+ {h.label}</Button.Label>
+                    <PlusIcon size={14} weight="regular" color={accentIconColor} />
+                    {h.label ? (
+                      <Button.Label className="min-w-0 shrink text-[11.5px]" numberOfLines={1}>
+                        {h.label}
+                      </Button.Label>
+                    ) : null}
+                    <Button.Label className="shrink-0 font-mono text-[11px]" numberOfLines={1}>
+                      {compactEndpointId(h.id)}
+                    </Button.Label>
                   </Button>
                 ))}
             </View>

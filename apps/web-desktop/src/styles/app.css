@@ -90,6 +90,13 @@ h3 {
   align-items: center;
 }
 
+/* Let longer labels claim their intrinsic width before sharing spare space. */
+.tabs__list[data-orientation="horizontal"] > .tabs__tab {
+  width: auto;
+  flex: 1 0 auto;
+  white-space: nowrap;
+}
+
 /* macOS-inspired slim, quiet scrollbars (standards-first with WebKit fallback) */
 .aether-scroll {
   scrollbar-width: thin;
