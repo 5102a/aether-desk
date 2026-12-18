@@ -1524,9 +1524,11 @@ mod host_runtime {
             let mut active_display_id: Option<u32> = None;
             let mut active_punch_task: Option<JoinHandle<()>> = None;
             let direct_ready_notify = Arc::new(Notify::new());
-            let (clip_out_tx, mut clip_out_rx) = mpsc::channel::<ControlMessage>(8);
-            let clipboard_sync =
-                crate::clipboard::spawn_clipboard_sync(initial_clipboard_enabled, clip_out_tx);
+            let (clip_out_tx, mut clip_out_rx) = mpsc::channel(8);
+            let clipboard_sync = crate::clipboard::spawn_tagged_clipboard_sync(
+                initial_clipboard_enabled,
+                clip_out_tx,
+            );
             let mut capture_retry_interval = tokio::time::interval(Duration::from_millis(250));
             capture_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             capture_retry_interval.tick().await; // consume initial immediate tick
@@ -1558,8 +1560,8 @@ mod host_runtime {
                                 }
                                 None
                             }
-                            Some(clip_msg) = clip_out_rx.recv() => {
-                                if clipboard_sync.is_enabled() && ctrl_tx.send(&clip_msg).await.is_err() {
+                            Some((generation, clip_msg)) = clip_out_rx.recv() => {
+                                if clipboard_sync.is_current(generation) && ctrl_tx.send(&clip_msg).await.is_err() {
                                     break;
                                 }
                                 None
@@ -1702,8 +1704,8 @@ mod host_runtime {
                                 }
                                 None
                             }
-                            Some(clip_msg) = clip_out_rx.recv() => {
-                                if clipboard_sync.is_enabled() && ctrl_tx.send(&clip_msg).await.is_err() {
+                            Some((generation, clip_msg)) = clip_out_rx.recv() => {
+                                if clipboard_sync.is_current(generation) && ctrl_tx.send(&clip_msg).await.is_err() {
                                     break;
                                 }
                                 None

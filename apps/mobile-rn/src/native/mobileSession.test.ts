@@ -220,3 +220,25 @@ it("times out a stalled manifest body, aborts it and allows a fresh check", asyn
     vi.unstubAllGlobals();
   }
 });
+
+it("aborts a stalled connection before headers and clears the timeout on HTTP errors", async () => {
+  vi.useFakeTimers();
+  const fetcher = vi
+    .fn()
+    .mockReturnValueOnce(new Promise(() => {}))
+    .mockResolvedValueOnce({ ok: false, status: 503 });
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    const pending = expect(bridge.checkForUpdate?.()).rejects.toThrow(/超时.*重试/);
+    await vi.advanceTimersByTimeAsync(19999);
+    expect(fetcher.mock.calls[0]?.[1].signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(fetcher.mock.calls[0]?.[1].signal.aborted).toBe(true);
+    await expect(bridge.checkForUpdate?.()).rejects.toThrow(/HTTP 503/);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
