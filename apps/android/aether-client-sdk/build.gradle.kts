@@ -6,7 +6,7 @@ plugins {
 
 val sdkGroup = "com.aetherdesk"
 val sdkArtifactId = "aether-client-sdk"
-val sdkVersion = "0.8.1"
+val sdkVersion = "0.8.2"
 
 android {
     namespace = "com.aetherdesk.sdk"

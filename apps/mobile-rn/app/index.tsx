@@ -625,7 +625,7 @@ export default function MobileConnectScreen() {
                 <Card className="border-ad-border bg-ad-surface gap-[10px] rounded-[18px] border p-[16px]">
                   <Text className="text-ad-fg text-[14.5px] font-semibold">尚无已配对远端设备</Text>
                   <Text className="text-ad-muted text-[12px]">
-                    粘贴对方 aether://connect?... 配对链接或扫码，即可通过 QUIC 端到端直连远控
+                    扫码或粘贴配对链接，添加远端设备。
                   </Text>
                   <View className="flex-row gap-[8px]">
                     <Button

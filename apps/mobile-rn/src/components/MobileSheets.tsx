@@ -304,8 +304,8 @@ export function MobileSheetsHost({
       {/* 1. Converged Low-Frequency Tools Sheet */}
       <SheetShell
         visible={activeSheet === "tools"}
-        title="高级工具（低频收纳区）"
-        subtitle="终端、端口转发、远端文件与诊断包统一收纳于此"
+        title="高级工具"
+        subtitle="功能预览，暂不执行远程操作"
         onClose={() => {
           setToolNotice(null);
           onClose();
@@ -313,7 +313,7 @@ export function MobileSheetsHost({
       >
         <ListGroup className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border">
           <ListGroup.Item
-            onPress={() => setToolNotice("已建立无画面 PTY 终端健康探活（0% 丢包）")}
+            onPress={() => setToolNotice("终端预览，尚未建立连接。")}
             className="min-h-[52px] px-[13px] py-[10px]"
           >
             <ListGroup.ItemPrefix>
@@ -335,7 +335,7 @@ export function MobileSheetsHost({
           <Separator />
 
           <ListGroup.Item
-            onPress={() => setToolNotice("当前活跃转发：5173 → Lab-4090，41920 → MacBook")}
+            onPress={() => setToolNotice("转发预览，未创建端口映射。")}
             className="min-h-[52px] px-[13px] py-[10px]"
           >
             <ListGroup.ItemPrefix>
@@ -346,7 +346,7 @@ export function MobileSheetsHost({
                 端口转发隧道
               </ListGroup.ItemTitle>
               <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
-                2 条端到端加密映射活跃中
+                通过加密隧道访问远端端口
               </ListGroup.ItemDescription>
             </ListGroup.ItemContent>
             <ListGroup.ItemSuffix>
@@ -357,7 +357,7 @@ export function MobileSheetsHost({
           <Separator />
 
           <ListGroup.Item
-            onPress={() => setToolNotice("远端零拷贝文件浏览就绪")}
+            onPress={() => setToolNotice("文件传输预览，未读取远端文件。")}
             className="min-h-[52px] px-[13px] py-[10px]"
           >
             <ListGroup.ItemPrefix>
@@ -379,7 +379,7 @@ export function MobileSheetsHost({
           <Separator />
 
           <ListGroup.Item
-            onPress={() => setToolNotice("已生成脱敏诊断包（不含私钥与本机路径）")}
+            onPress={() => setToolNotice("诊断导出预览，未生成文件。")}
             className="min-h-[52px] px-[13px] py-[10px]"
           >
             <ListGroup.ItemPrefix>
@@ -390,7 +390,7 @@ export function MobileSheetsHost({
                 导出脱敏诊断包与审计日志
               </ListGroup.ItemTitle>
               <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
-                Noise_IK · 16KB 页对齐校验正常
+                查看诊断与审计信息
               </ListGroup.ItemDescription>
             </ListGroup.ItemContent>
             <ListGroup.ItemSuffix>
@@ -572,7 +572,7 @@ export function MobileSheetsHost({
           <Alert status="default" className="rounded-[12px] p-[10px]">
             <Alert.Content>
               <Alert.Description className="text-[12px]">
-                白名单为空，外部设备当前无法连接本机。可从已保存设备一键授权或粘贴公钥。
+                暂无授权。请选择已保存设备或粘贴公钥。
               </Alert.Description>
             </Alert.Content>
           </Alert>
