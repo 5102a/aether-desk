@@ -28,6 +28,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -142,7 +143,7 @@ fun SettingsScreen(
                         tint = if (hostUi.projectionActive) c.success else c.warning,
                         bg = if (hostUi.projectionActive) c.successSoft else c.warningSoft,
                     )
-                    val accessibilityOn = AetherAccessibilityService.connectedState || hostUi.accessibilityActive
+                    val accessibilityOn by AetherAccessibilityService.connectedState.collectAsState()
                     StatusPill(
                         text = if (accessibilityOn) "远程触控已开启" else "未开无障碍触控",
                         tint = if (accessibilityOn) c.success else c.warning,

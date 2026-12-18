@@ -16,20 +16,16 @@ import {
   SlidersHorizontal,
   TerminalWindow,
 } from "@phosphor-icons/react";
-import {
-  type PointerEvent,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type WheelEvent,
-} from "react";
-import { domButtonToPointerButton, domCodeToHidUsage } from "../bridge/hid-map";
+import { useLayoutEffect, useRef, useState } from "react";
+import { bindViewerInput } from "../bridge/viewer-hid";
 import { BrandLogo } from "../components/BrandLogo";
 import { TelemetryOverlay } from "../components/TelemetryOverlay";
 
 interface ImmersiveRemoteViewProps {
   bridge: RuntimeBridge;
+  inputBlocked: boolean;
+  privacyActive: boolean | null;
+  viewerNotice: string;
   onOpenControlCenter: () => void;
   onOpenSafetyOrb: () => void;
 }
@@ -43,6 +39,9 @@ interface ImmersiveRemoteViewProps {
  */
 export function ImmersiveRemoteView({
   bridge,
+  inputBlocked,
+  privacyActive,
+  viewerNotice,
   onOpenControlCenter,
   onOpenSafetyOrb,
 }: ImmersiveRemoteViewProps) {
@@ -57,7 +56,7 @@ export function ImmersiveRemoteView({
   const disconnectViewerSession = useAetherStore((s) => s.disconnectViewerSession);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const drainingRef = useRef(false);
+  const [displayError, setDisplayError] = useState(false);
   const [hasLiveFrame, setHasLiveFrame] = useState(false);
 
   const savedHost = viewer ? config.saved_hosts.find((h) => h.id === viewer.host_id) : undefined;
@@ -69,139 +68,67 @@ export function ImmersiveRemoteView({
   const currentDisplay = viewer
     ? (viewer.displays[activeDisplayIndex] ?? viewer.displays[0])
     : undefined;
-  const currentDisplayId = currentDisplay?.id ?? 0;
 
-  const drainLatestFrame = useCallback(async () => {
-    if (drainingRef.current || !bridge.takeLatestFrame) return;
-    drainingRef.current = true;
-    try {
-      const buf = await bridge.takeLatestFrame();
-      if (!buf || buf.byteLength < 8) return;
-      const header = new DataView(buf, 0, 8);
-      const width = header.getUint32(0, true);
-      const height = header.getUint32(4, true);
-      if (width === 0 || height === 0 || buf.byteLength < 8 + width * height * 4) return;
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width;
-        canvas.height = height;
-      }
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      const rgba = new Uint8ClampedArray(buf, 8, width * height * 4);
-      ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-      setHasLiveFrame(true);
-    } finally {
-      drainingRef.current = false;
-    }
-  }, [bridge]);
+  const hostId = viewer?.host_id;
+  const displayId = currentDisplay?.id;
 
-  // Subscribe to native frame-ready signal and also run a low-overhead fallback poll when active.
-  useEffect(() => {
-    if (!viewer || !bridge.takeLatestFrame) return;
+  useLayoutEffect(() => {
     setHasLiveFrame(false);
-    const unsub = bridge.subscribeEvents?.({
-      onViewerFrameReady: () => {
-        void drainLatestFrame();
-      },
+    setDisplayError(false);
+    if (hostId == null || !bridge.takeLatestFrame) return;
+    let disposed = false;
+    let draining = false;
+    let unsub: (() => void) | undefined;
+    let timer: number | undefined;
+    const drainLatestFrame = async () => {
+      if (draining || !bridge.takeLatestFrame) return;
+      draining = true;
+      try {
+        const buf = await bridge.takeLatestFrame();
+        if (disposed || !buf || buf.byteLength < 8) return;
+        const header = new DataView(buf, 0, 8);
+        const width = header.getUint32(0, true);
+        const height = header.getUint32(4, true);
+        if (width === 0 || height === 0 || buf.byteLength < 8 + width * height * 4) return;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        const rgba = new Uint8ClampedArray(buf, 8, width * height * 4);
+        ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+        setHasLiveFrame(true);
+      } finally {
+        draining = false;
+      }
+    };
+    async function start() {
+      if (displayId != null) await bridge.selectDisplay?.(displayId);
+      if (disposed) return;
+      unsub = bridge.subscribeEvents?.({ onViewerFrameReady: drainLatestFrame });
+      timer = window.setInterval(drainLatestFrame, 33);
+    }
+    void start().catch(() => {
+      if (!disposed) setDisplayError(true);
     });
-    const timer = window.setInterval(() => {
-      void drainLatestFrame();
-    }, 33);
     return () => {
+      disposed = true;
       unsub?.();
       window.clearInterval(timer);
     };
-  }, [viewer, bridge, drainLatestFrame]);
+  }, [hostId, displayId, bridge]);
 
-  // Forward physical keyboard events as USB HID usage codes unless view-only mode is active.
-  useEffect(() => {
-    if (!viewer || effective.view_only || !bridge.sendKey) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      const hid = domCodeToHidUsage(e.code);
-      if (hid == null) return;
-      e.preventDefault();
-      bridge.sendKey?.(hid, true);
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      const hid = domCodeToHidUsage(e.code);
-      if (hid == null) return;
-      e.preventDefault();
-      bridge.sendKey?.(hid, false);
-    };
-    const onBlur = () => {
-      bridge.releaseAllKeys?.();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
-      bridge.releaseAllKeys?.();
-    };
-  }, [viewer, effective.view_only, bridge]);
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !hasLiveFrame || inputBlocked || effective.view_only || displayId == null)
+      return;
+    return bindViewerInput(canvas, bridge, displayId);
+  }, [bridge, displayId, effective.view_only, hasLiveFrame, inputBlocked, hostId]);
 
   if (!viewer) return null;
-
-  const mapCanvasPoint = (clientX: number, clientY: number): [number, number] | null => {
-    const canvas = canvasRef.current;
-    if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const x = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    const y = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
-    return [x, y];
-  };
-
-  const handlePointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
-    if (effective.view_only || !bridge.sendPointerMove) return;
-    const pt = mapCanvasPoint(e.clientX, e.clientY);
-    if (!pt) return;
-    bridge.sendPointerMove(currentDisplayId, pt[0], pt[1], e.movementX, e.movementY);
-  };
-
-  const handlePointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
-    if (effective.view_only || !bridge.sendMouseButton) return;
-    const pt = mapCanvasPoint(e.clientX, e.clientY);
-    if (!pt) return;
-    bridge.sendMouseButton(
-      currentDisplayId,
-      pt[0],
-      pt[1],
-      domButtonToPointerButton(e.button),
-      true,
-    );
-  };
-
-  const handlePointerUp = (e: PointerEvent<HTMLCanvasElement>) => {
-    if (effective.view_only || !bridge.sendMouseButton) return;
-    const pt = mapCanvasPoint(e.clientX, e.clientY);
-    if (!pt) return;
-    bridge.sendMouseButton(
-      currentDisplayId,
-      pt[0],
-      pt[1],
-      domButtonToPointerButton(e.button),
-      false,
-    );
-  };
-
-  const handleWheel = (e: WheelEvent<HTMLCanvasElement>) => {
-    if (effective.view_only || !bridge.sendMouseWheel) return;
-    const pt = mapCanvasPoint(e.clientX, e.clientY);
-    if (!pt) return;
-    bridge.sendMouseWheel(currentDisplayId, pt[0], pt[1], -e.deltaX / 120, -e.deltaY / 120);
-  };
-
-  const handleSelectDisplay = (idx: number, displayId: number) => {
-    setActiveDisplayIndex(idx);
-    void bridge.selectDisplay?.(displayId);
-  };
 
   const handleExit = async () => {
     await bridge.disconnectViewer();
@@ -245,7 +172,7 @@ export function ImmersiveRemoteView({
                   key={disp.id}
                   size="sm"
                   variant={active ? "secondary" : "ghost"}
-                  onPress={() => handleSelectDisplay(idx, disp.id)}
+                  onPress={() => setActiveDisplayIndex(idx)}
                   className={
                     active
                       ? "h-[26px] gap-[6px] rounded-[7px] border border-white/20 bg-white/12 px-[10px] text-[11.5px] text-white"
@@ -321,12 +248,9 @@ export function ImmersiveRemoteView({
         {/* Live Canvas Surface (fills viewport preserving remote aspect ratio) */}
         <canvas
           ref={canvasRef}
-          onPointerMove={handlePointerMove}
-          onPointerDown={handlePointerDown}
-          onPointerUp={handlePointerUp}
-          onWheel={handleWheel}
+          tabIndex={-1}
           onContextMenu={(e) => e.preventDefault()}
-          className={`max-h-full max-w-full select-none ${hasLiveFrame ? "h-full w-full object-contain" : "hidden"}`}
+          className={`max-h-full max-w-full touch-none select-none ${hasLiveFrame ? "h-full w-full object-contain" : "hidden"}`}
         />
 
         {/* Collapsed Floating Micro-Dot Control Pill (99% pure canvas immersion) */}
@@ -347,7 +271,7 @@ export function ImmersiveRemoteView({
                 key={disp.id}
                 size="sm"
                 variant={idx === activeDisplayIndex ? "secondary" : "ghost"}
-                onPress={() => handleSelectDisplay(idx, disp.id)}
+                onPress={() => setActiveDisplayIndex(idx)}
                 className={`h-[24px] rounded-full px-[8px] text-[11px] ${idx === activeDisplayIndex ? "bg-sky-100 text-slate-950" : "text-slate-200 hover:bg-white/10"}`}
               >
                 屏{idx + 1}
@@ -393,15 +317,15 @@ export function ImmersiveRemoteView({
                 <span className="flex min-w-0 items-center gap-[6px] text-[13.5px] font-semibold text-white">
                   <Monitor size={15} weight="regular" className="text-sky-400" />
                   <span className="truncate" title={viewer.host_name}>
-                    全应用沉浸远控中 · {viewer.host_name}
+                    {displayError ? "切换屏幕失败" : "全应用沉浸远控中"} · {viewer.host_name}
                   </span>
                 </span>
-                <Chip
-                  size="sm"
-                  variant="soft"
-                  color={effective.privacy_screen ? "warning" : "success"}
-                >
-                  {effective.privacy_screen ? "防窥黑屏已开启" : "远端屏幕可见"}
+                <Chip size="sm" variant="soft" color={privacyActive ? "warning" : "default"}>
+                  {privacyActive === null
+                    ? "防窥状态未确认"
+                    : privacyActive
+                      ? "防窥已开启"
+                      : "防窥已关闭"}
                 </Chip>
               </div>
               <div className="tabular-telemetry text-[11.5px] text-sky-300">
@@ -452,6 +376,15 @@ export function ImmersiveRemoteView({
           >
             <BrandLogo size={26} />
           </Button>
+        ) : null}
+
+        {viewerNotice ? (
+          <div
+            role="status"
+            className="pointer-events-none absolute bottom-[18px] left-1/2 z-20 max-w-[80%] -translate-x-1/2 rounded-[9px] bg-slate-950/90 px-[14px] py-[8px] text-[13px] break-words text-white"
+          >
+            {viewerNotice}
+          </div>
         ) : null}
 
         {/* Bottom-Right 8-Line Pointer-Events-None Telemetry Overlay */}

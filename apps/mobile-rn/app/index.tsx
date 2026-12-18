@@ -20,10 +20,11 @@ import {
   TrashIcon,
 } from "phosphor-react-native";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { Alert as NativeAlert, Platform, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { BrandLogo } from "../src/components/BrandLogo";
 import { confirmRemoveSavedHost } from "../src/components/confirmRemoveSavedHost";
+import { HostPermissionsPanel, toggleMobileHost } from "../src/components/HostPermissionsPanel";
 import { MobileImmersiveRemote } from "../src/components/MobileImmersiveRemote";
 import { type MobileSheetKind, MobileSheetsHost } from "../src/components/MobileSheets";
 import {
@@ -112,7 +113,7 @@ export default function MobileConnectScreen() {
             local_device_name: cfg.device_name || localId.device_name,
           });
         }
-        if (cfg.auto_start_host || !nativeRuntime) {
+        if (Platform.OS !== "android" && (cfg.auto_start_host || !nativeRuntime)) {
           void bridge
             .startHost()
             .then((status) => setHostStatus(status))
@@ -222,9 +223,42 @@ export default function MobileConnectScreen() {
     }
   };
 
+  useEffect(() => {
+    if (Platform.OS !== "android" || !nativeRuntime) return;
+    return useAetherStore.subscribe((next, prev) => {
+      if (!hydratedRef.current || next.config.allowed_peers === prev.config.allowed_peers) return;
+      if (prev.hostStatus.state !== "listening" && prev.hostStatus.state !== "connected") return;
+      const grants = (peers: typeof config.allowed_peers) =>
+        peers
+          .map((p) =>
+            JSON.stringify([
+              p.id,
+              p.permissions.desktop_view,
+              p.permissions.input_control,
+              p.expires_at_unix,
+              p.bound_nic_mac,
+            ]),
+          )
+          .sort()
+          .join(",");
+      if (grants(next.config.allowed_peers) === grants(prev.config.allowed_peers)) return;
+      void bridge
+        .stopHost()
+        .then((status) => {
+          setHostStatus(status);
+          NativeAlert.alert("白名单已更改", "已停止被控，请重新开启并确认屏幕共享。");
+        })
+        .catch((error) => NativeAlert.alert("停止被控失败，请手动关闭屏幕共享", String(error)));
+    });
+  }, [bridge, nativeRuntime, setHostStatus]);
+
   const handleConnectHost = async (hostId: string) => {
     const target = savedHosts.find((h) => h.id === hostId);
-    if (!target) return;
+    if (!target || connectingHostId) return;
+    if (remotePod?.hostId === hostId && remotePod.sessionInfo) {
+      useAetherStore.getState().resumeViewerSession(remotePod.hostId);
+      return;
+    }
     const meta = getMobileHostMeta(target, agentHub, hostProbes);
     if (!meta.online && !nativeRuntime) return;
     setSelectedHostId(target.id);
@@ -232,6 +266,10 @@ export default function MobileConnectScreen() {
     setConnectingHostId(target.id);
     try {
       await bridge.saveConfig(config);
+      if (remotePod) {
+        await bridge.disconnectViewer();
+        disconnectViewerSession();
+      }
       const session = await bridge.connectViewer(
         target.id,
         target.direct_addr,
@@ -245,20 +283,13 @@ export default function MobileConnectScreen() {
     }
   };
 
-  const handleToggleHost = async (next: boolean) => {
-    setViewerError(null);
-    try {
-      await bridge.saveConfig(config);
-      const status = next ? await bridge.startHost() : await bridge.stopHost();
-      setHostStatus(status);
-    } catch (err) {
-      setViewerError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const handleDisconnect = async () => {
-    await bridge.disconnectViewer();
-    disconnectViewerSession();
+    try {
+      await bridge.disconnectViewer();
+      disconnectViewerSession();
+    } catch (error) {
+      NativeAlert.alert("断开失败", String(error));
+    }
   };
 
   const handleLoadDemoHosts = () => {
@@ -462,7 +493,7 @@ export default function MobileConnectScreen() {
                 variant="primary"
                 onPress={() => {
                   if (remotePod.sessionInfo) {
-                    setActiveViewer(remotePod.sessionInfo);
+                    useAetherStore.getState().resumeViewerSession(remotePod.hostId);
                   } else {
                     void handleConnectHost(remotePod.hostId);
                   }
@@ -480,15 +511,20 @@ export default function MobileConnectScreen() {
                 <View className="flex-1">
                   <Text className="text-ad-fg text-[15px] font-semibold">允许本机被远程连接</Text>
                   <Text className="text-ad-muted mt-[2px] text-[11.5px]">
-                    {hostOnline ? "正在等待白名单设备连接" : "已关闭，外部无法发起连接"}
+                    {hostStatus.state === "connected"
+                      ? `已连接设备 ${compactEndpointId(hostStatus.peer_id)}`
+                      : hostOnline
+                        ? "正在等待白名单设备连接"
+                        : "已关闭，外部无法发起连接"}
                   </Text>
                 </View>
                 <Switch
                   isSelected={hostOnline}
-                  onSelectedChange={(v) => void handleToggleHost(v)}
+                  onSelectedChange={(v) => void toggleMobileHost(v)}
                 />
               </View>
 
+              <HostPermissionsPanel />
               <Separator />
 
               <View className="flex-row items-center justify-between gap-[8px]">
@@ -522,7 +558,7 @@ export default function MobileConnectScreen() {
                 </Alert.Indicator>
                 <Alert.Content>
                   <Alert.Description className="text-[11.5px]">
-                    仅白名单设备可连 · 46pt 本机安全浮窗随时可强制断开
+                    仅允许白名单设备连接，更改白名单后需重新开启被控
                   </Alert.Description>
                 </Alert.Content>
               </Alert>

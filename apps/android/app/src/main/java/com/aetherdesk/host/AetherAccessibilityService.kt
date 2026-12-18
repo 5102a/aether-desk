@@ -5,9 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Native Android AccessibilityService translating remote Windows/macOS mouse & keyboard
@@ -20,8 +18,7 @@ class AetherAccessibilityService : AccessibilityService() {
         var instance: AetherAccessibilityService? = null
             private set
 
-        var connectedState by mutableStateOf(false)
-            private set
+        val connectedState = MutableStateFlow(false)
 
         /** Screen-pixel exclusion rect `[left, top, right, bottom]` of the local-only Host Safety Orb.
          *  Remote PC clicks/drags targeting this rect are strictly dropped so only the phone owner
@@ -40,7 +37,7 @@ class AetherAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        connectedState = true
+        connectedState.value = true
         Log.i(TAG, "AetherAccessibilityService connected and ready for remote touch injection")
     }
 
@@ -53,7 +50,7 @@ class AetherAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         if (instance === this) {
             instance = null
-            connectedState = false
+            connectedState.value = false
         }
         super.onDestroy()
     }

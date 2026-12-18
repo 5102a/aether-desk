@@ -15,7 +15,6 @@ import {
   BottomSheet,
   type BottomSheetRef,
   Button,
-  Card,
   Chip,
   Input,
   ListGroup,
@@ -41,8 +40,9 @@ import {
   TrashIcon,
 } from "phosphor-react-native";
 import { type ComponentRef, Fragment, type ReactNode, useEffect, useRef, useState } from "react";
-import { ScrollView, Share, Text, View } from "react-native";
+import { Pressable, ScrollView, Share, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { accessLabels, desktopAccess } from "../native/AetherNativeBridge";
 import { MONO_TEXT_STYLE, useMobileTheme } from "../theme/useMobileTheme";
 import { BrandLogo } from "./BrandLogo";
 import { QrCameraScannerModal } from "./QrCameraScannerModal";
@@ -182,7 +182,9 @@ export function MobileSheetsHost({
     ? resolveEffectiveViewerSettings(extractDefaultViewerSettings(config), host.viewer_overrides)
     : null;
   const hasOv = hasAnyHostOverride(host?.viewer_overrides);
-  const isEditingActiveSession = Boolean(host && activeViewer?.host_id === host.id);
+  const isEditingActiveSession = useAetherStore((s) =>
+    s.suspendedSessions.some((pod) => pod.kind === "remote" && pod.hostId === hostId),
+  );
 
   const directAddr = hostStatus.state === "listening" ? (hostStatus.direct_addrs[0] ?? "") : "";
 
@@ -197,26 +199,36 @@ export function MobileSheetsHost({
       })
     : "正在初始化本机 Ed25519 零信任身份…";
 
-  const handleUpdateOverride = (
-    patch: Partial<{ privacy_screen: boolean; view_only: boolean; quality_preset: QualityPreset }>,
+  const applying = useRef(false);
+  const [controlError, setControlError] = useState("");
+  const handleUpdateOverride = async (
+    patch: Partial<{
+      privacy_screen: boolean;
+      view_only: boolean;
+      quality_preset: QualityPreset;
+      target_fps: number;
+    }> | null,
   ) => {
-    if (!host) return;
-    updateHostViewerOverrides(host.id, patch);
-    if (isEditingActiveSession) {
-      void bridge?.updateSessionOverrides?.(patch);
-    }
-  };
-
-  const handleClearOverrides = () => {
-    if (!host) return;
-    clearHostViewerOverrides(host.id);
-    if (isEditingActiveSession) {
-      void bridge?.updateSessionOverrides?.({
-        quality_preset: config.quality_preset,
-        target_fps: config.target_fps,
-        view_only: false,
-        privacy_screen: false,
-      });
+    if (!host || applying.current) return;
+    applying.current = true;
+    setControlError("");
+    try {
+      if (isEditingActiveSession && bridge?.updateSessionOverrides) {
+        await bridge.updateSessionOverrides(
+          patch ?? {
+            quality_preset: config.quality_preset,
+            target_fps: config.target_fps,
+            view_only: false,
+            privacy_screen: false,
+          },
+        );
+      }
+      if (patch) updateHostViewerOverrides(host.id, patch);
+      else clearHostViewerOverrides(host.id);
+    } catch (error) {
+      setControlError(String(error));
+    } finally {
+      applying.current = false;
     }
   };
 
@@ -284,14 +296,14 @@ export function MobileSheetsHost({
 
   const handleAddWhitelistPeer = () => {
     const cleanId = peerIdInput.trim();
-    if (cleanId.length < 16) {
-      setToolNotice("请输入有效的设备 Endpoint ID（至少 16 位十六进制公钥）");
+    if (!/^[0-9a-f]{64}$/i.test(cleanId)) {
+      setToolNotice("请输入有效的设备 Endpoint ID（64 位十六进制公钥）");
       return;
     }
     upsertAllowedPeer({
-      id: cleanId,
+      id: cleanId.toLowerCase(),
       label: peerLabelInput.trim() || `Peer ${cleanId.slice(0, 6)}`,
-      permissions: PeerPermissionsSchema.parse({}),
+      permissions: PeerPermissionsSchema.parse({ desktop_view: true, input_control: true }),
       granted_at_unix: Math.floor(Date.now() / 1000),
     });
     setPeerIdInput("");
@@ -495,11 +507,35 @@ export function MobileSheetsHost({
               </View>
             </View>
 
+            <View className="gap-[6px]">
+              <Text className="text-ad-muted px-[4px] text-[11px] font-medium">
+                目标帧率 · {eff.target_fps} FPS
+              </Text>
+              <View className="flex-row gap-[8px]">
+                {[15, 30, 60].map((fps) => (
+                  <Button
+                    key={fps}
+                    size="sm"
+                    variant={eff.target_fps === fps ? "primary" : "secondary"}
+                    onPress={() => void handleUpdateOverride({ target_fps: fps })}
+                    className="h-[38px] flex-1 rounded-[9px]"
+                  >
+                    <Button.Label style={MONO_TEXT_STYLE}>{fps} FPS</Button.Label>
+                  </Button>
+                ))}
+              </View>
+            </View>
+            {controlError ? (
+              <Text accessibilityRole="alert" className="text-ad-danger text-[13px]">
+                {controlError}
+              </Text>
+            ) : null}
+
             {hasOv ? (
               <Button
                 size="md"
                 variant="secondary"
-                onPress={handleClearOverrides}
+                onPress={() => void handleUpdateOverride(null)}
                 className="h-[44px] w-full rounded-[11px]"
               >
                 <Button.Label>清除覆写，恢复沿用被控端默认</Button.Label>
@@ -522,7 +558,7 @@ export function MobileSheetsHost({
       <SheetShell
         visible={activeSheet === "whitelist"}
         title={`被控授权白名单（${config.allowed_peers.length} 台）`}
-        subtitle="仅列表内已验证 Ed25519 公钥的设备可向本机发起连接"
+        subtitle="新增设备默认允许观看和控制。Android 控制还需开启系统无障碍服务。"
         onClose={() => {
           setToolNotice(null);
           onClose();
@@ -545,13 +581,14 @@ export function MobileSheetsHost({
                       {peer.label || compactEndpointId(peer.id)}
                     </ListGroup.ItemTitle>
                     <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
-                      {compactEndpointId(peer.id)} ·{" "}
-                      {peer.permissions.input_control ? "允许控制" : "仅观看"}
+                      {compactEndpointId(peer.id)}
                     </ListGroup.ItemDescription>
                   </ListGroup.ItemContent>
                   <ListGroup.ItemSuffix className="flex-row items-center gap-[6px]">
-                    <Chip size="sm" variant="soft" color="success">
-                      <Chip.Label className="text-[11px]">已授权</Chip.Label>
+                    <Chip size="sm" variant="soft" color="default">
+                      <Chip.Label className="text-[11px]">
+                        {accessLabels[desktopAccess(peer)]}
+                      </Chip.Label>
                     </Chip>
                     <Button
                       isIconOnly
@@ -595,7 +632,10 @@ export function MobileSheetsHost({
                       upsertAllowedPeer({
                         id: h.id,
                         label: h.label,
-                        permissions: PeerPermissionsSchema.parse({}),
+                        permissions: PeerPermissionsSchema.parse({
+                          desktop_view: true,
+                          input_control: true,
+                        }),
                         granted_at_unix: Math.floor(Date.now() / 1000),
                       })
                     }
@@ -669,46 +709,39 @@ export function MobileSheetsHost({
         }}
       >
         {/* Expandable Self Business Card with crisp vector QR code */}
-        <Card className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border p-0">
-          <ListGroup className="bg-transparent">
-            <ListGroup.Item
-              onPress={() => setCardQrExpanded((prev) => !prev)}
-              className="min-h-[64px] px-[14px] py-[11px]"
-            >
-              <ListGroup.ItemPrefix>
-                <BrandLogo size={38} />
-              </ListGroup.ItemPrefix>
-              <ListGroup.ItemContent>
-                <ListGroup.ItemTitle className="text-ad-fg text-[13.5px] font-semibold">
-                  {config.device_name}
-                </ListGroup.ItemTitle>
-                <ListGroup.ItemDescription
-                  style={MONO_TEXT_STYLE}
-                  className="text-ad-muted mt-[2px] text-[10.5px]"
-                >
-                  {hasValidLocalId
-                    ? `${compactEndpointId(localEndpointId)} · ${cardQrExpanded ? "点击收起二维码" : "点击展开本机二维码"}`
-                    : "正在初始化本机 Ed25519 零信任身份…"}
-                </ListGroup.ItemDescription>
-              </ListGroup.ItemContent>
-              <ListGroup.ItemSuffix>
-                <View className="flex-row items-center gap-[4px]">
-                  <QrCodeIcon size={20} weight="regular" color={accentIconColor} />
-                  {cardQrExpanded ? (
-                    <CaretUpIcon size={14} weight="regular" color={palette.muted} />
-                  ) : (
-                    <CaretDownIcon size={14} weight="regular" color={palette.muted} />
-                  )}
-                </View>
-              </ListGroup.ItemSuffix>
-            </ListGroup.Item>
-          </ListGroup>
+        <View className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border">
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${config.device_name}，本机配对二维码`}
+            accessibilityState={{ expanded: cardQrExpanded }}
+            onPress={() => setCardQrExpanded((prev) => !prev)}
+            className="active:bg-ad-accent-soft min-h-[64px] flex-row items-center gap-[10px] px-[14px] py-[11px]"
+          >
+            <BrandLogo size={38} />
+            <View className="min-w-0 flex-1">
+              <Text className="text-ad-fg text-[13.5px] font-medium" numberOfLines={1}>
+                {config.device_name}
+              </Text>
+              <Text
+                style={MONO_TEXT_STYLE}
+                className="text-ad-muted mt-[2px] text-[10.5px]"
+                numberOfLines={1}
+              >
+                {hasValidLocalId ? compactEndpointId(localEndpointId) : "正在初始化设备身份…"}
+              </Text>
+            </View>
+            <QrCodeIcon size={18} weight="regular" color={accentIconColor} />
+            {cardQrExpanded ? (
+              <CaretUpIcon size={14} weight="regular" color={palette.muted} />
+            ) : (
+              <CaretDownIcon size={14} weight="regular" color={palette.muted} />
+            )}
+          </Pressable>
 
           {cardQrExpanded ? (
             <View className="gap-[10px] px-[14px] pb-[14px]">
-              <Separator />
               <View className="items-center pt-[4px]">
-                <View className="border-ad-border items-center justify-center rounded-[14px] border bg-white p-[12px]">
+                <View className="items-center justify-center rounded-[11px] bg-white p-[12px]">
                   {hasValidLocalId ? (
                     <QrMatrixSvg value={shareUri} size={196} />
                   ) : (
@@ -757,7 +790,7 @@ export function MobileSheetsHost({
               </View>
             </View>
           ) : null}
-        </Card>
+        </View>
 
         {/* Primary Camera QR Scanner CTA */}
         <Button

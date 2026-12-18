@@ -3,6 +3,14 @@ import { type RuntimeBridge, useAetherStore } from "@aetherdesk/core";
 import { Alert } from "react-native";
 
 export function confirmRemoveSavedHost(host: SavedHost, bridge: RuntimeBridge) {
+  if (
+    useAetherStore
+      .getState()
+      .suspendedSessions.some((pod) => pod.kind === "remote" && pod.hostId === host.id)
+  ) {
+    Alert.alert("请先结束此设备的远控会话");
+    return;
+  }
   Alert.alert(
     "删除已添加设备？",
     `${host.label}\n设备 ID：${host.id}\n\n仅移除本机记录和设置，保留被控授权。`,

@@ -13,10 +13,7 @@ const SAMPLE_ENDPOINT_ID = "0123456789abcdef0123456789abcdef0123456789abcdef0123
 
 describe("@aetherdesk/core", () => {
   beforeEach(() => {
-    useAetherStore.setState({
-      pendingApprovals: [],
-      taskStreamOutputs: {},
-    });
+    useAetherStore.setState(useAetherStore.getInitialState(), true);
   });
 
   it("round-trips aether://connect invite URIs", () => {
@@ -148,20 +145,21 @@ describe("@aetherdesk/core", () => {
     expect(useAetherStore.getState().pendingApprovals[0]?.status).toBe("denied");
   });
 
+  const viewer = {
+    host_name: "MacBook Pro M4",
+    host_id: SAMPLE_ENDPOINT_ID,
+    codec: "Hevc",
+    bit_depth: "Bit10",
+    chroma: "Yuv444",
+    still_rgb_enabled: true,
+    display_width: 2560,
+    display_height: 1440,
+    displays: [{ id: 0, name: "Display 1", width: 2560, height: 1440, is_primary: true }],
+  } satisfies NonNullable<ReturnType<typeof useAetherStore.getState>["activeViewer"]>;
+
   it("distinguishes suspendActiveViewer (keeps session pod) from disconnectViewerSession", () => {
     const store = useAetherStore.getState();
-    useAetherStore.setState({ activeViewer: null, suspendedSessions: [] });
-    store.setActiveViewer({
-      host_name: "MacBook Pro M4",
-      host_id: SAMPLE_ENDPOINT_ID,
-      codec: "Hevc",
-      bit_depth: "Bit10",
-      chroma: "Yuv444",
-      still_rgb_enabled: true,
-      display_width: 2560,
-      display_height: 1440,
-      displays: [{ id: 0, name: "Display 1", width: 2560, height: 1440, is_primary: true }],
-    });
+    store.setActiveViewer(viewer);
     expect(useAetherStore.getState().suspendedSessions.length).toBe(1);
 
     // Suspending exits full-screen remote but preserves the session pod
@@ -175,6 +173,68 @@ describe("@aetherdesk/core", () => {
     store.disconnectViewerSession();
     expect(useAetherStore.getState().activeViewer).toBeNull();
     expect(useAetherStore.getState().suspendedSessions.length).toBe(0);
+  });
+
+  it("drops a disconnected background viewer while keeping agent sessions", () => {
+    const store = useAetherStore.getState();
+    const agent = {
+      kind: "agent" as const,
+      id: "agent",
+      hostId: "A",
+      title: "task",
+      badge: "",
+      subtitle: "",
+      meta: "",
+    };
+    store.upsertSuspendedSession(agent);
+    store.setActiveViewer(viewer);
+    store.suspendActiveViewer();
+    store.disconnectViewerSession();
+    expect(useAetherStore.getState().suspendedSessions).toEqual([agent]);
+    expect(store.resumeViewerSession(viewer.host_id)).toBe(false);
+  });
+
+  it("retains a suspended display selection until another host replaces the viewer", () => {
+    const store = useAetherStore.getState();
+    const a = {
+      ...viewer,
+      displays: [
+        ...viewer.displays,
+        { id: 1, name: "Display 2", width: 1920, height: 1080, is_primary: false },
+      ],
+    };
+    store.setActiveViewer(a);
+    store.setActiveDisplayIndex(1);
+    store.suspendActiveViewer();
+    store.setSelectedHostId("B");
+    expect(store.resumeViewerSession(a.host_id)).toBe(true);
+    expect(useAetherStore.getState().activeDisplayIndex).toBe(1);
+    store.suspendActiveViewer();
+    store.setActiveViewer({ ...viewer, host_id: "B" });
+    expect(useAetherStore.getState().suspendedSessions.map((s) => s.hostId)).toEqual(["B"]);
+    expect(useAetherStore.getState().activeDisplayIndex).toBe(0);
+    expect(store.resumeViewerSession(a.host_id)).toBe(false);
+    store.disconnectViewerSession();
+  });
+
+  it("requires closing a suspended viewer before forgetting its device", () => {
+    const store = useAetherStore.getState();
+    store.upsertSavedHost({
+      id: viewer.host_id,
+      label: "A",
+      direct_addr: "",
+      mac_address: "",
+      last_os: "Windows",
+      agent_discovery_enabled: true,
+      viewer_overrides: {},
+    });
+    store.setActiveViewer(viewer);
+    store.suspendActiveViewer();
+    store.removeSavedHost(viewer.host_id);
+    expect(useAetherStore.getState().config.saved_hosts).toHaveLength(1);
+    store.disconnectViewerSession();
+    store.removeSavedHost(viewer.host_id);
+    expect(useAetherStore.getState().config.saved_hosts).toHaveLength(0);
   });
 
   it("compares semver versions accurately for in-app updates", () => {

@@ -29,6 +29,7 @@ import { Linking, Platform, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import mobileAppJson from "../app.json";
 import { BrandLogo } from "../src/components/BrandLogo";
+import { HostPermissionsPanel, toggleMobileHost } from "../src/components/HostPermissionsPanel";
 import { type MobileSheetKind, MobileSheetsHost } from "../src/components/MobileSheets";
 import { getMobileRuntimeBridge } from "../src/native/AetherNativeBridge";
 import { useMobileTheme } from "../src/theme/useMobileTheme";
@@ -44,7 +45,7 @@ export default function MobileSettingsScreen() {
   const config = useAetherStore((s) => s.config);
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
   const hostStatus = useAetherStore((s) => s.hostStatus);
-  const setHostStatus = useAetherStore((s) => s.setHostStatus);
+
   const agentHub = useAetherStore((s) => s.agentHub);
   const mobileTouchMode = useAetherStore((s) => s.mobileTouchMode);
   const toggleMobileTouchMode = useAetherStore((s) => s.toggleMobileTouchMode);
@@ -127,16 +128,6 @@ export default function MobileSettingsScreen() {
       });
     } finally {
       setUpdateBusy(false);
-    }
-  };
-
-  const handleToggleHost = async (next: boolean) => {
-    try {
-      await bridge.saveConfig(config);
-      const status = next ? await bridge.startHost() : await bridge.stopHost();
-      setHostStatus(status);
-    } catch {
-      setHostStatus({ state: "stopped" });
     }
   };
 
@@ -306,10 +297,11 @@ export default function MobileSettingsScreen() {
               <ListGroup.ItemSuffix>
                 <Switch
                   isSelected={hostOnline}
-                  onSelectedChange={(v) => void handleToggleHost(v)}
+                  onSelectedChange={(v) => void toggleMobileHost(v)}
                 />
               </ListGroup.ItemSuffix>
             </ListGroup.Item>
+            <HostPermissionsPanel />
 
             <Separator />
 

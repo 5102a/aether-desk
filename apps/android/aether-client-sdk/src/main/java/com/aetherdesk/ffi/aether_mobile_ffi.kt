@@ -1013,6 +1013,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_start_host(
     ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobilehostsession_direct_addrs(
+    ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobilehostsession_disconnect_peer(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobilehostsession_push_encoded_video_frame(
@@ -1218,6 +1220,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_aether_mobile_ffi_fn_free_mobilehostsession(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_aether_mobile_ffi_fn_method_mobilehostsession_direct_addrs(`ptr`: Long,uniffi_out_err: Pointer,
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobilehostsession_disconnect_peer(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aether_mobile_ffi_fn_method_mobilehostsession_push_encoded_video_frame(`ptr`: Long,`codec`: RustBuffer.ByValue,`isKeyframe`: Byte,`timestampUs`: Long,`annexB`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1538,6 +1542,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_start_host() and 0xFFFF) != 43074) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobilehostsession_direct_addrs() and 0xFFFF) != 54806) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobilehostsession_disconnect_peer() and 0xFFFF) != 10920) {
@@ -3244,6 +3251,11 @@ public object FfiConverterTypeMobileAgentHostSession: FfiConverter<MobileAgentHo
 public interface MobileHostSessionInterface {
     
     /**
+     * Snapshot of the live transport's direct socket addresses, empty before bind or after stop.
+     */
+    fun `directAddrs`(): List<kotlin.String>
+
+    /**
      * Immediately kick/disconnect the currently connected PC controller while keeping Host listening.
      */
     fun `disconnectPeer`()
@@ -3373,6 +3385,22 @@ open class MobileHostSession: Disposable, AutoCloseable, MobileHostSessionInterf
     }
 
     
+    /**
+     * Snapshot of the live transport's direct socket addresses, empty before bind or after stop.
+     */override fun `directAddrs`(): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobilehostsession_direct_addrs(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
+
+
     /**
      * Immediately kick/disconnect the currently connected PC controller while keeping Host listening.
      */override fun `disconnectPeer`()

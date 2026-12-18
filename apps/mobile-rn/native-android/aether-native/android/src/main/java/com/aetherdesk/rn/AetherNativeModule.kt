@@ -8,8 +8,8 @@ import android.provider.Settings
 import android.util.AtomicFile
 import android.util.Log
 import androidx.core.content.FileProvider
-import com.aetherdesk.ffi.MobileHostCallback
-import com.aetherdesk.ffi.MobileHostSession
+import com.aetherdesk.host.AetherAccessibilityService
+import com.aetherdesk.host.AetherHostProjectionService
 import com.aetherdesk.ffi.parsePairUri as rustParsePairUri
 import com.aetherdesk.sdk.AetherConnectTarget
 import com.aetherdesk.sdk.AetherConnectionState
@@ -22,7 +22,7 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,7 +30,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -57,30 +56,27 @@ class AetherNativeModule(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val configDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val configFile = AtomicFile(File(reactCtx.filesDir, "aether_mobile_rn_config.json"))
-    private val hostLock = Any()
-    private var hostSession: MobileHostSession? = null
+    private val host = AndroidHost(reactCtx) { emitEvent("aether://host-status", it) }
     private var slotObserverJob: Job? = null
-    private var pendingConnect: CompletableDeferred<Result<WritableMap>>? = null
+    // Serialize connect/disconnect, but let a new request cancel the suspended previous attempt.
+    private val viewerDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private var viewerAttempt: Job? = null
 
     override fun getName(): String = NAME
 
     override fun initialize() {
         super.initialize()
+        reactCtx.addActivityEventListener(host)
         startSlotObserver()
     }
 
     override fun invalidate() {
         super.invalidate()
         slotObserverJob?.cancel()
-        synchronized(hostLock) {
-            try {
-                hostSession?.stop()
-                hostSession?.close()
-            } catch (_: Exception) {
-            }
-            hostSession = null
-        }
+        reactCtx.removeActivityEventListener(host)
+        host.shutdown()
         scope.cancel()
     }
 
@@ -154,9 +150,6 @@ class AetherNativeModule(
                 if (st.connectionState == AetherConnectionState.CONNECTED &&
                     lastConnState != AetherConnectionState.CONNECTED
                 ) {
-                    val info = buildViewerInfoMap(st)
-                    pendingConnect?.complete(Result.success(info))
-                    pendingConnect = null
                     emitEvent("aether://viewer-connected", buildViewerInfoMap(st))
                 } else if (
                     (st.connectionState == AetherConnectionState.ERROR ||
@@ -164,8 +157,6 @@ class AetherNativeModule(
                     lastConnState != st.connectionState
                 ) {
                     val reason = st.lastError ?: "远控连接已断开"
-                    pendingConnect?.complete(Result.failure(IllegalStateException(reason)))
-                    pendingConnect = null
                     if (lastConnState == AetherConnectionState.CONNECTED ||
                         lastConnState == AetherConnectionState.CONNECTING
                     ) {
@@ -226,13 +217,14 @@ class AetherNativeModule(
 
     @ReactMethod
     fun loadConfigJson(promise: Promise) {
-        scope.launch {
+        scope.launch(configDispatcher) {
             try {
                 val raw = if (configFile.baseFile.exists()) {
                     String(configFile.readFully(), StandardCharsets.UTF_8)
                 } else {
                     ""
                 }
+                host.updatePermissions(if (raw.isBlank()) HostAuthorization() else allowedPeers(raw))
                 promise.resolve(raw)
             } catch (e: Exception) {
                 promise.reject("CONFIG_LOAD_ERROR", e.message, e)
@@ -242,12 +234,14 @@ class AetherNativeModule(
 
     @ReactMethod
     fun saveConfigJson(jsonText: String, promise: Promise) {
-        scope.launch {
+        scope.launch(configDispatcher) {
             try {
+                val peers = allowedPeers(jsonText)
                 val out = configFile.startWrite()
                 try {
                     out.write(jsonText.toByteArray(StandardCharsets.UTF_8))
                     configFile.finishWrite(out)
+                    host.updatePermissions(peers)
                 } catch (ioe: Exception) {
                     configFile.failWrite(out)
                     throw ioe
@@ -316,117 +310,49 @@ class AetherNativeModule(
         }
     }
 
+    private fun allowedPeers(json: String): HostAuthorization {
+        val peers = JSONObject(json).optJSONArray("allowed_peers") ?: return HostAuthorization()
+        return HostAuthorization.from((0 until peers.length()).mapNotNull { i ->
+            val peer = peers.optJSONObject(i) ?: return@mapNotNull null
+            val permissions = peer.optJSONObject("permissions")
+            HostGrant(
+                id = peer.optString("id"),
+                desktopView = permissions?.opt("desktop_view") == true,
+                inputControl = permissions?.opt("input_control") == true,
+                expiresAt = if (peer.isNull("expires_at_unix")) null else peer.optLong("expires_at_unix", 0L),
+                boundMac = if (peer.isNull("bound_nic_mac")) "" else peer.optString("bound_nic_mac"),
+            )
+        })
+    }
+
     @ReactMethod
-    fun startHost(
-        relayUrl: String,
-        relayToken: String,
-        allowedPeerIds: ReadableArray,
-        promise: Promise,
-    ) {
-        scope.launch {
-            try {
-                val peers = mutableListOf<String>()
-                for (i in 0 until allowedPeerIds.size()) {
-                    val v = allowedPeerIds.getString(i)?.trim()
-                    if (!v.isNullOrEmpty()) peers.add(v)
-                }
-                val dm = reactCtx.resources.displayMetrics
-                val w = dm.widthPixels.coerceAtLeast(720).toUInt()
-                val h = dm.heightPixels.coerceAtLeast(1280).toUInt()
-                val client = AetherRuntimeHolder.getClient(reactCtx)
-
-                val cb = object : MobileHostCallback {
-                    override fun onStatusChanged(
-                        running: Boolean,
-                        relayOnline: Boolean,
-                        peerName: String?,
-                        message: String,
-                    ) {
-                        val m = Arguments.createMap()
-                        if (!running) {
-                            m.putString("state", "stopped")
-                        } else {
-                            m.putString("state", "listening")
-                            m.putBoolean("relay_online", relayOnline)
-                            m.putArray("direct_addrs", Arguments.createArray())
-                        }
-                        emitEvent("aether://host-status", m)
-                    }
-
-                    override fun onPeerConnected(peerId: String, peerName: String, peerOs: String) {
-                        val m = Arguments.createMap()
-                        m.putString("state", "connected")
-                        m.putString("peer_id", peerId)
-                        m.putString("client_name", peerName)
-                        m.putString("client_os", peerOs)
-                        m.putString("path_mode", "DirectP2p")
-                        m.putString("delivery_mode", "P2pDatagramFec")
-                        emitEvent("aether://host-status", m)
-                    }
-
-                    override fun onCaptureStart(
-                        width: UInt,
-                        height: UInt,
-                        targetFps: UShort,
-                        bitrateKbps: UInt,
-                    ) {
-                    }
-
-                    override fun onCaptureStop() {}
-                    override fun onRequestKeyframe() {}
-                    override fun onPointerEvent(
-                        kind: String,
-                        normX: Float,
-                        normY: Float,
-                        button: String,
-                        pressed: Boolean,
-                        deltaY: Float,
-                    ) {
-                    }
-
-                    override fun onKeyEvent(hidUsage: UShort, pressed: Boolean) {}
-                }
-
-                val session = client.core.startHost(
-                    screenWidth = w,
-                    screenHeight = h,
-                    relayUrl = relayUrl.trim(),
-                    relayToken = relayToken.trim(),
-                    allowedPeerIds = peers,
-                    callback = cb,
-                )
-                synchronized(hostLock) {
-                    hostSession?.stop()
-                    hostSession?.close()
-                    hostSession = session
-                }
-                val result = Arguments.createMap()
-                result.putString("state", "listening")
-                result.putBoolean("relay_online", relayUrl.isNotBlank())
-                result.putArray("direct_addrs", Arguments.createArray())
-                promise.resolve(result)
-            } catch (e: Exception) {
-                promise.reject("HOST_START_ERROR", e.message, e)
-            }
+    fun startHost(relayUrl: String, relayToken: String, allowedPeerIds: ReadableArray, promise: Promise) {
+        try {
+            val peers = (0 until allowedPeerIds.size()).mapNotNull {
+                allowedPeerIds.getString(it)?.trim()?.lowercase()?.takeIf(String::isNotEmpty)
+            }.toSet()
+            host.start(peers, relayUrl.trim(), relayToken.trim(), promise)
+        } catch (e: Exception) {
+            promise.reject("HOST_START_ERROR", e)
         }
     }
 
     @ReactMethod
+    fun getHostPermissions(promise: Promise) {
+        promise.resolve(Arguments.createMap().apply {
+            putBoolean("projectionActive", AetherHostProjectionService.isProjectionReady)
+            putBoolean("accessibilityActive", AetherAccessibilityService.isEnabled())
+        })
+    }
+
+    @ReactMethod
+    fun openHostAccessibilitySettings(promise: Promise) {
+        host.openSettings(promise)
+    }
+
+    @ReactMethod
     fun stopHost(promise: Promise) {
-        scope.launch {
-            synchronized(hostLock) {
-                try {
-                    hostSession?.stop()
-                    hostSession?.close()
-                } catch (_: Exception) {
-                }
-                hostSession = null
-            }
-            val result = Arguments.createMap()
-            result.putString("state", "stopped")
-            emitEvent("aether://host-status", result.copy())
-            promise.resolve(result)
-        }
+        host.shutdown(promise)
     }
 
     @ReactMethod
@@ -441,13 +367,10 @@ class AetherNativeModule(
         privacyScreen: Boolean,
         promise: Promise,
     ) {
-        scope.launch {
+        scope.launch(viewerDispatcher) {
+            val attempt = coroutineContext[Job]
             try {
                 val slot = AetherRuntimeHolder.getMainSlot(reactCtx)
-                val deferred = CompletableDeferred<Result<WritableMap>>()
-                pendingConnect?.cancel()
-                pendingConnect = deferred
-
                 val mappedQuality = when (qualityPreset) {
                     "CodingSharp", "coding_sharp", "sharp" -> "coding_sharp"
                     "BandwidthSaver", "bandwidth_saver", "saver" -> "bandwidth_saver"
@@ -463,31 +386,34 @@ class AetherNativeModule(
                     viewOnly = viewOnly,
                     privacyScreenOverride = if (privacyScreen) true else null,
                 )
+                viewerAttempt?.cancel()
+                viewerAttempt = attempt
                 slot.connect(target)
 
-                val outcome = withTimeoutOrNull(15_000L) { deferred.await() }
-                if (outcome == null) {
-                    pendingConnect = null
-                    slot.disconnect()
-                    promise.reject("VIEWER_TIMEOUT", "连接超时（15s），请确认目标设备在线且已授权本机公钥")
-                    return@launch
+                val outcome = awaitViewerOutcome(slot.state, target.hostId)
+                when {
+                    outcome == null -> {
+                        slot.disconnect()
+                        promise.reject("VIEWER_TIMEOUT", "等待远控连接或握手完成超时（45 秒）")
+                    }
+                    outcome.isConnected -> promise.resolve(buildViewerInfoMap(outcome))
+                    else -> promise.reject("VIEWER_CONNECT_ERROR", outcome.lastError ?: "远控连接已断开")
                 }
-                outcome.fold(
-                    onSuccess = { infoMap -> promise.resolve(infoMap) },
-                    onFailure = { err -> promise.reject("VIEWER_CONNECT_ERROR", err.message, err) },
-                )
+            } catch (e: CancellationException) {
+                promise.reject("VIEWER_CANCELLED", "已取消本次连接")
+                throw e
             } catch (e: Exception) {
-                pendingConnect = null
                 promise.reject("VIEWER_CONNECT_ERROR", e.message, e)
+            } finally {
+                if (viewerAttempt === attempt) viewerAttempt = null
             }
         }
     }
 
     @ReactMethod
     fun disconnectViewer(promise: Promise) {
-        scope.launch {
-            pendingConnect?.cancel()
-            pendingConnect = null
+        scope.launch(viewerDispatcher) {
+            viewerAttempt?.cancel()
             AetherRuntimeHolder.getMainSlot(reactCtx).disconnect()
             promise.resolve(true)
         }

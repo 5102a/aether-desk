@@ -28,7 +28,9 @@ export function TopologyView({ bridge }: TopologyViewProps) {
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
   const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
   const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
-  const setLiveTelemetry = useAetherStore((s) => s.setLiveTelemetry);
+  const remote = useAetherStore((s) => s.suspendedSessions.find((item) => item.kind === "remote"));
+  const [connecting, setConnecting] = useState(false);
+  const [error, setError] = useState("");
   const agentHub = useAetherStore((s) => s.agentHub);
   const hostProbes = useAetherStore((s) => s.hostProbes);
   const pendingApprovals = useAetherStore((s) => s.pendingApprovals);
@@ -50,26 +52,21 @@ export function TopologyView({ bridge }: TopologyViewProps) {
   ).length;
 
   const handleConnectSelected = async () => {
-    if (!activeHost) return;
-    const meta = getHostPreviewMeta(activeHost, agentHub, hostProbes);
-    if (!meta.online) return;
-    const session = await bridge.connectViewer(
-      activeHost.id,
-      activeHost.direct_addr,
-      activeHost.viewer_overrides,
-    );
-    setActiveViewer(session);
-    setLiveTelemetry({
-      path_mode: meta.pathLabel === "UDP P2P" ? "DirectP2p" : "RelayFallback",
-      delivery_mode: meta.pathLabel === "UDP P2P" ? "P2pDatagramFec" : "RelayCancellableStream",
-      rtt_ms: meta.rttMs ?? 6.0,
-      fps: meta.fps,
-      bitrate_kbps: meta.bitrateKbps,
-      decode_ms: 1.9,
-      packet_loss_pct: 0,
-      fec_recoveries: 0,
-      still_frames: 0,
-    });
+    if (!activeHost || connecting) return;
+    if (remote) {
+      useAetherStore.getState().resumeViewerSession(activeHost.id);
+      return;
+    }
+    setConnecting(true);
+    setError("");
+    try {
+      const session = await bridge.connectViewer(activeHost.id, activeHost.direct_addr, activeHost.viewer_overrides);
+      setActiveViewer(session);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnecting(false);
+    }
   };
 
   const activeMeta = activeHost ? getHostPreviewMeta(activeHost, agentHub, hostProbes) : null;
@@ -294,6 +291,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
         })}
       </Card>
 
+      {error ? <div role="alert" className="text-ad-danger text-[12px] [overflow-wrap:anywhere]">{error}</div> : null}
       {/* Selected Topology Node Quick Action Strip — HeroUI Card + Button */}
       {activeHost && activeMeta ? (
         <Card className="border-ad-border flex-row flex-wrap items-center justify-between gap-[10px] rounded-[14px] border px-[14px] py-[10px]">
@@ -321,11 +319,12 @@ export function TopologyView({ bridge }: TopologyViewProps) {
           <Button
             size="md"
             variant="primary"
-            isDisabled={!activeMeta.online}
+            isPending={connecting}
+            isDisabled={connecting || (remote ? remote.hostId !== activeHost.id : !activeMeta.online)}
             onPress={() => void handleConnectSelected()}
           >
             <Monitor size={15} weight="regular" />
-            {activeMeta.online ? "全屏远控此节点" : "设备离线"}
+            {remote ? (remote.hostId === activeHost.id ? "继续远控" : "请先结束已有会话") : activeMeta.online ? "全屏远控此节点" : "设备离线"}
           </Button>
         </Card>
       ) : null}

@@ -422,6 +422,8 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         bind<ViewerSessionInfo>("aether://viewer-connected", handlers.onViewerConnected);
         bind<DisplayDescriptor[]>("aether://viewer-displays", handlers.onViewerDisplays);
         bind<ViewerLiveTelemetry>("aether://viewer-telemetry", handlers.onViewerTelemetry);
+        bind("aether://viewer-privacy", handlers.onViewerPrivacy);
+        bind("aether://viewer-notice", handlers.onViewerNotice);
         bind<void>("aether://viewer-frame-ready", () => handlers.onViewerFrameReady?.());
         bind<string>("aether://viewer-disconnected", handlers.onViewerDisconnected);
         bind<{ task_id: string; delta: string }>("aether://agent-delta", (p) =>

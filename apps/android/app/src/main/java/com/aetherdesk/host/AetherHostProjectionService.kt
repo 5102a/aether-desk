@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -17,6 +18,8 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
@@ -44,6 +47,9 @@ class AetherHostProjectionService : Service() {
             private set
 
         @Volatile
+        var onProjectionChanged: ((width: Int, height: Int) -> Unit)? = null
+
+        @Volatile
         private var instance: AetherHostProjectionService? = null
 
         fun requestKeyframe() {
@@ -66,11 +72,10 @@ class AetherHostProjectionService : Service() {
         instance = this
         when (intent?.action) {
             ACTION_STOP -> {
-                stopCapture()
-                stopSelf()
+                endSharing()
                 return START_NOT_STICKY
             }
-            ACTION_START -> {
+            ACTION_START -> try {
                 ensureNotificationChannel()
                 val notif = buildNotification()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -89,15 +94,26 @@ class AetherHostProjectionService : Service() {
                 if (resultCode == Activity.RESULT_OK && data != null) {
                     startCapture(resultCode, data)
                 } else {
-                    Log.w(TAG, "Missing MediaProjection grant data")
+                    error("Missing MediaProjection grant data")
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Unable to start projection", e)
+                endSharing()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    private fun endSharing() {
+        stopCapture()
+        onProjectionChanged?.invoke(0, 0)
+        stopSelf()
     }
 
     override fun onDestroy() {
+        val wasReady = isProjectionReady
         stopCapture()
+        if (wasReady) onProjectionChanged?.invoke(0, 0)
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -140,21 +156,19 @@ class AetherHostProjectionService : Service() {
             }
 
             val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder = mc
             mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surf = mc.createInputSurface()
-            mc.start()
-
-            encoder = mc
             inputSurface = surf
+            mc.start()
             running.set(true)
-            isProjectionReady = true
 
             mp.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     Log.i(TAG, "MediaProjection stopped by system")
-                    stopCapture()
+                    if (projection === mp) endSharing()
                 }
-            }, null)
+            }, Handler(Looper.getMainLooper()))
 
             virtualDisplay = mp.createVirtualDisplay(
                 "AetherDeskHost",
@@ -167,11 +181,14 @@ class AetherHostProjectionService : Service() {
                 null,
             )
 
+            checkNotNull(virtualDisplay)
+            isProjectionReady = true
             drainThread = Thread({ drainEncoderLoop(mc) }, "aether-host-h264-enc").apply { start() }
+            onProjectionChanged?.invoke(w, h)
             Log.i(TAG, "Started Android MediaProjection H.264 encoder ${w}x${h}@30fps")
         } catch (e: Exception) {
             Log.e(TAG, "Failed starting Android screen capture: ${e.message}", e)
-            stopCapture()
+            endSharing()
         }
     }
 
@@ -207,6 +224,7 @@ class AetherHostProjectionService : Service() {
             } catch (e: Exception) {
                 if (running.get()) {
                     Log.w(TAG, "Encoder drain error: ${e.message}")
+                    Handler(Looper.getMainLooper()).post { if (encoder === mc) endSharing() }
                 }
                 break
             }
@@ -249,10 +267,14 @@ class AetherHostProjectionService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        val stop = PendingIntent.getService(this, 0,
+            Intent(this, AetherHostProjectionService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return builder
             .setContentTitle("AetherDesk 正在共享屏幕")
-            .setContentText("已信任的 Windows / Mac 可远程控制此手机")
+            .setContentText("已授权的设备可查看屏幕，开启无障碍后可操作本机")
             .setSmallIcon(android.R.drawable.ic_menu_view)
+            .addAction(Notification.Action.Builder(null, "停止共享", stop).build())
             .setOngoing(true)
             .build()
     }

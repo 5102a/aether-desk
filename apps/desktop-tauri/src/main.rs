@@ -822,7 +822,8 @@ async fn connect_viewer_command(
         *guard = Some(handle);
     }
 
-    match tokio::time::timeout(Duration::from_secs(15), rx).await {
+    // The runtime allows 25s for the initial dial, followed by the application handshake.
+    match tokio::time::timeout(Duration::from_secs(45), rx).await {
         Ok(Ok(Ok(info))) => {
             if let Ok(guard) = state.viewer_handle.lock() {
                 if let Some(h) = guard.as_ref() {
@@ -854,7 +855,7 @@ async fn connect_viewer_command(
                     h.disconnect();
                 }
             }
-            Err("连接超时（15s），请确认目标设备在线且已授权本机公钥".to_string())
+            Err("连接超时，请检查局域网权限、中继设置和被控端白名单".to_string())
         }
     }
 }
@@ -1040,25 +1041,29 @@ fn viewer_update_overrides(
     if let Some(clip) = overrides.enable_clipboard_sync {
         pref.enable_clipboard_sync = clip;
     }
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
-            h.set_audio_enabled(pref.enable_audio);
-            h.set_clipboard_sync(pref.enable_clipboard_sync);
-            h.send_control(ControlMessage::UpdatePreference(pref));
-            if let Some(view_only) = overrides.view_only {
-                h.send_control(ControlMessage::SetInputMode {
-                    relative_mouse: false,
-                    view_only,
-                });
-            }
-            if let Some(privacy) = overrides.privacy_screen {
-                h.send_control(ControlMessage::SetPrivacyScreen(PrivacyScreenConfig {
-                    enabled: privacy,
-                    block_local_input: privacy,
-                    ..PrivacyScreenConfig::default()
-                }));
-            }
-        }
+    let guard = state
+        .viewer_handle
+        .lock()
+        .map_err(|_| "无法读取远控会话状态".to_string())?;
+    let h = guard
+        .as_ref()
+        .filter(|h| !h.reliable_tx.is_closed())
+        .ok_or_else(|| "当前未建立远控会话".to_string())?;
+    h.set_audio_enabled(pref.enable_audio);
+    h.set_clipboard_sync(pref.enable_clipboard_sync);
+    h.send_control(ControlMessage::UpdatePreference(pref));
+    if let Some(view_only) = overrides.view_only {
+        h.send_control(ControlMessage::SetInputMode {
+            relative_mouse: false,
+            view_only,
+        });
+    }
+    if let Some(privacy) = overrides.privacy_screen {
+        h.send_control(ControlMessage::SetPrivacyScreen(PrivacyScreenConfig {
+            enabled: privacy,
+            block_local_input: privacy,
+            ..PrivacyScreenConfig::default()
+        }));
     }
     Ok(())
 }

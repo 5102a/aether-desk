@@ -82,6 +82,7 @@ export interface AetherStoreState {
   updateActiveViewerDisplays: (displays: DisplayDescriptor[]) => void;
   setViewerError: (error: string | null) => void;
   suspendActiveViewer: () => void;
+  resumeViewerSession: (hostId: string) => boolean;
   disconnectViewerSession: () => void;
   upsertSuspendedSession: (item: SuspendedSession) => void;
   closeSuspendedSession: (sessionId: string) => void;
@@ -114,7 +115,16 @@ const initialAgentHub: AgentHubSnapshot = {
   recent_tasks: [],
 };
 
-export const useAetherStore = create<AetherStoreState>((set) => ({
+function clearViewer(s: AetherStoreState) {
+  return {
+    activeViewer: null,
+    activeDisplayIndex: 0,
+    liveTelemetry: null,
+    suspendedSessions: s.suspendedSessions.filter((item) => item.kind !== "remote"),
+  };
+}
+
+export const useAetherStore = create<AetherStoreState>((set, get) => ({
   config: initialConfig,
   activeTab: "workbench",
   settingsRoleTab: "viewer",
@@ -141,7 +151,7 @@ export const useAetherStore = create<AetherStoreState>((set) => ({
 
   setActiveTab: (activeTab) => set({ activeTab }),
   setSettingsRoleTab: (settingsRoleTab) => set({ settingsRoleTab }),
-  setSelectedHostId: (selectedHostId) => set({ selectedHostId, activeDisplayIndex: 0 }),
+  setSelectedHostId: (selectedHostId) => set({ selectedHostId }),
   setPcInspectorOpen: (pcInspectorOpen) => set({ pcInspectorOpen }),
   togglePcInspectorOpen: () => set((s) => ({ pcInspectorOpen: !s.pcInspectorOpen })),
   setPcInspectorTab: (pcInspectorTab) => set({ pcInspectorTab }),
@@ -202,90 +212,109 @@ export const useAetherStore = create<AetherStoreState>((set) => ({
   setViewerError: (viewerError) => set({ viewerError }),
 
   updateActiveViewerDisplays: (displays) =>
-    set((s) =>
-      s.activeViewer
-        ? {
-            activeViewer: {
-              ...s.activeViewer,
-              displays,
-            },
-          }
-        : {},
-    ),
+    set((s) => {
+      const current =
+        s.activeViewer ?? s.suspendedSessions.find((item) => item.kind === "remote")?.sessionInfo;
+      if (!current) return s;
+      const sessionInfo = { ...current, displays };
+      const id = current.displays[s.activeDisplayIndex]?.id;
+      const activeDisplayIndex = Math.max(
+        0,
+        displays.findIndex((display) => display.id === id),
+      );
+      return {
+        activeViewer: s.activeViewer ? sessionInfo : null,
+        activeDisplayIndex,
+        suspendedSessions: s.suspendedSessions.map((item) =>
+          item.kind === "remote"
+            ? { ...item, sessionInfo, badge: `远控保活 · 屏${activeDisplayIndex + 1}` }
+            : item,
+        ),
+      };
+    }),
 
   setActiveViewer: (activeViewer) =>
     set((s) => {
-      if (!activeViewer) {
-        return { activeViewer: null, liveTelemetry: null };
-      }
-      const podId = `remote-${activeViewer.host_id}`;
+      if (!activeViewer) return clearViewer(s);
+      const sameHost = s.suspendedSessions.some(
+        (item) => item.kind === "remote" && item.hostId === activeViewer.host_id,
+      );
+      const activeDisplayIndex =
+        sameHost && activeViewer.displays[s.activeDisplayIndex] ? s.activeDisplayIndex : 0;
       const nextPod: SuspendedSession = {
-        id: podId,
+        id: `remote-${activeViewer.host_id}`,
         kind: "remote",
         hostId: activeViewer.host_id,
         title: activeViewer.host_name,
-        badge: `远控保活 · 屏${s.activeDisplayIndex + 1}`,
+        badge: `远控保活 · 屏${activeDisplayIndex + 1}`,
         subtitle: `${activeViewer.codec} HW · ${activeViewer.display_width}×${activeViewer.display_height}`,
-        meta: s.liveTelemetry
-          ? `${s.liveTelemetry.rtt_ms.toFixed(1)} ms · ${Math.round(s.liveTelemetry.fps)} fps`
-          : "P2P E2EE",
+        meta:
+          sameHost && s.liveTelemetry
+            ? `${s.liveTelemetry.rtt_ms.toFixed(1)} ms · ${Math.round(s.liveTelemetry.fps)} fps`
+            : "等待遥测",
         sessionInfo: activeViewer,
       };
       return {
         activeViewer,
+        activeDisplayIndex,
+        liveTelemetry: sameHost ? s.liveTelemetry : null,
         selectedHostId: activeViewer.host_id,
-        suspendedSessions: [nextPod, ...s.suspendedSessions.filter((item) => item.id !== podId)],
+        suspendedSessions: [
+          nextPod,
+          ...s.suspendedSessions.filter((item) => item.kind !== "remote"),
+        ],
       };
     }),
 
   suspendActiveViewer: () =>
     set((s) => {
-      if (!s.activeViewer) return {};
-      const podId = `remote-${s.activeViewer.host_id}`;
-      const nextPod: SuspendedSession = {
-        id: podId,
-        kind: "remote",
-        hostId: s.activeViewer.host_id,
-        title: s.activeViewer.host_name,
-        badge: `远控保活 · 屏${s.activeDisplayIndex + 1}`,
-        subtitle: `${s.activeViewer.codec} HW · 后台保活不断连`,
-        meta: s.liveTelemetry
-          ? `${s.liveTelemetry.rtt_ms.toFixed(1)} ms · ${Math.round(s.liveTelemetry.fps)} fps`
-          : "P2P E2EE",
-        sessionInfo: s.activeViewer,
-      };
+      if (!s.activeViewer) return s;
       return {
         activeViewer: null,
-        suspendedSessions: [nextPod, ...s.suspendedSessions.filter((item) => item.id !== podId)],
+        suspendedSessions: s.suspendedSessions.map((item) =>
+          item.kind === "remote"
+            ? {
+                ...item,
+                badge: `远控保活 · 屏${s.activeDisplayIndex + 1}`,
+                subtitle: "后台保活不断连",
+                meta: s.liveTelemetry
+                  ? `${s.liveTelemetry.rtt_ms.toFixed(1)} ms · ${Math.round(s.liveTelemetry.fps)} fps`
+                  : item.meta,
+              }
+            : item,
+        ),
       };
     }),
 
-  disconnectViewerSession: () =>
-    set((s) => {
-      const targetId = s.activeViewer ? `remote-${s.activeViewer.host_id}` : null;
-      return {
-        activeViewer: null,
-        liveTelemetry: null,
-        suspendedSessions: targetId
-          ? s.suspendedSessions.filter((item) => item.id !== targetId)
-          : s.suspendedSessions,
-      };
-    }),
+  resumeViewerSession: (hostId) => {
+    const state = get();
+    const pod = state.suspendedSessions.find(
+      (item) => item.kind === "remote" && item.hostId === hostId,
+    );
+    if (!pod?.sessionInfo) return false;
+    state.setActiveViewer(pod.sessionInfo);
+    return true;
+  },
+
+  disconnectViewerSession: () => set(clearViewer),
 
   upsertSuspendedSession: (item) =>
-    set((s) => ({
-      suspendedSessions: [item, ...s.suspendedSessions.filter((cur) => cur.id !== item.id)],
-    })),
+    set((s) =>
+      item.kind === "remote"
+        ? s
+        : {
+            suspendedSessions: [
+              item,
+              ...s.suspendedSessions.filter((cur) => cur.id !== item.id || cur.kind === "remote"),
+            ],
+          },
+    ),
 
   closeSuspendedSession: (sessionId) =>
     set((s) => {
       const closing = s.suspendedSessions.find((item) => item.id === sessionId);
-      const clearActive = closing?.kind === "remote" && s.activeViewer?.host_id === closing.hostId;
-      return {
-        suspendedSessions: s.suspendedSessions.filter((item) => item.id !== sessionId),
-        activeViewer: clearActive ? null : s.activeViewer,
-        liveTelemetry: clearActive ? null : s.liveTelemetry,
-      };
+      if (closing?.kind === "remote") return clearViewer(s);
+      return { suspendedSessions: s.suspendedSessions.filter((item) => item.id !== sessionId) };
     }),
 
   setLiveTelemetry: (liveTelemetry) => set({ liveTelemetry }),
@@ -307,6 +336,8 @@ export const useAetherStore = create<AetherStoreState>((set) => ({
 
   removeSavedHost: (hostId) =>
     set((s) => {
+      if (s.suspendedSessions.some((item) => item.kind === "remote" && item.hostId === hostId))
+        return s;
       const remaining = s.config.saved_hosts.filter((h) => h.id !== hostId);
       const hostProbes = { ...s.hostProbes };
       delete hostProbes[hostId];
