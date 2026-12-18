@@ -2,9 +2,7 @@ package com.aetherdesk.rn
 
 import android.app.Activity
 import android.content.Intent
-import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -161,12 +159,7 @@ internal class AndroidHost(
                 val manager = checkNotNull(activity.getSystemService(MediaProjectionManager::class.java))
                 requestCode = if (requestCode == 0x3AFF) 0x3A00 else requestCode + 1
                 // Gestures target display coordinates, never a different app behind a shared window.
-                val consent = if (Build.VERSION.SDK_INT >= 34) {
-                    manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-                } else {
-                    manager.createScreenCaptureIntent()
-                }
-                activity.startActivityForResult(consent, requestCode)
+                activity.startActivityForResult(Projection.consentIntent(manager), requestCode)
             } catch (e: Exception) {
                 stop(e.message ?: "无法申请屏幕共享")
             }

@@ -90,6 +90,7 @@ export default function MobileConnectScreen() {
       onHostProbe: (probe) => upsertHostProbe(probe),
       onViewerConnected: (session) => {
         setViewerError(null);
+        setPairNotice(null);
         setActiveViewer(session);
       },
       onViewerTelemetry: (telemetry) => setLiveTelemetry(telemetry),
@@ -128,7 +129,7 @@ export default function MobileConnectScreen() {
           .discoverAgents()
           .then((hub) => setAgentHubSnapshot(hub))
           .catch(() => undefined);
-        void bridge.probeHosts?.();
+        void bridge.probeHosts?.().catch(() => undefined);
         void bridge
           .checkForUpdate?.()
           .then((res) => setUpdateInfo(res))
@@ -213,11 +214,17 @@ export default function MobileConnectScreen() {
   const hostOnline = hostStatus.state === "listening" || hostStatus.state === "connected";
   const remotePod = suspendedSessions.find((s) => s.kind === "remote");
 
+  const connectedId = remotePod?.sessionInfo?.host_id;
+  const previewConnected = !!connectedId && previewHost?.id === connectedId;
+
   const handleProbeAll = async () => {
     setProbing(true);
     try {
       await bridge.saveConfig(config);
-      await bridge.probeHosts?.();
+      setViewerError(null);
+      await bridge.probeHosts?.(true);
+    } catch (error) {
+      setViewerError(error instanceof Error ? error.message : String(error));
     } finally {
       setProbing(false);
     }
@@ -255,6 +262,7 @@ export default function MobileConnectScreen() {
   const handleConnectHost = async (hostId: string) => {
     const target = savedHosts.find((h) => h.id === hostId);
     if (!target || connectingHostId) return;
+    setPairNotice(null);
     if (remotePod?.hostId === hostId && remotePod.sessionInfo) {
       useAetherStore.getState().resumeViewerSession(remotePod.hostId);
       return;
@@ -299,7 +307,7 @@ export default function MobileConnectScreen() {
   };
 
   return (
-    <SafeAreaView edges={["top", "left", "right"]} className="bg-ad-bg flex-1">
+    <SafeAreaView edges={["top", "left", "right"]} style={{ flex: 1 }} className="bg-ad-bg">
       {activeViewer ? (
         <View className="flex-1 p-[12px]">
           <MobileImmersiveRemote
@@ -492,6 +500,7 @@ export default function MobileConnectScreen() {
                 size="sm"
                 variant="primary"
                 onPress={() => {
+                  setPairNotice(null);
                   if (remotePod.sessionInfo) {
                     useAetherStore.getState().resumeViewerSession(remotePod.hostId);
                   } else {
@@ -584,11 +593,13 @@ export default function MobileConnectScreen() {
                         {previewHost.label}
                       </Text>
                       <Text className="text-ad-muted mt-[2px] text-[11px]" numberOfLines={2}>
-                        {previewMeta.online
-                          ? `${previewMeta.pathLabel} · ${previewMeta.rttMs !== null ? `${previewMeta.rttMs.toFixed(1)} ms` : "直连就绪"} · ${previewHasOv ? "单机覆写" : "默认画质"}`
-                          : previewHost.direct_addr
-                            ? `未收到探测心跳 · ${previewHost.direct_addr}`
-                            : "当前离线待机"}
+                        {previewConnected
+                          ? "已连接 · 后台保持"
+                          : previewMeta.online
+                            ? `${previewMeta.pathLabel} · ${previewMeta.rttMs !== null ? `${previewMeta.rttMs.toFixed(1)} ms` : "直连就绪"} · ${previewHasOv ? "单机覆写" : "默认画质"}`
+                            : previewHost.direct_addr
+                              ? `未收到探测心跳 · ${previewHost.direct_addr}`
+                              : "尚未确认在线状态"}
                       </Text>
                     </View>
                     <Button
@@ -610,29 +621,39 @@ export default function MobileConnectScreen() {
                         className="min-w-0 flex-1 text-[11px] font-medium text-sky-300"
                         numberOfLines={1}
                       >
-                        {previewMeta.primaryDisplay}
+                        {previewConnected ? remotePod?.badge : previewMeta.primaryDisplay}
                       </Text>
                       <Chip
                         size="sm"
                         variant="soft"
-                        color={previewMeta.online ? "success" : "default"}
-                        className={previewMeta.online ? "bg-emerald-500/20" : "bg-white/10"}
+                        color={previewConnected || previewMeta.online ? "success" : "default"}
+                        className={
+                          previewConnected || previewMeta.online
+                            ? "bg-emerald-500/20"
+                            : "bg-white/10"
+                        }
                       >
                         <Chip.Label
                           className={
-                            previewMeta.online
+                            previewConnected || previewMeta.online
                               ? "text-[10.5px] text-emerald-300"
                               : "text-[10.5px] text-slate-300"
                           }
                         >
-                          {previewMeta.online ? `${previewMeta.fps} fps` : "待机"}
+                          {previewConnected
+                            ? "已连接"
+                            : previewMeta.online
+                              ? `${previewMeta.fps} fps`
+                              : "未确认"}
                         </Chip.Label>
                       </Chip>
                     </View>
                     <Text className="text-[11px] text-slate-300">
-                      {previewMeta.online
-                        ? `${previewMeta.codecLabel} · 实时未连接缩略预览`
-                        : "设备当前休眠，上线后可随时直连"}
+                      {previewConnected
+                        ? remotePod?.meta
+                        : previewMeta.online
+                          ? `${previewMeta.codecLabel} · 实时未连接缩略预览`
+                          : "未确认在线状态，可尝试连接"}
                     </Text>
                   </View>
 
@@ -640,7 +661,8 @@ export default function MobileConnectScreen() {
                     variant="primary"
                     size="lg"
                     isDisabled={
-                      connectingHostId !== null || (!previewMeta.online && !nativeRuntime)
+                      connectingHostId !== null ||
+                      (!previewConnected && !previewMeta.online && !nativeRuntime)
                     }
                     onPress={() => void handleConnectHost(previewHost.id)}
                     className="h-[48px] w-full flex-row items-center justify-center gap-[6px] rounded-[11px]"
@@ -649,11 +671,13 @@ export default function MobileConnectScreen() {
                     <Button.Label>
                       {connectingHostId === previewHost.id
                         ? "正在加密连接…"
-                        : previewMeta.online
-                          ? `全屏远控（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
-                          : nativeRuntime
-                            ? `尝试直连（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
-                            : "设备离线"}
+                        : previewConnected
+                          ? "继续"
+                          : previewMeta.online
+                            ? `全屏远控（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
+                            : nativeRuntime
+                              ? `尝试直连（${previewEff.quality_preset === "CodingSharp" ? "锐利" : previewEff.quality_preset === "Smooth" ? "流畅" : "省流"}）`
+                              : "设备离线"}
                     </Button.Label>
                   </Button>
                 </Card>
@@ -707,6 +731,7 @@ export default function MobileConnectScreen() {
                   <ListGroup className="border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border">
                     {savedHosts.map((host, idx) => {
                       const meta = getMobileHostMeta(host, agentHub, hostProbes);
+                      const connected = host.id === connectedId;
                       const isPreviewing = host.id === previewHost?.id;
                       const isConnecting = connectingHostId === host.id;
                       return (
@@ -723,7 +748,7 @@ export default function MobileConnectScreen() {
                             <ListGroup.ItemPrefix>
                               <View
                                 className={
-                                  meta.online
+                                  connected || meta.online
                                     ? "bg-ad-success h-[7px] w-[7px] rounded-full"
                                     : "bg-ad-meta h-[7px] w-[7px] rounded-full"
                                 }
@@ -747,22 +772,30 @@ export default function MobileConnectScreen() {
                                 className="text-ad-muted text-[10.5px]"
                                 numberOfLines={1}
                               >
-                                {meta.online
-                                  ? `${meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "在线"} · ${host.last_os || "Desktop"}`
-                                  : host.direct_addr || "离线待机"}
+                                {connected
+                                  ? "已连接 · 后台保持"
+                                  : meta.online
+                                    ? `${meta.rttMs !== null ? `${meta.rttMs.toFixed(1)} ms` : "在线"} · ${host.last_os || "Desktop"}`
+                                    : host.direct_addr || "未确认在线状态"}
                               </ListGroup.ItemDescription>
                             </ListGroup.ItemContent>
                             <ListGroup.ItemSuffix className="shrink-0 flex-row items-center gap-[8px]">
-                              {meta.online || nativeRuntime ? (
+                              {connected || meta.online || nativeRuntime ? (
                                 <Button
                                   size="sm"
-                                  variant={meta.online ? "primary" : "secondary"}
+                                  variant={connected || meta.online ? "primary" : "secondary"}
                                   isDisabled={connectingHostId !== null}
                                   onPress={() => void handleConnectHost(host.id)}
                                   className="h-[32px] rounded-[8px] px-[12px]"
                                 >
                                   <Button.Label>
-                                    {isConnecting ? "连接中" : meta.online ? "连接" : "直连"}
+                                    {isConnecting
+                                      ? "连接中"
+                                      : connected
+                                        ? "继续"
+                                        : meta.online
+                                          ? "连接"
+                                          : "直连"}
                                   </Button.Label>
                                 </Button>
                               ) : (

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_core::audit::{
@@ -36,6 +36,7 @@ use aether_core::protocol::media::{
 };
 use aether_core::protocol::tunnel::{
     ExecEvent, ExecRequest, PtyOpenRequest, PtyServerMessage, TunnelCapabilities,
+    TunnelPingRequest, TunnelPingResponse, TunnelStreamKind,
 };
 use aether_core::protocol::wire::{
     decode_datagram_payload, DatagramHeader, DatagramKind, PingProbePayload,
@@ -46,14 +47,14 @@ use aether_core::transport::direct_p2p::DirectPunchPrepared;
 use aether_core::transport::fec::{FecFrameDescriptor, FecReassembler, ReassembleOutcome};
 use aether_core::transport::identity::{load_or_generate_secret_key, parse_endpoint_id};
 use aether_core::transport::iroh_backend::{
-    is_terminal_peer_close, read_uni_channel, AetherConnection, AetherEndpoint,
-    DesktopSessionState, IncomingUniChannel,
+    is_terminal_peer_close, read_framed_message, read_uni_channel, write_framed_message,
+    AetherConnection, AetherEndpoint, DesktopSessionState, IncomingUniChannel,
 };
 use aether_core::transport::session::TransportConfig;
 use aether_core::transport::{EndpointAddr, RelayUrl, SecretKey, TransportError};
 use aether_core::tunnel::{
-    contains_dsr_cursor_query, serve_tunnel_connection, strip_ansi_escapes, ActiveLocalForward,
-    ActiveReverseForward, PtyClientWriter, TunnelClient, TunnelHostContext,
+    contains_dsr_cursor_query, strip_ansi_escapes, ActiveLocalForward, ActiveReverseForward,
+    PtyClientWriter, TunnelClient,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -952,7 +953,12 @@ impl AetherMobileCore {
             transport,
             prevent_sleep: false,
             enable_virtual_display: false,
-            tunnel_capabilities: TunnelCapabilities::default(),
+            tunnel_capabilities: TunnelCapabilities {
+                allow_port_forward: false,
+                allow_lan_forward_targets: false,
+                allow_remote_terminal: false,
+                allow_file_transfer: false,
+            },
         };
         let (stop_tx, stop_rx) = watch::channel(false);
         let shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>> = Arc::new(Mutex::new(None));
@@ -1217,6 +1223,34 @@ where
     }
 }
 
+// Desktop authorization permits liveness checks only. Never dispatch these streams
+// to the general tunnel service, including future operations introduced there.
+async fn serve_mobile_probes(conn: &AetherConnection, device_name: &str) {
+    while let Ok((mut send, mut recv)) = conn.accept_raw_bi().await {
+        let probe = async {
+            let mut tag = [0];
+            if recv.read_exact(&mut tag).await.is_err() || tag[0] != TunnelStreamKind::Ping as u8 {
+                return;
+            }
+            // The only payload is a single u64 timestamp.
+            let Ok(Some(request)) = read_framed_message::<TunnelPingRequest>(&mut recv, 16).await
+            else {
+                return;
+            };
+            let reply = TunnelPingResponse {
+                echoed_client_unix_us: request.client_unix_us,
+                host_unix_us: now_us(),
+                device_name: device_name.to_owned(),
+                os: mobile_os_kind(),
+                privacy_active: false,
+            };
+            let _ = write_framed_message(&mut send, &reply).await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(6), probe).await;
+        let _ = send.finish();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_mobile_host_loop(
     pool: Arc<EndpointPool>,
@@ -1259,13 +1293,7 @@ async fn run_mobile_host_loop(
         },
     );
 
-    let tunnel_ctx = TunnelHostContext::new(
-        host_cfg.device_name.clone(),
-        Arc::new(RwLock::new(host_cfg.tunnel_capabilities)),
-        None,
-    );
     let desktop_gate = Arc::new(tokio::sync::Mutex::new(()));
-    let mut active_desktop_stop: Option<watch::Sender<DesktopSessionState>> = None;
     // The listener may be stopped while outbound windows still own this endpoint.
     let mut inbound = tokio::task::JoinSet::new();
     let (host_lifetime, _) = watch::channel(());
@@ -1290,39 +1318,33 @@ async fn run_mobile_host_loop(
         if conn.is_tunnel() {
             // The capture callbacks identify the desktop controller. Concurrent tunnel
             // probes must never replace that identity between peer and capture callbacks.
-            let ctx_c = tunnel_ctx.clone();
+            let name = host_cfg.device_name.clone();
             let mut shutdown = host_lifetime.subscribe();
             inbound.spawn(async move {
                 tokio::select! {
-                    _ = serve_tunnel_connection(conn.clone(), ctx_c) => {},
+                    _ = serve_mobile_probes(&conn, &name) => {},
                     _ = shutdown.changed() => conn.close(0, b"mobile host stopped"),
                 }
             });
             continue;
         }
 
-        if let Some(prev) = active_desktop_stop.take() {
-            let _ = prev.send_if_modified(DesktopSessionState::replace_if_running);
-        }
-        let (sess_stop_tx, sess_stop_rx) = watch::channel(DesktopSessionState::Running);
-        if let Ok(mut g) = active_peer_stop.lock() {
-            *g = Some(sess_stop_tx.clone());
-        }
-        active_desktop_stop = Some(sess_stop_tx);
-
+        let shutdown = host_lifetime.subscribe();
+        let active = Arc::clone(&active_peer_stop);
         let gate_c = Arc::clone(&desktop_gate);
         let cfg_c = host_cfg.clone();
         let video_slot = Arc::clone(&active_video_tx);
         let input_flag = Arc::clone(&input_enabled);
         let cb_c = Arc::clone(&cb);
         inbound.spawn(async move {
-            let _guard = gate_c.lock().await;
             run_mobile_desktop_host_session(
                 conn,
                 cfg_c,
                 screen_w,
                 screen_h,
-                sess_stop_rx,
+                shutdown,
+                active,
+                gate_c,
                 video_slot,
                 input_flag,
                 relay_online,
@@ -1332,14 +1354,16 @@ async fn run_mobile_host_loop(
         });
     }
 
-    if let Some(prev) = active_desktop_stop.take() {
-        let _ = prev.send(DesktopSessionState::Stopped);
+    drop(host_lifetime);
+    if let Ok(mut active) = active_peer_stop.lock() {
+        if let Some(prev) = active.take() {
+            let _ = prev.send(DesktopSessionState::Stopped);
+        }
     }
     if let Ok(mut g) = shared_endpoint.lock() {
         *g = None;
     }
     endpoint.set_allowed_peer_ids(Vec::new());
-    drop(host_lifetime);
     let drained = tokio::time::timeout(Duration::from_secs(5), async {
         while inbound.join_next().await.is_some() {}
     })
@@ -1381,7 +1405,9 @@ async fn run_mobile_desktop_host_session(
     host_cfg: HostConfig,
     screen_w: u32,
     screen_h: u32,
-    mut stop_rx: watch::Receiver<DesktopSessionState>,
+    mut shutdown: watch::Receiver<()>,
+    active_peer_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
+    desktop_gate: Arc<tokio::sync::Mutex<()>>,
     active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
     input_enabled: Arc<AtomicBool>,
     relay_online: bool,
@@ -1405,9 +1431,12 @@ async fn run_mobile_desktop_host_session(
     };
     let session = tokio::select! {
         biased;
-        _ = stop_rx.changed() => {
-            let state = *stop_rx.borrow();
-            conn.close(state.close_code(), b"mobile host session ended");
+        _ = shutdown.changed() => {
+            conn.close(0, b"mobile host stopped");
+            return;
+        }
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            conn.close(1, b"desktop handshake timeout");
             return;
         }
         result = host_perform_handshake(&conn, &host_cfg, &host_caps, vec![display], None) => match result {
@@ -1420,6 +1449,27 @@ async fn run_mobile_desktop_host_session(
         },
     };
 
+    // A successful desktop handshake is required before taking ownership. Serialize
+    // the swap with host shutdown, then wait for all old capture/input callbacks.
+    let (stop_tx, mut stop_rx) = watch::channel(DesktopSessionState::Running);
+    {
+        let Ok(mut active) = active_peer_stop.lock() else {
+            return;
+        };
+        if shutdown.has_changed().is_err() {
+            conn.close(0, b"mobile host stopped");
+            return;
+        }
+        if let Some(prev) = active.replace(stop_tx) {
+            prev.send_if_modified(DesktopSessionState::replace_if_running);
+        }
+    }
+    let _guard = desktop_gate.lock().await;
+    let state = *stop_rx.borrow();
+    if state != DesktopSessionState::Running {
+        conn.close(state.close_code(), b"mobile host session ended");
+        return;
+    }
     let peer_id = conn.remote_id().to_string();
     let client_name = session.client_device_name.clone();
     let client_os = os_kind_label(session.client_os);
@@ -3301,9 +3351,42 @@ mod tests {
                     first.endpoint_id().to_string()
                 );
                 assert_eq!(events.recv().await.unwrap(), "start");
-                let tunnel = TunnelClient::new(second.connect_tunnel(addr.clone()).await.unwrap());
+                let probe = second.connect_tunnel(addr.clone()).await.unwrap();
+                // Send only the operation tag. Denial must precede reading a body or
+                // invoking any file, terminal, forwarding or Agent Hub operation.
+                for kind in [
+                    TunnelStreamKind::Exec,
+                    TunnelStreamKind::PtyShell,
+                    TunnelStreamKind::FilePush,
+                    TunnelStreamKind::FilePull,
+                    TunnelStreamKind::FsList,
+                    TunnelStreamKind::TcpForward,
+                    TunnelStreamKind::AgentRpc,
+                ] {
+                    let (mut send, mut recv) = probe.open_raw_bi().await.unwrap();
+                    send.write_all(&[kind as u8]).await.unwrap();
+                    assert_eq!(recv.read(&mut [0]).await.unwrap(), None, "{kind:?}");
+                }
+                let tunnel = TunnelClient::new(probe);
+                tunnel.ping().await.unwrap();
+                let info_denied = tunnel.info().await.is_err();
+                let version_denied = tunnel.version().await.is_err();
                 tunnel.ping().await.unwrap();
                 tunnel.close();
+                let rejected = second.connect(addr.clone()).await.unwrap();
+                let mut invalid = rejected.open_control_stream().await.unwrap();
+                invalid
+                    .send(&ControlMessage::SetInputMode {
+                        relative_mouse: false,
+                        view_only: true,
+                    })
+                    .await
+                    .unwrap();
+                rejected.closed().await;
+                assert!(
+                    info_denied && version_denied,
+                    "desktop grants must only allow ping"
+                );
                 let mut input = conn.open_reliable_input_stream().await.unwrap();
                 input
                     .send(&ReliableInputEvent::Key {

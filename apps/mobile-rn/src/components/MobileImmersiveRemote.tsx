@@ -67,7 +67,7 @@ export function MobileImmersiveRemote({
   return (
     <View className="flex-1 gap-[10px]">
       {/* Always-Dark Native Video Surface + Floating Pill Top Controls */}
-      <View className="relative min-h-[380px] flex-1 overflow-hidden rounded-[16px] border border-white/15 bg-[#08101e]">
+      <View className="relative min-h-0 flex-1 overflow-hidden rounded-[16px] border border-white/15 bg-[#08101e]">
         <View className="flex-1" pointerEvents={viewOnly ? "none" : "auto"}>
           <NativeVideoCanvas sessionHostName={viewer.host_name} touchMode={mobileTouchMode} />
         </View>

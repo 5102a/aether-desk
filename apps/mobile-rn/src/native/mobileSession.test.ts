@@ -9,6 +9,7 @@ const native = vi.hoisted(() => ({
   selectDisplay: vi.fn().mockResolvedValue(false),
   setViewOnly: vi.fn().mockResolvedValue(false),
   startHost: vi.fn(),
+  probeHost: vi.fn(),
   request: vi.fn().mockResolvedValue("denied"),
   check: vi.fn().mockResolvedValue(false),
   toast: vi.fn(),
@@ -128,5 +129,30 @@ it("requests Android 17 LAN access for local viewers and hosting only, with rela
   native.check.mockResolvedValue(true);
   await bridge.startHost();
   expect(native.request).toHaveBeenCalledTimes(4);
+  native.platform.Version = 36;
+});
+
+it("skips blocked LAN probes in background and requests once on manual refresh", async () => {
+  native.platform.Version = 37;
+  native.check.mockResolvedValue(false);
+  native.request.mockClear();
+  await bridge.saveConfig(
+    DeskAppConfigSchema.parse({
+      saved_hosts: [
+        { id: "local", label: "LAN", direct_addr: "192.168.1.3:1234" },
+        { id: "public", label: "WAN", direct_addr: "203.0.113.20:1234" },
+      ],
+    }),
+  );
+  await bridge.probeHosts?.();
+  expect(native.request).not.toHaveBeenCalled();
+  expect(native.probeHost).toHaveBeenCalledTimes(1);
+  expect(native.probeHost.mock.lastCall?.[0]).toBe("public");
+  await expect(bridge.probeHosts?.(true)).rejects.toThrow(/局域网/);
+  expect(native.request).toHaveBeenCalledTimes(1);
+  expect(native.probeHost).toHaveBeenCalledTimes(2);
+  native.request.mockResolvedValueOnce("granted");
+  await bridge.probeHosts?.(true);
+  expect(native.probeHost).toHaveBeenCalledWith("local", "192.168.1.3:1234", "", "");
   native.platform.Version = 36;
 });

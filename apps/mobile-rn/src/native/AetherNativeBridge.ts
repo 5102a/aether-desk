@@ -53,12 +53,13 @@ function isLocalAddress(address: string) {
   );
 }
 
-async function allowLocalNetwork(relayUrl: string) {
+async function allowLocalNetwork(relayUrl: string, interactive = true) {
   if (Platform.OS !== "android" || Number(Platform.Version) < 37) return true;
   const permission = "android.permission.ACCESS_LOCAL_NETWORK" as Parameters<
     typeof PermissionsAndroid.check
   >[0];
   if (await PermissionsAndroid.check(permission)) return true;
+  if (!interactive) return false;
   if ((await PermissionsAndroid.request(permission)) === PermissionsAndroid.RESULTS.GRANTED)
     return true;
   if (relayUrl.trim() && !isLocalAddress(relayUrl)) {
@@ -271,7 +272,7 @@ export function getMobileHostMeta(
       codecLabel: "HEVC HW",
       primaryDisplay: probe.online
         ? `屏 1 · ${probe.os || host.last_os || "Desktop"}`
-        : "屏 1 · 离线待机",
+        : "屏 1 · 未收到心跳",
     };
   }
 
@@ -370,14 +371,18 @@ export function createDemoMobileSavedHosts(): SavedHost[] {
   ];
 }
 
-let sharedNativeBridge: RuntimeBridge | null = null;
+interface MobileRuntimeBridge extends RuntimeBridge {
+  probeHosts?(interactive?: boolean): Promise<void>;
+}
+
+let sharedNativeBridge: MobileRuntimeBridge | null = null;
 let sharedFallbackBridge: RuntimeBridge | null = null;
 
-export function getMobileRuntimeBridge(): RuntimeBridge {
+export function getMobileRuntimeBridge(): MobileRuntimeBridge {
   return createMobileRuntimeBridge();
 }
 
-export function createMobileRuntimeBridge(): RuntimeBridge {
+export function createMobileRuntimeBridge(): MobileRuntimeBridge {
   const nativeMod = getNativeModule();
 
   if (nativeMod) {
@@ -444,12 +449,18 @@ export function createMobileRuntimeBridge(): RuntimeBridge {
         pendingSave = save.catch(() => undefined);
         await save;
       },
-      async probeHosts() {
+      async probeHosts(interactive = false) {
         const hosts = cachedConfig.saved_hosts;
         const relayUrl = cachedConfig.relay_url ?? "";
-        await Promise.allSettled(
-          hosts.map((h) => nativeMod.probeHost(h.id, h.direct_addr ?? "", relayUrl, "")),
-        );
+        const needsLan = (host: SavedHost) => isLocalAddress(host.direct_addr || relayUrl);
+        const probe = (host: SavedHost) =>
+          nativeMod.probeHost(host.id, host.direct_addr ?? "", relayUrl, "");
+        const publicChecks = Promise.allSettled(hosts.filter((h) => !needsLan(h)).map(probe));
+        const local = hosts.filter(needsLan);
+        if (local.length && (await allowLocalNetwork("", interactive))) {
+          await Promise.allSettled(local.map(probe));
+        }
+        await publicChecks;
       },
       async startHost(): Promise<HostStatus> {
         let peers = cachedConfig.allowed_peers.map((p) => p.id);

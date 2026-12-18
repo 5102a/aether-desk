@@ -29,6 +29,7 @@ import com.aetherdesk.ffi.parsePairUri
 import com.aetherdesk.ffi.virtualShortcutHidSequence
 import com.aetherdesk.host.AetherAccessibilityService
 import com.aetherdesk.host.AetherHostProjectionService
+import com.aetherdesk.host.CaptureGeometry
 import com.aetherdesk.video.HardwareVideoDecoder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -85,6 +86,7 @@ class AetherAppState(private val context: Context) {
     var hostUiState by mutableStateOf(MobileHostUiState())
         private set
     private var hostSession: MobileHostSession? = null
+    private var hostScreen: CaptureGeometry? = null
 
     val toasts = mutableStateListOf<ToastMessage>()
 
@@ -1027,6 +1029,18 @@ class AetherAppState(private val context: Context) {
     }
 
     fun onProjectionGranted(resultCode: Int, data: Intent) {
+        AetherHostProjectionService.onProjectionChanged = { width, height ->
+            if (width == 0 || height == 0) {
+                stopMobileHost(silent = true, stopProjection = false)
+                AetherHostProjectionService.onProjectionChanged = null
+            } else {
+                if (hostScreen?.encodedWidth != width || hostScreen?.encodedHeight != height) {
+                    startMobileHost(silent = true)
+                }
+                refreshHostPermissionsState()
+                showToast("已开启手机屏幕共享，电脑端可实时查看", ToastTone.SUCCESS)
+            }
+        }
         val intent = Intent(context, AetherHostProjectionService::class.java).apply {
             action = AetherHostProjectionService.ACTION_START
             putExtra(AetherHostProjectionService.EXTRA_RESULT_CODE, resultCode)
@@ -1037,14 +1051,9 @@ class AetherAppState(private val context: Context) {
         } else {
             context.startService(intent)
         }
-        hostUiState = hostUiState.copy(projectionActive = true)
-        if (hostSession == null) {
-            startMobileHost(silent = true)
-        }
-        showToast("已开启手机屏幕共享，电脑端可实时查看", ToastTone.SUCCESS)
     }
 
-    private var hostSessionGen: Long = 0L
+    @Volatile private var hostSessionGen: Long = 0L
 
     fun startMobileHost(silent: Boolean = false) {
         stopMobileHost(silent = true, stopProjection = false)
@@ -1054,10 +1063,10 @@ class AetherAppState(private val context: Context) {
             if (!silent) showToast("请先添加一台信任电脑后再开启被控", ToastTone.WARNING)
             return
         }
-        val dm = context.resources.displayMetrics
-        val scale = minOf(1.0f, 720f / dm.widthPixels.coerceAtLeast(1))
-        val w = (((dm.widthPixels * scale).toInt() / 16) * 16).coerceAtLeast(368).toUInt()
-        val h = (((dm.heightPixels * scale).toInt() / 16) * 16).coerceAtLeast(640).toUInt()
+        val screen = AetherHostProjectionService.displayGeometry(context)
+        hostScreen = screen
+        val w = screen.encodedWidth.toUInt()
+        val h = screen.encodedHeight.toUInt()
 
         val cb = object : MobileHostCallback {
             override fun onStatusChanged(running: Boolean, relayOnline: Boolean, peerName: String?, message: String) {
@@ -1125,10 +1134,12 @@ class AetherAppState(private val context: Context) {
                 pressed: Boolean,
                 deltaY: Float,
             ) {
+                if (gen != hostSessionGen) return
                 AetherAccessibilityService.instance?.handlePointerEvent(kind, normX, normY, button, pressed, deltaY)
             }
 
             override fun onKeyEvent(hidUsage: UShort, pressed: Boolean) {
+                if (gen != hostSessionGen) return
                 AetherAccessibilityService.instance?.handleKeyEvent(hidUsage.toInt(), pressed)
             }
         }
@@ -1144,6 +1155,11 @@ class AetherAppState(private val context: Context) {
                         allowedPeerIds = peers,
                         callback = cb,
                     )
+                }
+                if (gen != hostSessionGen) {
+                    sess.stop()
+                    sess.close()
+                    return@launch
                 }
                 hostSession = sess
                 AetherHostProjectionService.frameSink = { codec, isKey, ptsUs, bytes ->
@@ -1161,7 +1177,9 @@ class AetherAppState(private val context: Context) {
         AetherHostProjectionService.frameSink = null
         hostSession?.stop()
         hostSession = null
+        hostScreen = null
         if (stopProjection) {
+            AetherHostProjectionService.onProjectionChanged = null
             val stopIntent = Intent(context, AetherHostProjectionService::class.java).apply {
                 action = AetherHostProjectionService.ACTION_STOP
             }

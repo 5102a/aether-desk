@@ -41,7 +41,62 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
 
-type ConnectWaiter = Arc<Mutex<Option<oneshot::Sender<Result<UiViewerSessionInfo, String>>>>>;
+type ConnectWaiter = oneshot::Sender<Result<UiViewerSessionInfo, String>>;
+
+// The handle and its waiter must change under one lock. The generation also
+// guards callbacks still in flight after a local disconnect or timeout.
+struct ViewerSlot<H, W> {
+    generation: u64,
+    handle: Option<H>,
+    waiter: Option<W>,
+}
+
+impl<H, W> ViewerSlot<H, W> {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            handle: None,
+            waiter: None,
+        }
+    }
+
+    fn start(
+        &mut self,
+        waiter: W,
+        launch: impl FnOnce(u64) -> Result<H, String>,
+    ) -> Result<u64, String> {
+        if self.handle.is_some() {
+            return Err("已有远控会话或正在连接，请先断开".to_string());
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.handle = Some(launch(self.generation)?);
+        self.waiter = Some(waiter);
+        Ok(self.generation)
+    }
+
+    fn current(&self, generation: u64) -> Option<&H> {
+        self.handle
+            .as_ref()
+            .filter(|_| self.generation == generation)
+    }
+
+    fn finish(&mut self, generation: u64) -> Option<(H, Option<W>)> {
+        self.current(generation)?;
+        Some((self.handle.take()?, self.waiter.take()))
+    }
+}
+
+type DesktopViewer = ViewerSlot<ViewerSessionHandle, ConnectWaiter>;
+
+fn stop_viewer(viewer: &mut DesktopViewer, generation: u64) {
+    if let Some((handle, waiter)) = viewer.finish(generation) {
+        if let Some(tx) = waiter {
+            let _ = tx.send(Err("已取消连接".to_string()));
+        }
+        let _ = handle.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
+        handle.disconnect();
+    }
+}
 
 struct DesktopBridgeState {
     config_path: PathBuf,
@@ -53,8 +108,7 @@ struct DesktopBridgeState {
     agent_gateway: Mutex<Option<AgentHubGatewayHandle>>,
     host_handle: Mutex<Option<HostHandle>>,
     host_status: Mutex<HostStatus>,
-    viewer_handle: Mutex<Option<ViewerSessionHandle>>,
-    connect_waiter: ConnectWaiter,
+    viewer: Mutex<DesktopViewer>,
     telemetry_history: Mutex<TelemetryHistory>,
     recent_logs: Mutex<Vec<String>>,
 }
@@ -486,38 +540,22 @@ fn encode_rgba_ipc_frame(handle: NativeFrameHandle) -> Option<Vec<u8>> {
     }
 }
 
-fn tauri_event_sender(app: AppHandle) -> RuntimeEventSender {
+fn viewer_event_sender(app: AppHandle, generation: u64) -> RuntimeEventSender {
     RuntimeEventSender::from_fn(move |event| {
         let state = app.state::<DesktopBridgeState>();
+        let Ok(mut viewer) = state.viewer.lock() else {
+            return false;
+        };
+        if viewer.current(generation).is_none() {
+            return false;
+        }
         match event {
-            RuntimeEvent::HostStateChanged(status) => {
-                if let Ok(mut guard) = state.host_status.lock() {
-                    *guard = status.clone();
-                }
-                if matches!(status, HostStatus::Listening { .. }) {
-                    if let Ok(hguard) = state.host_handle.lock() {
-                        if let Some(ep) = hguard.as_ref().and_then(|h| h.shared_endpoint()) {
-                            state.agent_hub.set_shared_endpoint(Some(ep));
-                        }
-                    }
-                }
-                let ui_status = UiHostStatus::from(&status);
-                app.emit("aether://host-status", &ui_status).is_ok()
-            }
-            RuntimeEvent::HostLog(line) => {
-                if let Ok(mut logs) = state.recent_logs.lock() {
-                    if logs.len() >= 500 {
-                        logs.remove(0);
-                    }
-                    logs.push(line.clone());
-                }
-                app.emit("aether://host-log", &line).is_ok()
-            }
             RuntimeEvent::ViewerConnected(info) => {
                 let ui_info = UiViewerSessionInfo::from(&info);
-                if let Ok(mut w) = state.connect_waiter.lock() {
-                    if let Some(tx) = w.take() {
-                        let _ = tx.send(Ok(ui_info.clone()));
+                if let Some(tx) = viewer.waiter.take() {
+                    if tx.send(Ok(ui_info.clone())).is_err() {
+                        stop_viewer(&mut viewer, generation);
+                        return false;
                     }
                 }
                 app.emit("aether://viewer-connected", &ui_info).is_ok()
@@ -546,15 +584,42 @@ fn tauri_event_sender(app: AppHandle) -> RuntimeEventSender {
                 )
                 .is_ok(),
             RuntimeEvent::ViewerDisconnected(reason) => {
-                if let Ok(mut guard) = state.viewer_handle.lock() {
-                    *guard = None;
-                }
-                if let Ok(mut w) = state.connect_waiter.lock() {
-                    if let Some(tx) = w.take() {
-                        let _ = tx.send(Err(reason.clone()));
-                    }
+                if let Some((_, Some(tx))) = viewer.finish(generation) {
+                    let _ = tx.send(Err(reason.clone()));
                 }
                 app.emit("aether://viewer-disconnected", &reason).is_ok()
+            }
+            _ => true,
+        }
+    })
+}
+
+fn tauri_event_sender(app: AppHandle) -> RuntimeEventSender {
+    RuntimeEventSender::from_fn(move |event| {
+        let state = app.state::<DesktopBridgeState>();
+        match event {
+            RuntimeEvent::HostStateChanged(status) => {
+                if let Ok(mut guard) = state.host_status.lock() {
+                    *guard = status.clone();
+                }
+                if matches!(status, HostStatus::Listening { .. }) {
+                    if let Ok(hguard) = state.host_handle.lock() {
+                        if let Some(ep) = hguard.as_ref().and_then(|h| h.shared_endpoint()) {
+                            state.agent_hub.set_shared_endpoint(Some(ep));
+                        }
+                    }
+                }
+                let ui_status = UiHostStatus::from(&status);
+                app.emit("aether://host-status", &ui_status).is_ok()
+            }
+            RuntimeEvent::HostLog(line) => {
+                if let Ok(mut logs) = state.recent_logs.lock() {
+                    if logs.len() >= 500 {
+                        logs.remove(0);
+                    }
+                    logs.push(line.clone());
+                }
+                app.emit("aether://host-log", &line).is_ok()
             }
             RuntimeEvent::HostOnlineProbeResult {
                 id,
@@ -749,14 +814,6 @@ async fn connect_viewer_command(
     app: AppHandle,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<UiViewerSessionInfo, String> {
-    // Cleanly close any prior viewer session first.
-    if let Ok(mut guard) = state.viewer_handle.lock() {
-        if let Some(prev) = guard.take() {
-            let _ = prev.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
-            prev.disconnect();
-        }
-    }
-
     let mut cfg = AppConfig::load_or_default(&state.config_path);
     let saved_ov = cfg
         .saved_hosts
@@ -797,79 +854,78 @@ async fn connect_viewer_command(
         .and_then(|g| g.as_ref().and_then(|h| h.shared_endpoint()));
 
     let (tx, rx) = oneshot::channel();
-    if let Ok(mut w) = state.connect_waiter.lock() {
-        *w = Some(tx);
-    }
-
     let rt = tokio::runtime::Handle::current();
-    let handle = start_viewer_session(
-        &rt,
-        state.secret_key.clone(),
-        shared_ep,
-        cfg,
-        host_id,
-        resolved_direct,
-        tauri_event_sender(app),
-    )
-    .map_err(|e| {
-        if let Ok(mut w) = state.connect_waiter.lock() {
-            *w = None;
-        }
-        e.to_string()
-    })?;
-
-    if let Ok(mut guard) = state.viewer_handle.lock() {
-        *guard = Some(handle);
-    }
+    // start_viewer_session only validates and spawns. Publish the handle before
+    // the spawned pipeline can deliver its first event, then unlock before await.
+    let generation = state
+        .viewer
+        .lock()
+        .map_err(|_| "无法读取远控会话状态".to_string())?
+        .start(tx, |generation| {
+            start_viewer_session(
+                &rt,
+                state.secret_key.clone(),
+                shared_ep,
+                cfg,
+                host_id,
+                resolved_direct,
+                viewer_event_sender(app, generation),
+            )
+            .map_err(|e| e.to_string())
+        })?;
 
     // The runtime allows 25s for the initial dial, followed by the application handshake.
-    match tokio::time::timeout(Duration::from_secs(45), rx).await {
+    let outcome = tokio::time::timeout(Duration::from_secs(45), rx).await;
+    let mut viewer = state
+        .viewer
+        .lock()
+        .map_err(|_| "无法读取远控会话状态".to_string())?;
+    match outcome {
         Ok(Ok(Ok(info))) => {
-            if let Ok(guard) = state.viewer_handle.lock() {
-                if let Some(h) = guard.as_ref() {
-                    if effective_ov.view_only == Some(true) {
-                        h.send_control(ControlMessage::SetInputMode {
-                            relative_mouse: false,
-                            view_only: true,
-                        });
-                    }
-                    if let Some(privacy_enabled) = effective_ov.privacy_screen {
-                        h.send_control(ControlMessage::SetPrivacyScreen(PrivacyScreenConfig {
-                            enabled: privacy_enabled,
-                            block_local_input: privacy_enabled,
-                            ..PrivacyScreenConfig::default()
-                        }));
-                    }
-                }
+            let h = viewer
+                .current(generation)
+                .ok_or_else(|| "已取消连接".to_string())?;
+            if effective_ov.view_only == Some(true) {
+                h.send_control(ControlMessage::SetInputMode {
+                    relative_mouse: false,
+                    view_only: true,
+                });
+            }
+            if let Some(privacy_enabled) = effective_ov.privacy_screen {
+                h.send_control(ControlMessage::SetPrivacyScreen(PrivacyScreenConfig {
+                    enabled: privacy_enabled,
+                    block_local_input: privacy_enabled,
+                    ..PrivacyScreenConfig::default()
+                }));
             }
             Ok(info)
         }
         Ok(Ok(Err(reason))) => Err(reason),
-        Ok(Err(_)) => Err("连接握手被取消".to_string()),
-        Err(_) => {
-            if let Ok(mut w) = state.connect_waiter.lock() {
-                *w = None;
+        failed => {
+            stop_viewer(&mut viewer, generation);
+            if failed.is_err() {
+                Err("连接超时，请检查局域网权限、中继设置和被控端白名单".to_string())
+            } else {
+                Err("连接握手被取消".to_string())
             }
-            if let Ok(mut guard) = state.viewer_handle.lock() {
-                if let Some(h) = guard.take() {
-                    h.disconnect();
-                }
-            }
-            Err("连接超时，请检查局域网权限、中继设置和被控端白名单".to_string())
         }
     }
 }
 
 #[tauri::command]
-fn disconnect_viewer_command(state: State<'_, DesktopBridgeState>) -> Result<(), String> {
-    if let Ok(mut w) = state.connect_waiter.lock() {
-        *w = None;
-    }
-    if let Ok(mut guard) = state.viewer_handle.lock() {
-        if let Some(handle) = guard.take() {
-            let _ = handle.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
-            handle.disconnect();
-        }
+fn disconnect_viewer_command(
+    app: AppHandle,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<(), String> {
+    let mut viewer = state
+        .viewer
+        .lock()
+        .map_err(|_| "无法读取远控会话状态".to_string())?;
+    if viewer.handle.is_some() {
+        let generation = viewer.generation;
+        stop_viewer(&mut viewer, generation);
+        // The stopped pipeline’s late event is ignored. Publish once before a new dial.
+        let _ = app.emit("aether://viewer-disconnected", "已主动断开连接");
     }
     Ok(())
 }
@@ -877,10 +933,10 @@ fn disconnect_viewer_command(state: State<'_, DesktopBridgeState>) -> Result<(),
 #[tauri::command]
 fn take_latest_viewer_frame(state: State<'_, DesktopBridgeState>) -> tauri::ipc::Response {
     let frame = state
-        .viewer_handle
+        .viewer
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().and_then(|h| h.take_latest_frame()));
+        .and_then(|g| g.handle.as_ref().and_then(|h| h.take_latest_frame()));
     match frame.and_then(encode_rgba_ipc_frame) {
         Some(bytes) => tauri::ipc::Response::new(bytes),
         None => tauri::ipc::Response::new(Vec::<u8>::new()),
@@ -896,8 +952,8 @@ fn viewer_send_pointer_move(
     dy: i16,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
+    if let Ok(guard) = state.viewer.lock() {
+        if let Some(h) = guard.handle.as_ref() {
             let _ = h.pointer_tx.send(PointerMoveDatagram {
                 point: NormalizedPoint {
                     display_id,
@@ -928,8 +984,8 @@ fn viewer_send_mouse_button(
         "forward" => MouseButton::Forward,
         _ => MouseButton::Left,
     };
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
+    if let Ok(guard) = state.viewer.lock() {
+        if let Some(h) = guard.handle.as_ref() {
             let _ = h.reliable_tx.send(ReliableInputEvent::MouseButton {
                 point: NormalizedPoint {
                     display_id,
@@ -957,8 +1013,8 @@ fn viewer_send_mouse_wheel(
     delta_y: f32,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
+    if let Ok(guard) = state.viewer.lock() {
+        if let Some(h) = guard.handle.as_ref() {
             let _ = h.reliable_tx.send(ReliableInputEvent::MouseWheel {
                 point: NormalizedPoint {
                     display_id,
@@ -980,8 +1036,8 @@ fn viewer_send_key(
     pressed: bool,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
+    if let Ok(guard) = state.viewer.lock() {
+        if let Some(h) = guard.handle.as_ref() {
             let _ = h.reliable_tx.send(ReliableInputEvent::Key {
                 hid_usage,
                 state: if pressed {
@@ -997,8 +1053,8 @@ fn viewer_send_key(
 
 #[tauri::command]
 fn viewer_release_all_keys(state: State<'_, DesktopBridgeState>) -> Result<(), String> {
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
+    if let Ok(guard) = state.viewer.lock() {
+        if let Some(h) = guard.handle.as_ref() {
             let _ = h.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
         }
     }
@@ -1010,8 +1066,8 @@ fn viewer_select_display(
     display_id: u32,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
+    if let Ok(guard) = state.viewer.lock() {
+        if let Some(h) = guard.handle.as_ref() {
             h.send_control(ControlMessage::SelectDisplay { display_id });
             h.send_control(ControlMessage::RequestKeyframe {
                 display_id,
@@ -1042,10 +1098,11 @@ fn viewer_update_overrides(
         pref.enable_clipboard_sync = clip;
     }
     let guard = state
-        .viewer_handle
+        .viewer
         .lock()
         .map_err(|_| "无法读取远控会话状态".to_string())?;
     let h = guard
+        .handle
         .as_ref()
         .filter(|h| !h.reliable_tx.is_closed())
         .ok_or_else(|| "当前未建立远控会话".to_string())?;
@@ -1073,8 +1130,8 @@ fn viewer_send_power_action(
     action: RemotePowerAction,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
+    if let Ok(guard) = state.viewer.lock() {
+        if let Some(h) = guard.handle.as_ref() {
             h.send_control(ControlMessage::PowerAction(action));
             return Ok(());
         }
@@ -1087,8 +1144,8 @@ fn viewer_send_system_shortcut(
     shortcut: SystemShortcut,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    if let Ok(guard) = state.viewer_handle.lock() {
-        if let Some(h) = guard.as_ref() {
+    if let Ok(guard) = state.viewer.lock() {
+        if let Some(h) = guard.handle.as_ref() {
             h.send_control(ControlMessage::SendSystemShortcut(shortcut));
         }
     }
@@ -1392,11 +1449,9 @@ async fn install_update_command(
         "SHA-256 完整性校验与解包完成，正在准备原子替换并重启…",
     );
 
-    if let Ok(mut guard) = state.viewer_handle.lock() {
-        if let Some(prev) = guard.take() {
-            let _ = prev.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
-            prev.disconnect();
-        }
+    if let Ok(mut viewer) = state.viewer.lock() {
+        let generation = viewer.generation;
+        stop_viewer(&mut viewer, generation);
     }
     if let Ok(mut guard) = state.host_handle.lock() {
         if let Some(handle) = guard.take() {
@@ -1453,8 +1508,7 @@ fn main() {
         agent_gateway: Mutex::new(None),
         host_handle: Mutex::new(None),
         host_status: Mutex::new(HostStatus::Stopped),
-        viewer_handle: Mutex::new(None),
-        connect_waiter: Arc::new(Mutex::new(None)),
+        viewer: Mutex::new(DesktopViewer::new()),
         telemetry_history: Mutex::new(TelemetryHistory::default()),
         recent_logs: Mutex::new(Vec::new()),
     };
@@ -1511,4 +1565,47 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running AetherDesk Tauri desktop shell");
+}
+
+#[cfg(test)]
+mod viewer_generation_tests {
+    use super::ViewerSlot;
+
+    #[test]
+    fn duplicate_connect_cannot_replace_pending_or_connected_viewer() {
+        let mut viewer = ViewerSlot::new();
+        let id = viewer
+            .start("first waiter", |_| Ok("first handle"))
+            .unwrap();
+        assert!(viewer
+            .start("second", |_| panic!("duplicate launch"))
+            .is_err());
+        assert_eq!(viewer.waiter.take(), Some("first waiter"));
+        assert!(viewer
+            .start("second", |_| panic!("active session evicted"))
+            .is_err());
+        assert_eq!(viewer.current(id), Some(&"first handle"));
+    }
+
+    #[test]
+    fn late_disconnect_timeout_and_handshake_cannot_touch_new_generation() {
+        let mut viewer = ViewerSlot::new();
+        let old = viewer.start(1, |_| Ok("old")).unwrap();
+        assert_eq!(viewer.finish(old), Some(("old", Some(1))));
+        let new = viewer.start(2, |_| Ok("new")).unwrap();
+        assert!(viewer.current(old).is_none());
+        assert!(viewer.finish(old).is_none());
+        assert_eq!(viewer.current(new), Some(&"new"));
+        assert_eq!(viewer.finish(new), Some(("new", Some(2))));
+        assert!(viewer.finish(new).is_none());
+    }
+
+    #[test]
+    fn startup_error_leaves_no_waiter_and_allows_retry() {
+        let mut viewer = ViewerSlot::new();
+        assert!(viewer.start(1, |_| Err("invalid address".into())).is_err());
+        assert!(viewer.waiter.is_none());
+        let current = viewer.start(2, |_| Ok(7)).unwrap();
+        assert_eq!(viewer.finish(current), Some((7, Some(2))));
+    }
 }

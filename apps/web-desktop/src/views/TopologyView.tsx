@@ -60,7 +60,11 @@ export function TopologyView({ bridge }: TopologyViewProps) {
     setConnecting(true);
     setError("");
     try {
-      const session = await bridge.connectViewer(activeHost.id, activeHost.direct_addr, activeHost.viewer_overrides);
+      const session = await bridge.connectViewer(
+        activeHost.id,
+        activeHost.direct_addr,
+        activeHost.viewer_overrides,
+      );
       setActiveViewer(session);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -291,7 +295,11 @@ export function TopologyView({ bridge }: TopologyViewProps) {
         })}
       </Card>
 
-      {error ? <div role="alert" className="text-ad-danger text-[12px] [overflow-wrap:anywhere]">{error}</div> : null}
+      {error ? (
+        <div role="alert" className="text-ad-danger text-[12px] [overflow-wrap:anywhere]">
+          {error}
+        </div>
+      ) : null}
       {/* Selected Topology Node Quick Action Strip — HeroUI Card + Button */}
       {activeHost && activeMeta ? (
         <Card className="border-ad-border flex-row flex-wrap items-center justify-between gap-[10px] rounded-[14px] border px-[14px] py-[10px]">
@@ -320,11 +328,19 @@ export function TopologyView({ bridge }: TopologyViewProps) {
             size="md"
             variant="primary"
             isPending={connecting}
-            isDisabled={connecting || (remote ? remote.hostId !== activeHost.id : !activeMeta.online)}
+            isDisabled={
+              connecting || (remote ? remote.hostId !== activeHost.id : !activeMeta.online)
+            }
             onPress={() => void handleConnectSelected()}
           >
             <Monitor size={15} weight="regular" />
-            {remote ? (remote.hostId === activeHost.id ? "继续远控" : "请先结束已有会话") : activeMeta.online ? "全屏远控此节点" : "设备离线"}
+            {remote
+              ? remote.hostId === activeHost.id
+                ? "继续远控"
+                : "请先结束已有会话"
+              : activeMeta.online
+                ? "全屏远控此节点"
+                : "设备离线"}
           </Button>
         </Card>
       ) : null}

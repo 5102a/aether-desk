@@ -46,6 +46,7 @@ import com.aetherdesk.data.ToastTone
 import com.aetherdesk.data.TouchInputMode
 import com.aetherdesk.ffi.sdkVersion
 import com.aetherdesk.host.AetherAccessibilityService
+import com.aetherdesk.host.AetherHostProjectionService
 import com.aetherdesk.theme.AetherMonoFont
 import com.aetherdesk.theme.AetherSpacing
 import com.aetherdesk.theme.AetherWeights
@@ -158,7 +159,7 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                         onClick = {
                             val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                            projectionLauncher.launch(mgr.createScreenCaptureIntent())
+                            projectionLauncher.launch(AetherHostProjectionService.consentIntent(mgr))
                         },
                     )
                     SecondaryGlassButton(

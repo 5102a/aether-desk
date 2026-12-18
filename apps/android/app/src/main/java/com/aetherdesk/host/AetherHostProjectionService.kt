@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
@@ -15,20 +16,23 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.media.projection.MediaProjectionConfig
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Display
 import android.view.Surface
+import android.widget.Toast
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Foreground service hosting Android `MediaProjection -> VirtualDisplay -> Hardware MediaCodec (H.264)`
  * screen capture for PC-to-Android remote control.
  */
-class AetherHostProjectionService : Service() {
+class AetherHostProjectionService : Service(), DisplayManager.DisplayListener {
     companion object {
         private const val TAG = "AetherHostProjection"
         private const val CHANNEL_ID = "aether_host_projection"
@@ -52,9 +56,53 @@ class AetherHostProjectionService : Service() {
         @Volatile
         private var instance: AetherHostProjectionService? = null
 
+        fun consentIntent(manager: MediaProjectionManager): Intent =
+            if (Build.VERSION.SDK_INT >= 34) {
+                manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                manager.createScreenCaptureIntent()
+            }
+
+        @Suppress("DEPRECATION")
+        internal fun displayGeometry(context: Context): CaptureGeometry {
+            // Window metrics from the activity can refer to only one half of split screen.
+            val display = checkNotNull(context.getSystemService(DisplayManager::class.java)
+                ?.getDisplay(Display.DEFAULT_DISPLAY))
+            val size = Point()
+            display.getRealSize(size)
+            return CaptureGeometry(size.x, size.y, display.rotation)
+        }
+
+        internal fun inputGeometry(): CaptureGeometry? {
+            val service = instance ?: return null
+            val geometry = service.geometry ?: return null
+            if (!isProjectionReady || !service.fullDisplayConfirmed) return null
+            return geometry.takeIf { service.matchesDisplay() }
+        }
+
         fun requestKeyframe() {
             instance?.forceSyncFrame()
         }
+    }
+
+    @Volatile private var geometry: CaptureGeometry? = null
+    @Volatile private var fullDisplayConfirmed = false
+    private val displays by lazy { getSystemService(Context.DISPLAY_SERVICE) as DisplayManager }
+
+    private fun matchesDisplay() = runCatching { displayGeometry(this) == geometry }.getOrDefault(false)
+
+    override fun onDisplayAdded(displayId: Int) = Unit
+    override fun onDisplayRemoved(displayId: Int) = onDisplayChanged(displayId)
+
+    override fun onDisplayChanged(displayId: Int) {
+        if (displayId == Display.DEFAULT_DISPLAY && geometry != null && !matchesDisplay()) {
+            endForDisplayChange()
+        }
+    }
+
+    private fun endForDisplayChange() {
+        endSharing()
+        Toast.makeText(this, "屏幕方向或共享区域已变化，请重新共享屏幕", Toast.LENGTH_LONG).show()
     }
 
     private var projection: MediaProjection? = null
@@ -138,13 +186,12 @@ class AetherHostProjectionService : Service() {
                 ?: throw IllegalStateException("getMediaProjection returned null")
             projection = mp
 
-            val dm = resources.displayMetrics
-            // Scale to clean even dimensions (~720x1600 max) for ultra-low-latency hardware encoding
-            val scale = minOf(1.0f, 720f / dm.widthPixels.coerceAtLeast(1))
-            val encW = ((dm.widthPixels * scale).toInt() / 16) * 16
-            val encH = ((dm.heightPixels * scale).toInt() / 16) * 16
-            val w = encW.coerceAtLeast(368)
-            val h = encH.coerceAtLeast(640)
+            val screen = displayGeometry(this)
+            geometry = screen
+            fullDisplayConfirmed = Build.VERSION.SDK_INT < 34
+            displays.registerDisplayListener(this, Handler(Looper.getMainLooper()))
+            val w = screen.encodedWidth
+            val h = screen.encodedHeight
 
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -164,6 +211,15 @@ class AetherHostProjectionService : Service() {
             running.set(true)
 
             mp.registerCallback(object : MediaProjection.Callback() {
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    if (projection !== mp) return
+                    if (!screen.matchesContent(width, height) || !matchesDisplay()) {
+                        endForDisplayChange()
+                    } else {
+                        fullDisplayConfirmed = true
+                    }
+                }
+
                 override fun onStop() {
                     Log.i(TAG, "MediaProjection stopped by system")
                     if (projection === mp) endSharing()
@@ -174,7 +230,7 @@ class AetherHostProjectionService : Service() {
                 "AetherDeskHost",
                 w,
                 h,
-                dm.densityDpi,
+                resources.displayMetrics.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 surf,
                 null,
@@ -234,6 +290,10 @@ class AetherHostProjectionService : Service() {
     private fun stopCapture() {
         running.set(false)
         isProjectionReady = false
+        fullDisplayConfirmed = false
+        geometry = null
+        displays.unregisterDisplayListener(this)
+        AetherAccessibilityService.instance?.handlePointerEvent("cancel", 0f, 0f, "", false, 0f)
         cachedConfigNalus = null
         try { drainThread?.join(400) } catch (_: Exception) {}
         drainThread = null
