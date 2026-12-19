@@ -33,18 +33,21 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_SUITE = REPO_ROOT / "harness" / "suites" / "okr-blind-v0.json"
-TRUSTED_TELEMETRY_FIELDS = (
+TRUSTED_TELEMETRY_REQUIRED_FIELDS = (
     "dispatchId",
     "taskId",
     "state",
-    "outcome",
-    "display",
     "liveness",
     "configured_model",
     "configured_effort",
     "runtime_model",
     "runtime_effort",
     "runtime_source",
+)
+TRUSTED_TELEMETRY_OPTIONAL_FIELDS = ("outcome", "display")
+TRUSTED_TELEMETRY_FIELDS = (
+    *TRUSTED_TELEMETRY_REQUIRED_FIELDS,
+    *TRUSTED_TELEMETRY_OPTIONAL_FIELDS,
 )
 
 
@@ -377,20 +380,10 @@ def assess_trusted_telemetry(
     configured_effort = trusted.get("configured_effort")
     runtime_model = trusted.get("runtime_model")
     runtime_effort = trusted.get("runtime_effort")
-    required_string_fields = (
-        "dispatchId",
-        "taskId",
-        "state",
-        "outcome",
-        "display",
-        "liveness",
-        "runtime_source",
-        "configured_model",
-        "configured_effort",
-        "runtime_model",
-        "runtime_effort",
-    )
-    if any(not _clean_optional_str(trusted.get(field)) for field in required_string_fields):
+    if any(
+        not _clean_optional_str(trusted.get(field))
+        for field in TRUSTED_TELEMETRY_REQUIRED_FIELDS
+    ):
         violations.append("untrusted_mismatch:incomplete_orchestration_receipt")
     if (
         configured_model
@@ -668,7 +661,7 @@ def validate_trusted_telemetry_receipt(trusted_receipt: dict[str, Any]) -> list[
     """Validate raw trusted receipt structure and required fields fail-closed."""
 
     violations: list[str] = []
-    for field in TRUSTED_TELEMETRY_FIELDS:
+    for field in TRUSTED_TELEMETRY_REQUIRED_FIELDS:
         if not _clean_optional_str(trusted_receipt.get(field)):
             violations.append("untrusted_mismatch:incomplete_orchestration_receipt")
             break

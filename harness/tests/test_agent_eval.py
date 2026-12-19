@@ -23,6 +23,9 @@ FIXTURE_PATH = ROOT / "harness" / "fixtures" / "okr-blind-v0-pass.json"
 ORCHESTRATION_FIXTURE_PATH = (
     ROOT / "harness" / "fixtures" / "orchestration-worker-show-v1.json"
 )
+REAL_ORCHESTRATION_FIXTURE_PATH = (
+    ROOT / "harness" / "fixtures" / "orchestration-worker-show-ctx_d37048110277.json"
+)
 
 
 class AgentEvalTests(unittest.TestCase):
@@ -355,6 +358,32 @@ class AgentEvalTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, serialized)
 
+    def test_real_worker_show_receipt_without_optional_outcome_display_is_trusted(self) -> None:
+        raw = agent_eval.load_json(REAL_ORCHESTRATION_FIXTURE_PATH)
+        sanitized = agent_eval.sanitize_orchestration_receipt(raw)
+        self.assertEqual(sanitized["dispatchId"], "ctx_d37048110277")
+        self.assertEqual(sanitized["taskId"], "task_56f9ea3b1683")
+        self.assertEqual(sanitized["state"], "succeeded")
+        self.assertEqual(sanitized["liveness"], "exited")
+        self.assertIsNone(sanitized["outcome"])
+        self.assertIsNone(sanitized["display"])
+        self.assertEqual(sanitized["runtime_source"], "admitted")
+        serialized = json.dumps(sanitized)
+        for forbidden in ("workspace", "terminal-secret", "runId", "private/workspace"):
+            self.assertNotIn(forbidden, serialized)
+
+        fixture, _ = self._bind_first_task_to_fixture_receipt()
+        first_task_id = next(iter(fixture["tasks"]))
+        first = fixture["tasks"][first_task_id]
+        first["executor"]["dispatch_id"] = "ctx_d37048110277"
+        first["executor"]["task_id"] = "task_56f9ea3b1683"
+        first["executor"].pop("receipt_outcome", None)
+        receipts = agent_eval.load_orchestration_receipts(REAL_ORCHESTRATION_FIXTURE_PATH)
+        report = self._run(fixture, orchestration_receipts=receipts)
+        self.assertTrue(report["passed"], report["violations"])
+        self.assertEqual(report["tasks"][0]["telemetry_status"], "trusted_match")
+        self.assertNotIn("untrusted_mismatch:incomplete_orchestration_receipt", report["violations"])
+
     def test_load_orchestration_receipts_accepts_export_shapes_and_preserves_sanitized_values(self) -> None:
         raw = agent_eval.load_json(ORCHESTRATION_FIXTURE_PATH)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -520,7 +549,7 @@ class AgentEvalTests(unittest.TestCase):
     def test_bound_receipt_missing_required_trust_fields_fails_closed(self) -> None:
         base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
         base_receipt = copy.deepcopy(kwargs["orchestration_receipts"][0])
-        for field in ("state", "outcome", "display", "runtime_source", "liveness"):
+        for field in ("state", "runtime_source", "liveness"):
             with self.subTest(field=field):
                 fixture = copy.deepcopy(base_fixture)
                 receipt = copy.deepcopy(base_receipt)
@@ -540,8 +569,6 @@ class AgentEvalTests(unittest.TestCase):
         for field in (
             "taskId",
             "state",
-            "outcome",
-            "display",
             "liveness",
             "runtime_source",
             "configured_model",
@@ -564,6 +591,38 @@ class AgentEvalTests(unittest.TestCase):
                     report["violations"],
                 )
                 self.assertEqual(report["metrics"]["trusted_telemetry_match_rate"], 0.0)
+
+    def test_bound_receipt_missing_or_blank_optional_trust_fields_stays_trusted(self) -> None:
+        base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
+        base_receipt = copy.deepcopy(kwargs["orchestration_receipts"][0])
+        cases = (
+            ("both_missing", ("outcome", "display"), None, None),
+            ("outcome_missing_display_matches_state", ("outcome",), None, "completed"),
+            ("display_missing_outcome_present", ("display",), "succeeded", None),
+            ("both_blank", ("outcome", "display"), "   ", "   "),
+        )
+        for case, removed, outcome_value, display_value in cases:
+            with self.subTest(case=case):
+                fixture = copy.deepcopy(base_fixture)
+                receipt = copy.deepcopy(base_receipt)
+                if "outcome" in removed:
+                    receipt.pop("outcome", None)
+                    first_task_id = next(iter(fixture["tasks"]))
+                    fixture["tasks"][first_task_id]["executor"].pop(
+                        "receipt_outcome", None
+                    )
+                if "display" in removed:
+                    receipt.pop("display", None)
+                if outcome_value is not None:
+                    receipt["outcome"] = outcome_value
+                if display_value is not None:
+                    receipt["display"] = display_value
+                report = self._run(fixture, orchestration_receipts=[receipt])
+                self.assertEqual(report["tasks"][0]["telemetry_status"], "trusted_match")
+                self.assertNotIn(
+                    "untrusted_mismatch:incomplete_orchestration_receipt",
+                    report["violations"],
+                )
 
     def test_bound_receipt_with_missing_or_blank_dispatch_id_fails_closed(self) -> None:
         base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
@@ -651,6 +710,44 @@ class AgentEvalTests(unittest.TestCase):
             self.assertTrue(payload["passed"])
             self.assertEqual(payload["tasks"][0]["telemetry_status"], "trusted_match")
             self.assertEqual(payload["metrics"]["trusted_telemetry_match_rate"], 0.1)
+
+    def test_fixture_cli_with_real_worker_show_receipt_without_optional_fields(self) -> None:
+        fixture, _ = self._bind_first_task_to_fixture_receipt()
+        first_task_id = next(iter(fixture["tasks"]))
+        first = fixture["tasks"][first_task_id]
+        first["executor"]["dispatch_id"] = "ctx_d37048110277"
+        first["executor"]["task_id"] = "task_56f9ea3b1683"
+        first["executor"].pop("receipt_outcome", None)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = pathlib.Path(temp_dir)
+            fixture_path = temp / "bound.json"
+            out_path = temp / "out.json"
+            fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "harness/agent_eval.py",
+                    "--mode",
+                    "fixture",
+                    "--suite",
+                    "harness/suites/okr-blind-v0.json",
+                    "--fixture",
+                    str(fixture_path),
+                    "--orchestration-receipt",
+                    str(REAL_ORCHESTRATION_FIXTURE_PATH),
+                    "--json-out",
+                    str(out_path),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(payload["passed"])
+            self.assertEqual(payload["tasks"][0]["telemetry_status"], "trusted_match")
 
     def _live_suite(self, temp: pathlib.Path, *, fail_executor: bool = False, pass_with_missing_artifact: bool = False) -> dict:
         artifact = temp / "proof.json"
