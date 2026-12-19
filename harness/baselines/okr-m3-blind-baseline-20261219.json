@@ -168,7 +168,7 @@
     "passed_tasks": 2,
     "failed_tasks": 1,
     "first_pass_rate": 0.6666666666666666,
-    "evidence_completeness": 1.0,
+    "evidence_completeness": 0.6666666666666666,
     "trusted_telemetry_match_rate": 0.0,
     "unverified_tasks": 3,
     "untrusted_mismatch_tasks": 0,
@@ -247,19 +247,19 @@
           "command": "verify-0",
           "exit_code": 1,
           "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log",
-          "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+          "artifact_path": null
         },
         {
           "command": "verify-1",
           "exit_code": 0,
           "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log",
-          "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log"
+          "artifact_path": null
         },
         {
           "command": "policy-check",
           "exit_code": 1,
           "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log",
-          "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+          "artifact_path": null
         }
       ],
       "evaluation": {
@@ -288,28 +288,28 @@
         "trusted_telemetry": {},
         "telemetry_status": "unverified",
         "first_pass": false,
-        "evidence_complete": true,
+        "evidence_complete": false,
         "evidence": [
           {
             "index": 0,
             "command": "verify-0",
             "exit_code": 1,
             "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log",
-            "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+            "artifact_path": "missing"
           },
           {
             "index": 1,
             "command": "verify-1",
             "exit_code": 0,
             "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log",
-            "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log"
+            "artifact_path": "missing"
           },
           {
             "index": 2,
             "command": "policy-check",
             "exit_code": 1,
             "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log",
-            "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+            "artifact_path": "missing"
           }
         ],
         "human_interventions": 0,
@@ -395,7 +395,7 @@
         "dispatch_id": null,
         "task_id": null,
         "receipt_outcome": "succeeded",
-        "token_usage": 5008623,
+        "token_usage": 2713546,
         "executor_command_exit_code": 0,
         "executor_timed_out": false,
         "executor_log": "evidence/sdk-design-token-contract-60dc71172d53/proof/executor.log"
@@ -457,7 +457,7 @@
           "outcome": "succeeded",
           "delivery_seconds": 223.265,
           "human_interventions": 0,
-          "token_usage": 5008623
+          "token_usage": 2713546
         },
         "trusted_telemetry": {},
         "telemetry_status": "unverified",
@@ -481,7 +481,7 @@
         ],
         "human_interventions": 0,
         "delivery_seconds": 223.265,
-        "token_usage": 5008623,
+        "token_usage": 2713546,
         "p0_regressions": 0,
         "test_delta": 0,
         "deleted_test_files": [],
@@ -563,7 +563,7 @@
         "dispatch_id": null,
         "task_id": null,
         "receipt_outcome": "succeeded",
-        "token_usage": 2721138,
+        "token_usage": 1570464,
         "executor_command_exit_code": 0,
         "executor_timed_out": false,
         "executor_log": "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/executor.log"
@@ -618,7 +618,7 @@
           "outcome": "succeeded",
           "delivery_seconds": 184.015,
           "human_interventions": 0,
-          "token_usage": 2721138
+          "token_usage": 1570464
         },
         "trusted_telemetry": {},
         "telemetry_status": "unverified",
@@ -635,7 +635,7 @@
         ],
         "human_interventions": 0,
         "delivery_seconds": 184.015,
-        "token_usage": 2721138,
+        "token_usage": 1570464,
         "p0_regressions": 0,
         "test_delta": 0,
         "deleted_test_files": [],

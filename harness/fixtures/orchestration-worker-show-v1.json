@@ -5,6 +5,7 @@
     "taskId": "task_fixture_001",
     "state": "completed",
     "outcome": "succeeded",
+    "display": "succeeded",
     "liveness": "ended",
     "settings": {
       "configured": {

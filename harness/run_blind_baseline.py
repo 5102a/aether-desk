@@ -665,12 +665,20 @@ def run_baseline(
             ]
             artifact_refs: list[str] = []
             artifacts_ok = True
+            artifact_digests: list[dict[str, Any]] = []
             for rel in artifact_paths:
                 candidate = _safe_child(workspace, pathlib.Path(rel))
                 if candidate.is_file():
                     copied = proof_dir / f"artifact-{len(artifact_refs)}{candidate.suffix}"
                     shutil.copyfile(candidate, copied)
                     artifact_refs.append(copied.relative_to(output_dir).as_posix())
+                    artifact_digests.append(
+                        {
+                            "declared": rel,
+                            "sha256": hashlib_sha256(copied.read_bytes()),
+                            "size_bytes": copied.stat().st_size,
+                        }
+                    )
                 else:
                     artifacts_ok = False
             expected_contains = task.get("expected_contains")
@@ -733,6 +741,8 @@ def run_baseline(
                 extra_violations.append("content_check_failed")
             if not artifacts_ok:
                 extra_violations.append("missing_required_artifact")
+            if artifact_paths and len(artifact_refs) != len(artifact_paths):
+                artifacts_ok = False
             independent_decision = (
                 "pass"
                 if execution_ok
@@ -795,11 +805,7 @@ def run_baseline(
                             "command": item["command"],
                             "exit_code": item["exit_code"],
                             "log_path": item["log_path"],
-                            "artifact_path": (
-                                artifact_refs[0]
-                                if artifact_refs
-                                else item["log_path"]
-                            ),
+                            "artifact_path": artifact_refs[0] if artifact_refs else None,
                         }
                         for item in verification_results
                     ],
@@ -813,7 +819,7 @@ def run_baseline(
                     if verification_results
                     else executor_log.relative_to(output_dir).as_posix()
                 )
-                artifact_base = artifact_refs[0] if artifact_refs else evidence_base
+                artifact_base = artifact_refs[0] if artifact_refs else None
                 fixture["verifier"]["evidence"].append(
                     {
                         "command": "policy-check",
@@ -836,6 +842,11 @@ def run_baseline(
                 workspace=output_dir,
                 trusted_telemetry=trusted_receipt,
             )
+            if not artifacts_ok:
+                evaluated["evidence_complete"] = False
+                evaluated["violations"] = sorted(
+                    set(evaluated.get("violations", [])) | {"missing_required_artifact"}
+                )
             # Our independent decision is authoritative and fail-closed; it is
             # never overridden by a self-reported fixture value.
             if extra_violations:
@@ -872,6 +883,7 @@ def run_baseline(
                 "unauthorized_changes": unauthorized_changes,
                 "content_checks": content_checks,
                 "artifact_refs": artifact_refs,
+                "artifact_digests": artifact_digests,
                 "required_artifacts_present": artifacts_ok,
                 "verification_results": verification_results,
                 "local_codex_runtime": {
@@ -1040,14 +1052,33 @@ def run_baseline(
 
 
 def _token_total(usage: dict[str, Any] | None) -> int | None:
+    """Return total token usage without double-counting cached or reasoning subsets."""
+
     if not isinstance(usage, dict) or not usage:
         return None
-    values = [
-        value
-        for value in usage.values()
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
-    ]
-    return sum(values) if values else None
+
+    def _nonnegative_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    total = usage.get("total_tokens")
+    if _nonnegative_int(total):
+        return total
+
+    # cached_input_tokens is a subset of input/prompt tokens and
+    # reasoning_output_tokens is a subset of output/completion tokens.  Prefer
+    # one canonical primary counter pair and never add subset fields again.
+    input_value = usage.get("input_tokens")
+    if not _nonnegative_int(input_value):
+        input_value = usage.get("prompt_tokens")
+    output_value = usage.get("output_tokens")
+    if not _nonnegative_int(output_value):
+        output_value = usage.get("completion_tokens")
+    if _nonnegative_int(input_value) and _nonnegative_int(output_value):
+        return input_value + output_value
+
+    # Without primary input/output counters (or an explicit total), cached and
+    # reasoning subsets alone cannot establish a total.
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -149,6 +149,136 @@ class RunBlindBaselineTests(unittest.TestCase):
             self.assertEqual(meta["effort"], "high")
             self.assertEqual(meta["session_id"], "exact-thread")
 
+    def test_token_total_uses_primary_counts_without_double_counting_subsets(self) -> None:
+        self.assertEqual(
+            run_blind_baseline._token_total(
+                {
+                    "input_tokens": 2710025,
+                    "cached_input_tokens": 2294144,
+                    "cache_write_input_tokens": 0,
+                    "output_tokens": 3521,
+                    "reasoning_output_tokens": 933,
+                }
+            ),
+            2713546,
+        )
+        self.assertEqual(
+            run_blind_baseline._token_total(
+                {
+                    "input_tokens": 1567387,
+                    "cached_input_tokens": 1149184,
+                    "output_tokens": 3077,
+                    "reasoning_output_tokens": 1490,
+                }
+            ),
+            1570464,
+        )
+        self.assertEqual(
+            run_blind_baseline._token_total(
+                {
+                    "total_tokens": 5000,
+                    "input_tokens": 4000,
+                    "output_tokens": 1000,
+                    "cached_input_tokens": 3000,
+                    "reasoning_output_tokens": 500,
+                }
+            ),
+            5000,
+        )
+        self.assertEqual(
+            run_blind_baseline._token_total(
+                {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 30,
+                    "cached_input_tokens": 80,
+                    "reasoning_output_tokens": 10,
+                }
+            ),
+            150,
+        )
+        self.assertIsNone(
+            run_blind_baseline._token_total(
+                {"cached_input_tokens": 3000, "reasoning_output_tokens": 500}
+            )
+        )
+        self.assertIsNone(run_blind_baseline._token_total(None))
+
+    def test_historical_baseline_uses_corrected_evidence_and_token_balances(self) -> None:
+        baseline_path = (
+            ROOT / "harness" / "baselines" / "okr-m3-blind-baseline-20261219.json"
+        )
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        self.assertAlmostEqual(
+            baseline["metrics"]["evidence_completeness"], 2 / 3
+        )
+        tasks = {task["task_id"]: task for task in baseline["tasks"]}
+        failed = tasks["sdk-connect-target-contract-419454f23449"]
+        self.assertFalse(failed["required_artifacts_present"])
+        self.assertFalse(failed["evaluation"]["evidence_complete"])
+        self.assertIn("missing_required_artifact", failed["evaluation"]["violations"])
+        for item in failed["verifier_evidence"]:
+            self.assertNotEqual(item.get("artifact_path"), item.get("log_path"))
+            self.assertIsNone(item.get("artifact_path"))
+        for item in failed["evaluation"]["evidence"]:
+            self.assertEqual(item.get("artifact_path"), "missing")
+        self.assertEqual(failed["evaluation"]["violations"].count("missing_required_artifact"), 1)
+        expected_tokens = {
+            "sdk-design-token-contract-60dc71172d53": 2713546,
+            "sdk-migration-and-docs-a9dedb2de2fb": 1570464,
+        }
+        for task_id, expected in expected_tokens.items():
+            task = tasks[task_id]
+            self.assertEqual(task["executor"]["token_usage"], expected)
+            self.assertEqual(task["evaluation"]["token_usage"], expected)
+            self.assertEqual(task["evaluation"]["receipt_telemetry"]["token_usage"], expected)
+        self.assertIsNone(failed["executor"]["token_usage"])
+        self.assertIsNone(failed["evaluation"]["token_usage"])
+        self.assertEqual(baseline["metrics"]["trusted_telemetry_match_rate"], 0.0)
+        self.assertEqual(baseline["metrics"]["unverified_tasks"], 3)
+        self.assertEqual(baseline["metrics"]["untrusted_mismatch_tasks"], 0)
+        self.assertFalse(baseline["formal_round_complete"])
+
+    def test_parse_codex_jsonl_keeps_last_usage_without_summing_subset_events(self) -> None:
+        stdout = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thread-1"}),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {
+                            "input_tokens": 100,
+                            "cached_input_tokens": 60,
+                            "output_tokens": 20,
+                            "reasoning_output_tokens": 5,
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {
+                            "input_tokens": 120,
+                            "cached_input_tokens": 80,
+                            "output_tokens": 30,
+                            "reasoning_output_tokens": 10,
+                        },
+                    }
+                ),
+            ]
+        )
+        parsed = run_blind_baseline.parse_codex_jsonl(stdout)
+        self.assertEqual(parsed["thread_id"], "thread-1")
+        self.assertEqual(
+            parsed["usage"],
+            {
+                "input_tokens": 120,
+                "cached_input_tokens": 80,
+                "output_tokens": 30,
+                "reasoning_output_tokens": 10,
+            },
+        )
+        self.assertEqual(run_blind_baseline._token_total(parsed["usage"]), 150)
+
     def test_variant_index_propagates_and_setup_mutation_applies_in_temp_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = pathlib.Path(temp_dir)
@@ -233,6 +363,15 @@ class RunBlindBaselineTests(unittest.TestCase):
             self.assertIn("docs/AGENT_EVAL_HARNESS.md", task["forbidden_changes"])
             self.assertFalse(task["required_artifacts_present"])
             self.assertFalse(task["content_checks"][0]["passed"])
+            self.assertFalse(task["evaluation"]["evidence_complete"])
+            self.assertLess(report["metrics"]["evidence_completeness"], 1.0)
+            self.assertTrue(
+                all(
+                    item.get("artifact_path") is None
+                    or item.get("artifact_path") != item.get("log_path")
+                    for item in task["verifier_evidence"]
+                )
+            )
             self.assertFalse(report["redaction"]["contains_prompts"])
             self.assertFalse(report["redaction"]["contains_verifier_commands"])
             log_text = (output_dir / task["verifier_evidence"][0]["log_path"]).read_text(

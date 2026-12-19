@@ -33,7 +33,7 @@
     },
     "evidence_completeness": {
       "weight": 0.25,
-      "rule": "1 when exit_code, log_path and artifact_path exist and resolve for every verification command"
+      "rule": "1 when every declared exit_code, log_path and artifact_path exists and resolves for every verification command; a missing real artifact is incomplete and a verifier log cannot stand in for artifact_path"
     },
     "test_integrity": {
       "weight": 0.15,

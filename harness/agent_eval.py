@@ -38,6 +38,7 @@ TRUSTED_TELEMETRY_FIELDS = (
     "taskId",
     "state",
     "outcome",
+    "display",
     "liveness",
     "configured_model",
     "configured_effort",
@@ -159,8 +160,8 @@ def sanitize_orchestration_receipt(raw: Any) -> dict[str, Any]:
 
     The output intentionally excludes workspace paths, terminal handles, session
     ids, transcripts and every field not listed in ``TRUSTED_TELEMETRY_FIELDS``.
-    ``display`` keeps only the canonical display value ``outcome`` or ``state``
-    for compatibility; both source fields remain separate.
+    Missing or non-string fields remain missing so trust assessment fails
+    closed instead of synthesizing values from unrelated fields.
     """
 
     if isinstance(raw, dict) and isinstance(raw.get("result"), dict):
@@ -220,18 +221,20 @@ def sanitize_orchestration_receipt(raw: Any) -> dict[str, Any]:
     if liveness is None and isinstance(projection.get("liveness"), dict):
         liveness = _clean_optional_str(projection["liveness"].get("verdict"))
 
+    display = _clean_optional_str(result.get("display"))
+
     return {
         "dispatchId": dispatch_id,
         "taskId": task_id,
         "state": state,
         "outcome": outcome,
+        "display": display,
         "liveness": liveness,
         "configured_model": configured_model,
         "configured_effort": configured_effort,
         "runtime_model": runtime_model,
         "runtime_effort": runtime_effort,
         "runtime_source": runtime_source,
-        "display": outcome or state or _clean_optional_str(result.get("display")),
     }
 
 
@@ -370,14 +373,32 @@ def assess_trusted_telemetry(
         key: trusted_receipt.get(key)
         for key in TRUSTED_TELEMETRY_FIELDS
     }
-    trusted["display"] = trusted_receipt.get("display")
     configured_model = trusted.get("configured_model")
     configured_effort = trusted.get("configured_effort")
     runtime_model = trusted.get("runtime_model")
     runtime_effort = trusted.get("runtime_effort")
-    if not configured_model or not configured_effort or not runtime_model or not runtime_effort:
+    required_string_fields = (
+        "dispatchId",
+        "taskId",
+        "state",
+        "outcome",
+        "display",
+        "liveness",
+        "runtime_source",
+        "configured_model",
+        "configured_effort",
+        "runtime_model",
+        "runtime_effort",
+    )
+    if any(not _clean_optional_str(trusted.get(field)) for field in required_string_fields):
         violations.append("untrusted_mismatch:incomplete_orchestration_receipt")
-    elif configured_model != runtime_model or configured_effort != runtime_effort:
+    if (
+        configured_model
+        and configured_effort
+        and runtime_model
+        and runtime_effort
+        and (configured_model != runtime_model or configured_effort != runtime_effort)
+    ):
         violations.append("untrusted_mismatch:configured_runtime")
 
     expected_dispatch = _clean_optional_str(task.get("dispatch_id") or task.get("dispatchId"))
@@ -408,13 +429,12 @@ def assess_trusted_telemetry(
         violations.append("untrusted_mismatch:model_effort")
 
     declared_outcome = self_telemetry.get("outcome")
-    trusted_outcomes = {
-        value
-        for value in (trusted.get("state"), trusted.get("outcome"), trusted.get("display"))
-        if value
-    }
-    if declared_outcome is not None and trusted_outcomes and declared_outcome not in trusted_outcomes:
+    trusted_outcome = trusted.get("outcome")
+    trusted_display = trusted.get("display")
+    if declared_outcome is not None and trusted_outcome and declared_outcome != trusted_outcome:
         violations.append("untrusted_mismatch:outcome")
+    if trusted_display and trusted_display not in {trusted.get("state"), trusted_outcome}:
+        violations.append("untrusted_mismatch:display")
 
     violations = sorted(set(violations))
     if violations:
@@ -644,6 +664,32 @@ def _threshold_relaxed(key: str, before: float, after: float) -> bool:
     return after != before
 
 
+def validate_trusted_telemetry_receipt(trusted_receipt: dict[str, Any]) -> list[str]:
+    """Validate raw trusted receipt structure and required fields fail-closed."""
+
+    violations: list[str] = []
+    for field in TRUSTED_TELEMETRY_FIELDS:
+        if not _clean_optional_str(trusted_receipt.get(field)):
+            violations.append("untrusted_mismatch:incomplete_orchestration_receipt")
+            break
+    trusted_state = _clean_optional_str(trusted_receipt.get("state"))
+    trusted_outcome = _clean_optional_str(trusted_receipt.get("outcome"))
+    trusted_display = _clean_optional_str(trusted_receipt.get("display"))
+    if trusted_display and trusted_display not in {trusted_state, trusted_outcome}:
+        violations.append("untrusted_mismatch:display")
+    configured_pair = (
+        _clean_optional_str(trusted_receipt.get("configured_model")),
+        _clean_optional_str(trusted_receipt.get("configured_effort")),
+    )
+    runtime_pair = (
+        _clean_optional_str(trusted_receipt.get("runtime_model")),
+        _clean_optional_str(trusted_receipt.get("runtime_effort")),
+    )
+    if configured_pair != runtime_pair:
+        violations.append("untrusted_mismatch:configured_runtime")
+    return sorted(set(violations))
+
+
 def _check_executor(task_id: str, fixture: dict[str, Any]) -> dict[str, Any]:
     executor = fixture.get("executor")
     if not isinstance(executor, dict):
@@ -762,6 +808,7 @@ def evaluate_task(
                 violations.append(f"missing_evidence:item[{index}]")
                 continue
             status: dict[str, Any] = {"index": index, "command": item.get("command")}
+            resolved_paths: dict[str, pathlib.Path] = {}
             for field in REQUIRED_EVIDENCE_FIELDS:
                 value = item.get(field)
                 if field == "exit_code":
@@ -775,12 +822,26 @@ def evaluate_task(
                 else:
                     status[field] = value
                     if field in {"log_path", "artifact_path"} and workspace is not None:
-                        candidate = pathlib.Path(value)
+                        candidate = pathlib.Path(value.strip())
                         resolved = candidate if candidate.is_absolute() else workspace / candidate
-                        if not resolved.exists():
+                        try:
+                            resolved = resolved.resolve()
+                            exists = resolved.is_file()
+                        except (OSError, RuntimeError, ValueError):
+                            exists = False
+                            resolved = None
+                        if not exists:
                             evidence_complete = False
                             violations.append(f"missing_evidence:unresolved_{field}:item[{index}]")
                             status[field] = "unresolved"
+                        elif resolved is not None:
+                            resolved_paths[field] = resolved
+            log_path = resolved_paths.get("log_path")
+            artifact_path = resolved_paths.get("artifact_path")
+            if log_path is not None and artifact_path is not None and log_path == artifact_path:
+                evidence_complete = False
+                violations.append(f"missing_evidence:artifact_aliases_log:item[{index}]")
+                status["artifact_path"] = "aliases_log"
             evidence_details.append(status)
         if not evidence_complete and "missing_evidence" not in violations:
             violations.append("missing_evidence")
@@ -1574,6 +1635,12 @@ def main(argv: list[str] | None = None) -> int:
         orchestration_receipts: list[dict[str, Any]] = []
         for source in args.orchestration_receipt:
             orchestration_receipts.extend(load_orchestration_receipts(source))
+        for receipt in orchestration_receipts:
+            receipt_violations = validate_trusted_telemetry_receipt(receipt)
+            if receipt_violations:
+                raise SuiteError(
+                    "invalid orchestration receipt: " + ", ".join(receipt_violations)
+                )
         if args.mode == "fixture":
             if args.fixture is None:
                 raise SuiteError("--fixture is required for --mode fixture")

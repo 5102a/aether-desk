@@ -102,6 +102,45 @@ class AgentEvalTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertTrue(any("unresolved_log_path" in v for v in report["violations"]))
 
+    def test_artifact_path_aliasing_log_path_fails_closed(self) -> None:
+        fixture = copy.deepcopy(self.fixture)
+        first = next(iter(fixture["tasks"].values()))
+        shared = first["verifier"]["evidence"][0]["log_path"]
+        first["verifier"]["evidence"][0]["artifact_path"] = shared
+        report = self._run(fixture, workspace=ROOT)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["tasks"][0]["evidence_complete"])
+        self.assertTrue(
+            any("missing_evidence:artifact_aliases_log" in v for v in report["violations"])
+        )
+        self.assertLess(report["metrics"]["evidence_completeness"], 1.0)
+
+    def test_artifact_log_alias_detected_after_lexical_path_variant(self) -> None:
+        fixture = copy.deepcopy(self.fixture)
+        first = next(iter(fixture["tasks"].values()))
+        shared = first["verifier"]["evidence"][0]["log_path"]
+        first["verifier"]["evidence"][0]["artifact_path"] = (
+            "harness/fixtures/proof/../proof/" + pathlib.PurePosixPath(shared).name
+        )
+        report = self._run(fixture, workspace=ROOT)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["tasks"][0]["evidence_complete"])
+        self.assertTrue(
+            any("missing_evidence:artifact_aliases_log" in v for v in report["violations"])
+        )
+        self.assertLess(report["metrics"]["evidence_completeness"], 1.0)
+
+    def test_evidence_directory_or_non_file_does_not_count_as_artifact(self) -> None:
+        fixture = copy.deepcopy(self.fixture)
+        first = next(iter(fixture["tasks"].values()))
+        first["verifier"]["evidence"][0]["artifact_path"] = "harness/fixtures/proof"
+        report = self._run(fixture, workspace=ROOT)
+        self.assertFalse(report["passed"])
+        self.assertTrue(
+            any("missing_evidence:unresolved_artifact_path" in v for v in report["violations"])
+        )
+        self.assertLess(report["metrics"]["evidence_completeness"], 1.0)
+
     def test_fixture_cli_without_workspace_still_checks_evidence_paths(self) -> None:
         fixture = copy.deepcopy(self.fixture)
         first = next(iter(fixture["tasks"].values()))
@@ -477,6 +516,107 @@ class AgentEvalTests(unittest.TestCase):
         self.assertIn(
             "untrusted_mismatch:incomplete_orchestration_receipt", report["violations"]
         )
+
+    def test_bound_receipt_missing_required_trust_fields_fails_closed(self) -> None:
+        base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
+        base_receipt = copy.deepcopy(kwargs["orchestration_receipts"][0])
+        for field in ("state", "outcome", "display", "runtime_source", "liveness"):
+            with self.subTest(field=field):
+                fixture = copy.deepcopy(base_fixture)
+                receipt = copy.deepcopy(base_receipt)
+                receipt.pop(field, None)
+                report = self._run(fixture, orchestration_receipts=[receipt])
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
+                self.assertIn(
+                    "untrusted_mismatch:incomplete_orchestration_receipt",
+                    report["violations"],
+                )
+                self.assertEqual(report["metrics"]["trusted_telemetry_match_rate"], 0.0)
+
+    def test_bound_receipt_with_blank_required_trust_fields_fails_closed(self) -> None:
+        base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
+        base_receipt = copy.deepcopy(kwargs["orchestration_receipts"][0])
+        for field in (
+            "taskId",
+            "state",
+            "outcome",
+            "display",
+            "liveness",
+            "runtime_source",
+            "configured_model",
+            "configured_effort",
+            "runtime_model",
+            "runtime_effort",
+        ):
+            with self.subTest(field=field):
+                receipt = copy.deepcopy(base_receipt)
+                receipt[field] = "   "
+                report = self._run(
+                    copy.deepcopy(base_fixture), orchestration_receipts=[receipt]
+                )
+                self.assertFalse(report["passed"])
+                self.assertEqual(
+                    report["tasks"][0]["telemetry_status"], "untrusted_mismatch"
+                )
+                self.assertIn(
+                    "untrusted_mismatch:incomplete_orchestration_receipt",
+                    report["violations"],
+                )
+                self.assertEqual(report["metrics"]["trusted_telemetry_match_rate"], 0.0)
+
+    def test_bound_receipt_with_missing_or_blank_dispatch_id_fails_closed(self) -> None:
+        base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
+        base_receipt = copy.deepcopy(kwargs["orchestration_receipts"][0])
+        missing_dispatch = copy.deepcopy(base_receipt)
+        missing_dispatch.pop("dispatchId", None)
+        with self.subTest(case="missing_dispatch"):
+            with self.assertRaises(agent_eval.SuiteError):
+                self._run(copy.deepcopy(base_fixture), orchestration_receipts=[missing_dispatch])
+
+        blank_dispatch = copy.deepcopy(base_receipt)
+        blank_dispatch["dispatchId"] = "   "
+        with self.subTest(case="blank_dispatch"):
+            with self.assertRaises(agent_eval.SuiteError):
+                self._run(copy.deepcopy(base_fixture), orchestration_receipts=[blank_dispatch])
+
+    def test_forged_display_and_outcome_conflicts_fail_closed(self) -> None:
+        base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
+        base_receipt = copy.deepcopy(kwargs["orchestration_receipts"][0])
+        forged_display = copy.deepcopy(base_receipt)
+        forged_display["display"] = "failed"
+        with self.subTest(case="forged_display"):
+            report = self._run(base_fixture, orchestration_receipts=[forged_display])
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
+            self.assertIn("untrusted_mismatch:display", report["violations"])
+
+        forged_outcome = copy.deepcopy(base_receipt)
+        forged_outcome["outcome"] = "failed"
+        forged_outcome["display"] = "failed"
+        with self.subTest(case="forged_outcome"):
+            report = self._run(base_fixture, orchestration_receipts=[forged_outcome])
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
+            self.assertIn("untrusted_mismatch:outcome", report["violations"])
+
+        raw = agent_eval.load_json(ORCHESTRATION_FIXTURE_PATH)
+        raw["result"]["display"] = "trusted_match"
+        sanitized = agent_eval.sanitize_orchestration_receipt(raw)
+        self.assertEqual(sanitized["display"], "trusted_match")
+        report = self._run(base_fixture, orchestration_receipts=[sanitized])
+        self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
+        self.assertIn("untrusted_mismatch:display", report["violations"])
+
+    def test_unbindable_dispatch_stays_unverified(self) -> None:
+        fixture = copy.deepcopy(self.fixture)
+        first_task_id = next(iter(fixture["tasks"]))
+        fixture["tasks"][first_task_id]["executor"]["dispatch_id"] = "ctx_not_in_receipts"
+        receipts = agent_eval.load_orchestration_receipts(ORCHESTRATION_FIXTURE_PATH)
+        report = self._run(fixture, orchestration_receipts=receipts)
+        self.assertEqual(report["tasks"][0]["telemetry_status"], "unverified")
+        self.assertEqual(report["tasks"][0]["trusted_telemetry"], {})
+        self.assertEqual(report["metrics"]["trusted_telemetry_match_rate"], 0.0)
 
     def test_fixture_cli_with_orchestration_receipt(self) -> None:
         fixture, _ = self._bind_first_task_to_fixture_receipt()

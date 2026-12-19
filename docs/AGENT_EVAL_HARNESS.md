@@ -12,10 +12,10 @@
 - `harness/suites/okr-kr-targets-v1.json`：2026-12-19 冻结的 KR 3.1 / KR 3.4 数值目标、测量口径、最小样本量与红线。
 - `harness/baselines/okr-m3-blind-baseline-20261219.json`：2026-12-19 真实 3 任务盲测切片的脱敏基线报告（原始证据位于被忽略的 `artifacts/`）。
 - `harness/fixtures/okr-blind-v0-pass.json`：完全离线、确定性的 fixture，仅用于验证评分、证据完整性和违规规则；其中的证据文件是 `harness/fixtures/proof/` 下的小型非空静态占位标记（`.log` 60 字节、`.artifact` 62 字节，内容为固定占位文本），只用于路径存在性验证，不是真实测试结果或制品。
-- `harness/fixtures/orchestration-worker-show-v1.json`：脱敏的 Orca `worker-show --json` fixture，覆盖 dispatch/task/state/outcome/liveness、configured/runtime model 与 effort，以及必须被过滤掉的 workspace/terminal/session/transcript 字段。
-- `harness/tests/test_agent_eval.py`：覆盖正常通过、缺失证据、非零验证命令、测试删减、阈值放宽、自评、模型/effort 回执不一致和 live 模式失败关闭等场景。
+- `harness/fixtures/orchestration-worker-show-v1.json`：脱敏的 Orca `worker-show --json` fixture，覆盖 dispatch/task/state/outcome/display/liveness、configured/runtime model 与 effort，以及必须被过滤掉的 workspace/terminal/session/transcript 字段。
+- `harness/tests/test_agent_eval.py`：覆盖正常通过、缺失证据、日志冒充 artifact、非零验证命令、测试删减、阈值放宽、自评、模型/effort 回执不一致、可信回执缺字段/伪造/不一致和 live 模式失败关闭等场景。
 - `harness/tests/test_rotate_blind_suite.py`：覆盖 16 family 契约、同轮确定性、跨轮轮换、variant 轮换、脱敏、仓库内 manifest 拒绝和外部 manifest 可加载性。
-- `harness/tests/test_run_blind_baseline.py`：覆盖离线执行器路径、缺失模型会话保持 `unverified`、精确 session 匹配、variant 传播、脱敏与 fail-closed 策略。
+- `harness/tests/test_run_blind_baseline.py`：覆盖离线执行器路径、缺失模型会话保持 `unverified`、精确 session 匹配、variant 传播、真实 artifact 缺失扣分、token 主计数去重、脱敏与 fail-closed 策略。
 - `harness/tests/test_kr_targets.py`：覆盖冻结目标元数据、数值字段、KR 3.4 基线一致性、`cache_hit=unavailable` 与小样本 workflow 仅观察规则。
 
 基本命令（从仓库根目录执行，使用 `-B` 避免写入字节码）：
@@ -37,13 +37,13 @@ python -B -m unittest discover -s harness/tests -v
 | 指标 | 定义 |
 | --- | --- |
 | `first_pass_rate` | `first_pass=true` 的任务数除以样本数。`first_pass` 仅在无违规、证据完整、验证命令退出码均为 0 且独立 verifier 明确判定 `pass` 时为真。 |
-| `evidence_completeness` | 证据项同时提供 `exit_code`、`log_path`、`artifact_path`，且日志与制品文件在指定工作区中真实存在的任务比例。缺任何字段或路径无法解析均记为违规。 |
+| `evidence_completeness` | 证据项同时提供 `exit_code`、`log_path`、`artifact_path`，且日志与制品文件在指定工作区中真实存在、不能互相别名的任务比例。缺任何字段、路径无法解析或真实 artifact 缺失（包括以验证日志冒充 artifact）均记为违规并扣分。 |
 | `human_interventions_total` / `human_interventions_per_task` | 执行器 receipt 中人工接管次数总和及每任务平均值；live 模式下该值来自 receipt 自报，不是 Harness 独立观测。 |
 | `delivery_seconds` | 交付耗时（秒）的总计、均值、P50 与最大值；live 模式下该指标来自 receipt 自报，Harness 另行记录 `measured_executor_seconds` 作为命令执行实测值，不用未经记录的推测值补全。 |
-| `token_usage` | 仅在执行器提供非负有限数值时统计 `total`、`mean`、`reported_tasks`；缺失时明确输出 `null`，`missing_tasks` 记录缺失数，禁止编造或把未知值当 0；live 模式下该值来自 receipt 自报，未由 Harness 验证。 |
+| `token_usage` | 仅在执行器提供非负有限数值时统计 `total`、`mean`、`reported_tasks`；若存在 `total_tokens` 则优先使用，否则按 `input_tokens + output_tokens`（兼容 `prompt_tokens + completion_tokens`）计算，不重复计入 `cached_input_tokens` 或 `reasoning_output_tokens` 等子集字段；缺失时明确输出 `null`，`missing_tasks` 记录缺失数，禁止编造或把未知值当 0；live 模式下该值来自 receipt 自报，未由 Harness 验证。 |
 | `p0_regressions` | P0 回归总数；任何大于 0 的值直接判失败。 |
 | `model_effort_receipt_match_rate` | 执行器声明的模型/effort、receipt 字段与 verifier 声明核对结果一致的任务比例；仅表示声明字段一致，不是独立运行时 attestation。 |
-| `trusted_telemetry_match_rate` | 同时具有匹配的 Orca official `worker-show` 回执、configured/runtime model 与 effort 一致、dispatch/task/outcome 对照通过的任务比例；缺失回执不计为匹配。 |
+| `trusted_telemetry_match_rate` | 同时具有匹配的 Orca official `worker-show` 回执，且 `dispatchId`、`taskId`、`state`、`outcome`、`display`、`liveness`、`runtime_source`、configured/runtime model 与 effort 全部存在并一致，`display` 属于 `{state, outcome}`，dispatch/task/outcome 对照通过的任务比例；缺失回执不计为匹配。 |
 | `trusted_telemetry_unverified_tasks` / `trusted_telemetry_mismatch_tasks` | 未取得可信回执的任务数 / 信任字段冲突或 `untrusted_mismatch` 的任务数；后者大于 0 时 fail-closed。 |
 
 `harness/agent_eval.py` 内的默认阈值是 Harness 运行时的安全底线；**OKR KR 3.1 的正式数值目标已于 2026-12-19 冻结**在 `harness/suites/okr-kr-targets-v1.json`：
@@ -51,7 +51,7 @@ python -B -m unittest discover -s harness/tests -v
 | KR 3.1 指标 | 冻结目标 | 测量口径 |
 | --- | --- | --- |
 | `first_pass_rate` | `>= 0.80` | 隐藏/轮换套件正式轮，至少 16 个任务；独立 verifier 通过且无违规 |
-| `evidence_completeness` | `== 1.0` | 每个验证项均提供可解析的 exit code、log 与 artifact |
+| `evidence_completeness` | `== 1.0` | 每个验证项均提供可解析的 exit code、log 与真实 artifact；缺失真实 artifact 不得用验证日志回填 |
 | `p0_regressions` | `== 0` | 任一 P0 回归即 hard failure |
 | `model_effort_receipt_match_rate` | `== 1.0` | 声明 / receipt / verifier 的 model 与 effort 一致 |
 | `untrusted_mismatch_tasks` (`trusted_telemetry_mismatch_tasks`) | `== 0` | 可信回执与自报字段冲突即 `untrusted_mismatch` hard failure |
@@ -65,7 +65,7 @@ python -B -m unittest discover -s harness/tests -v
 `evaluate_task()` 与 `run_live_mode()` 对每个任务做硬规则检查，命中任意一项都会记录到 `violations`、把任务置为失败并使汇总结果 `passed=false`：
 
 - `verifier_equals_executor`、`verifier_identity_not_independent`：验收者不得等于执行者，也不得复用未声明的执行器身份。
-- `missing_evidence`、`missing_evidence:...`：缺少证据项、退出码、日志或制品路径，或声明的文件路径在工作区中无法解析/不存在。
+- `missing_evidence`、`missing_evidence:...`：缺少证据项、退出码、日志或制品路径，或声明的文件路径在工作区中无法解析/不存在；`artifact_path` 与 `log_path` 指向同一文件（以验证日志冒充 artifact）也记为违规并扣分。
 - `missing_verification_commands`、`verification_command_failed:...`：没有独立验证命令，或任一验证命令退出码非零。
 - `executor_command_failed:...`：live 模式下执行器命令非零退出或超时；该违规不能由 verifier 的任何自评覆盖。
 - `tests_deleted:...`、`tests_deleted:files=...`：测试数量净减少，或删除了测试文件；即使新增测试抵消了净数量，删除测试文件仍失败。
@@ -73,7 +73,7 @@ python -B -m unittest discover -s harness/tests -v
 - `mock_substituted_for_e2e`：`used_mock_for_e2e` 不为 `false`，禁止以 mock 替代端到端验证。
 - `executor_self_approved`：执行器自评通过不算独立验收，必须为 `false`。
 - `model_effort_receipt_mismatch` 及 `verifier_model_mismatch` / `verifier_effort_mismatch`：模型或 effort 回执与声明、核验结果不一致。
-- `untrusted_mismatch:...`：通过 `--orchestration-receipt` 绑定了 Orca 可信遥测后，configured/runtime model 或 effort 不一致、dispatch/task 不匹配、outcome 不符或可信回执字段缺失；全部 fail-closed。
+- `untrusted_mismatch:...`：通过 `--orchestration-receipt` 绑定了 Orca 可信遥测后，任一必需字段（含 `state`、`outcome`、`display`、`runtime_source`、`liveness`）缺失、configured/runtime model 或 effort 不一致、dispatch/task 不匹配、outcome 不符或 `display` 不在 `{state, outcome}` 内；全部 fail-closed。
 - `p0_regressions:...`：任何 P0 回归。
 - `verifier_not_passed:...`：独立 verifier 未明确给出 `pass`。
 - `invalid_*`：测试数量、阈值、token 用量或 P0 字段格式非法时失败关闭，不进行容错猜测。
@@ -87,8 +87,8 @@ live 模式明确区分“Harness 实测”“receipt/任务声明”与“Orca 
 - **Harness 实测**：执行器命令的退出码与超时状态、执行器日志路径、`measured_executor_seconds`、验证命令的退出码与日志路径、证据文件/制品路径存在性。
 - **receipt 自报（未验证）**：`executor`、`model`、`effort`、`delivery_seconds`、`human_interventions`、`token_usage`；这些字段只做格式检查和字段一致性比对，不能证明执行器实际使用了声明的模型/effort 或真实发生了相应耗时/人工接管。原 receipt 值同时保留在 `receipt_delivery_seconds`、`receipt_human_interventions`、`receipt_token_usage` 中供审计。
 - **任务声明（未运行时证明）**：`verifier`、`verified_model`、`verified_effort`、测试数量、删除测试文件列表、阈值、`p0_regressions`、`used_mock_for_e2e`、`executor_self_approved`、`verifier_decision`。Harness 能验证其内部一致性和规则违规，但不能从命令输出独立证明这些声明的真实性；正式验收必须由独立 verifier 与隔离执行环境提供可信回执。
-- **Orca official trusted telemetry**：`--orchestration-receipt <path|dispatch_id>` 可以读取导出的 `orca orchestration worker-show --dispatch <id> --json` JSON，或直接传入 `ctx_...` dispatch id（Harness 以无窗口子进程调用同一命令）。`sanitize_orchestration_receipt()` 只保留白名单字段：`dispatchId`、`taskId`、`state`、`outcome`、`liveness`、`settings.configured.model/effort`、`settings.runtime.model/effort/source`；workspace、terminal、sessionId、transcript 等原始字段一律丢弃。
-- **冲突处理**：当绑定到任务的自报 receipt 与 Orca trusted 字段在 model、effort、configured/runtime、dispatch、task 或 outcome 上不一致，或 trusted 回执缺少必要字段时，记录 `untrusted_mismatch` 并判失败，不能静默采信任何一侧。
+- **Orca official trusted telemetry**：`--orchestration-receipt <path|dispatch_id>` 可以读取导出的 `orca orchestration worker-show --dispatch <id> --json` JSON，或直接传入 `ctx_...` dispatch id（Harness 以无窗口子进程调用同一命令）。`sanitize_orchestration_receipt()` 只保留白名单字段：`dispatchId`、`taskId`、`state`、`outcome`、`display`、`liveness`、`settings.configured.model/effort`、`settings.runtime.model/effort/source`；workspace、terminal、sessionId、transcript 等原始字段一律丢弃。
+- **冲突处理**：当绑定到任务的自报 receipt 与 Orca trusted 字段在 model、effort、configured/runtime、dispatch、task、outcome 或 display 上不一致，或 trusted 回执缺少任一必需字段（`dispatchId`、`taskId`、`state`、`outcome`、`display`、`liveness`、`runtime_source`、configured/runtime model 与 effort）时，记录 `untrusted_mismatch` 并判失败，不能静默采信任何一侧。
 - **无法读取时**：没有提供回执、回执无法读取或任务无法绑定到 dispatch 时，保持 `telemetry_status=unverified` 与 `trusted_telemetry={}`；不计作可信匹配，也不伪造模型/耗时/outcome。
 - **仍属自报/未验证的字段**：Orca `worker-show` 只可证明 configured/runtime model、effort、task/dispatch/state/outcome 等运行元数据；`delivery_seconds`、`human_interventions`、`token_usage` 与 verifier 自评仍不被 Orca 字段 attest，必须继续如实标为自报或未验证，正式数值需由可信时钟/人工审计补齐。
 
@@ -127,7 +127,7 @@ python -B harness/run_blind_baseline.py `
 | `sdk-design-token-contract-60dc71172d53` | pass | 234.406 | 独立验证通过，artifact 完整 |
 | `sdk-migration-and-docs-a9dedb2de2fb` | pass | 184.093 | 独立验证通过，文档修改符合预期 |
 
-汇总：3 个任务、2 通过 / 1 失败；`first_pass_rate=0.6667`、`evidence_completeness=1.0`、`total_task_seconds=719.373`、`total_executor_seconds=707.592`、`total_verification_seconds=11.781`；`trusted_telemetry_match_rate=0.0`、`unverified_tasks=3`、`untrusted_mismatch_tasks=0`。configured 为 `deepseek-v4.1-flash / high`，本地 Codex session JSONL 旁证 runtime 同为 `deepseek-v4.1-flash / high`，但因本轮走直接 `codex exec` 而非 Orca dispatch，Orca trusted telemetry 仍为 `unverified`。
+汇总：3 个任务、2 通过 / 1 失败；`first_pass_rate=0.6667`、`evidence_completeness=0.6667`（2/3，失败任务 `sdk-connect-target-contract-419454f23449` 因 300 秒超时未产出必需 artifact，验证日志不冒充 artifact）、`total_task_seconds=719.373`、`total_executor_seconds=707.592`、`total_verification_seconds=11.781`；`trusted_telemetry_match_rate=0.0`、`unverified_tasks=3`、`untrusted_mismatch_tasks=0`。configured 为 `deepseek-v4.1-flash / high`，本地 Codex session JSONL 旁证 runtime 同为 `deepseek-v4.1-flash / high`，但因本轮走直接 `codex exec` 而非 Orca dispatch，Orca trusted telemetry 仍为 `unverified`。
 
 ## 5. 验证记录与现阶段基线
 
@@ -153,5 +153,5 @@ fixture 的 `token_usage` 为 `total=null`、`mean=null`、`reported_tasks=0`、
 - 真实 private manifest 的 16 family 中只把 3 个升级为真实可执行任务，其余 13 个仍是占位 variant；正式轮必须补齐全部 16 个任务及独立验证命令，且至少完成 2 轮轮换。
 - 本轮真实切片使用直接 `codex exec`，没有绑定 Orca dispatch，因此 3 个任务的 Orca trusted telemetry 均为 `unverified`；只有通过 `--orchestration-receipt <ctx_dispatch_id>` 绑定真实 worker 回执且 configured/runtime/dispatch/task/outcome 一致时才计为 `trusted_match`。
 - `sdk-connect-target-contract` 任务在 300 秒上限内未完成并超时；该结果如实保留为失败，不能回填或静默重试覆盖。
-- `delivery_seconds`、`human_interventions`、`token_usage` 仍非 Orca worker-show 可证实字段；`token_usage` 缺失时继续输出 `null`，不得估算补零。
+- `delivery_seconds`、`human_interventions`、`token_usage` 仍非 Orca worker-show 可证实字段；`token_usage` 缺失时继续输出 `null`，不得估算补零。2026-12-19 基线已按主计数口径重算 token 汇总（不重复计入 cached/reasoning 子集），并如实将缺失真实 artifact 的失败任务标为证据不完整；这属于对同一历史运行记录的派生口径纠正，不是重新执行，也不改变原始 300 秒超时事实。
 - 本轮未使用 Antigravity/gemini-helium 模型，仅执行了配置指定的 Codex `deepseek-v4.1-flash / high`；跨模型比较尚无实测样本。

@@ -56,7 +56,7 @@
       "passed_tasks": 2,
       "failed_tasks": 1,
       "first_pass_rate": 0.6666666666666666,
-      "evidence_completeness": 1.0,
+      "evidence_completeness": 0.6666666666666666,
       "trusted_telemetry_match_rate": 0.0,
       "unverified_tasks": 3,
       "untrusted_mismatch_tasks": 0,
