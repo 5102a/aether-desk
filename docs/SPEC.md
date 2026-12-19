@@ -8,7 +8,7 @@
   - **二/三期扩展**：Windows 被控端、macOS 控制端、Linux 双端
   - **四期移动扩展**：Android（Kotlin + Jetpack Compose + MediaCodec）、iOS / iPadOS（Swift + SwiftUI + VideoToolbox/Metal），经 `UniFFI` 共享 Rust 核心引擎
 - **工具链基线**：Rust `>= 1.91`（对齐 `iroh 1.5` MSRV）
-- **文档版本**：`v2.0`（2026-12-07，由 v1.0/A1 升级为 A2，修正硬件 4:4:4 矩阵、传输双轨拥塞控制与统一渲染栈）
+- **文档版本**：`v2.0`（2026-12-07，由 v1.0/A1 升级为 A2，修正硬件 4:4:4 矩阵、传输双轨拥塞控制与统一渲染栈；2026-12-19 核对 `crates/aether-protocol` 同步 §4 Wire v1/v2 与 ALPN 常量）
 
 ---
 
@@ -69,11 +69,11 @@
 └────────┬────────┘ └──────────┬───────────┘ └──────────────┬───────────────┘
          └─────────────────────┼────────────────────────────┘
                                ▼
-                 ┌───────────────────────────┐
-                 │  crates/aether-protocol   │
-                 │  Wire v1 / HID / Media /  │
-                 │  BitDepth / OWD / StillRGB│
-                 └───────────────────────────┘
+                  ┌───────────────────────────┐
+                  │  crates/aether-protocol   │
+                  │  Wire v1/v2 / HID / Media │
+                  │  BitDepth / OWD / StillRGB│
+                  └───────────────────────────┘
 ```
 
 ### 2.2 Workspace 依赖约束（严禁循环与反向依赖）
@@ -127,10 +127,21 @@
 
 ---
 
-## 4. 二进制协议规范（`aether-protocol` Wire v1）
+## 4. 二进制协议规范（`aether-protocol` Wire v1 / v2）
 
-- **QUIC ALPN**：`b"aether-desk/1"`
-- **协议版本**：`PROTOCOL_VERSION = 1`（握手强校验，不兼容返回 `ControlMessage::Reject`）。
+与源码 `crates/aether-protocol/src/lib.rs`、`wire.rs`、`control.rs`、`tunnel.rs` 对齐，当前构建支持 **v1 兼容** 与 **v2 可扩展信封** 双栈协商：
+
+- **QUIC ALPN**：
+  - `ALPN_AETHER_V2 = b"aether-desk/2"`（当前默认桌面会话：支持版本范围协商、`feature_bits` 能力位掩码、可跳过未知控制信封 `[0xAE, 0x01]` 与 TLV 握手扩展）
+  - `ALPN_AETHER_V1 = b"aether-desk/1"`（兼容旧版 v1 桌面会话；新 Viewer 遇旧 Host 时自动回退至 `HelloV2` + `protocol_version = 1`，见 `crates/aether-core/src/session.rs`）
+  - `ALPN_AETHER_TUNNEL_V1 = b"aether-tunnel/1"`（无头非 GUI 隧道多路复用：端口转发、exec、PTY、文件传输、A2A Agent Hub）
+- **协议版本常量**：
+  - `PROTOCOL_VERSION_MIN = 1`
+  - `PROTOCOL_VERSION_MAX = 2`
+  - `PROTOCOL_VERSION = PROTOCOL_VERSION_MAX`（即 `2`，当前首选广告版本）
+  - `PROTOCOL_VERSION_V1 = 1`（`ALPN_AETHER_V1` 互通时使用）
+- **帧大小上限**：`MAX_CONTROL_FRAME_BYTES = 4 MiB`、`MAX_MEDIA_STREAM_FRAME_BYTES = 16 MiB`（`wire.rs`）。
+- **向后兼容约束**：`ControlMessage` 现有枚举变体索引（`0..=19`）严格冻结，不得重排、删除或修改既有字段，新变体仅允许追加在末尾并分配稳定 `wire_kind_id()`（当前已定义 `1..=24`）。
 
 ### 4.1 不可靠 Datagram 固定头（16 Bytes，大端序）
 
@@ -160,15 +171,18 @@
 - `0x02 = VideoFrame`（MoQ 中继轨）：单帧短流，写入 `u32_be(header_len) + postcard(VideoFrameHeader) + u32_be(payload_len) + raw_frame_bytes` 后立即 `finish()`；若过期则调用 `reset()` 取消；
 - `0x03 = StillRefinement`：静止无损 RGB 脏区补帧流，承载 `StillRefinementFrame`（支持多脏区矩形 `x/y/w/h` + `RawRgb24` / `QoiRgb` / `ZstdRgb24` 压缩像素块）。
 
-### 4.3 控制流与握手协商流程
+### 4.3 控制流、v2 可跳过信封与握手协商流程
 
-- Control Stream（首条双向 QUIC 流）采用 `u32_be(len) + postcard(ControlMessage)`（限制单帧最大 `4 MiB` 防 OOM）。
-- 握手步骤：
+- Control Stream（首条双向 QUIC 流）外层采用 `u32_be(len) + payload`（限制单帧最大 `4 MiB` 防 OOM）：
+  - **v1 兼容帧（`ALPN_AETHER_V1`）**：`payload` 直接为 `postcard(ControlMessage)`（首字节 discriminant 为 `0x00..=0x7F`）。
+  - **v2 可跳过信封（`ALPN_AETHER_V2`）**：`payload` 以 `CONTROL_ENVELOPE_MAGIC = [0xAE, 0x01]` 开头，完整头部 `CONTROL_ENVELOPE_HEADER_LEN = 5` 字节：`magic(2) + kind_id(u16_be) + flags(u8)`，其后为 `postcard(ControlMessage)`。因首字节 `0xAE >= 0x80`，数学上与所有 v1 discriminant 互斥；`ENVELOPE_FLAG_CRITICAL = 0x01` 标记关键消息（如 `Hello`/`HelloV2`/`HelloV3`/`Welcome`/`WelcomeV2`/`Reject`/`RejectV2`），未知非关键消息会被旧端安全跳过，未知关键消息返回 `UnsupportedCriticalControlMessage(kind_id)`。
+- **能力位掩码（`control::features`）**：`HOST_NOTICE (1<<0)`、`DIRECT_UPGRADE (1<<1)`、`CLIPBOARD_IMAGE (1<<2)`、`PRIVACY_SCREEN (1<<3)`、`POWER_ACTION (1<<4)`、`VIEWPORT_RESIZE (1<<5)`、`SYSTEM_SHORTCUT (1<<6)`、`INPUT_MODE (1<<7)`、`SKIPPABLE_ENVELOPE (1<<8)`、`RELAY_MEDIA_GATE (1<<9)`；与 legacy `ALPN_AETHER_V1` 对端互通时收敛至 `LEGACY_V1_SAFE_MASK`。
+- **握手步骤**：
   1. QUIC 连接建立，TLS 1.3 完成双方 Ed25519 `EndpointId` 身份认证；
   2. Host 立即校验对端 `EndpointId` 是否命中本地 `allowed_peer_ids` 白名单（空白名单默认全拒）；
-  3. Viewer 发送 `ControlMessage::Hello`（携带 OS、支持编解码、色度采样、位深 `Bit8/Bit10`、是否支持 `still_rgb_refinement`、最大分辨率/帧率、可选二次认证 Proof）；
-  4. Host 按硬件能力交集协商最优组合，返回 `ControlMessage::Welcome`（显示器列表、协商后的 `codec` + `chroma` + `bit_depth` + `still_rgb_refinement_enabled`）；
-  5. Viewer 发送 `ControlMessage::UpdatePreference(SessionPreference)` 启动推流与实时遥测循环。
+  3. Viewer 在 `ALPN_AETHER_V2` 上发送 `ControlMessage::HelloV3`（携带 `min_protocol_version..=max_protocol_version`、`feature_bits`、OS、支持编解码、色度采样、位深 `Bit8/Bit10`、`supports_still_rgb_refinement`、最大分辨率/帧率、可选 `auth_proof`、`initial_preference` 与 TLV `extensions`）；若连向旧版 `ALPN_AETHER_V1` Host，则透明回退为 `HelloV2`（`protocol_version = 1`），Host 亦兼容历史 `Hello` + `UpdatePreference` 两步握手；
+  4. Host 按版本区间与硬件能力交集协商最优组合，返回 `ControlMessage::WelcomeV2`（含 `negotiated_protocol_version`、`negotiated_features`、`host_app_version`、显示器列表、协商后的 `codec` + `chroma` + `bit_depth` + `still_rgb_refinement_enabled`）；版本或权限不兼容时返回 `ControlMessage::RejectV2`（或 v1 下的 `ControlMessage::Reject`）。
+  5. 若使用早期两步 `Hello` 握手，Viewer 继续发送 `ControlMessage::UpdatePreference(SessionPreference)` 启动推流与实时遥测循环（`HelloV2`/`HelloV3` 为 1-RTT 握手，已内嵌初始偏好）。
 
 ---
 

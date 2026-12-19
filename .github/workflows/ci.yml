@@ -87,6 +87,13 @@ jobs:
       - name: Exercise gate regression fixtures
         run: python3 -I .github/workflows/tests/test_pr_gate.py
 
+      - name: Verify SDK, FFI, C ABI, and Design System contracts
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/verify_sdk_contracts.py --check
+          python3 -I -B scripts/verify_design_system_contracts.py --check
+          python3 -I -B -m unittest discover -s scripts/tests -p "test_*contracts.py" -v
+
       - name: Detect changed domains for fast-gate
         id: changes
         shell: bash
@@ -108,7 +115,7 @@ jobs:
             else
               echo "run_js=false" >> "$GITHUB_OUTPUT"
             fi
-            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(packages/|apps/web-desktop/|apps/mobile-rn/|design/|package\.json$|pnpm-lock\.yaml$|biome\.json$|\.github/workflows/ci\.yml$)'; then
+            if [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -Eq '^(packages/|apps/web-desktop/|apps/mobile-rn/|design/|contracts/|package\.json$|pnpm-lock\.yaml$|biome\.json$|\.github/workflows/ci\.yml$)'; then
               echo "run_frontend=true" >> "$GITHUB_OUTPUT"
             else
               echo "run_frontend=false" >> "$GITHUB_OUTPUT"
