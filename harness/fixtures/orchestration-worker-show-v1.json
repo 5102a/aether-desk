@@ -1,0 +1,26 @@
+{
+  "ok": true,
+  "result": {
+    "dispatchId": "ctx_fixture_worker_001",
+    "taskId": "task_fixture_001",
+    "state": "completed",
+    "outcome": "succeeded",
+    "display": "succeeded",
+    "liveness": "ended",
+    "settings": {
+      "configured": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "runtime": {
+        "source": "admitted",
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      }
+    },
+    "workspace": "private/workspace/not-for-reports",
+    "terminal": "terminal-secret",
+    "sessionId": "session-secret",
+    "transcript": "raw transcript must be stripped"
+  }
+}

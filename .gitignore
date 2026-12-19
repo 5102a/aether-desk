@@ -53,6 +53,10 @@ sdk/python/aether-client/src/aether_client/_ffi/
 Thumbs.db
 desktop.ini
 
+# Local harness evidence and live metric snapshots
+/artifacts/
+/harness/.runs/
+
 # Secrets & local runtime configs
 *.key
 *.pem
@@ -60,3 +64,6 @@ desktop.ini
 .env
 .env.*
 config.local.toml
+
+# Local streaming performance harness outputs (contain run logs & local hardware info)
+/artifacts/perf/

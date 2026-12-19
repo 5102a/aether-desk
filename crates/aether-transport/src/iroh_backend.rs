@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_protocol::control::{ControlMessage, PathMode};
 use aether_protocol::input::{PointerMoveDatagram, ReliableInputEvent};
@@ -103,6 +104,18 @@ pub(crate) fn parse_embedded_ipv4_hostname(host: &str) -> Option<Ipv4Addr> {
         }
     }
     None
+}
+
+fn finish_partial_datagram_send(
+    packets: &[Bytes],
+    already_sent: usize,
+    send_remaining: impl FnOnce(&[Bytes]) -> Result<usize, String>,
+) -> Result<usize, String> {
+    if already_sent >= packets.len() {
+        return Ok(packets.len());
+    }
+    let remaining = &packets[already_sent..];
+    send_remaining(remaining).map(|queued| already_sent + queued)
 }
 
 /// DNS resolver wrapper that resists Clash/Mihomo TUN Fake-IP (`198.18.0.0/15`) and synthetic
@@ -1303,18 +1316,21 @@ impl AetherConnection {
     fn send_many_datagrams_preferred(&self, packets: &[Bytes]) -> Result<usize, String> {
         if let Some(d) = self.active_direct() {
             let mut sent = 0usize;
-            let mut ok = true;
             for pkt in packets {
                 if d.conn.send_datagram(pkt.clone()).is_ok() {
                     sent += 1;
                 } else {
-                    ok = false;
                     break;
                 }
             }
-            if ok {
+            if sent == packets.len() {
                 return Ok(sent);
             }
+            return finish_partial_datagram_send(packets, sent, |remaining| {
+                self.conn
+                    .send_many_datagrams(remaining)
+                    .map_err(|e| e.to_string())
+            });
         }
         self.conn
             .send_many_datagrams(packets)
@@ -1377,14 +1393,15 @@ impl AetherConnection {
 
     /// Construct a Route A2 dual-track video sender bound to this dual-path connection.
     pub fn video_sender(&self) -> DualTrackVideoSender {
-        let (keyframe_epoch_tx, _) = tokio::sync::watch::channel(0u32);
+        let (keyframe_epoch_tx, _) = tokio::sync::watch::channel(0u64);
         DualTrackVideoSender {
             conn: self.clone(),
             fec: FecEncoder::new(self.config.fec),
             datagram_scratch: Vec::with_capacity(64),
             active_moq_cancel: None,
             keyframe_epoch_tx,
-            inflight_moq: Arc::new(tokio::sync::Semaphore::new(8)),
+            inflight_moq: Arc::new(tokio::sync::Semaphore::new(MOQ_MAX_INFLIGHT_FRAMES)),
+            runtime: Arc::new(VideoSenderRuntime::default()),
         }
     }
 
@@ -1650,12 +1667,274 @@ pub enum IncomingUniChannel {
     StillRefinement(StillRefinementFrame),
 }
 
+const MOQ_MAX_INFLIGHT_FRAMES: usize = 4;
+const EPOCH_TIMESTAMP_THRESHOLD_US: u64 = 1_000_000_000_000;
+const MIN_KEYFRAME_PERMIT_WAIT_MS: u64 = 100;
+
+/// Sender-side outcome for one encoded video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameDisposition {
+    /// Frame was handed to the datagram or MoQ stream transport.
+    Sent,
+    /// Frame exceeded `TransportConfig.max_frame_age_ms` before sending.
+    DroppedStale,
+    /// A non-keyframe was dropped because the bounded MoQ queue was full or its datagram send failed.
+    DroppedBackpressure,
+    /// A prior drop triggered loss recovery and non-keyframes wait for the next IDR.
+    SkippedAwaitingKeyframe,
+}
+
 /// Diagnostic summary returned after transmitting one video frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendFrameReport {
     pub delivery_mode: VideoDeliveryMode,
     pub datagrams_sent: usize,
     pub cancelled_previous_stream: bool,
+    pub disposition: FrameDisposition,
+}
+
+impl SendFrameReport {
+    fn delivered(
+        delivery_mode: VideoDeliveryMode,
+        datagrams_sent: usize,
+        cancelled_previous_stream: bool,
+    ) -> Self {
+        Self {
+            delivery_mode,
+            datagrams_sent,
+            cancelled_previous_stream,
+            disposition: FrameDisposition::Sent,
+        }
+    }
+
+    fn skipped(delivery_mode: VideoDeliveryMode, disposition: FrameDisposition) -> Self {
+        Self {
+            delivery_mode,
+            datagrams_sent: 0,
+            cancelled_previous_stream: false,
+            disposition,
+        }
+    }
+}
+
+/// Lock-free diagnostics exposed to the Host's queue/backpressure telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoSenderStats {
+    pub inflight_moq: usize,
+    pub peak_inflight_moq: usize,
+    pub stale_dropped: u64,
+    pub backpressure_dropped: u64,
+    pub awaiting_keyframe_skipped: u64,
+    pub permit_wait_total_us: u64,
+    pub permit_wait_max_us: u64,
+    pub keyframe_resets: u64,
+}
+
+#[derive(Debug, Default)]
+struct VideoSenderRuntime {
+    inflight_moq: AtomicUsize,
+    peak_inflight_moq: AtomicUsize,
+    stale_dropped: AtomicU64,
+    backpressure_dropped: AtomicU64,
+    awaiting_keyframe_skipped: AtomicU64,
+    permit_wait_total_us: AtomicU64,
+    permit_wait_max_us: AtomicU64,
+    keyframe_resets: AtomicU64,
+    /// Gate token: `0` means open; `epoch + 1` means P-frames wait for the keyframe of `epoch`.
+    /// A newer epoch raises the token, so an older keyframe cannot clear the newer keyframe's gate.
+    awaiting_keyframe: AtomicU64,
+}
+
+impl VideoSenderRuntime {
+    fn mark_awaiting_keyframe(&self, epoch: u64) {
+        self.awaiting_keyframe
+            .fetch_max(epoch.wrapping_add(1), Ordering::AcqRel);
+    }
+
+    fn clear_awaiting_keyframe(&self, epoch: u64) {
+        let _ = self.awaiting_keyframe.compare_exchange(
+            epoch.wrapping_add(1),
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn clear_awaiting_keyframe_up_to(&self, epoch: u64) {
+        let target = epoch.wrapping_add(1);
+        let mut current = self.awaiting_keyframe.load(Ordering::Acquire);
+        while current != 0 && current <= target {
+            match self.awaiting_keyframe.compare_exchange_weak(
+                current,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn is_awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe.load(Ordering::Acquire) != 0
+    }
+
+    fn record_awaiting_keyframe_skip(&self) {
+        self.awaiting_keyframe_skipped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_permit_wait(&self, elapsed: Duration) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.permit_wait_total_us.fetch_add(us, Ordering::Relaxed);
+        self.permit_wait_max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    fn mark_inflight(&self, delta: isize) {
+        if delta > 0 {
+            let now = self
+                .inflight_moq
+                .fetch_add(delta as usize, Ordering::Relaxed)
+                + delta as usize;
+            self.peak_inflight_moq.fetch_max(now, Ordering::Relaxed);
+        } else {
+            self.inflight_moq
+                .fetch_sub((-delta) as usize, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> VideoSenderStats {
+        VideoSenderStats {
+            inflight_moq: self.inflight_moq.load(Ordering::Relaxed),
+            peak_inflight_moq: self.peak_inflight_moq.load(Ordering::Relaxed),
+            stale_dropped: self.stale_dropped.load(Ordering::Relaxed),
+            backpressure_dropped: self.backpressure_dropped.load(Ordering::Relaxed),
+            awaiting_keyframe_skipped: self.awaiting_keyframe_skipped.load(Ordering::Relaxed),
+            permit_wait_total_us: self.permit_wait_total_us.load(Ordering::Relaxed),
+            permit_wait_max_us: self.permit_wait_max_us.load(Ordering::Relaxed),
+            keyframe_resets: self.keyframe_resets.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct InflightPermitGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    runtime: Arc<VideoSenderRuntime>,
+}
+
+impl Drop for InflightPermitGuard {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            drop(permit);
+            self.runtime.mark_inflight(-1);
+        }
+    }
+}
+
+fn current_epoch_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .min(u64::MAX as u128) as u64
+}
+
+fn frame_age_ms(timestamp_us: u64, now_us: u64) -> Option<f32> {
+    if timestamp_us < EPOCH_TIMESTAMP_THRESHOLD_US || now_us < timestamp_us {
+        return None;
+    }
+    Some((now_us - timestamp_us) as f32 / 1_000.0)
+}
+
+fn keyframe_permit_wait(max_frame_age_ms: u64) -> Duration {
+    Duration::from_millis(
+        max_frame_age_ms
+            .saturating_mul(4)
+            .max(MIN_KEYFRAME_PERMIT_WAIT_MS),
+    )
+}
+
+/// Acquire a bounded in-flight MoQ slot.
+///
+/// Non-keyframes never wait: dropping a P-frame is cheaper than letting the
+/// capture-to-send queue grow while the receiver must wait for an IDR anyway.
+enum PermitError {
+    Closed,
+    Backpressure,
+    Superseded,
+}
+
+fn keyframe_epoch_open(tx: &tokio::sync::watch::Sender<u64>, epoch: u64) -> bool {
+    *tx.borrow() == epoch
+}
+
+async fn acquire_moq_permit(
+    permits: &Arc<tokio::sync::Semaphore>,
+    is_keyframe: bool,
+    max_frame_age_ms: u64,
+) -> Result<tokio::sync::OwnedSemaphorePermit, PermitError> {
+    if is_keyframe {
+        match tokio::time::timeout(
+            keyframe_permit_wait(max_frame_age_ms),
+            permits.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(PermitError::Closed),
+            Err(_) => Err(PermitError::Backpressure),
+        }
+    } else {
+        permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|err| match err {
+                tokio::sync::TryAcquireError::Closed => PermitError::Closed,
+                tokio::sync::TryAcquireError::NoPermits => PermitError::Backpressure,
+            })
+    }
+}
+
+/// Bounded keyframe permit acquisition that wakes immediately if a newer keyframe
+/// supersedes this epoch while it is waiting for a slot.
+async fn acquire_moq_permit_for_epoch(
+    permits: &Arc<tokio::sync::Semaphore>,
+    is_keyframe: bool,
+    max_frame_age_ms: u64,
+    epoch_tx: &tokio::sync::watch::Sender<u64>,
+    epoch: u64,
+) -> Result<tokio::sync::OwnedSemaphorePermit, PermitError> {
+    if !is_keyframe {
+        return acquire_moq_permit(permits, false, max_frame_age_ms).await;
+    }
+    let mut epoch_rx = epoch_tx.subscribe();
+    if *epoch_rx.borrow() != epoch {
+        return Err(PermitError::Superseded);
+    }
+    let deadline = tokio::time::Instant::now() + keyframe_permit_wait(max_frame_age_ms);
+    let acquire = permits.clone().acquire_owned();
+    tokio::pin!(acquire);
+    let permit = tokio::select! {
+        biased;
+        changed = epoch_rx.changed() => {
+            let _ = changed;
+            return Err(PermitError::Superseded);
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            return if keyframe_epoch_open(epoch_tx, epoch) {
+                Err(PermitError::Backpressure)
+            } else {
+                Err(PermitError::Superseded)
+            };
+        }
+        res = &mut acquire => res.map_err(|_| PermitError::Closed)?,
+    };
+    if !keyframe_epoch_open(epoch_tx, epoch) {
+        drop(permit);
+        return Err(PermitError::Superseded);
+    }
+    Ok(permit)
 }
 
 /// Route A2 dual-track video transmitter:
@@ -1667,8 +1946,9 @@ pub struct DualTrackVideoSender {
     fec: FecEncoder,
     datagram_scratch: Vec<Bytes>,
     active_moq_cancel: Option<oneshot::Sender<()>>,
-    keyframe_epoch_tx: tokio::sync::watch::Sender<u32>,
+    keyframe_epoch_tx: tokio::sync::watch::Sender<u64>,
     inflight_moq: Arc<tokio::sync::Semaphore>,
+    runtime: Arc<VideoSenderRuntime>,
 }
 
 impl DualTrackVideoSender {
@@ -1706,6 +1986,25 @@ impl DualTrackVideoSender {
         observed_loss_pct: f32,
     ) -> Result<SendFrameReport, TransportError> {
         const MAX_DATAGRAM_FEC_FRAME_BYTES: usize = 16 * 1024;
+        let max_frame_age_ms = self.conn.config.max_frame_age_ms;
+        if let Some(age_ms) = frame_age_ms(desc.timestamp_us, current_epoch_us()) {
+            if max_frame_age_ms > 0 && !desc.is_keyframe && age_ms > max_frame_age_ms as f32 {
+                self.runtime.stale_dropped.fetch_add(1, Ordering::Relaxed);
+                let epoch = *self.keyframe_epoch_tx.borrow();
+                self.runtime.mark_awaiting_keyframe(epoch);
+                return Ok(SendFrameReport::skipped(
+                    mode,
+                    FrameDisposition::DroppedStale,
+                ));
+            }
+        }
+        if !desc.is_keyframe && self.runtime.is_awaiting_keyframe() {
+            self.runtime.record_awaiting_keyframe_skip();
+            return Ok(SendFrameReport::skipped(
+                mode,
+                FrameDisposition::SkippedAwaitingKeyframe,
+            ));
+        }
         let effective_mode = if mode == VideoDeliveryMode::P2pDatagramFec
             && payload.len() > MAX_DATAGRAM_FEC_FRAME_BYTES
         {
@@ -1730,11 +2029,27 @@ impl DualTrackVideoSender {
                     .conn
                     .send_many_datagrams_preferred(&self.datagram_scratch)
                 {
-                    Ok(count) => Ok(SendFrameReport {
-                        delivery_mode: VideoDeliveryMode::P2pDatagramFec,
-                        datagrams_sent: count,
-                        cancelled_previous_stream: false,
-                    }),
+                    Ok(count) => {
+                        if desc.is_keyframe {
+                            // Advance the recovery epoch and cancel any lingering MoQ stream so
+                            // switching back to P2P datagrams clears older awaiting-keyframe gates
+                            // without allowing stale relay tasks to re-arm them.
+                            let next_epoch = self.keyframe_epoch_tx.borrow().wrapping_add(1);
+                            self.keyframe_epoch_tx.send_replace(next_epoch);
+                            if self.runtime.inflight_moq.load(Ordering::Relaxed) > 0 {
+                                self.runtime.keyframe_resets.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Some(cancel_tx) = self.active_moq_cancel.take() {
+                                let _ = cancel_tx.send(());
+                            }
+                            self.runtime.clear_awaiting_keyframe_up_to(next_epoch);
+                        }
+                        Ok(SendFrameReport::delivered(
+                            VideoDeliveryMode::P2pDatagramFec,
+                            count,
+                            false,
+                        ))
+                    }
                     Err(e) => {
                         warn!(
                             error = %e,
@@ -1742,6 +2057,17 @@ impl DualTrackVideoSender {
                             bytes = payload.len(),
                             "datagram send failed; falling back to reliable MoQ frame stream"
                         );
+                        if !desc.is_keyframe {
+                            self.runtime
+                                .backpressure_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                            let epoch = *self.keyframe_epoch_tx.borrow();
+                            self.runtime.mark_awaiting_keyframe(epoch);
+                            return Ok(SendFrameReport::skipped(
+                                VideoDeliveryMode::RelayCancellableStream,
+                                FrameDisposition::DroppedBackpressure,
+                            ));
+                        }
                         self.send_via_moq_stream(desc, encode_us, payload).await
                     }
                 }
@@ -1758,19 +2084,6 @@ impl DualTrackVideoSender {
         encode_us: u32,
         payload: Bytes,
     ) -> Result<SendFrameReport, TransportError> {
-        let mut cancelled_previous = false;
-        if desc.is_keyframe {
-            // Advance keyframe epoch so EVERY older in-flight MoQ uni-stream cancels immediately
-            // via `RESET_STREAM(STREAM_RESET_SUPERSEDED_FRAME)`, draining relay backlog to zero.
-            let next_epoch = self.keyframe_epoch_tx.borrow().wrapping_add(1);
-            let _ = self.keyframe_epoch_tx.send(next_epoch);
-            if let Some(cancel_tx) = self.active_moq_cancel.take() {
-                if cancel_tx.send(()).is_ok() {
-                    cancelled_previous = true;
-                }
-            }
-        }
-
         let payload_len = u32::try_from(payload.len()).map_err(|_| {
             TransportError::Protocol(ProtocolError::FrameTooLarge {
                 limit: MAX_MEDIA_STREAM_FRAME_BYTES,
@@ -1797,21 +2110,81 @@ impl DualTrackVideoSender {
         };
         let header_bytes = encode_payload(&header)?;
 
-        // Bound in-flight relay streams to at most 4 so slow relays cannot build unbounded queues.
-        // Keyframes cancel older streams above, immediately freeing permits.
-        let permit = self
-            .inflight_moq
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| TransportError::Stream("moq sender closed".to_string()))?;
+        let mut cancelled_previous = false;
+        // Capture the epoch this frame belongs to BEFORE waiting for a permit. A newer keyframe
+        // may advance the epoch while this task is waiting; re-reading the watch value afterward
+        // would incorrectly treat the stale frame as belonging to that newer epoch.
+        let my_epoch;
+        if desc.is_keyframe {
+            let next_epoch = self.keyframe_epoch_tx.borrow().wrapping_add(1);
+            // Use `send_replace` instead of `send`: a sender without active receivers must still
+            // advance the epoch, otherwise the first keyframe is mistaken for superseded.
+            self.keyframe_epoch_tx.send_replace(next_epoch);
+            my_epoch = next_epoch;
+            if self.runtime.inflight_moq.load(Ordering::Relaxed) > 0 {
+                self.runtime.keyframe_resets.fetch_add(1, Ordering::Relaxed);
+            }
+            // A newer keyframe owns recovery from this point: keep the gate closed until its
+            // stream is actually opened, so an older task exiting cannot flip it back.
+            self.runtime.mark_awaiting_keyframe(next_epoch);
+            if let Some(cancel_tx) = self.active_moq_cancel.take() {
+                if cancel_tx.send(()).is_ok() {
+                    cancelled_previous = true;
+                }
+            }
+        } else {
+            my_epoch = *self.keyframe_epoch_tx.borrow();
+        }
 
-        let mut send = self
-            .conn
-            .open_uni_preferred()
-            .await
-            .map_err(|e| TransportError::Stream(format!("open_uni video frame failed: {e}")))?;
-        let _ = send.set_priority(if desc.is_keyframe { 10 } else { 5 });
+        // Bound in-flight relay streams to at most 4 so slow relays cannot build unbounded queues.
+        // Keyframes cancel older streams above, immediately freeing permits; keyframes are allowed
+        // a bounded wait for a permit, while non-keyframes are never allowed to stall capture.
+        let wait_started = Instant::now();
+        let permit = match acquire_moq_permit_for_epoch(
+            &self.inflight_moq,
+            desc.is_keyframe,
+            self.conn.config.max_frame_age_ms,
+            &self.keyframe_epoch_tx,
+            my_epoch,
+        )
+        .await
+        {
+            Ok(permit) => permit,
+            Err(PermitError::Superseded) => {
+                // The newer keyframe owns the P-frame gate; this task must not install a
+                // cancel handle or clear that gate.
+                return Ok(SendFrameReport::skipped(
+                    VideoDeliveryMode::RelayCancellableStream,
+                    FrameDisposition::SkippedAwaitingKeyframe,
+                ));
+            }
+            Err(PermitError::Closed) => {
+                self.runtime.mark_awaiting_keyframe(my_epoch);
+                return Err(TransportError::Stream("moq sender closed".to_string()));
+            }
+            Err(PermitError::Backpressure) => {
+                self.runtime
+                    .backpressure_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                self.runtime.mark_awaiting_keyframe(my_epoch);
+                return Ok(SendFrameReport::skipped(
+                    VideoDeliveryMode::RelayCancellableStream,
+                    FrameDisposition::DroppedBackpressure,
+                ));
+            }
+        };
+        self.runtime.record_permit_wait(wait_started.elapsed());
+        if *self.keyframe_epoch_tx.borrow() != my_epoch {
+            // Superseded while waiting for a permit. Do not install this cancel handle or clear
+            // the awaiting-keyframe gate owned by the newer keyframe. Dropping the local permit
+            // returns the slot to the newer keyframe.
+            let _ = permit;
+            return Ok(SendFrameReport::skipped(
+                VideoDeliveryMode::RelayCancellableStream,
+                FrameDisposition::SkippedAwaitingKeyframe,
+            ));
+        }
+        self.runtime.mark_inflight(1);
 
         let mut prefix = BytesMut::with_capacity(1 + 4 + header_bytes.len() + 4);
         prefix.put_u8(StreamKind::VideoFrame as u8);
@@ -1822,23 +2195,76 @@ impl DualTrackVideoSender {
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         self.active_moq_cancel = Some(cancel_tx);
-        let my_epoch = *self.keyframe_epoch_tx.borrow();
         let mut epoch_rx = self.keyframe_epoch_tx.subscribe();
 
-        // Spawn non-blocking scatter-write task: capture/sender never stalls waiting on remote
-        // relay TCP buffers, and any newer keyframe or explicit cancel immediately resets this stream.
+        // Opening the uni-stream happens inside the cancellable task. A newer keyframe advances
+        // the epoch immediately, so a stream still awaiting `open_uni` is cancelled before it can
+        // enqueue an obsolete multi-megabyte frame on a slow relay.
+        let conn = self.conn.clone();
+        let is_keyframe = desc.is_keyframe;
+        let frame_id = desc.frame_id;
+        let runtime = self.runtime.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            let mut chunks = [prefix, payload];
-            let write_fut = async {
-                send.write_all_chunks(&mut chunks)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                send.finish().map_err(|e| e.to_string())
+            let _permit_guard = InflightPermitGuard {
+                permit: Some(permit),
+                runtime: runtime.clone(),
             };
+            let mut open_fut = Box::pin(conn.open_uni_preferred());
+            let mut open_epoch_rx = epoch_rx.clone();
+            let mut epoch_changed = Box::pin(async {
+                loop {
+                    if open_epoch_rx.changed().await.is_err() || *open_epoch_rx.borrow() != my_epoch
+                    {
+                        return;
+                    }
+                }
+            });
+            let mut send = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    if *epoch_rx.borrow() == my_epoch {
+                        runtime.mark_awaiting_keyframe(my_epoch);
+                    }
+                    return;
+                }
+                _ = &mut epoch_changed => {
+                    return;
+                }
+                res = &mut open_fut => match res {
+                    Ok(send) => send,
+                    Err(e) => {
+                        debug!(error = %e, frame_id, "open_uni video frame failed in async task");
+                        if *epoch_rx.borrow() == my_epoch {
+                            runtime.mark_awaiting_keyframe(my_epoch);
+                        }
+                        return;
+                    }
+                },
+            };
+            drop(epoch_changed);
+            // The permit wait or task scheduling may have raced a newer keyframe. Only the latest
+            // keyframe may open the P-frame gate; a superseded one is reset as soon as it opens.
+            let idr_is_latest = *epoch_rx.borrow() == my_epoch;
+            if is_keyframe && !idr_is_latest {
+                let _ = send.reset(VarInt::from_u32(STREAM_RESET_SUPERSEDED_FRAME));
+                return;
+            }
+            if is_keyframe {
+                runtime.clear_awaiting_keyframe(my_epoch);
+            }
+            if *epoch_rx.borrow() != my_epoch {
+                let _ = send.reset(VarInt::from_u32(STREAM_RESET_SUPERSEDED_FRAME));
+                return;
+            }
+            let _ = send.set_priority(if is_keyframe { 10 } else { 5 });
+            let mut chunks = [prefix, payload];
             tokio::select! {
+                biased;
                 _ = &mut cancel_rx => {
                     let _ = send.reset(VarInt::from_u32(STREAM_RESET_SUPERSEDED_FRAME));
+                    if *epoch_rx.borrow() == my_epoch {
+                        runtime.mark_awaiting_keyframe(my_epoch);
+                    }
                 }
                 _ = async {
                     while epoch_rx.changed().await.is_ok() {
@@ -1847,27 +2273,43 @@ impl DualTrackVideoSender {
                         }
                     }
                 } => {
+                    // Epoch changed or the sender was dropped: reset even if the write already
+                    // streamed part of an obsolete frame, so the receiver does not wait for EOF.
                     let _ = send.reset(VarInt::from_u32(STREAM_RESET_SUPERSEDED_FRAME));
                 }
-                res = write_fut => {
+                res = async {
+                    send.write_all_chunks(&mut chunks)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    send.finish().map_err(|e| e.to_string())
+                } => {
                     if let Err(e) = res {
-                        debug!(error = %e, frame_id = desc.frame_id, "async MoQ frame stream write ended");
+                        debug!(error = %e, frame_id, "async MoQ frame stream write ended");
+                        if *epoch_rx.borrow() == my_epoch {
+                            runtime.mark_awaiting_keyframe(my_epoch);
+                        }
                     }
                 }
             }
         });
 
-        Ok(SendFrameReport {
-            delivery_mode: VideoDeliveryMode::RelayCancellableStream,
-            datagrams_sent: 0,
-            cancelled_previous_stream: cancelled_previous,
-        })
+        Ok(SendFrameReport::delivered(
+            VideoDeliveryMode::RelayCancellableStream,
+            0,
+            cancelled_previous,
+        ))
+    }
+
+    /// Snapshot sender-side queue and drop diagnostics.
+    pub fn stats(&self) -> VideoSenderStats {
+        self.runtime.snapshot()
     }
 
     /// Explicitly cancel the most recently spawned in-flight MoQ frame stream.
     pub async fn cancel_active_relay_frame(&mut self) -> bool {
         let next_epoch = self.keyframe_epoch_tx.borrow().wrapping_add(1);
-        let _ = self.keyframe_epoch_tx.send(next_epoch);
+        self.keyframe_epoch_tx.send_replace(next_epoch);
+        self.runtime.mark_awaiting_keyframe(next_epoch);
         if let Some(cancel_tx) = self.active_moq_cancel.take() {
             cancel_tx.send(()).is_ok()
         } else {
@@ -2286,6 +2728,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moq_sender_drops_stale_pframes_then_delivers_keyframe_and_resumes() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let viewer_key = SecretKey::generate();
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg
+            .allowed_peer_ids
+            .push(viewer_key.public().to_string());
+        host_cfg.max_frame_age_ms = 25;
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), Some(viewer_key))
+            .await
+            .unwrap();
+        let (host_conn, viewer_conn) =
+            tokio::try_join!(host.accept_once(), viewer.connect(host.endpoint_addr())).unwrap();
+        let mut sender = host_conn.video_sender();
+        let now_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+
+        for i in 0..10u32 {
+            let desc = FecFrameDescriptor {
+                frame_id: i + 1,
+                display_id: 0,
+                codec: VideoCodec::H264,
+                chroma: ChromaSubsampling::Yuv420,
+                bit_depth: BitDepth::Bit8,
+                is_keyframe: false,
+                timestamp_us: now_us.saturating_sub(100_000),
+            };
+            let report = sender
+                .send_frame(
+                    VideoDeliveryMode::RelayCancellableStream,
+                    desc,
+                    1_000,
+                    &[0x55u8; 2_048],
+                    0.0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(report.disposition, FrameDisposition::DroppedStale);
+        }
+        assert_eq!(sender.stats().stale_dropped, 10);
+
+        let idr_desc = FecFrameDescriptor {
+            frame_id: 100,
+            display_id: 0,
+            codec: VideoCodec::H264,
+            chroma: ChromaSubsampling::Yuv420,
+            bit_depth: BitDepth::Bit8,
+            is_keyframe: true,
+            timestamp_us: now_us,
+        };
+        let idr_report = sender
+            .send_frame(
+                VideoDeliveryMode::RelayCancellableStream,
+                idr_desc,
+                1_000,
+                &[0x33u8; 2_048],
+                0.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(idr_report.disposition, FrameDisposition::Sent);
+
+        match tokio::time::timeout(Duration::from_secs(3), viewer_conn.accept_uni_channel())
+            .await
+            .expect("keyframe receive timed out")
+            .unwrap()
+        {
+            IncomingUniChannel::VideoFrame { header, payload } => {
+                assert_eq!(header.frame_id, 100);
+                assert!(header.is_keyframe);
+                assert_eq!(payload.len(), 2_048);
+            }
+            _ => panic!("expected IDR VideoFrame"),
+        }
+
+        let post_idr = sender
+            .send_frame(
+                VideoDeliveryMode::RelayCancellableStream,
+                FecFrameDescriptor {
+                    frame_id: 101,
+                    display_id: 0,
+                    codec: VideoCodec::H264,
+                    chroma: ChromaSubsampling::Yuv420,
+                    bit_depth: BitDepth::Bit8,
+                    is_keyframe: false,
+                    timestamp_us: now_us,
+                },
+                1_000,
+                &[0x44u8; 2_048],
+                0.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_idr.disposition, FrameDisposition::Sent);
+        match tokio::time::timeout(Duration::from_secs(3), viewer_conn.accept_uni_channel())
+            .await
+            .expect("post-IDR P-frame receive timed out")
+            .unwrap()
+        {
+            IncomingUniChannel::VideoFrame { header, .. } => assert_eq!(header.frame_id, 101),
+            _ => panic!("expected post-IDR VideoFrame"),
+        }
+
+        // The old stale P-frame descriptors remain only as local variables; ensure no
+        // CancelledVideoFrame was queued ahead of the IDR by polling with a short timeout.
+        let leftover =
+            tokio::time::timeout(Duration::from_millis(40), viewer_conn.accept_uni_channel()).await;
+        assert!(leftover.is_err(), "no stale stream should reach the viewer");
+        host_conn.close(0, b"done");
+        viewer_conn.close(0, b"done");
+        viewer.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
     async fn authorized_session_runs_control_input_p2p_fec_and_relay_moq_tracks() {
         let viewer_key = SecretKey::generate();
         let viewer_id = viewer_key.public();
@@ -2608,5 +3169,362 @@ mod tests {
         assert!(!is_unsuitable_p2p_ip(IpAddr::V4(Ipv4Addr::new(
             192, 0, 2, 35
         ))));
+    }
+
+    #[test]
+    fn partial_datagram_send_resumes_only_the_remaining_suffix() {
+        let packets = [
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"b"),
+            Bytes::from_static(b"c"),
+        ];
+        let mut observed = None;
+        let total = finish_partial_datagram_send(&packets, 1, |remaining| {
+            observed = Some(remaining.to_vec());
+            Ok(remaining.len())
+        })
+        .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(
+            observed.unwrap(),
+            vec![Bytes::from_static(b"b"), Bytes::from_static(b"c")]
+        );
+
+        let mut called = false;
+        let already_all = finish_partial_datagram_send(&packets, 3, |_| {
+            called = true;
+            Ok(0)
+        })
+        .unwrap();
+        assert_eq!(already_all, 3);
+        assert!(!called, "nothing left to send must not call fallback");
+
+        let total_two = finish_partial_datagram_send(&packets, 2, |remaining| {
+            assert_eq!(remaining, &packets[2..]);
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(total_two, 3);
+    }
+
+    #[test]
+    fn frame_age_ignores_non_epoch_and_future_timestamps() {
+        let now = 1_700_000_000_000_000u64;
+        assert_eq!(frame_age_ms(now - 100_000, now), Some(100.0));
+        assert_eq!(frame_age_ms(10_000_000, now), None);
+        assert_eq!(frame_age_ms(now + 1, now), None);
+        assert_eq!(frame_age_ms(now, now), Some(0.0));
+    }
+
+    #[test]
+    fn keyframe_permit_wait_is_bounded_by_frame_age_budget() {
+        assert_eq!(keyframe_permit_wait(0), Duration::from_millis(100));
+        assert_eq!(keyframe_permit_wait(25), Duration::from_millis(100));
+        assert_eq!(keyframe_permit_wait(100), Duration::from_millis(400));
+        assert_eq!(
+            keyframe_permit_wait(u64::MAX),
+            Duration::from_millis(u64::MAX)
+        );
+    }
+
+    #[tokio::test]
+    async fn full_moq_queue_drops_pframes_immediately_and_recovers_without_waiting() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(MOQ_MAX_INFLIGHT_FRAMES));
+        let mut held = Vec::new();
+        for _ in 0..MOQ_MAX_INFLIGHT_FRAMES {
+            held.push(permits.clone().acquire_owned().await.unwrap());
+        }
+
+        let started = Instant::now();
+        assert!(matches!(
+            acquire_moq_permit(&permits, false, 25).await,
+            Err(PermitError::Backpressure)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(20),
+            "non-keyframe path must never wait for a permit"
+        );
+
+        drop(held.pop());
+        assert!(acquire_moq_permit(&permits, false, 25).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn keyframe_permit_wait_times_out_when_all_slots_stay_full() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(MOQ_MAX_INFLIGHT_FRAMES));
+        let mut held = Vec::new();
+        for _ in 0..MOQ_MAX_INFLIGHT_FRAMES {
+            held.push(permits.clone().acquire_owned().await.unwrap());
+        }
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            acquire_moq_permit(&permits, true, 0),
+        )
+        .await
+        .expect("keyframe wait itself has a bounded timeout");
+        assert!(matches!(result, Err(PermitError::Backpressure)));
+        assert!(
+            (Duration::from_millis(80)..Duration::from_millis(500)).contains(&started.elapsed()),
+            "unexpected keyframe wait: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        assert!(acquire_moq_permit(&permits, true, 0).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn closed_moq_permit_semaphore_is_reported_as_closed_not_backpressure() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        permits.close();
+        assert!(matches!(
+            acquire_moq_permit(&permits, false, 25).await,
+            Err(PermitError::Closed)
+        ));
+        assert!(matches!(
+            acquire_moq_permit(&permits, true, 25).await,
+            Err(PermitError::Closed)
+        ));
+    }
+
+    #[test]
+    fn awaiting_keyframe_gate_skips_pframes_and_only_matching_epoch_clears() {
+        let runtime = VideoSenderRuntime::default();
+        runtime.mark_awaiting_keyframe(1);
+        assert!(runtime.is_awaiting_keyframe());
+        runtime.record_awaiting_keyframe_skip();
+        assert_eq!(runtime.snapshot().awaiting_keyframe_skipped, 1);
+        runtime.clear_awaiting_keyframe(1);
+        assert!(!runtime.is_awaiting_keyframe());
+    }
+
+    #[test]
+    fn stale_keyframe_cannot_clear_newer_keyframe_gate() {
+        let runtime = VideoSenderRuntime::default();
+        runtime.mark_awaiting_keyframe(1);
+        runtime.mark_awaiting_keyframe(2);
+        assert!(runtime.is_awaiting_keyframe());
+
+        // An old keyframe (epoch 1) completes late; it must not open the gate owned by epoch 2.
+        runtime.clear_awaiting_keyframe(1);
+        assert!(runtime.is_awaiting_keyframe());
+        assert_eq!(runtime.awaiting_keyframe.load(Ordering::Acquire), 3);
+
+        runtime.clear_awaiting_keyframe(2);
+        assert!(!runtime.is_awaiting_keyframe());
+    }
+
+    #[test]
+    fn keyframe_epoch_advances_without_active_receivers() {
+        let (tx, _) = tokio::sync::watch::channel(0u64);
+        // Burning the only receiver must still leave the watch Sender usable.
+        let next = tx.borrow().wrapping_add(1);
+        tx.send_replace(next);
+        assert_eq!(*tx.borrow(), 1);
+        let next = tx.borrow().wrapping_add(1);
+        tx.send_replace(next);
+        assert_eq!(*tx.borrow(), 2);
+    }
+
+    #[test]
+    fn clear_awaiting_keyframe_up_to_clears_older_gate_but_preserves_newer_epoch() {
+        let runtime = VideoSenderRuntime::default();
+        runtime.mark_awaiting_keyframe(1);
+        runtime.clear_awaiting_keyframe_up_to(2);
+        assert!(!runtime.is_awaiting_keyframe());
+
+        runtime.mark_awaiting_keyframe(5);
+        runtime.clear_awaiting_keyframe_up_to(4);
+        assert!(runtime.is_awaiting_keyframe());
+        assert_eq!(runtime.awaiting_keyframe.load(Ordering::Acquire), 6);
+
+        runtime.clear_awaiting_keyframe_up_to(5);
+        assert!(!runtime.is_awaiting_keyframe());
+    }
+
+    #[tokio::test]
+    async fn acquire_moq_permit_for_epoch_wakes_immediately_when_superseded() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(MOQ_MAX_INFLIGHT_FRAMES));
+        let mut held = Vec::new();
+        for _ in 0..MOQ_MAX_INFLIGHT_FRAMES {
+            held.push(permits.clone().acquire_owned().await.unwrap());
+        }
+        let (epoch_tx, _) = tokio::sync::watch::channel(1u64);
+        let epoch_tx_bg = epoch_tx.clone();
+        let started = Instant::now();
+        let waiter = tokio::spawn(async move {
+            acquire_moq_permit_for_epoch(&permits, true, 100, &epoch_tx_bg, 1).await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        epoch_tx.send_replace(2);
+        let res = waiter.await.unwrap();
+        assert!(matches!(res, Err(PermitError::Superseded)));
+        assert!(
+            started.elapsed() < Duration::from_millis(120),
+            "superseded keyframe must wake well before the 400ms wait budget: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn p2p_datagram_keyframe_clears_awaiting_keyframe_gate_and_resumes_pframes() {
+        let viewer_key = SecretKey::generate();
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg
+            .allowed_peer_ids
+            .push(viewer_key.public().to_string());
+        host_cfg.max_frame_age_ms = 25;
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), Some(viewer_key))
+            .await
+            .unwrap();
+        let (host_conn, viewer_conn) =
+            tokio::try_join!(host.accept_once(), viewer.connect(host.endpoint_addr())).unwrap();
+        let mut sender = host_conn.video_sender();
+        let now_us = current_epoch_us();
+
+        let stale_rep = sender
+            .send_frame(
+                VideoDeliveryMode::P2pDatagramFec,
+                FecFrameDescriptor {
+                    frame_id: 1,
+                    display_id: 0,
+                    codec: VideoCodec::H264,
+                    chroma: ChromaSubsampling::Yuv420,
+                    bit_depth: BitDepth::Bit8,
+                    is_keyframe: false,
+                    timestamp_us: now_us.saturating_sub(100_000),
+                },
+                1_000,
+                &[0x11u8; 512],
+                0.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_rep.disposition, FrameDisposition::DroppedStale);
+
+        let gated_rep = sender
+            .send_frame(
+                VideoDeliveryMode::P2pDatagramFec,
+                FecFrameDescriptor {
+                    frame_id: 2,
+                    display_id: 0,
+                    codec: VideoCodec::H264,
+                    chroma: ChromaSubsampling::Yuv420,
+                    bit_depth: BitDepth::Bit8,
+                    is_keyframe: false,
+                    timestamp_us: now_us,
+                },
+                1_000,
+                &[0x22u8; 512],
+                0.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            gated_rep.disposition,
+            FrameDisposition::SkippedAwaitingKeyframe
+        );
+
+        let idr_rep = sender
+            .send_frame(
+                VideoDeliveryMode::P2pDatagramFec,
+                FecFrameDescriptor {
+                    frame_id: 3,
+                    display_id: 0,
+                    codec: VideoCodec::H264,
+                    chroma: ChromaSubsampling::Yuv420,
+                    bit_depth: BitDepth::Bit8,
+                    is_keyframe: true,
+                    timestamp_us: now_us,
+                },
+                1_000,
+                &[0x33u8; 512],
+                0.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(idr_rep.disposition, FrameDisposition::Sent);
+        assert_eq!(idr_rep.delivery_mode, VideoDeliveryMode::P2pDatagramFec);
+
+        let resumed_rep = sender
+            .send_frame(
+                VideoDeliveryMode::P2pDatagramFec,
+                FecFrameDescriptor {
+                    frame_id: 4,
+                    display_id: 0,
+                    codec: VideoCodec::H264,
+                    chroma: ChromaSubsampling::Yuv420,
+                    bit_depth: BitDepth::Bit8,
+                    is_keyframe: false,
+                    timestamp_us: now_us,
+                },
+                1_000,
+                &[0x44u8; 512],
+                0.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resumed_rep.disposition,
+            FrameDisposition::Sent,
+            "fresh P-frame after P2P datagram IDR must resume immediately"
+        );
+        assert_eq!(sender.stats().stale_dropped, 1);
+        assert_eq!(sender.stats().awaiting_keyframe_skipped, 1);
+
+        host_conn.close(0, b"done");
+        viewer_conn.close(0, b"done");
+        viewer.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_moq_keyframe_does_not_advance_epoch_or_lock_gate() {
+        let viewer_key = SecretKey::generate();
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg
+            .allowed_peer_ids
+            .push(viewer_key.public().to_string());
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), Some(viewer_key))
+            .await
+            .unwrap();
+        let (host_conn, viewer_conn) =
+            tokio::try_join!(host.accept_once(), viewer.connect(host.endpoint_addr())).unwrap();
+        let mut sender = host_conn.video_sender();
+        let initial_epoch = *sender.keyframe_epoch_tx.borrow();
+
+        let err = sender
+            .send_frame_bytes(
+                VideoDeliveryMode::RelayCancellableStream,
+                FecFrameDescriptor {
+                    frame_id: 1,
+                    display_id: 0,
+                    codec: VideoCodec::H264,
+                    chroma: ChromaSubsampling::Yuv420,
+                    bit_depth: BitDepth::Bit8,
+                    is_keyframe: true,
+                    timestamp_us: current_epoch_us(),
+                },
+                1_000,
+                Bytes::from(vec![0u8; MAX_MEDIA_STREAM_FRAME_BYTES + 1]),
+                0.0,
+            )
+            .await
+            .expect_err("oversized keyframe must return FrameTooLarge");
+        assert!(matches!(
+            err,
+            TransportError::Protocol(ProtocolError::FrameTooLarge { .. })
+        ));
+        assert_eq!(*sender.keyframe_epoch_tx.borrow(), initial_epoch);
+        assert!(!sender.runtime.is_awaiting_keyframe());
+
+        host_conn.close(0, b"done");
+        viewer_conn.close(0, b"done");
+        viewer.close().await;
+        host.close().await;
     }
 }

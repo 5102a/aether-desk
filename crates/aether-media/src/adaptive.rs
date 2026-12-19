@@ -22,6 +22,50 @@ pub struct NetworkFeedback {
     pub raw_owd_us: Option<i64>,
 }
 
+/// Smooths raw one-way delivery delay into an estimated queue delay above the
+/// path's propagation baseline.
+///
+/// `raw_owd_us` is `receive_timestamp_us - send_timestamp_us`. An arbitrary
+/// constant clock offset between peers cancels out because only growth above
+/// the observed baseline contributes to queuing delay.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DelayGradientTracker {
+    baseline_owd_us: Option<i64>,
+    smoothed_queuing_delay_ms: f32,
+    prev_queuing_delay_ms: f32,
+}
+
+impl DelayGradientTracker {
+    pub fn update(&mut self, raw_owd_us: i64) -> f32 {
+        let baseline = match self.baseline_owd_us {
+            Some(prev) => {
+                if raw_owd_us < prev {
+                    raw_owd_us
+                } else {
+                    // Gently allow the baseline to drift upward to track slow clock skew.
+                    prev.saturating_add(50).min(raw_owd_us)
+                }
+            }
+            None => raw_owd_us,
+        };
+        self.baseline_owd_us = Some(baseline);
+
+        let instant_queue_ms = ((raw_owd_us - baseline).max(0) as f32) / 1000.0;
+        self.prev_queuing_delay_ms = self.smoothed_queuing_delay_ms;
+        self.smoothed_queuing_delay_ms =
+            self.smoothed_queuing_delay_ms * 0.65 + instant_queue_ms * 0.35;
+        self.smoothed_queuing_delay_ms
+    }
+
+    pub fn queuing_delay_ms(&self) -> f32 {
+        self.smoothed_queuing_delay_ms
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Dynamic bitrate + OWD delay-gradient + damage-driven variable framerate controller.
 #[derive(Debug, Clone)]
 pub struct AdaptiveRateController {
@@ -93,31 +137,35 @@ impl AdaptiveRateController {
     /// Update target encoder bitrate using OWD delay gradient (proactive pre-loss) + loss backoff.
     pub fn on_feedback(&mut self, feedback: NetworkFeedback) -> u32 {
         if let Some(raw_owd_us) = feedback.raw_owd_us {
-            let baseline = match self.baseline_owd_us {
-                Some(prev) => {
-                    if raw_owd_us < prev {
-                        raw_owd_us
-                    } else {
-                        // Gently allow baseline to drift upward by 50us/sample to track slow clock skew.
-                        prev.saturating_add(50).min(raw_owd_us)
-                    }
-                }
-                None => raw_owd_us,
-            };
-            self.baseline_owd_us = Some(baseline);
-
-            let instant_queue_ms = ((raw_owd_us - baseline).max(0) as f32) / 1000.0;
-            self.prev_queuing_delay_ms = self.smoothed_queuing_delay_ms;
-            self.smoothed_queuing_delay_ms =
-                self.smoothed_queuing_delay_ms * 0.65 + instant_queue_ms * 0.35;
+            self.update_raw_owd(raw_owd_us);
         }
+        self.apply_rate_control(feedback.rtt_ms, feedback.loss_pct)
+    }
 
+    fn update_raw_owd(&mut self, raw_owd_us: i64) -> f32 {
+        let baseline = match self.baseline_owd_us {
+            Some(prev) => {
+                if raw_owd_us < prev {
+                    raw_owd_us
+                } else {
+                    prev.saturating_add(50).min(raw_owd_us)
+                }
+            }
+            None => raw_owd_us,
+        };
+        self.baseline_owd_us = Some(baseline);
+
+        let instant_queue_ms = ((raw_owd_us - baseline).max(0) as f32) / 1000.0;
+        self.prev_queuing_delay_ms = self.smoothed_queuing_delay_ms;
+        self.smoothed_queuing_delay_ms =
+            self.smoothed_queuing_delay_ms * 0.65 + instant_queue_ms * 0.35;
+        self.smoothed_queuing_delay_ms
+    }
+
+    fn apply_rate_control(&mut self, rtt_ms: f32, loss_pct: f32) -> u32 {
         let gradient_ms = self.smoothed_queuing_delay_ms - self.prev_queuing_delay_ms;
 
-        if feedback.loss_pct > 2.0
-            || self.smoothed_queuing_delay_ms > 45.0
-            || feedback.rtt_ms > 150.0
-        {
+        if loss_pct > 2.0 || self.smoothed_queuing_delay_ms > 45.0 || rtt_ms > 150.0 {
             // Severe congestion or packet loss: fast multiplicative decrease.
             self.last_state = CongestionState::Overuse;
             self.current_bitrate_kbps = ((self.current_bitrate_kbps as f32) * 0.75) as u32;
@@ -125,10 +173,7 @@ impl AdaptiveRateController {
             // Pre-loss queuing delay growth: throttle proactively before QUIC Cubic halves cwnd.
             self.last_state = CongestionState::Overuse;
             self.current_bitrate_kbps = ((self.current_bitrate_kbps as f32) * 0.85) as u32;
-        } else if feedback.loss_pct < 0.3
-            && self.smoothed_queuing_delay_ms < 5.0
-            && feedback.rtt_ms < 60.0
-        {
+        } else if loss_pct < 0.3 && self.smoothed_queuing_delay_ms < 5.0 && rtt_ms < 60.0 {
             // Clean link with negligible queuing: gently probe upward.
             self.last_state = CongestionState::Underuse;
             self.current_bitrate_kbps = ((self.current_bitrate_kbps as f32) * 1.05 + 150.0) as u32;
@@ -149,6 +194,54 @@ impl AdaptiveRateController {
             loss_pct,
             raw_owd_us: None,
         })
+    }
+
+    /// Apply feedback that already carries a smoothed queue-delay observation.
+    ///
+    /// Viewers compute queue delay from ping replies and report it in
+    /// `TelemetrySnapshot.queuing_delay_ms`; passing it here avoids smoothing
+    /// the same signal twice. A missing observation preserves the controller's
+    /// previous queue-delay state, which keeps legacy viewers interoperable.
+    pub fn on_network_feedback_with_queue_delay(
+        &mut self,
+        rtt_ms: f32,
+        loss_pct: f32,
+        observed_queue_delay_ms: Option<f32>,
+    ) -> u32 {
+        if let Some(queue_delay_ms) = observed_queue_delay_ms {
+            let sanitized = if queue_delay_ms.is_finite() {
+                queue_delay_ms.max(0.0)
+            } else {
+                0.0
+            };
+            self.prev_queuing_delay_ms = self.smoothed_queuing_delay_ms;
+            self.smoothed_queuing_delay_ms = sanitized;
+        }
+        let rtt_ms = if rtt_ms.is_finite() {
+            rtt_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let loss_pct = if loss_pct.is_finite() {
+            loss_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        self.apply_rate_control(rtt_ms, loss_pct)
+    }
+
+    /// Consume a raw one-way delay sample reported by an Echo probe.
+    ///
+    /// This mirrors the legacy [`Self::on_feedback`] pipeline when callers
+    /// relay an observed `raw_owd_us` over telemetry instead of only carrying a
+    /// pre-smoothed queuing delay.
+    pub fn on_feedback_with_observed_queue_delay(
+        &mut self,
+        rtt_ms: f32,
+        loss_pct: f32,
+        observed_queue_delay_ms: Option<f32>,
+    ) -> u32 {
+        self.on_network_feedback_with_queue_delay(rtt_ms, loss_pct, observed_queue_delay_ms)
     }
 
     /// Determine whether to encode at full FPS, emit a lossless RGB still-refinement overlay, or idle.
@@ -241,5 +334,42 @@ mod tests {
             ctrl.on_frame_damage(true),
             CaptureCadence::Active { target_fps: 60 }
         );
+    }
+
+    #[test]
+    fn observed_queue_delay_from_telemetry_reduces_bitrate_without_loss() {
+        let mut ctrl = AdaptiveRateController::from_preset(QualityPreset::CodingSharp, 60);
+        assert_eq!(ctrl.current_bitrate_kbps, 14_000);
+
+        let after = ctrl.on_network_feedback_with_queue_delay(80.0, 0.0, Some(60.0));
+
+        assert_eq!(ctrl.queuing_delay_ms(), 60.0);
+        assert_eq!(after, 10_500);
+        assert_eq!(ctrl.congestion_state(), CongestionState::Overuse);
+    }
+
+    #[test]
+    fn delay_tracker_removes_constant_clock_offset_and_reports_queue_growth() {
+        let mut tracker = DelayGradientTracker::default();
+        let skew_us = 5_000_000;
+        assert_eq!(tracker.update(skew_us + 10_000), 0.0);
+
+        let queue_ms = tracker.update(skew_us + 70_000);
+        // 60ms raw delay growth minus the 50us baseline drift, weighted by the EMA.
+        assert!((queue_ms - 20.9825).abs() < 0.01, "queue_ms={queue_ms}");
+        assert!(tracker.queuing_delay_ms() > 20.0);
+
+        tracker.reset();
+        assert_eq!(tracker.queuing_delay_ms(), 0.0);
+    }
+
+    #[test]
+    fn missing_observed_queue_delay_preserves_legacy_behavior() {
+        let mut ctrl = AdaptiveRateController::from_preset(QualityPreset::CodingSharp, 60);
+        assert_eq!(
+            ctrl.on_network_feedback_with_queue_delay(80.0, 0.0, None),
+            14_000
+        );
+        assert_eq!(ctrl.queuing_delay_ms(), 0.0);
     }
 }

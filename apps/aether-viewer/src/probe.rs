@@ -6,7 +6,7 @@
 //! GUI — without opening a window, so agents and CI can run real dual-machine automated tests!
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_core::config::ViewerConfig;
@@ -68,6 +68,7 @@ pub struct ProbeReport {
     pub still_rgb_enabled: bool,
     pub path_mode: String,
     pub rtt_ms: f32,
+    pub queuing_delay_ms: f32,
     pub direct_upgrade_ms: Option<u64>,
     pub dgram_frames: u32,
     pub uni_frames: u32,
@@ -88,6 +89,9 @@ pub struct ProbeReport {
     pub clipboard_sent: Option<String>,
     pub display_switch: Option<DisplaySwitchProbeResult>,
     pub reconnect: Option<ReconnectProbeResult>,
+    pub clock_calibration: ClockCalibrationReport,
+    pub frame_probe: FrameProbeReport,
+    pub input_probe: InputProbeReport,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +108,205 @@ pub struct ReconnectProbeResult {
     pub attempted: bool,
     pub reconnect_ms: u64,
     pub frames_after_reconnect: u32,
+    pub run_elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClockCalibrationReport {
+    pub ping_samples: u32,
+    pub best_rtt_ms: Option<f64>,
+    pub rtt_ms_p50: Option<f64>,
+    pub rtt_ms_p95: Option<f64>,
+    /// Offset in the direction `host_clock_us - viewer_clock_us`, estimated
+    /// from the minimum-RTT ping round trip. To express a host timestamp on
+    /// the viewer clock, subtract this value.
+    pub offset_us: Option<i64>,
+    pub offset_spread_us: Option<f64>,
+    pub calibrated: bool,
+    pub method: String,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameProbeReport {
+    pub sample_count: u32,
+    pub first_frame_id: Option<u32>,
+    pub last_frame_id: Option<u32>,
+    pub gap_samples: u32,
+    pub gap_ms_p50: Option<f64>,
+    pub gap_ms_p95: Option<f64>,
+    pub timestamp_source: String,
+    pub clock_offset_direction: String,
+    pub owd_definition: String,
+    pub owd_samples: u32,
+    pub owd_estimate_ms_p50: Option<f64>,
+    pub owd_estimate_ms_p95: Option<f64>,
+    pub frame_age_ms_p50: Option<f64>,
+    pub frame_age_ms_p95: Option<f64>,
+    pub frame_age_over_budget_ratio: Option<f64>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InputProbeReport {
+    pub pointer_events_sent: u32,
+    pub cursor_updates: u32,
+    pub protocol_synthetic: bool,
+    pub hardware_injection_verified: bool,
+    pub latency_ms: Option<f64>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClockSample {
+    rtt_us: i64,
+    offset_us: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DecodeTiming {
+    frame_id: u32,
+    host_timestamp_us: u64,
+    decoded_at_us: u64,
+}
+
+#[derive(Default)]
+struct DecodeProbeAccumulator {
+    timings: Vec<DecodeTiming>,
+}
+
+fn percentile_f64(sorted: &[f64], q: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let q = q.clamp(0.0, 1.0);
+    let index = (sorted.len() - 1) as f64 * q;
+    let lo = index.floor() as usize;
+    let hi = index.ceil() as usize;
+    if lo == hi {
+        Some(sorted[lo])
+    } else {
+        let weight = index - lo as f64;
+        Some(sorted[lo] * (1.0 - weight) + sorted[hi] * weight)
+    }
+}
+
+fn sorted_values(values: &[f64]) -> Vec<f64> {
+    let mut out: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+fn build_clock_calibration_report(samples: &[ClockSample]) -> ClockCalibrationReport {
+    let mut rtts: Vec<f64> = samples.iter().map(|s| s.rtt_us as f64 / 1000.0).collect();
+    let sorted_rtts = sorted_values(&rtts);
+    let best = samples
+        .iter()
+        .min_by_key(|sample| sample.rtt_us.max(0))
+        .copied();
+    let offset_us = best.map(|sample| sample.offset_us);
+    let offset_spread_us = if let Some(offset) = offset_us {
+        let spread = samples
+            .iter()
+            .map(|sample| (sample.offset_us - offset).abs() as f64)
+            .fold(0.0_f64, f64::max);
+        Some(spread)
+    } else {
+        None
+    };
+    rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let calibrated = best.is_some() && best.map(|sample| sample.rtt_us > 0).unwrap_or(false);
+    ClockCalibrationReport {
+        ping_samples: samples.len() as u32,
+        best_rtt_ms: best.map(|sample| sample.rtt_us as f64 / 1000.0),
+        rtt_ms_p50: percentile_f64(&sorted_rtts, 0.50),
+        rtt_ms_p95: percentile_f64(&sorted_rtts, 0.95),
+        offset_us,
+        offset_spread_us,
+        calibrated,
+        method: "min-rtt midpoint offset: offset_us = host_clock - viewer_clock; viewer_clock_host_us = host_timestamp_us - offset_us".to_string(),
+        limitations: vec![
+            "clock offset assumes symmetric path delay and stable host/viewer wall clocks"
+                .to_string(),
+            "host timestamp is encode-side timestamp, not capture-to-photon display time"
+                .to_string(),
+            "offset is estimated from minimum-RTT probe pings and is not a hardware cross-device clock calibration"
+                .to_string(),
+        ],
+    }
+}
+
+fn build_frame_probe_report(
+    timings: &[DecodeTiming],
+    clock_offset_us: Option<i64>,
+    frame_age_budget_ms: f64,
+) -> FrameProbeReport {
+    let mut ages = Vec::new();
+    let mut owd = Vec::new();
+    let mut gaps = Vec::new();
+    let mut gap_samples = 0u32;
+    for (index, timing) in timings.iter().enumerate() {
+        if let Some(offset) = clock_offset_us {
+            // `offset` is host_clock - viewer_clock, so convert the host
+            // timestamp into the viewer clock by subtracting it.
+            let host_timestamp_on_viewer_clock_us = timing.host_timestamp_us as i64 - offset;
+            let age_ms =
+                (timing.decoded_at_us as i64 - host_timestamp_on_viewer_clock_us) as f64 / 1000.0;
+            if age_ms.is_finite() {
+                ages.push(age_ms);
+                owd.push(age_ms);
+            }
+        }
+        if let Some(previous) = index.checked_sub(1).and_then(|i| timings.get(i)) {
+            gap_samples += 1;
+            let dt = (timing
+                .host_timestamp_us
+                .saturating_sub(previous.host_timestamp_us)) as f64
+                / 1000.0;
+            if dt.is_finite() {
+                gaps.push(dt);
+            }
+        }
+    }
+    let sorted_ages = sorted_values(&ages);
+    let sorted_gaps = sorted_values(&gaps);
+    let over_budget = if sorted_ages.is_empty() {
+        None
+    } else {
+        Some(
+            sorted_ages
+                .iter()
+                .filter(|age| **age > frame_age_budget_ms)
+                .count() as f64
+                / sorted_ages.len() as f64,
+        )
+    };
+    FrameProbeReport {
+        sample_count: timings.len() as u32,
+        first_frame_id: timings.first().map(|timing| timing.frame_id),
+        last_frame_id: timings.last().map(|timing| timing.frame_id),
+        gap_samples,
+        gap_ms_p50: percentile_f64(&sorted_gaps, 0.50),
+        gap_ms_p95: percentile_f64(&sorted_gaps, 0.95),
+        timestamp_source: "host encode timestamp_us + ping midpoint clock offset".to_string(),
+        clock_offset_direction: "host_clock_minus_viewer_clock".to_string(),
+        owd_definition: "host encode timestamp to viewer decoded timestamp; includes encode, transport and decode, not pure queueing delay"
+            .to_string(),
+        owd_samples: owd.len() as u32,
+        owd_estimate_ms_p50: percentile_f64(&sorted_ages, 0.50),
+        owd_estimate_ms_p95: percentile_f64(&sorted_ages, 0.95),
+        frame_age_ms_p50: percentile_f64(&sorted_ages, 0.50),
+        frame_age_ms_p95: percentile_f64(&sorted_ages, 0.95),
+        frame_age_over_budget_ratio: over_budget,
+        limitations: vec![
+            "OWD estimate includes encode, transport and decode; it is not pure queueing delay"
+                .to_string(),
+            "OWD estimate ends at decode completion, not at display scanout or photon emission"
+                .to_string(),
+            "Windows hardware decoder exposes a D3D11 texture and no CPU frame pixels for SSIM"
+                .to_string(),
+        ],
+    }
 }
 
 fn now_us() -> u64 {
@@ -135,6 +338,7 @@ struct SingleRunMetrics {
     still_rgb_enabled: bool,
     path_mode: PathMode,
     rtt_ms: f32,
+    queuing_delay_ms: f32,
     direct_upgrade_ms: Option<u64>,
     dgram_frames: u32,
     uni_frames: u32,
@@ -153,6 +357,10 @@ struct SingleRunMetrics {
     audio_packets: u32,
     clipboard_received: Vec<String>,
     display_switch: Option<DisplaySwitchProbeResult>,
+    clock_calibration: ClockCalibrationReport,
+    frame_probe: FrameProbeReport,
+    input_probe: InputProbeReport,
+    connect_ms: u64,
 }
 
 async fn run_single_desktop_probe(
@@ -163,6 +371,7 @@ async fn run_single_desktop_probe(
     let timeout = Duration::from_secs(opts.common.timeout_secs.max(5));
     let start_connect = Instant::now();
     let conn = tokio::time::timeout(timeout, endpoint.connect(target_addr)).await??;
+    let connect_ms = start_connect.elapsed().as_millis() as u64;
 
     let mut viewer_cfg = ViewerConfig::default();
     viewer_cfg.default_preference.enable_clipboard_sync = true;
@@ -224,6 +433,7 @@ async fn run_single_desktop_probe(
     let dec_pli_count = Arc::new(AtomicU32::new(0));
     let dec_width = Arc::new(AtomicU32::new(0));
     let dec_height = Arc::new(AtomicU32::new(0));
+    let decode_probe = Arc::new(Mutex::new(DecodeProbeAccumulator::default()));
 
     let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<EncodedFrame>(16);
     let ctrl_out_dec = ctrl_out_tx.clone();
@@ -233,6 +443,7 @@ async fn run_single_desktop_probe(
     let pli_c = Arc::clone(&dec_pli_count);
     let dw_c = Arc::clone(&dec_width);
     let dh_c = Arc::clone(&dec_height);
+    let probe_c = Arc::clone(&decode_probe);
 
     let dec_join = std::thread::Builder::new()
         .name("aether-probe-decoder".to_string())
@@ -298,6 +509,13 @@ async fn run_single_desktop_probe(
                                     dh_c.store(h, Ordering::Relaxed);
                                 }
                                 out_c.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut guard) = probe_c.lock() {
+                                    guard.timings.push(DecodeTiming {
+                                        frame_id: enc.frame_id,
+                                        host_timestamp_us: enc.timestamp_us,
+                                        decoded_at_us: now_us(),
+                                    });
+                                }
                                 #[cfg(target_os = "windows")]
                                 while let Ok(Some(extra)) = dec.drain_next_frame() {
                                     let (ew, eh) = frame_dims(&extra);
@@ -306,6 +524,13 @@ async fn run_single_desktop_probe(
                                         dh_c.store(eh, Ordering::Relaxed);
                                     }
                                     out_c.fetch_add(1, Ordering::Relaxed);
+                                    if let Ok(mut guard) = probe_c.lock() {
+                                        guard.timings.push(DecodeTiming {
+                                            frame_id: enc.frame_id,
+                                            host_timestamp_us: enc.timestamp_us,
+                                            decoded_at_us: now_us(),
+                                        });
+                                    }
                                 }
                             }
                             Ok(None) => {
@@ -348,6 +573,7 @@ async fn run_single_desktop_probe(
                             &pli_c,
                             &dw_c,
                             &dh_c,
+                            &probe_c,
                             &mut last_pli,
                             &mut consecutive_none,
                             disp_w,
@@ -403,6 +629,8 @@ async fn run_single_desktop_probe(
     let mut ping_interval = tokio::time::interval(Duration::from_millis(250));
     let mut ping_seq = 0u32;
     let mut last_rtt_ms = 0.0f32;
+    let mut queue_delay_tracker = aether_core::media::adaptive::DelayGradientTracker::default();
+    let mut clock_samples: Vec<ClockSample> = Vec::new();
     let mut direct_upgrade_ms: Option<u64> = if conn.has_direct_link() {
         Some(start_connect.elapsed().as_millis() as u64)
     } else {
@@ -421,6 +649,7 @@ async fn run_single_desktop_probe(
     let mut last_pli_sent = Instant::now() - Duration::from_secs(1);
 
     let mut pointer_sent = false;
+    let mut pointer_events_sent = 0u32;
     let mut display_switched = false;
     let mut display_switched_at: Option<Instant> = None;
     let mut secondary_nudged = false;
@@ -444,6 +673,7 @@ async fn run_single_desktop_probe(
         let elapsed = loop_start.elapsed();
         if opts.test_pointer && !pointer_sent && elapsed >= Duration::from_millis(800) {
             pointer_sent = true;
+            pointer_events_sent = pointer_events_sent.saturating_add(1);
             let _ = pointer_tx.send(PointerMoveDatagram {
                 point: NormalizedPoint {
                     display_id: primary_disp_id,
@@ -471,6 +701,7 @@ async fn run_single_desktop_probe(
                 } else if let Some(sw_at) = display_switched_at {
                     if !secondary_nudged && sw_at.elapsed() >= Duration::from_millis(450) {
                         secondary_nudged = true;
+                        pointer_events_sent = pointer_events_sent.saturating_add(1);
                         let _ = pointer_tx.send(PointerMoveDatagram {
                             point: NormalizedPoint {
                                 display_id: sec_id,
@@ -564,7 +795,16 @@ async fn run_single_desktop_probe(
                     DatagramKind::PingProbe => {
                         if let Ok((_, probe)) = decode_datagram_payload::<PingProbePayload>(raw) {
                             if probe.is_reply {
-                                last_rtt_ms = now_us().saturating_sub(probe.echoed_timestamp_us) as f32 / 1000.0;
+                                let t3 = now_us();
+                                let t0 = probe.echoed_timestamp_us;
+                                let t2 = probe.sender_timestamp_us;
+                                let rtt_us = t3.saturating_sub(t0) as i64;
+                                last_rtt_ms = rtt_us as f32 / 1000.0;
+                                if t2 > 0 {
+                                    queue_delay_tracker.update(t3 as i64 - t2 as i64);
+                                }
+                                let offset_us = t2 as i64 - (t0 as i64 + t3 as i64) / 2;
+                                clock_samples.push(ClockSample { rtt_us, offset_us });
                             }
                         }
                     }
@@ -627,7 +867,14 @@ async fn run_single_desktop_probe(
     } else {
         metrics.rtt_ms
     };
+    let queuing_delay_ms = queue_delay_tracker.queuing_delay_ms();
     let elapsed_secs = loop_start.elapsed().as_secs_f32().max(0.001);
+    let clock_calibration = build_clock_calibration_report(&clock_samples);
+    let frame_timings = decode_probe
+        .lock()
+        .map(|guard| guard.timings.clone())
+        .unwrap_or_default();
+    let frame_probe = build_frame_probe_report(&frame_timings, clock_calibration.offset_us, 50.0);
 
     drop(reliable_tx);
     drop(pointer_tx);
@@ -653,6 +900,19 @@ async fn run_single_desktop_probe(
     } else {
         None
     };
+    let input_probe = InputProbeReport {
+        pointer_events_sent,
+        cursor_updates,
+        protocol_synthetic: opts.test_pointer,
+        hardware_injection_verified: false,
+        latency_ms: None,
+        limitations: vec![
+            "protocol-level pointer probe does not verify OS injection or photon latency"
+                .to_string(),
+            "hardware input latency requires an injector and frame-ID/photon correlation"
+                .to_string(),
+        ],
+    };
 
     Ok(SingleRunMetrics {
         host_name,
@@ -664,6 +924,7 @@ async fn run_single_desktop_probe(
         still_rgb_enabled: negotiated.still_rgb_refinement_enabled,
         path_mode: metrics.path_mode,
         rtt_ms,
+        queuing_delay_ms,
         direct_upgrade_ms,
         dgram_frames,
         uni_frames,
@@ -682,6 +943,10 @@ async fn run_single_desktop_probe(
         audio_packets,
         clipboard_received,
         display_switch,
+        clock_calibration,
+        frame_probe,
+        input_probe,
+        connect_ms,
     })
 }
 
@@ -698,8 +963,9 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
         let run2 = run_single_desktop_probe(&opts2, 5).await?;
         Some(ReconnectProbeResult {
             attempted: true,
-            reconnect_ms: t0.elapsed().as_millis() as u64,
+            reconnect_ms: run2.connect_ms,
             frames_after_reconnect: run2.decoded_frames,
+            run_elapsed_ms: t0.elapsed().as_millis() as u64,
         })
     } else {
         None
@@ -754,6 +1020,7 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
         still_rgb_enabled: run1.still_rgb_enabled,
         path_mode: format!("{:?}", run1.path_mode),
         rtt_ms: run1.rtt_ms,
+        queuing_delay_ms: run1.queuing_delay_ms,
         direct_upgrade_ms: run1.direct_upgrade_ms,
         dgram_frames: run1.dgram_frames,
         uni_frames: run1.uni_frames,
@@ -774,6 +1041,9 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
         clipboard_sent: opts.test_clipboard.clone(),
         display_switch: run1.display_switch,
         reconnect,
+        clock_calibration: run1.clock_calibration,
+        frame_probe: run1.frame_probe,
+        input_probe: run1.input_probe,
     };
 
     if opts.json {
@@ -786,8 +1056,8 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
             report.host_os
         );
         println!(
-            "  Link:    {} | RTT {:.1}ms | DirectUpgrade {:?}ms",
-            report.path_mode, report.rtt_ms, report.direct_upgrade_ms
+            "  Link:    {} | RTT {:.1}ms | Queue {:.1}ms | DirectUpgrade {:?}ms",
+            report.path_mode, report.rtt_ms, report.queuing_delay_ms, report.direct_upgrade_ms
         );
         println!(
             "  Video:   {} {} {} {}x{} | rx(dg={}, uni={}) decoded={} ({:.1} fps) none={} err={} pli={}",
@@ -819,4 +1089,118 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
     }
 
     Ok(if report.pass { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_calibration_uses_min_rtt_midpoint_offset() {
+        let samples = vec![
+            ClockSample {
+                rtt_us: 4_000,
+                offset_us: 1_000,
+            },
+            ClockSample {
+                rtt_us: 1_000,
+                offset_us: 250,
+            },
+            ClockSample {
+                rtt_us: 3_000,
+                offset_us: 900,
+            },
+        ];
+        let report = build_clock_calibration_report(&samples);
+        assert_eq!(report.ping_samples, 3);
+        assert_eq!(report.best_rtt_ms, Some(1.0));
+        assert_eq!(report.offset_us, Some(250));
+        assert_eq!(report.offset_spread_us, Some(750.0));
+        assert!(report.calibrated);
+        assert!(report.rtt_ms_p50.is_some());
+        assert!(report.rtt_ms_p95.is_some());
+    }
+
+    #[test]
+    fn clock_calibration_is_explicitly_uncalibrated_without_pings() {
+        let report = build_clock_calibration_report(&[]);
+        assert_eq!(report.ping_samples, 0);
+        assert_eq!(report.offset_us, None);
+        assert!(!report.calibrated);
+        assert!(report
+            .limitations
+            .iter()
+            .any(|line| line.contains("symmetric")));
+    }
+
+    #[test]
+    fn frame_probe_computes_gaps_and_age_with_clock_offset() {
+        // Clock model: viewer_clock = host_clock + 250us. Therefore
+        // offset = host_clock - viewer_clock = -250us. A frame encoded at
+        // host time T is decoded at viewer time T + 250 + age, so its age is
+        // 30ms/40ms/60ms (not the wrong-direction T + 250 + age).
+        let timings = vec![
+            DecodeTiming {
+                frame_id: 10,
+                host_timestamp_us: 1_000_000,
+                decoded_at_us: 1_000_000 + 250 + 30_000,
+            },
+            DecodeTiming {
+                frame_id: 11,
+                host_timestamp_us: 1_016_667,
+                decoded_at_us: 1_016_667 + 250 + 40_000,
+            },
+            DecodeTiming {
+                frame_id: 12,
+                host_timestamp_us: 1_033_334,
+                decoded_at_us: 1_033_334 + 250 + 60_000,
+            },
+        ];
+        let report = build_frame_probe_report(&timings, Some(-250), 50.0);
+        assert_eq!(report.sample_count, 3);
+        assert_eq!(report.first_frame_id, Some(10));
+        assert_eq!(report.last_frame_id, Some(12));
+        assert_eq!(report.gap_samples, 2);
+        assert!((report.gap_ms_p50.unwrap() - 16.667).abs() < 0.01);
+        assert!((report.frame_age_ms_p50.unwrap() - 40.0).abs() < 0.01);
+        assert!((report.frame_age_over_budget_ratio.unwrap() - (1.0 / 3.0)).abs() < 0.001);
+        assert_eq!(
+            report.clock_offset_direction,
+            "host_clock_minus_viewer_clock"
+        );
+        assert!(report
+            .owd_definition
+            .contains("includes encode, transport and decode"));
+    }
+
+    #[test]
+    fn frame_probe_clock_offset_sign_is_not_inverted() {
+        // If the host clock is 250us behind the viewer clock
+        // (offset = host - viewer = -250us), a frame stamped at host T
+        // decodes on the viewer clock at T + 250us when transmission is
+        // instantaneous. Applying the offset with the wrong sign would
+        // produce 500us instead of 0us.
+        let timings = vec![DecodeTiming {
+            frame_id: 1,
+            host_timestamp_us: 1_000_000,
+            decoded_at_us: 1_000_250,
+        }];
+        let report = build_frame_probe_report(&timings, Some(-250), 50.0);
+        assert_eq!(report.owd_samples, 1);
+        assert!(report.frame_age_ms_p50.unwrap().abs() < 0.0001);
+    }
+
+    #[test]
+    fn frame_probe_reports_missing_clock_without_fabricating_age() {
+        let timings = vec![DecodeTiming {
+            frame_id: 1,
+            host_timestamp_us: 1_000_000,
+            decoded_at_us: 1_050_000,
+        }];
+        let report = build_frame_probe_report(&timings, None, 50.0);
+        assert_eq!(report.sample_count, 1);
+        assert_eq!(report.owd_samples, 0);
+        assert_eq!(report.frame_age_ms_p50, None);
+        assert_eq!(report.frame_age_over_budget_ratio, None);
+    }
 }

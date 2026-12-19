@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aether_core::agent_hub::AgentHubService;
 use aether_core::audit::{AssistCodeManager, AuditLogger};
 use aether_core::desktop_session::{
-    enumerate_host_displays, spawn_host_input_tasks_with_guard, spawn_pointer_coalescer,
-    spawn_reliable_input_sender, spawn_viewer_direct_upgrade,
+    enumerate_host_displays, spawn_host_input_tasks_with_guard_and_injection,
+    spawn_pointer_coalescer, spawn_reliable_input_sender, spawn_viewer_direct_upgrade,
     start_host_desktop_stream_with_policy, HostSessionPolicy, HostStreamEvent, LatestFrameSlot,
     VideoFrameSequencer,
 };
@@ -545,6 +545,7 @@ async fn run_host_loop(
             shortcut_dispatcher: None,
             allow_virtual_display_match: cfg.enable_virtual_display || cfg.match_viewer_resolution,
             allow_relay_media: cfg.allow_relay_media,
+            allow_os_input_injection: allow_os_input_injection_for_config(&cfg),
         };
         tokio::spawn(async move {
             let _gate = gate_c.lock().await;
@@ -622,7 +623,11 @@ async fn run_gui_desktop_host_session(
         delivery_mode: metrics.delivery_mode,
     }));
 
-    let input_tasks = spawn_host_input_tasks_with_guard(&conn, Arc::clone(&policy.view_only_flag));
+    let input_tasks = spawn_host_input_tasks_with_guard_and_injection(
+        &conn,
+        Arc::clone(&policy.view_only_flag),
+        policy.allow_os_input_injection,
+    );
     policy.shortcut_dispatcher = input_tasks.shortcut_dispatcher();
     let proxy_ev = proxy.clone();
     let codec_ev = session.negotiated.codec;
@@ -683,6 +688,10 @@ async fn run_gui_desktop_host_session(
             direct_addrs,
         }));
     }
+}
+
+fn allow_os_input_injection_for_config(cfg: &AppConfig) -> bool {
+    !cfg.disable_os_input
 }
 
 pub fn start_viewer_session(
@@ -1552,6 +1561,7 @@ async fn run_viewer_single_connection(
     let mut last_diag_log = Instant::now();
     let mut last_peer_activity = Instant::now();
     let mut last_rtt_ms = 0.0f32;
+    let mut queue_delay_tracker = aether_core::media::adaptive::DelayGradientTracker::default();
     let mut last_pli_sent = Instant::now() - Duration::from_secs(1);
     let mut end_reason = "远端已关闭会话".to_string();
     let mut cycle_outcome: Option<ViewerCycleOutcome> = None;
@@ -1649,7 +1659,7 @@ async fn run_viewer_single_connection(
                         path_mode: metrics.path_mode,
                         delivery_mode: metrics.delivery_mode,
                         rtt_ms,
-                        queuing_delay_ms: 0.0,
+                        queuing_delay_ms: queue_delay_tracker.queuing_delay_ms(),
                         packet_loss_pct: loss_pct,
                         encode_ms: 0.0,
                         decode_ms: last_decode_ms,
@@ -1762,8 +1772,15 @@ async fn run_viewer_single_connection(
                     DatagramKind::PingProbe => {
                         if let Ok((_, probe)) = decode_datagram_payload::<PingProbePayload>(raw) {
                             if probe.is_reply {
+                                let receive_us = now_us();
                                 last_rtt_ms =
-                                    now_us().saturating_sub(probe.echoed_timestamp_us) as f32 / 1000.0;
+                                    receive_us.saturating_sub(probe.echoed_timestamp_us) as f32
+                                        / 1000.0;
+                                if probe.sender_timestamp_us > 0 {
+                                    queue_delay_tracker.update(
+                                        receive_us as i64 - probe.sender_timestamp_us as i64,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2121,4 +2138,21 @@ pub fn spawn_desktop_file_drop_upload(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_host_policy_disables_os_input_injection_when_configured() {
+        let enabled = AppConfig::default();
+        assert!(allow_os_input_injection_for_config(&enabled));
+
+        let disabled = AppConfig {
+            disable_os_input: true,
+            ..Default::default()
+        };
+        assert!(!allow_os_input_injection_for_config(&disabled));
+    }
 }

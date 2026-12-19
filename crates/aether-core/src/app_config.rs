@@ -559,6 +559,10 @@ pub struct DeskAppConfig {
     /// and never get saturated by 4K media traffic.
     #[serde(default)]
     pub allow_relay_media: bool,
+    /// Disable OS-level synthetic input injection while still accepting protocol input.
+    /// Defaults to `false` for backwards compatibility with existing configs.
+    #[serde(default)]
+    pub disable_os_input: bool,
     pub allowed_peers: Vec<PeerEntry>,
     pub saved_hosts: Vec<SavedHost>,
     pub quality_preset: QualityPreset,
@@ -639,6 +643,7 @@ impl Default for DeskAppConfig {
             relay_token: String::new(),
             allow_relay_fallback: true,
             allow_relay_media: false,
+            disable_os_input: false,
             allowed_peers: Vec::new(),
             saved_hosts: Vec::new(),
             quality_preset: QualityPreset::CodingSharp,
@@ -1515,6 +1520,23 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    #[test]
+    fn disable_os_input_defaults_false_and_roundtrips_true() {
+        let legacy: DeskAppConfig =
+            serde_json::from_str(r#"{"device_name":"Legacy-Input-Config"}"#)
+                .expect("deserialize legacy config without disable_os_input");
+        assert!(!legacy.disable_os_input);
+
+        let cfg = DeskAppConfig {
+            disable_os_input: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("serialize disable_os_input config");
+        let reloaded: DeskAppConfig =
+            serde_json::from_str(&json).expect("deserialize disable_os_input config");
+        assert!(reloaded.disable_os_input);
     }
 
     #[test]

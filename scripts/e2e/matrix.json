@@ -1,0 +1,290 @@
+{
+  "schema": "aetherdesk.e2e-matrix/v1",
+  "version": "1.0.0",
+  "generated_for": "OKR-M4 / KR 1.1 / 1.2 / 1.3",
+  "description": "AetherDesk cross-platform core user-path E2E matrix. Entries describe executable acceptance contracts, not completed results. A case may be pass only when a real runner supplies complete evidence.",
+  "platform_policy": {
+    "windows": {
+      "support": "supported",
+      "note": "Primary desktop viewer/host path (Windows x86_64); evidence must name the actual process and OS build."
+    },
+    "macos": {
+      "support": "supported",
+      "note": "Primary Apple Silicon host path and viewer path; screen recording/accessibility permissions are prerequisites."
+    },
+    "linux": {
+      "support": "experimental",
+      "note": "Extension path. README notes no real-time Linux host screen capture; X11 input uses xdotool and Wayland input is unavailable."
+    },
+    "android": {
+      "support": "experimental",
+      "note": "arm64 Compose viewer/host; capture requires system consent + foreground service; touch/navigation needs Accessibility."
+    },
+    "ios": {
+      "support": "experimental",
+      "note": "SwiftUI source build; CI verifies unsigned arm64 device build only. Signing, provisioning and on-device install are unverified."
+    },
+    "web": {
+      "support": "unsupported",
+      "note": "Pure Web uses a demo bridge/static shell and cannot prove real protocol, video or input delivery."
+    },
+    "pico": {
+      "support": "experimental",
+      "note": "Requires PICO OS 6, Spatial Workbench host, aether-client-sdk 0.8.4 AAR and real headset input/surface verification."
+    }
+  },
+  "tasks": [
+    {
+      "id": "pair-invite",
+      "title": "配对 / 邀请：生成、复制、导入并校验 aether://connect 配对链接",
+      "priority": "P0",
+      "layer": "L0",
+      "entry": "PC: TitleBar QR / Workbench 添加设备 / PairDeviceModal; Mobile: index 扫码/配对 sheet; Android/iOS: Devices 添加与导入链接",
+      "expected": "合法链接可导入并进入已保存设备；非法链接显示可见错误且不创建会话。",
+      "evidence_required": ["invite_uri", "pairing_ack"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Tauri/egui pairing entry present; real app process required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "Viewer/Host pairing entry present; permissions required for host-side capture/input.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "Viewer pairing path exists; Linux host capture/input limits remain.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "Compose Devices/QR/import entry present; arm64 build and camera permission required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "SwiftUI QR/import source present; signed on-device build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge only; pairing UI cannot prove a real endpoint exchange.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "parseInviteUri exists in AetherMultiWindowClient; requires Spatial Workbench and headset.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "connect-handshake",
+      "title": "连接：通过真实 QUIC/P2P 或中继握手建立受控会话",
+      "priority": "P0",
+      "layer": "L0",
+      "entry": "PC Workbench 设备卡连接/继续远控；Mobile Hero 连接；Android/iOS Devices 连接远程桌面；PICO connectSlot",
+      "expected": "对端身份校验通过，真实协议握手完成，会话状态变为已连接且可观测路径为 DirectP2p 或 RelayFallback。",
+      "evidence_required": ["quic_handshake_log", "peer_endpoint_id"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Primary viewer/host handshake path.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "Primary host path; real M2/Apple Silicon peer required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "QUIC transport path exists; real Linux process/peer required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "AetherNativeBridge/Compose connection path; real arm64 APK and peer required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "SwiftUI source path; signed build and device peer required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge fabricates session state; never count as handshake pass.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "connectSlot uses aether-client-sdk 0.8.4; requires headset and peer.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "open-stream-first-frame",
+      "title": "开流 / 首帧：建立视频通道并解码首个 IDR 关键帧",
+      "priority": "P0",
+      "layer": "L0",
+      "entry": "PC ImmersiveRemoteView canvas；Mobile NativeVideoCanvas；Android MediaCodec/SurfaceView；iOS VideoToolbox；PICO AetherStreamSlot",
+      "expected": "真实视频帧到达目标 Surface/canvas，首帧 IDR 可解码显示，退出等待首帧状态并记录编解码参数。",
+      "evidence_required": ["first_idr_frame", "decoder_stats"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "NVENC/NVDEC primary viewer path.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "VideoToolbox host/viewer path; screen recording permission required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "README states Linux Host lacks real-time desktop capture; Linux viewer capture path still requires real verification.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "MediaCodec to Surface path; real arm64 APK and decoder evidence required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "VideoToolbox/Metal source path; unsigned CI build cannot prove first frame.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge has no real decoded binary frames.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "HardwareVideoDecoder -> Surface; PICO headset and AAR required.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "multiscreen-switch",
+      "title": "多屏切换：枚举多显示器并切换目标显示流",
+      "priority": "P1",
+      "layer": "L1",
+      "entry": "PC 顶栏屏 tabs/极简微点；Mobile 多屏 tabs；Android/iOS 控制中心多屏；PICO 多槽位",
+      "expected": "真实 Host 返回至少两个显示描述；切换后目标显示画面改变并产生新的帧/解码回执。",
+      "evidence_required": ["display_list", "display_switch_ack"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Top bar screen switcher and selectDisplay path present.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "Multi-display path requires real Mac host with >=2 displays.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "Requires real X11/display setup and verified capture path.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "Control center includes multi-screen selection.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "Control center source includes display selection; signed device build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge cannot enumerate real remote displays.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "Multiple slots/windows are tracked separately; not a single-session display switch.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "keyboard-input",
+      "title": "键盘输入：真实按键经 USB HID 映射到达远端并可见结果",
+      "priority": "P0",
+      "layer": "L0",
+      "entry": "PC canvas bindViewerInput/KeyboardEvent；Mobile 远程文本与快捷条；Android KeyToHidMapper；iOS 控制岛；PICO 空间/蓝牙键盘 HID",
+      "expected": "远端真实文本编辑框收到指定字符/快捷键，且 KeyDown/KeyUp 成对无卡键；只读或输入阻塞时不得发送。",
+      "evidence_required": ["hid_report", "remote_text_ack"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Tauri/Rust viewer input path; real remote text field required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "Viewer input requires Accessibility permission on host.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "X11 uses xdotool; Wayland input unsupported. Must record display server.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "AndroidKeyToHidMapper maps KeyEvent/ASCII to USB HID Usage Page 0x07.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "SwiftUI remote text/shortcut path; signed device build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge cannot prove real HID delivery.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "AetherStreamSlot.sendAndroidKeyCode/sendText/virtual shortcuts exist; headset keyboard required.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "pointer-touch-input",
+      "title": "鼠标 / 触控输入：移动、点击、滚轮与触控板/直点模式",
+      "priority": "P0",
+      "layer": "L0",
+      "entry": "PC canvas 鼠标/滚轮；Mobile trackpad/direct；Android/iOS 触控板/直触；PICO mapViewportPoint + pointer/mouse APIs",
+      "expected": "远端光标移动到指定坐标，点击/滚轮产生可观测回执；触控坐标按画面宽高比映射且无黑边偏移。",
+      "evidence_required": ["pointer_event", "remote_cursor_ack"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Canvas normalized pointer/wheel path.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "Host requires Accessibility permission.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "X11 input only; Wayland pointer injection unavailable.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "Trackpad/direct touch modes and pointer APIs are present.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "Trackpad/direct source path; signed device build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge cannot prove remote pointer delivery.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "mapViewportPoint and pointer/mouse APIs exist; PICO ray/grab input needs real headset verification.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "clipboard-sync",
+      "title": "剪贴板：双向同步与远端文本输入/粘贴边界",
+      "priority": "P0",
+      "layer": "L1",
+      "entry": "PC ControlCenter/DeviceInspector 剪贴板开关；Mobile 控制中心；Android/iOS 发送文本到远端剪贴板；PICO clipboardEvents/sendText",
+      "expected": "在授权状态下，双向文本按开关策略送达且哈希一致；关闭同步时不得泄露内容。",
+      "evidence_required": ["clipboard_payload_hash", "remote_clipboard_ack"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Clipboard sync and remote text path present.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "Clipboard permission/behavior must be recorded on real macOS host.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "Requires real X11 clipboard; Wayland clipboard path unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "Remote clipboard text dialog and sync setting exist.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "Remote text alert path present; signed device build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge cannot prove clipboard transport.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "clipboardEvents and sendText exist in SDK; headset runtime unverified.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "file-transfer",
+      "title": "文件传输：上传 / 下载并经 SHA-256 或 BLAKE3 校验完整性",
+      "priority": "P0",
+      "layer": "L1",
+      "entry": "Android WorkspaceScreen / iOS WorkspaceView 文件管理；PC Workspace 目前仅能力卡（未实现完整交互）；CLI aether-tunnel push/pull",
+      "expected": "真实文件经加密隧道传输到目标路径，源/目标摘要一致，失败或取消时无半成品被误报成功。",
+      "evidence_required": ["transfer_manifest", "sha256_digest"],
+      "platforms": {
+        "windows": {"support": "experimental", "note": "Web Workspace is a capability card only; real transfer runner must use CLI/native app.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "experimental", "note": "Host capture path does not imply Workspace UI; use real tunnel/CLI evidence.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "CLI tunnel path exists; real host capture limitations do not apply to file transport.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "WorkspaceScreen has file browse/upload/download.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "WorkspaceView source has file management; signed device build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Web Workspace only renders capability cards; no PTY/file interaction.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "unsupported", "note": "PICO spatial panel contract covers streaming/input, not file manager.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "pty-terminal",
+      "title": "PTY 终端：交互式 shell 输入输出与退出清理",
+      "priority": "P1",
+      "layer": "L1",
+      "entry": "Android WorkspaceScreen / iOS WorkspaceView 终端；PC Workspace 目前仅能力卡；CLI aether-tunnel shell",
+      "expected": "真实 PTY 启动 shell，命令输出可读，退出后会话与子进程被清理。",
+      "evidence_required": ["pty_session_log", "shell_prompt"],
+      "platforms": {
+        "windows": {"support": "experimental", "note": "Web Workspace is a capability card; real PTY runner must use native/CLI path.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "experimental", "note": "Requires real tunnel PTY and recorded process exit.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "Requires real shell and tunnel process; host capture limits are separate.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "WorkspaceScreen includes native PTY terminal.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "WorkspaceView source includes terminal; signed device build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Web Workspace has no interactive PTY.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "unsupported", "note": "PICO panel does not expose PTY UI.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "port-forward-socks5",
+      "title": "端口转发：本地/远端 TCP 转发与权限边界",
+      "priority": "P1",
+      "layer": "L2",
+      "entry": "Android WorkspaceScreen / iOS WorkspaceView 端口转发；PC Workspace 仅能力卡；CLI aether-tunnel forward -L/-R",
+      "expected": "真实 TCP 回声服务经转发到达目标，关闭转发后端口释放且不能越权访问未授权目标。",
+      "evidence_required": ["tunnel_forward_log", "tcp_echo_receipt"],
+      "platforms": {
+        "windows": {"support": "experimental", "note": "Use real tunnel CLI/native runner; Web capability card is not execution.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "experimental", "note": "Requires real TCP echo endpoint and tunnel log.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "Requires real loopback TCP test; capture limits are unrelated.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "WorkspaceScreen exposes port forwarding.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "WorkspaceView source exposes port forwarding; signed build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Web Workspace only shows capability cards.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "unsupported", "note": "PICO spatial panel does not expose port forwarding UI.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "disconnect-reconnect",
+      "title": "断线重连：网络切换/离线后恢复会话并保留输入状态一致性",
+      "priority": "P0",
+      "layer": "L1",
+      "entry": "PC/Mobile 会话状态与 Rust 传输；Android/iOS 会话状态；PICO slot reconnect；真实网络切换脚本",
+      "expected": "网络切换或短暂离线后会话恢复，或按产品策略给出可见错误并可重试；不产生卡键、重复输入或泄漏旧连接。",
+      "evidence_required": ["network_switch_log", "reconnect_receipt"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Requires real network toggle and peer-side handshake evidence.", "networks": ["network_switch", "reconnect", "offline"]},
+        "macos": {"support": "supported", "note": "Requires real macOS host and recorded network transition.", "networks": ["network_switch", "reconnect", "offline"]},
+        "linux": {"support": "experimental", "note": "Requires real Linux process; Wayland/input limitations recorded separately.", "networks": ["network_switch", "reconnect", "offline"]},
+        "android": {"support": "supported", "note": "Wi-Fi/cellular switch on real arm64 device required.", "networks": ["network_switch", "reconnect", "offline"]},
+        "ios": {"support": "experimental", "note": "Requires signed device build and real network switch.", "networks": ["network_switch", "reconnect", "offline"]},
+        "web": {"support": "unsupported", "note": "Demo bridge has no real transport to reconnect.", "networks": ["network_switch", "reconnect", "offline"]},
+        "pico": {"support": "experimental", "note": "AetherStreamSlot exposes requestKeyframe/connection state; real headset reconnect unverified.", "networks": ["network_switch", "reconnect", "offline"]}
+      }
+    },
+    {
+      "id": "security-view-only",
+      "title": "安全边界：只读观察、防窥黑屏与白名单/权限拒绝",
+      "priority": "P0",
+      "layer": "L3",
+      "entry": "PC 控制中心/DeviceInspector 只读与防窥、SafetyOrb；Mobile 控制中心；Android/iOS 控制中心；Host 白名单",
+      "expected": "只读或防窥开启时远端输入/画面按预期被拦截；未授权端点被拒绝且 UI 显示明确原因；解除后按策略恢复。",
+      "evidence_required": ["read_only_enforcement_log", "privacy_ack"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Viewer controls and host whitelist path exist; requires real two-peer test.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "Requires Accessibility/screen recording permissions and real host.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "Whitelist/protocol enforcement testable; input enforcement depends on X11.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "Control center includes view-only/privacy/lock controls.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "SwiftUI control center source exists; signed device build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge cannot prove enforcement at the real transport boundary.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "AetherStreamSlot setViewOnly/setPrivacyScreen exist; headset verification required.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "secure-disconnect",
+      "title": "安全断开：退出、挂起恢复、强制断开与会话/资源清理",
+      "priority": "P0",
+      "layer": "L0",
+      "entry": "PC Immersive 顶栏退出/返回工作台、SafetyOrb 强制断开；Mobile 挂起返回/断开；Android/iOS 控制中心断开；PICO closeSlot/closeAll/close",
+      "expected": "断开后远端会话终止或明确挂起，不残留活跃流/锁键；本机与远端资源可被下一会话重新建立。",
+      "evidence_required": ["disconnect_receipt", "session_cleanup_log"],
+      "platforms": {
+        "windows": {"support": "supported", "note": "Suspend/exit/force disconnect paths present.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "supported", "note": "Requires real host-side cleanup evidence.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "experimental", "note": "Requires real Linux process/session cleanup evidence.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "supported", "note": "Remote control sheet exposes disconnect and cleanup path.", "networks": ["direct_p2p", "relay_fallback"]},
+        "ios": {"support": "experimental", "note": "SwiftUI disconnect source exists; signed build unverified.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "Demo bridge disconnect is a no-op; never count as cleanup pass.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "closeSlot/closeAll/close APIs exist; requires headset and Surface cleanup evidence.", "networks": ["direct_p2p", "relay_fallback"]}
+      }
+    },
+    {
+      "id": "pico-multislot-hotswitch",
+      "title": "PICO 多窗口：命名槽位、Surface 热切、输入映射、转屏与断连",
+      "priority": "P1",
+      "layer": "L1",
+      "entry": "aether-client-sdk AetherMultiWindowClient/AetherStreamSlot + spatial-workbench WindowContainer 宿主",
+      "expected": "多个命名 slot 独立绑定 decoder/session；rerouteSlotSurface 不断连切换 Surface；手势/键盘映射正确，转屏后坐标仍正确，断连/关闭后无残留 Surface。",
+      "evidence_required": ["slot_ids", "surface_reroute_receipt", "hid_map_log", "disconnect_receipt"],
+      "platforms": {
+        "windows": {"support": "unsupported", "note": "PICO-specific multi-window API; not a Windows target.", "networks": ["direct_p2p", "relay_fallback"]},
+        "macos": {"support": "unsupported", "note": "PICO-specific multi-window API; not a macOS target.", "networks": ["direct_p2p", "relay_fallback"]},
+        "linux": {"support": "unsupported", "note": "PICO-specific multi-window API; not a Linux target.", "networks": ["direct_p2p", "relay_fallback"]},
+        "android": {"support": "experimental", "note": "SDK classes live in Android module but PICO OS 6/Spatial Workbench host is required.", "networks": ["direct_p2p", "relay_fallback", "reconnect"]},
+        "ios": {"support": "unsupported", "note": "PICO-specific multi-window API; not an iOS target.", "networks": ["direct_p2p", "relay_fallback"]},
+        "web": {"support": "unsupported", "note": "No PICO Spatial Workbench/Surface runtime in Web.", "networks": ["direct_p2p", "relay_fallback"]},
+        "pico": {"support": "experimental", "note": "SDK source is 0.8.4 (docs/pico-spatial-sdk-contract.md still says 0.5.1); requires PICO OS 6 headset and Spatial Workbench.", "networks": ["direct_p2p", "relay_fallback", "reconnect"]}
+      }
+    }
+  ]
+}

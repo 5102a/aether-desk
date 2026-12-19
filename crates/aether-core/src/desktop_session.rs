@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "host-platform")]
-use aether_media::adaptive::{AdaptiveRateController, NetworkFeedback};
+use aether_media::adaptive::{AdaptiveRateController, DelayGradientTracker};
 use aether_media::traits::{EncodedFrame, NativeFrameHandle};
 #[cfg(feature = "host-platform")]
 use aether_platform::privacy::{
@@ -52,7 +52,9 @@ use aether_transport::direct_p2p::DirectPunchPrepared;
 use aether_transport::fec::FecFrameDescriptor;
 use aether_transport::iroh_backend::{AetherConnection, ReliableInputSender};
 #[cfg(feature = "host-platform")]
-use aether_transport::iroh_backend::{ControlReceiver, ControlSender, IncomingUniChannel};
+use aether_transport::iroh_backend::{
+    ControlReceiver, ControlSender, FrameDisposition, IncomingUniChannel, VideoSenderStats,
+};
 use tokio::sync::mpsc;
 #[cfg(feature = "host-platform")]
 use tokio::sync::Notify;
@@ -71,6 +73,219 @@ fn now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
+}
+
+#[cfg(feature = "host-platform")]
+// reason: epoch timestamp guard is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+const EPOCH_TIMESTAMP_THRESHOLD_US: u64 = 1_000_000_000_000;
+#[cfg(feature = "host-platform")]
+// reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+const KEYFRAME_REQUEST_MIN_INTERVAL_US: u64 = 150_000;
+
+#[cfg(feature = "host-platform")]
+#[derive(Debug, Default)]
+struct SenderBackpressureSnapshot {
+    queue_depth: usize,
+    peak_queue_depth: usize,
+    queue_wait_max_ms: f32,
+    stale_dropped: u64,
+    backpressure_dropped: u64,
+    awaiting_keyframe_skipped: u64,
+    inflight_moq: usize,
+    peak_inflight_moq: usize,
+    permit_wait_total_us: u64,
+    permit_wait_max_us: u64,
+    keyframe_resets: u64,
+    keyframe_requests: u64,
+}
+
+/// Host-side video queue and sender backpressure telemetry shared by the capture sender and
+/// control loop. The control loop folds local queue delay into adaptive bitrate feedback so
+/// congestion on the Host's own encoded-frame queue is not invisible when the Viewer reports 0.
+#[cfg(feature = "host-platform")]
+pub(crate) struct SenderBackpressureState {
+    queue_depth: std::sync::atomic::AtomicUsize,
+    peak_queue_depth: std::sync::atomic::AtomicUsize,
+    queue_wait_max_us: std::sync::atomic::AtomicU64,
+    local_queue_tracker: Mutex<DelayGradientTracker>,
+    stale_dropped: std::sync::atomic::AtomicU64,
+    backpressure_dropped: std::sync::atomic::AtomicU64,
+    awaiting_keyframe_skipped: std::sync::atomic::AtomicU64,
+    inflight_moq: std::sync::atomic::AtomicUsize,
+    peak_inflight_moq: std::sync::atomic::AtomicUsize,
+    permit_wait_total_us: std::sync::atomic::AtomicU64,
+    permit_wait_max_us: std::sync::atomic::AtomicU64,
+    keyframe_resets: std::sync::atomic::AtomicU64,
+    keyframe_requests: std::sync::atomic::AtomicU64,
+    // reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    last_keyframe_request_us: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "host-platform")]
+impl Default for SenderBackpressureState {
+    fn default() -> Self {
+        Self {
+            queue_depth: std::sync::atomic::AtomicUsize::new(0),
+            peak_queue_depth: std::sync::atomic::AtomicUsize::new(0),
+            queue_wait_max_us: std::sync::atomic::AtomicU64::new(0),
+            local_queue_tracker: Mutex::new(DelayGradientTracker::default()),
+            stale_dropped: std::sync::atomic::AtomicU64::new(0),
+            backpressure_dropped: std::sync::atomic::AtomicU64::new(0),
+            awaiting_keyframe_skipped: std::sync::atomic::AtomicU64::new(0),
+            inflight_moq: std::sync::atomic::AtomicUsize::new(0),
+            peak_inflight_moq: std::sync::atomic::AtomicUsize::new(0),
+            permit_wait_total_us: std::sync::atomic::AtomicU64::new(0),
+            permit_wait_max_us: std::sync::atomic::AtomicU64::new(0),
+            keyframe_resets: std::sync::atomic::AtomicU64::new(0),
+            keyframe_requests: std::sync::atomic::AtomicU64::new(0),
+            last_keyframe_request_us: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(feature = "host-platform")]
+impl SenderBackpressureState {
+    // reason: sender queue telemetry is driven by the desktop capture sender, while tests cover it on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn observe_queue_depth(&self, depth: usize) {
+        use std::sync::atomic::Ordering as A;
+        self.queue_depth.store(depth, A::Relaxed);
+        self.peak_queue_depth.fetch_max(depth, A::Relaxed);
+    }
+
+    // reason: sender queue telemetry is driven by the desktop capture sender, while tests cover it on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn observe_queue_wait_us(&self, wait_us: u64) {
+        self.queue_wait_max_us
+            .fetch_max(wait_us, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut tracker) = self.local_queue_tracker.lock() {
+            tracker.update(wait_us.min(i64::MAX as u64) as i64);
+        }
+    }
+
+    // reason: sender statistics are driven by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn observe_sender_stats(&self, stats: VideoSenderStats) {
+        use std::sync::atomic::Ordering as A;
+        self.inflight_moq.store(stats.inflight_moq, A::Relaxed);
+        self.peak_inflight_moq
+            .fetch_max(stats.peak_inflight_moq, A::Relaxed);
+        self.permit_wait_total_us
+            .fetch_max(stats.permit_wait_total_us, A::Relaxed);
+        self.permit_wait_max_us
+            .fetch_max(stats.permit_wait_max_us, A::Relaxed);
+        self.keyframe_resets
+            .fetch_max(stats.keyframe_resets, A::Relaxed);
+    }
+
+    // reason: sender dispositions are recorded by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn record_disposition(&self, disposition: FrameDisposition) {
+        use std::sync::atomic::Ordering as A;
+        match disposition {
+            FrameDisposition::Sent => {}
+            FrameDisposition::DroppedStale => {
+                self.stale_dropped.fetch_add(1, A::Relaxed);
+            }
+            FrameDisposition::DroppedBackpressure => {
+                self.backpressure_dropped.fetch_add(1, A::Relaxed);
+            }
+            FrameDisposition::SkippedAwaitingKeyframe => {
+                self.awaiting_keyframe_skipped.fetch_add(1, A::Relaxed);
+            }
+        }
+    }
+
+    // reason: throttled keyframe requests are issued by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn request_keyframe_throttled(
+        &self,
+        capture_ctrl: Option<&PlatformCaptureControl>,
+        now_us: u64,
+    ) {
+        let Some(ctrl) = capture_ctrl else {
+            return;
+        };
+        if !self.claim_keyframe_request_slot(now_us) {
+            return;
+        }
+        ctrl.force_keyframe();
+        self.keyframe_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn claim_keyframe_request_slot(&self, now_us: u64) -> bool {
+        use std::sync::atomic::Ordering as A;
+        let last = self.last_keyframe_request_us.load(A::Relaxed);
+        if last != 0 && now_us.saturating_sub(last) < KEYFRAME_REQUEST_MIN_INTERVAL_US {
+            return false;
+        }
+        if self
+            .last_keyframe_request_us
+            .compare_exchange(last, now_us, A::AcqRel, A::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        true
+    }
+
+    fn local_queue_delay_ms(&self) -> f32 {
+        self.local_queue_tracker
+            .lock()
+            .map(|tracker| tracker.queuing_delay_ms())
+            .unwrap_or(0.0)
+    }
+
+    // reason: retained as the complete diagnostics snapshot for tests and telemetry inspection
+    #[allow(dead_code)]
+    fn snapshot(&self) -> SenderBackpressureSnapshot {
+        use std::sync::atomic::Ordering as A;
+        SenderBackpressureSnapshot {
+            queue_depth: self.queue_depth.load(A::Relaxed),
+            peak_queue_depth: self.peak_queue_depth.load(A::Relaxed),
+            queue_wait_max_ms: self.queue_wait_max_us.load(A::Relaxed) as f32 / 1000.0,
+            stale_dropped: self.stale_dropped.load(A::Relaxed),
+            backpressure_dropped: self.backpressure_dropped.load(A::Relaxed),
+            awaiting_keyframe_skipped: self.awaiting_keyframe_skipped.load(A::Relaxed),
+            inflight_moq: self.inflight_moq.load(A::Relaxed),
+            peak_inflight_moq: self.peak_inflight_moq.load(A::Relaxed),
+            permit_wait_total_us: self.permit_wait_total_us.load(A::Relaxed),
+            permit_wait_max_us: self.permit_wait_max_us.load(A::Relaxed),
+            keyframe_resets: self.keyframe_resets.load(A::Relaxed),
+            keyframe_requests: self.keyframe_requests.load(A::Relaxed),
+        }
+    }
+}
+
+#[cfg(feature = "host-platform")]
+// reason: queue wait calculation is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn frame_queue_wait_us(timestamp_us: u64, now_us: u64) -> Option<u64> {
+    if timestamp_us < EPOCH_TIMESTAMP_THRESHOLD_US || now_us < timestamp_us {
+        return None;
+    }
+    Some(now_us - timestamp_us)
+}
+
+#[cfg(feature = "host-platform")]
+fn combined_queue_delay_ms(viewer_queue_delay_ms: f32, local_queue_delay_ms: f32) -> Option<f32> {
+    let viewer = if viewer_queue_delay_ms.is_finite() {
+        viewer_queue_delay_ms.max(0.0)
+    } else {
+        0.0
+    };
+    let local = if local_queue_delay_ms.is_finite() {
+        local_queue_delay_ms.max(0.0)
+    } else {
+        0.0
+    };
+    Some(viewer.max(local))
 }
 
 /// Coalescing latest-frame slot between the blocking hardware decoder thread and the `winit`/`wgpu`
@@ -453,6 +668,16 @@ mod host_runtime {
         conn: &AetherConnection,
         view_only: Arc<AtomicBool>,
     ) -> HostInputTasks {
+        spawn_host_input_tasks_with_guard_and_injection(conn, view_only, true)
+    }
+
+    /// As [`spawn_host_input_tasks_with_guard`], with an explicit switch for OS-level input
+    /// injection. Protocol input and `PingProbe` remain active even when injection is disabled.
+    pub fn spawn_host_input_tasks_with_guard_and_injection(
+        conn: &AetherConnection,
+        view_only: Arc<AtomicBool>,
+        allow_os_input_injection: bool,
+    ) -> HostInputTasks {
         let (input_reliable_tx, latest_ptr_slot, shortcut_tx, input_wake_tx) = {
             let (rel_tx, rel_rx) = std::sync::mpsc::channel::<ReliableInputEvent>();
             let (sc_tx, sc_rx) = std::sync::mpsc::channel::<SystemShortcut>();
@@ -460,45 +685,59 @@ mod host_runtime {
             let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
             let ptr_slot_thread = Arc::clone(&latest_ptr);
             let vo_thread = Arc::clone(&view_only);
-            let _ = std::thread::Builder::new()
-                .name("aether-host-input".to_string())
-                .spawn(move || {
-                    use aether_platform::InputInjector;
-                    #[cfg(target_os = "macos")]
-                    let mut injector = aether_platform::macos::MacInputInjector;
-                    #[cfg(target_os = "windows")]
-                    let mut injector = aether_platform::windows::WinInputInjector::default();
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    let mut injector = aether_platform::linux::LinuxInputInjector::default();
+            if allow_os_input_injection {
+                let _ = std::thread::Builder::new()
+                    .name("aether-host-input".to_string())
+                    .spawn(move || {
+                        use aether_platform::InputInjector;
+                        #[cfg(target_os = "macos")]
+                        let mut injector = aether_platform::macos::MacInputInjector;
+                        #[cfg(target_os = "windows")]
+                        let mut injector = aether_platform::windows::WinInputInjector::default();
+                        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                        let mut injector = aether_platform::linux::LinuxInputInjector::default();
 
-                    while wake_rx.recv().is_ok() {
-                        while let Ok(ev) = rel_rx.try_recv() {
-                            if vo_thread.load(Ordering::Acquire)
-                                && !matches!(ev, ReliableInputEvent::ReleaseAllKeys)
-                            {
-                                continue;
+                        while wake_rx.recv().is_ok() {
+                            while let Ok(ev) = rel_rx.try_recv() {
+                                if vo_thread.load(Ordering::Acquire)
+                                    && !matches!(ev, ReliableInputEvent::ReleaseAllKeys)
+                                {
+                                    continue;
+                                }
+                                if let Err(e) = injector.inject_reliable(ev) {
+                                    warn!(error = %e, "reliable input injection failed");
+                                }
                             }
-                            if let Err(e) = injector.inject_reliable(ev) {
-                                warn!(error = %e, "reliable input injection failed");
+                            while let Ok(sc) = sc_rx.try_recv() {
+                                if vo_thread.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                if let Err(e) = execute_system_shortcut(sc, &mut injector) {
+                                    warn!(error = %e, ?sc, "system shortcut execution failed");
+                                }
+                            }
+                            let maybe_ptr = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
+                            if !vo_thread.load(Ordering::Acquire) {
+                                if let Some(ptr) = maybe_ptr {
+                                    let _ = injector.inject_pointer(ptr);
+                                }
                             }
                         }
-                        while let Ok(sc) = sc_rx.try_recv() {
-                            if vo_thread.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            if let Err(e) = execute_system_shortcut(sc, &mut injector) {
-                                warn!(error = %e, ?sc, "system shortcut execution failed");
-                            }
+                        let _ = injector.release_all_keys();
+                    });
+            } else {
+                // Benchmarks/probes can still exercise protocol input and PingProbe without
+                // constructing an OS input injector or sending synthetic events to the desktop.
+                let _ = std::thread::Builder::new()
+                    .name("aether-host-input-disabled".to_string())
+                    .spawn(move || {
+                        while wake_rx.recv().is_ok() {
+                            while rel_rx.try_recv().is_ok() {}
+                            while sc_rx.try_recv().is_ok() {}
+                            let _ = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
                         }
-                        let maybe_ptr = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
-                        if !vo_thread.load(Ordering::Acquire) {
-                            if let Some(ptr) = maybe_ptr {
-                                let _ = injector.inject_pointer(ptr);
-                            }
-                        }
-                    }
-                    let _ = injector.release_all_keys();
-                });
+                    });
+            }
             (rel_tx, latest_ptr, sc_tx, wake_tx)
         };
 
@@ -652,6 +891,9 @@ mod host_runtime {
         /// server when `PathMode != DirectP2p`. Defaults to `false` (Relay carries signaling/control
         /// only; media starts automatically once P2P direct link is established).
         pub allow_relay_media: bool,
+        /// When false, protocol input is received/acknowledged but no OS-level input injector is
+        /// created. Used by automated probes/benchmarks to avoid synthesizing local desktop input.
+        pub allow_os_input_injection: bool,
     }
 
     impl HostSessionPolicy {
@@ -720,6 +962,7 @@ mod host_runtime {
                 shortcut_dispatcher: None,
                 allow_virtual_display_match: true,
                 allow_relay_media: false,
+                allow_os_input_injection: true,
             }
         }
     }
@@ -804,9 +1047,189 @@ mod host_runtime {
         allow_relay_media: bool,
         notice_tx: mpsc::Sender<ControlMessage>,
         on_event: Arc<dyn Fn(HostStreamEvent) + Send + Sync>,
-        stream_task_slot: Arc<Mutex<Option<JoinHandle<()>>>>,
+        pub(super) stream_task_slot: Arc<Mutex<Option<JoinHandle<()>>>>,
+        /// Set once the initial synchronous capture attempt has populated `stream_task_slot`.
+        /// The control loop starts before DXGI/NVENC initialization so DirectUpgradeOffer can be
+        /// answered immediately, but it must not interpret the still-`None` slot as a dead
+        /// capture pipeline and start a second one concurrently.
+        pub(super) initial_capture_attempted: Arc<AtomicBool>,
+        /// Wakes control-loop restart paths once the synchronous initial capture attempt has
+        /// published its ownership slots.
+        pub(super) initial_capture_notify: Arc<Notify>,
+        /// Serializes capture transition attempts (restart or failed-capture recovery) across
+        /// DirectUpgrade, retry, SelectDisplay, and macOS virtual-display paths.
+        pub(super) capture_transition_in_progress: Arc<AtomicBool>,
         capture_done_slot: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
         capture_ctrl_tx: tokio::sync::watch::Sender<Option<PlatformCaptureControl>>,
+        sender_backpressure: Arc<SenderBackpressureState>,
+    }
+
+    /// RAII ownership token for one capture transition. Dropping it releases the transition
+    /// slot even if a caller returns early or is cancelled.
+    pub(super) struct CaptureTransitionGuard {
+        in_progress: Arc<AtomicBool>,
+    }
+
+    impl Drop for CaptureTransitionGuard {
+        fn drop(&mut self) {
+            self.in_progress.store(false, Ordering::Release);
+        }
+    }
+
+    /// A replacement capture pipeline may only start after the initial capture attempt has
+    /// finished, no transition is already in progress, and no live stream task is left behind.
+    // reason: capture restart gating is driven by the desktop capture paths and covered by tests on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub(super) fn capture_restart_allowed(rt: &DisplaySwitchRuntime) -> bool {
+        rt.initial_capture_attempted.load(Ordering::Acquire)
+            && !rt.capture_transition_in_progress.load(Ordering::Acquire)
+            && rt.stream_task_slot.lock().ok().is_some_and(|g| g.is_none())
+    }
+
+    /// Wait until the initial synchronous capture attempt has published its slot. Restart paths
+    /// must never inspect the still-`None` slot before this point and mistake initialization for
+    /// a dead pipeline.
+    pub(super) async fn wait_for_initial_capture_attempt(rt: &DisplaySwitchRuntime) {
+        if !rt.initial_capture_attempted.load(Ordering::Acquire) {
+            let notified = rt.initial_capture_notify.notified();
+            tokio::pin!(notified);
+            // Register before re-checking the flag so a notification between the first load and
+            // `notified()` cannot be lost.
+            notified.as_mut().enable();
+            if !rt.initial_capture_attempted.load(Ordering::Acquire) {
+                notified.await;
+            }
+        }
+    }
+
+    /// Wait until the initial synchronous capture attempt has published its slot, then require
+    /// capture ownership to be free. DirectUpgrade and the bounded retry path use this gate so
+    /// they only start a replacement pipeline when the initial attempt failed to leave one live.
+    // reason: capture restart gating is driven by the desktop capture paths and covered by tests on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub(super) async fn wait_for_capture_restart_allowed(rt: &DisplaySwitchRuntime) -> bool {
+        wait_for_initial_capture_attempt(rt).await;
+        capture_restart_allowed(rt)
+    }
+
+    /// Atomically claim the single capture-transition slot. Returns `None` while the initial
+    /// capture attempt is still running or another transition owns the slot.
+    pub(super) fn try_begin_capture_transition(
+        rt: &DisplaySwitchRuntime,
+    ) -> Option<CaptureTransitionGuard> {
+        if !rt.initial_capture_attempted.load(Ordering::Acquire) {
+            return None;
+        }
+        if rt
+            .capture_transition_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        Some(CaptureTransitionGuard {
+            in_progress: Arc::clone(&rt.capture_transition_in_progress),
+        })
+    }
+
+    /// Atomically claim a transition only when no replacement pipeline is already live.
+    // reason: capture restart gating is driven by the desktop capture paths and covered by tests on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub(super) fn try_begin_capture_restart(
+        rt: &DisplaySwitchRuntime,
+    ) -> Option<CaptureTransitionGuard> {
+        let guard = try_begin_capture_transition(rt)?;
+        let slot_empty = rt.stream_task_slot.lock().ok().is_some_and(|g| g.is_none());
+        if slot_empty {
+            Some(guard)
+        } else {
+            drop(guard);
+            None
+        }
+    }
+
+    /// Wait for initial capture publication, then atomically claim a restart slot.
+    // reason: capture restart gating is driven by the desktop capture paths and covered by tests on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub(super) async fn acquire_capture_restart(
+        rt: &DisplaySwitchRuntime,
+    ) -> Option<CaptureTransitionGuard> {
+        wait_for_initial_capture_attempt(rt).await;
+        try_begin_capture_restart(rt)
+    }
+
+    /// Publish the initial capture attempt and wake any restart path that was waiting for it.
+    pub(super) fn mark_initial_capture_attempted(rt: &DisplaySwitchRuntime) {
+        rt.initial_capture_attempted.store(true, Ordering::Release);
+        rt.initial_capture_notify.notify_waiters();
+    }
+
+    /// Stop the currently owned capture pipeline and wait for its OS bridge to release native
+    /// resources before the caller may install a replacement pipeline.
+    pub(super) async fn stop_capture_pipeline(rt: &DisplaySwitchRuntime) {
+        if let Ok(mut guard) = rt.stream_task_slot.lock() {
+            if let Some(prev) = guard.take() {
+                prev.abort();
+            }
+        }
+        let _ = rt.capture_ctrl_tx.send(None);
+        let prev_done = rt.capture_done_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(done_rx) = prev_done {
+            let _ = tokio::time::timeout(Duration::from_millis(600), done_rx).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    }
+
+    /// Serialize replacing the capture pipeline: wait for the initial attempt, atomically claim
+    /// the transition slot, then stop and drain any live pipeline. The returned guard must be
+    /// held until the replacement pipeline's slots have been installed.
+    pub(super) async fn prepare_capture_restart(
+        rt: &DisplaySwitchRuntime,
+    ) -> Option<CaptureTransitionGuard> {
+        wait_for_initial_capture_attempt(rt).await;
+        let guard = try_begin_capture_transition(rt)?;
+        stop_capture_pipeline(rt).await;
+        Some(guard)
+    }
+
+    #[cfg(test)]
+    impl DisplaySwitchRuntime {
+        /// Test-only constructor exposing the two capture ownership slots while keeping all
+        /// production fields private to the runtime module.
+        pub(super) fn test_capture_ownership_runtime(
+            stream_task_slot: Arc<Mutex<Option<JoinHandle<()>>>>,
+            initial_capture_attempted: Arc<AtomicBool>,
+        ) -> Self {
+            let (capture_ctrl_tx, _capture_ctrl_rx) =
+                tokio::sync::watch::channel::<Option<PlatformCaptureControl>>(None);
+            Self {
+                negotiated: crate::negotiation::NegotiatedMedia {
+                    codec: aether_protocol::media::VideoCodec::Hevc,
+                    bit_depth: aether_protocol::media::BitDepth::Bit8,
+                    chroma: aether_protocol::media::ChromaSubsampling::Yuv420,
+                    still_rgb_refinement_enabled: false,
+                },
+                preference: Arc::new(Mutex::new(
+                    crate::config::ViewerConfig::default().default_preference,
+                )),
+                client_max_width: 1920,
+                client_max_height: 1080,
+                displays: Vec::new(),
+                observed_loss_bits: Arc::new(AtomicU32::new(0)),
+                audio_enabled: Arc::new(AtomicBool::new(false)),
+                allow_relay_media: false,
+                notice_tx: mpsc::channel(1).0,
+                on_event: Arc::new(|_| {}),
+                stream_task_slot,
+                initial_capture_attempted,
+                initial_capture_notify: Arc::new(Notify::new()),
+                capture_transition_in_progress: Arc::new(AtomicBool::new(false)),
+                capture_done_slot: Arc::new(Mutex::new(None)),
+                capture_ctrl_tx,
+                sender_backpressure: Arc::new(SenderBackpressureState::default()),
+            }
+        }
     }
 
     /// Start the OS-native hardware screen capture pipeline with default policy.
@@ -868,8 +1291,12 @@ mod host_runtime {
             tokio::sync::watch::channel::<Option<PlatformCaptureControl>>(None);
         let (notice_tx, notice_rx) = mpsc::channel::<ControlMessage>(16);
         let stream_task_slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let initial_capture_attempted = Arc::new(AtomicBool::new(false));
+        let initial_capture_notify = Arc::new(Notify::new());
+        let capture_transition_in_progress = Arc::new(AtomicBool::new(false));
         let capture_done_slot: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>> =
             Arc::new(Mutex::new(None));
+        let sender_backpressure = Arc::new(SenderBackpressureState::default());
 
         // Wrap `on_event` so capture failures are ALWAYS logged to tracing (`aether-desk.log`) AND
         // forwarded as `ControlMessage::HostNotice` to the Viewer (deduplicated so retries never spam).
@@ -930,8 +1357,12 @@ mod host_runtime {
             notice_tx: notice_tx.clone(),
             on_event: on_event.clone(),
             stream_task_slot: Arc::clone(&stream_task_slot),
+            initial_capture_attempted: Arc::clone(&initial_capture_attempted),
+            initial_capture_notify: Arc::clone(&initial_capture_notify),
+            capture_transition_in_progress: Arc::clone(&capture_transition_in_progress),
             capture_done_slot: Arc::clone(&capture_done_slot),
             capture_ctrl_tx: capture_ctrl_tx.clone(),
+            sender_backpressure: Arc::clone(&sender_backpressure),
         };
 
         // Spawn Windows WASAPI Loopback audio streamer independently of display switches so audio
@@ -993,8 +1424,9 @@ mod host_runtime {
             Arc::clone(&audio_enabled),
             observed_loss_bits.clone(),
             rate_ctrl,
+            Arc::clone(&sender_backpressure),
             capture_ctrl_rx,
-            Some(switch_rt),
+            Some(switch_rt.clone()),
             policy,
         );
 
@@ -1013,6 +1445,7 @@ mod host_runtime {
                 allow_relay_media,
                 notice_tx.clone(),
                 capture_ctrl_rx_sender,
+                Arc::clone(&sender_backpressure),
                 on_event,
             );
             if let Ok(mut guard) = stream_task_slot.lock() {
@@ -1022,10 +1455,15 @@ mod host_runtime {
                 *guard = capture_done_rx;
             }
             let _ = capture_ctrl_tx.send(capture_ctrl);
+            // Publish the completed initial attempt only after the slot holds its result. Any
+            // restart notification that raced ahead of this point observes the flag as false
+            // and leaves capture ownership with this initial attempt.
+            mark_initial_capture_attempted(&switch_rt);
         } else {
             info!(
             "deferring desktop screen capture until DirectP2p link is established (allow_relay_media=false)"
         );
+            mark_initial_capture_attempted(&switch_rt);
             if peer_supports_host_notice {
                 let _ = notice_tx.try_send(ControlMessage::HostNotice {
                     level: 1,
@@ -1067,6 +1505,53 @@ mod host_runtime {
         (w, h)
     }
 
+    /// Start a replacement capture pipeline while holding the exclusive transition guard. The
+    /// guard is released only after the new task, completion receiver, and capture control handle
+    /// have been published (or after a failed start has explicitly cleared the ownership slots).
+    // reason: replacement capture pipeline wires negotiated session channels and shared atomics directly
+    #[allow(clippy::too_many_arguments)]
+    fn start_capture_with_transition_guard(
+        conn: &AetherConnection,
+        rt: &DisplaySwitchRuntime,
+        active_displays: &[DisplayDescriptor],
+        selected_display_id: Option<u32>,
+        initial_bitrate_kbps: u32,
+        capture_ctrl_rx: tokio::sync::watch::Receiver<Option<PlatformCaptureControl>>,
+        _transition_guard: CaptureTransitionGuard,
+    ) -> bool {
+        let pref_snapshot = rt
+            .preference
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| crate::config::ViewerConfig::default().default_preference);
+        let (new_task, new_ctrl, new_done) = spawn_os_capture_and_sender(
+            conn,
+            &rt.negotiated,
+            &pref_snapshot,
+            rt.client_max_width,
+            rt.client_max_height,
+            active_displays,
+            selected_display_id,
+            initial_bitrate_kbps,
+            rt.observed_loss_bits.clone(),
+            Arc::clone(&rt.audio_enabled),
+            rt.allow_relay_media,
+            rt.notice_tx.clone(),
+            capture_ctrl_rx,
+            rt.sender_backpressure.clone(),
+            rt.on_event.clone(),
+        );
+        let started = new_task.is_some();
+        if let Ok(mut guard) = rt.stream_task_slot.lock() {
+            *guard = new_task;
+        }
+        if let Ok(mut guard) = rt.capture_done_slot.lock() {
+            *guard = new_done;
+        }
+        let _ = rt.capture_ctrl_tx.send(new_ctrl);
+        started
+    }
+
     // reason: internal host capture pipeline wires all negotiated session channels and shared atomics directly
     #[allow(clippy::too_many_arguments)]
     fn spawn_os_capture_and_sender(
@@ -1085,6 +1570,7 @@ mod host_runtime {
         allow_relay_media: bool,
         notice_tx: mpsc::Sender<ControlMessage>,
         capture_ctrl_rx: tokio::sync::watch::Receiver<Option<PlatformCaptureControl>>,
+        sender_backpressure: Arc<SenderBackpressureState>,
         on_event: Arc<dyn Fn(HostStreamEvent) + Send + Sync>,
     ) -> (
         Option<JoinHandle<()>>,
@@ -1189,6 +1675,7 @@ mod host_runtime {
                         observed_loss_bits,
                         notice_tx,
                         capture_ctrl_rx,
+                        sender_backpressure.clone(),
                         on_event,
                     );
                     (Some(task), Some(ctrl), Some(done_rx))
@@ -1277,6 +1764,7 @@ mod host_runtime {
                         observed_loss_bits,
                         notice_tx,
                         capture_ctrl_rx,
+                        sender_backpressure.clone(),
                         on_event,
                     );
                     (Some(task), Some(ctrl), Some(done_rx))
@@ -1303,6 +1791,7 @@ mod host_runtime {
                 allow_relay_media,
                 notice_tx,
                 capture_ctrl_rx,
+                sender_backpressure,
                 on_event,
             );
             (None, None, None)
@@ -1321,6 +1810,7 @@ mod host_runtime {
         observed_loss_bits: Arc<AtomicU32>,
         notice_tx: mpsc::Sender<ControlMessage>,
         capture_ctrl_rx: tokio::sync::watch::Receiver<Option<PlatformCaptureControl>>,
+        sender_backpressure: Arc<SenderBackpressureState>,
         on_event: Arc<dyn Fn(HostStreamEvent) + Send + Sync>,
     ) -> JoinHandle<()> {
         const MAX_RELAY_STILL_BYTES: usize = 384 * 1024;
@@ -1375,6 +1865,10 @@ mod host_runtime {
                     biased;
                     maybe_frame = v_rx.recv() => {
                         let Some(frame) = maybe_frame else { break };
+                        sender_backpressure.observe_queue_depth(v_rx.len());
+                        if let Some(wait_us) = frame_queue_wait_us(frame.timestamp_us, now_us()) {
+                            sender_backpressure.observe_queue_wait_us(wait_us);
+                        }
                         let loss_pct = f32::from_bits(observed_loss_bits.load(Ordering::Relaxed));
                         let live = conn.link_metrics(loss_pct);
                         if !should_allow_desktop_media(allow_relay_media, live.path_mode) {
@@ -1433,23 +1927,42 @@ mod host_runtime {
                         {
                             Ok(rep) => {
                                 consecutive_errs = 0;
-                                sent_frames += 1;
-                                if sent_frames == 1 {
-                                    info!(
-                                        frame_id = frame.frame_id,
-                                        bytes = payload_len,
-                                        delivery_mode = ?rep.delivery_mode,
-                                        "host sent first desktop video frame"
-                                    );
-                                    on_event(HostStreamEvent::FirstFrameSent {
-                                        frame_id: frame.frame_id,
-                                        bytes: payload_len,
-                                        delivery_mode: rep.delivery_mode,
-                                    });
+                                sender_backpressure.observe_sender_stats(sender.stats());
+                                sender_backpressure.record_disposition(rep.disposition);
+                                match rep.disposition {
+                                    FrameDisposition::Sent => {
+                                        sent_frames += 1;
+                                        if sent_frames == 1 {
+                                            info!(
+                                                frame_id = frame.frame_id,
+                                                bytes = payload_len,
+                                                delivery_mode = ?rep.delivery_mode,
+                                                "host sent first desktop video frame"
+                                            );
+                                            on_event(HostStreamEvent::FirstFrameSent {
+                                                frame_id: frame.frame_id,
+                                                bytes: payload_len,
+                                                delivery_mode: rep.delivery_mode,
+                                            });
+                                        }
+                                    }
+                                    disposition => {
+                                        debug!(
+                                            frame_id = frame.frame_id,
+                                            ?disposition,
+                                            queue_depth = v_rx.len(),
+                                            "host video frame skipped by sender backpressure policy"
+                                        );
+                                        sender_backpressure.request_keyframe_throttled(
+                                            capture_ctrl_rx.borrow().as_ref(),
+                                            now_us(),
+                                        );
+                                    }
                                 }
                             }
                             Err(e) => {
                                 consecutive_errs += 1;
+                                sender_backpressure.observe_sender_stats(sender.stats());
                                 warn!(error = %e, frame_id = frame.frame_id, "failed sending video frame");
                                 if consecutive_errs == 1 {
                                     on_event(HostStreamEvent::SendError(e.to_string()));
@@ -1487,6 +2000,7 @@ mod host_runtime {
         audio_enabled: Arc<AtomicBool>,
         observed_loss_bits: Arc<AtomicU32>,
         rate_ctrl: Arc<Mutex<AdaptiveRateController>>,
+        sender_backpressure: Arc<SenderBackpressureState>,
         capture_ctrl_rx: tokio::sync::watch::Receiver<Option<PlatformCaptureControl>>,
         display_switch_rt: Option<DisplaySwitchRuntime>,
         policy: HostSessionPolicy,
@@ -1522,6 +2036,15 @@ mod host_runtime {
             let mut last_applied_kbps = initial_bitrate_kbps;
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             let mut active_display_id: Option<u32> = None;
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let mut pending_display_switch: Option<u32> = None;
+            #[cfg(target_os = "macos")]
+            let mut pending_virtual_display: Option<(
+                u32,
+                u32,
+                u32,
+                Vec<DisplayDescriptor>,
+            )> = None;
             let mut active_punch_task: Option<JoinHandle<()>> = None;
             let direct_ready_notify = Arc::new(Notify::new());
             let (clip_out_tx, mut clip_out_rx) = mpsc::channel(8);
@@ -1568,102 +2091,222 @@ mod host_runtime {
                             }
                             _ = direct_ready_notify.notified() => {
                                 if let Some(rt) = &display_switch_rt {
-                                    let capture_missing = rt
-                                        .stream_task_slot
-                                        .lock()
-                                        .ok()
-                                        .is_some_and(|g| g.is_none());
-                                    if capture_missing
-                                        && should_allow_desktop_media(
-                                            rt.allow_relay_media,
-                                            conn.link_metrics(0.0).path_mode,
-                                        )
-                                    {
-                                        last_capture_start_attempt = Some(Instant::now());
-                                        let pref_snapshot = rt
-                                            .preference
-                                            .lock()
-                                            .map(|g| g.clone())
-                                            .unwrap_or_else(|_| {
-                                                crate::config::ViewerConfig::default().default_preference
-                                            });
-                                        let active_displays = enumerate_host_displays();
-                                        let (new_task, new_ctrl, new_done) = spawn_os_capture_and_sender(
-                                            &conn,
-                                            &rt.negotiated,
-                                            &pref_snapshot,
-                                            rt.client_max_width,
-                                            rt.client_max_height,
-                                            &active_displays,
-                                            active_display_id,
-                                            last_applied_kbps,
-                                            rt.observed_loss_bits.clone(),
-                                            Arc::clone(&rt.audio_enabled),
-                                            rt.allow_relay_media,
-                                            rt.notice_tx.clone(),
-                                            capture_ctrl_rx.clone(),
-                                            rt.on_event.clone(),
-                                        );
-                                        if new_task.is_some() {
-                                            if let Ok(mut guard) = rt.stream_task_slot.lock() {
-                                                *guard = new_task;
+                                    let media_allowed = should_allow_desktop_media(
+                                        rt.allow_relay_media,
+                                        conn.link_metrics(0.0).path_mode,
+                                    );
+                                    #[cfg(target_os = "macos")]
+                                    let has_pending = pending_virtual_display.is_some()
+                                        || pending_display_switch.is_some();
+                                    #[cfg(target_os = "windows")]
+                                    let has_pending = pending_display_switch.is_some();
+                                    if has_pending && media_allowed {
+                                        if let Some(guard) = prepare_capture_restart(rt).await {
+                                            last_capture_start_attempt = Some(Instant::now());
+                                            #[cfg(target_os = "macos")]
+                                            let started = if let Some((vd_id, _w, _h, updated)) =
+                                                pending_virtual_display.as_ref()
+                                            {
+                                                start_capture_with_transition_guard(
+                                                    &conn,
+                                                    rt,
+                                                    updated,
+                                                    Some(*vd_id),
+                                                    last_applied_kbps,
+                                                    capture_ctrl_rx.clone(),
+                                                    guard,
+                                                )
+                                            } else if let Some(display_id) =
+                                                pending_display_switch
+                                            {
+                                                let active_displays = if rt
+                                                    .displays
+                                                    .iter()
+                                                    .any(|d| d.display_id == display_id)
+                                                {
+                                                    rt.displays.clone()
+                                                } else {
+                                                    enumerate_host_displays()
+                                                };
+                                                start_capture_with_transition_guard(
+                                                    &conn,
+                                                    rt,
+                                                    &active_displays,
+                                                    Some(display_id),
+                                                    last_applied_kbps,
+                                                    capture_ctrl_rx.clone(),
+                                                    guard,
+                                                )
+                                            } else {
+                                                false
+                                            };
+                                            #[cfg(target_os = "windows")]
+                                            let started = pending_display_switch.is_some_and(
+                                                |display_id| {
+                                                    let active_displays = if rt
+                                                        .displays
+                                                        .iter()
+                                                        .any(|d| d.display_id == display_id)
+                                                    {
+                                                        rt.displays.clone()
+                                                    } else {
+                                                        enumerate_host_displays()
+                                                    };
+                                                    start_capture_with_transition_guard(
+                                                        &conn,
+                                                        rt,
+                                                        &active_displays,
+                                                        Some(display_id),
+                                                        last_applied_kbps,
+                                                        capture_ctrl_rx.clone(),
+                                                        guard,
+                                                    )
+                                                },
+                                            );
+                                            if started {
+                                                #[cfg(target_os = "macos")]
+                                                if pending_virtual_display.is_some() {
+                                                    pending_virtual_display = None;
+                                                } else {
+                                                    pending_display_switch = None;
+                                                }
+                                                #[cfg(target_os = "windows")]
+                                                {
+                                                    pending_display_switch = None;
+                                                }
                                             }
-                                            if let Ok(mut guard) = rt.capture_done_slot.lock() {
-                                                *guard = new_done;
-                                            }
-                                            let _ = rt.capture_ctrl_tx.send(new_ctrl);
                                         }
+                                    } else if !has_pending && media_allowed {
+                                        if let Some(guard) = acquire_capture_restart(rt).await {
+                                            last_capture_start_attempt = Some(Instant::now());
+                                            let active_displays = enumerate_host_displays();
+                                            let _ = start_capture_with_transition_guard(
+                                                &conn,
+                                                rt,
+                                                &active_displays,
+                                                active_display_id,
+                                                last_applied_kbps,
+                                                capture_ctrl_rx.clone(),
+                                                guard,
+                                            );
+                                        }
+                                    } else if !has_pending {
+                                        // Keep the existing wait-for-initial-attempt behavior even
+                                        // when media is currently gated by relay fallback.
+                                        let _ = wait_for_capture_restart_allowed(rt).await;
                                     }
                                 }
                                 None
                             }
                             _ = capture_retry_interval.tick() => {
                                 if let Some(rt) = &display_switch_rt {
-                                    let capture_missing = rt
-                                        .stream_task_slot
-                                        .lock()
-                                        .ok()
-                                        .is_some_and(|g| g.is_none());
                                     let media_allowed = should_allow_desktop_media(
                                         rt.allow_relay_media,
                                         conn.link_metrics(0.0).path_mode,
                                     );
                                     let retry_ready = last_capture_start_attempt
                                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
-                                    if capture_missing && media_allowed && retry_ready {
-                                        last_capture_start_attempt = Some(Instant::now());
-                                        let pref_snapshot = rt
-                                            .preference
-                                            .lock()
-                                            .map(|g| g.clone())
-                                            .unwrap_or_else(|_| {
-                                                crate::config::ViewerConfig::default().default_preference
-                                            });
-                                        let active_displays = enumerate_host_displays();
-                                        let (new_task, new_ctrl, new_done) = spawn_os_capture_and_sender(
-                                            &conn,
-                                            &rt.negotiated,
-                                            &pref_snapshot,
-                                            rt.client_max_width,
-                                            rt.client_max_height,
-                                            &active_displays,
-                                            active_display_id,
-                                            last_applied_kbps,
-                                            rt.observed_loss_bits.clone(),
-                                            Arc::clone(&rt.audio_enabled),
-                                            rt.allow_relay_media,
-                                            rt.notice_tx.clone(),
-                                            capture_ctrl_rx.clone(),
-                                            rt.on_event.clone(),
-                                        );
-                                        if new_task.is_some() {
-                                            if let Ok(mut guard) = rt.stream_task_slot.lock() {
-                                                *guard = new_task;
+                                    #[cfg(target_os = "macos")]
+                                    let has_pending = pending_virtual_display.is_some()
+                                        || pending_display_switch.is_some();
+                                    #[cfg(target_os = "windows")]
+                                    let has_pending = pending_display_switch.is_some();
+                                    if has_pending {
+                                        if media_allowed && retry_ready {
+                                            if let Some(guard) = prepare_capture_restart(rt).await {
+                                                last_capture_start_attempt = Some(Instant::now());
+                                                #[cfg(target_os = "macos")]
+                                                let started =
+                                                    if let Some((vd_id, _w, _h, updated)) =
+                                                        pending_virtual_display.as_ref()
+                                                    {
+                                                        start_capture_with_transition_guard(
+                                                            &conn,
+                                                            rt,
+                                                            updated,
+                                                            Some(*vd_id),
+                                                            last_applied_kbps,
+                                                            capture_ctrl_rx.clone(),
+                                                            guard,
+                                                        )
+                                                    } else if let Some(display_id) =
+                                                        pending_display_switch
+                                                    {
+                                                        let active_displays = if rt
+                                                            .displays
+                                                            .iter()
+                                                            .any(|d| {
+                                                                d.display_id == display_id
+                                                            })
+                                                        {
+                                                            rt.displays.clone()
+                                                        } else {
+                                                            enumerate_host_displays()
+                                                        };
+                                                        start_capture_with_transition_guard(
+                                                            &conn,
+                                                            rt,
+                                                            &active_displays,
+                                                            Some(display_id),
+                                                            last_applied_kbps,
+                                                            capture_ctrl_rx.clone(),
+                                                            guard,
+                                                        )
+                                                    } else {
+                                                        false
+                                                    };
+                                                #[cfg(target_os = "windows")]
+                                                let started = pending_display_switch.is_some_and(
+                                                    |display_id| {
+                                                        let active_displays = if rt
+                                                            .displays
+                                                            .iter()
+                                                            .any(|d| {
+                                                                d.display_id == display_id
+                                                            })
+                                                        {
+                                                            rt.displays.clone()
+                                                        } else {
+                                                            enumerate_host_displays()
+                                                        };
+                                                        start_capture_with_transition_guard(
+                                                            &conn,
+                                                            rt,
+                                                            &active_displays,
+                                                            Some(display_id),
+                                                            last_applied_kbps,
+                                                            capture_ctrl_rx.clone(),
+                                                            guard,
+                                                        )
+                                                    },
+                                                );
+                                                if started {
+                                                    #[cfg(target_os = "macos")]
+                                                    if pending_virtual_display.is_some() {
+                                                        pending_virtual_display = None;
+                                                    } else {
+                                                        pending_display_switch = None;
+                                                    }
+                                                    #[cfg(target_os = "windows")]
+                                                    {
+                                                        pending_display_switch = None;
+                                                    }
+                                                }
                                             }
-                                            if let Ok(mut guard) = rt.capture_done_slot.lock() {
-                                                *guard = new_done;
-                                            }
-                                            let _ = rt.capture_ctrl_tx.send(new_ctrl);
+                                        }
+                                    } else if media_allowed && retry_ready {
+                                        if let Some(guard) = acquire_capture_restart(rt).await {
+                                            last_capture_start_attempt = Some(Instant::now());
+                                            let active_displays = enumerate_host_displays();
+                                            let _ = start_capture_with_transition_guard(
+                                                &conn,
+                                                rt,
+                                                &active_displays,
+                                                active_display_id,
+                                                last_applied_kbps,
+                                                capture_ctrl_rx.clone(),
+                                                guard,
+                                            );
                                         }
                                     }
                                 }
@@ -1789,14 +2432,33 @@ mod host_runtime {
                             Ordering::Relaxed,
                         );
                         let new_kbps = if let Ok(mut rc) = rate_ctrl.lock() {
-                            rc.on_feedback(NetworkFeedback {
-                                rtt_ms: tel.rtt_ms,
-                                loss_pct: tel.packet_loss_pct,
-                                raw_owd_us: None,
-                            })
+                            rc.on_network_feedback_with_queue_delay(
+                                tel.rtt_ms,
+                                tel.packet_loss_pct,
+                                combined_queue_delay_ms(
+                                    tel.queuing_delay_ms,
+                                    sender_backpressure.local_queue_delay_ms(),
+                                ),
+                            )
                         } else {
                             last_applied_kbps
                         };
+                        let snapshot = sender_backpressure.snapshot();
+                        debug!(
+                            queue_depth = snapshot.queue_depth,
+                            peak_queue_depth = snapshot.peak_queue_depth,
+                            queue_wait_max_ms = snapshot.queue_wait_max_ms,
+                            stale_dropped = snapshot.stale_dropped,
+                            backpressure_dropped = snapshot.backpressure_dropped,
+                            awaiting_keyframe_skipped = snapshot.awaiting_keyframe_skipped,
+                            inflight_moq = snapshot.inflight_moq,
+                            peak_inflight_moq = snapshot.peak_inflight_moq,
+                            permit_wait_total_us = snapshot.permit_wait_total_us,
+                            permit_wait_max_us = snapshot.permit_wait_max_us,
+                            keyframe_resets = snapshot.keyframe_resets,
+                            keyframe_requests = snapshot.keyframe_requests,
+                            "host video queue and sender backpressure snapshot"
+                        );
                         let delta = new_kbps.abs_diff(last_applied_kbps);
                         if delta * 20 >= last_applied_kbps.max(1) {
                             last_applied_kbps = new_kbps;
@@ -1836,71 +2498,54 @@ mod host_runtime {
                         #[cfg(any(target_os = "windows", target_os = "macos"))]
                         {
                             active_display_id = Some(display_id);
+                            pending_display_switch = Some(display_id);
+                            #[cfg(target_os = "macos")]
+                            {
+                                pending_virtual_display = None;
+                            }
                         }
                         if let Some(rt) = &display_switch_rt {
                             info!(
                                 display_id,
                                 "host received runtime SelectDisplay; switching capture display"
                             );
-                            if let Ok(mut guard) = rt.stream_task_slot.lock() {
-                                if let Some(prev) = guard.take() {
-                                    prev.abort();
-                                }
+                            if !should_allow_desktop_media(
+                                rt.allow_relay_media,
+                                conn.link_metrics(0.0).path_mode,
+                            ) {
+                                info!(
+                                    display_id,
+                                    "deferred SelectDisplay capture start until DirectP2p link is established"
+                                );
+                                continue;
                             }
-                            let _ = rt.capture_ctrl_tx.send(None);
-                            // Wait deterministically for the previous OS capture bridge thread to drop
-                            // ScreenCaptureKit/DXGI cleanly before starting the new display pipeline.
-                            let prev_done =
-                                rt.capture_done_slot.lock().ok().and_then(|mut g| g.take());
-                            if let Some(done_rx) = prev_done {
-                                let _ =
-                                    tokio::time::timeout(Duration::from_millis(600), done_rx).await;
-                            } else {
-                                tokio::time::sleep(Duration::from_millis(75)).await;
-                            }
-                            let pref_snapshot =
-                                rt.preference.lock().map(|g| g.clone()).unwrap_or_else(|_| {
-                                    crate::config::ViewerConfig::default().default_preference
-                                });
+                            let Some(guard) = prepare_capture_restart(rt).await else {
+                                info!(
+                                    display_id,
+                                    "deferred SelectDisplay capture start while another capture transition owns the pipeline"
+                                );
+                                continue;
+                            };
                             let active_displays =
                                 if rt.displays.iter().any(|d| d.display_id == display_id) {
                                     rt.displays.clone()
                                 } else {
                                     enumerate_host_displays()
                                 };
-                            if !should_allow_desktop_media(
-                                rt.allow_relay_media,
-                                conn.link_metrics(0.0).path_mode,
-                            ) {
-                                info!(
-                                display_id,
-                                "deferred SelectDisplay capture start until DirectP2p link is established"
-                            );
-                                continue;
-                            }
-                            let (new_task, new_ctrl, new_done) = spawn_os_capture_and_sender(
+                            if start_capture_with_transition_guard(
                                 &conn,
-                                &rt.negotiated,
-                                &pref_snapshot,
-                                rt.client_max_width,
-                                rt.client_max_height,
+                                rt,
                                 &active_displays,
                                 Some(display_id),
                                 last_applied_kbps,
-                                rt.observed_loss_bits.clone(),
-                                Arc::clone(&rt.audio_enabled),
-                                rt.allow_relay_media,
-                                rt.notice_tx.clone(),
                                 capture_ctrl_rx.clone(),
-                                rt.on_event.clone(),
-                            );
-                            if let Ok(mut guard) = rt.stream_task_slot.lock() {
-                                *guard = new_task;
+                                guard,
+                            ) {
+                                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                                {
+                                    pending_display_switch = None;
+                                }
                             }
-                            if let Ok(mut guard) = rt.capture_done_slot.lock() {
-                                *guard = new_done;
-                            }
-                            let _ = rt.capture_ctrl_tx.send(new_ctrl);
                         }
                     }
                     ControlMessage::ClipboardText(_) | ControlMessage::ClipboardImage(_) => {
@@ -2006,66 +2651,38 @@ mod host_runtime {
                                         dynamic_virtual_display = Some(vd);
                                         tokio::time::sleep(Duration::from_millis(250)).await;
                                         let updated = enumerate_host_displays();
+                                        active_display_id = Some(vd_id);
+                                        pending_display_switch = None;
+                                        pending_virtual_display =
+                                            Some((vd_id, target_w, target_h, updated.clone()));
                                         let _ = ctrl_tx
                                             .send(&ControlMessage::DisplaysUpdated(updated.clone()))
                                             .await;
                                         if let Some(rt) = &display_switch_rt {
-                                            if let Ok(mut guard) = rt.stream_task_slot.lock() {
-                                                if let Some(prev) = guard.take() {
-                                                    prev.abort();
-                                                }
-                                            }
-                                            let _ = rt.capture_ctrl_tx.send(None);
-                                            let prev_done = rt
-                                                .capture_done_slot
-                                                .lock()
-                                                .ok()
-                                                .and_then(|mut g| g.take());
-                                            if let Some(done_rx) = prev_done {
-                                                let _ = tokio::time::timeout(
-                                                    Duration::from_millis(600),
-                                                    done_rx,
-                                                )
-                                                .await;
-                                            } else {
-                                                tokio::time::sleep(Duration::from_millis(80)).await;
-                                            }
-                                            let pref_snapshot = rt
-                                                .preference
-                                                .lock()
-                                                .map(|g| g.clone())
-                                                .unwrap_or_else(|_| {
-                                                    crate::config::ViewerConfig::default()
-                                                        .default_preference
-                                                });
-                                            if should_allow_desktop_media(
+                                            let media_allowed = should_allow_desktop_media(
                                                 rt.allow_relay_media,
                                                 conn.link_metrics(0.0).path_mode,
+                                            );
+                                            let Some(guard) = (if media_allowed {
+                                                prepare_capture_restart(rt).await
+                                            } else {
+                                                None
+                                            }) else {
+                                                debug!(
+                                                    "deferred macOS virtual-display capture restart until media path is ready and capture transition is free"
+                                                );
+                                                continue;
+                                            };
+                                            if start_capture_with_transition_guard(
+                                                &conn,
+                                                rt,
+                                                &updated,
+                                                Some(vd_id),
+                                                last_applied_kbps,
+                                                capture_ctrl_rx.clone(),
+                                                guard,
                                             ) {
-                                                let (new_task, new_ctrl, new_done) =
-                                                    spawn_os_capture_and_sender(
-                                                        &conn,
-                                                        &rt.negotiated,
-                                                        &pref_snapshot,
-                                                        target_w,
-                                                        target_h,
-                                                        &updated,
-                                                        Some(vd_id),
-                                                        last_applied_kbps,
-                                                        rt.observed_loss_bits.clone(),
-                                                        Arc::clone(&rt.audio_enabled),
-                                                        rt.allow_relay_media,
-                                                        rt.notice_tx.clone(),
-                                                        capture_ctrl_rx.clone(),
-                                                        rt.on_event.clone(),
-                                                    );
-                                                if let Ok(mut guard) = rt.stream_task_slot.lock() {
-                                                    *guard = new_task;
-                                                }
-                                                if let Ok(mut guard) = rt.capture_done_slot.lock() {
-                                                    *guard = new_done;
-                                                }
-                                                let _ = rt.capture_ctrl_tx.send(new_ctrl);
+                                                pending_virtual_display = None;
                                             }
                                         }
                                     }
@@ -2220,6 +2837,84 @@ mod tests {
     use crate::config::{HostConfig, ViewerConfig};
     use crate::negotiation::HostMediaCapabilities;
     use crate::session::{host_perform_handshake, viewer_perform_handshake};
+
+    #[test]
+    fn combined_queue_delay_uses_the_larger_finite_positive_observation() {
+        assert_eq!(combined_queue_delay_ms(12.0, 4.0), Some(12.0));
+        assert_eq!(combined_queue_delay_ms(3.0, 18.0), Some(18.0));
+        assert_eq!(combined_queue_delay_ms(0.0, 0.0), Some(0.0));
+        assert_eq!(combined_queue_delay_ms(-5.0, -1.0), Some(0.0));
+        assert_eq!(combined_queue_delay_ms(f32::NAN, 7.0), Some(7.0));
+        assert_eq!(combined_queue_delay_ms(f32::INFINITY, f32::NAN), Some(0.0));
+    }
+
+    #[test]
+    fn frame_queue_wait_accepts_only_sane_epoch_timestamps() {
+        let now = 1_700_000_000_000_000u64;
+        assert_eq!(frame_queue_wait_us(now - 30_000, now), Some(30_000));
+        assert_eq!(frame_queue_wait_us(now, now), Some(0));
+        assert_eq!(frame_queue_wait_us(now + 1, now), None);
+        assert_eq!(frame_queue_wait_us(2_000_000, now), None);
+    }
+
+    #[test]
+    fn sender_backpressure_tracks_queue_watermarks_and_does_not_double_count_dispositions() {
+        let state = SenderBackpressureState::default();
+        state.observe_queue_depth(3);
+        state.observe_queue_depth(1);
+        state.observe_queue_wait_us(10_000);
+        state.observe_queue_wait_us(70_000);
+
+        let stats = VideoSenderStats {
+            inflight_moq: 2,
+            peak_inflight_moq: 4,
+            stale_dropped: 99,
+            backpressure_dropped: 99,
+            awaiting_keyframe_skipped: 99,
+            permit_wait_total_us: 125_000,
+            permit_wait_max_us: 80_000,
+            keyframe_resets: 3,
+        };
+        state.observe_sender_stats(stats);
+        state.observe_sender_stats(stats);
+        state.record_disposition(FrameDisposition::DroppedStale);
+        state.record_disposition(FrameDisposition::DroppedBackpressure);
+        state.record_disposition(FrameDisposition::SkippedAwaitingKeyframe);
+        state.record_disposition(FrameDisposition::Sent);
+
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.queue_depth, 1);
+        assert_eq!(snapshot.peak_queue_depth, 3);
+        assert_eq!(snapshot.queue_wait_max_ms, 70.0);
+        assert_eq!(snapshot.inflight_moq, 2);
+        assert_eq!(snapshot.peak_inflight_moq, 4);
+        assert_eq!(snapshot.permit_wait_total_us, 125_000);
+        assert_eq!(snapshot.permit_wait_max_us, 80_000);
+        assert_eq!(snapshot.keyframe_resets, 3);
+        assert_eq!(snapshot.stale_dropped, 1);
+        assert_eq!(snapshot.backpressure_dropped, 1);
+        assert_eq!(snapshot.awaiting_keyframe_skipped, 1);
+        assert!(state.local_queue_delay_ms() > 20.0);
+    }
+
+    #[test]
+    fn keyframe_request_slot_is_throttled_for_150ms() {
+        let state = SenderBackpressureState::default();
+        let now = 1_000_000;
+        assert!(state.claim_keyframe_request_slot(now));
+        assert!(!state.claim_keyframe_request_slot(now + 149_999));
+        assert!(!state.claim_keyframe_request_slot(now + 149_999));
+        assert!(state.claim_keyframe_request_slot(now + 150_000));
+        assert!(!state.claim_keyframe_request_slot(now + 299_999));
+    }
+
+    #[test]
+    fn missing_capture_control_does_not_consume_keyframe_request_cooldown() {
+        let state = SenderBackpressureState::default();
+        state.request_keyframe_throttled(None, 1_000_000);
+        assert_eq!(state.last_keyframe_request_us.load(Ordering::Relaxed), 0);
+        assert!(state.claim_keyframe_request_slot(1_000_000));
+    }
 
     #[test]
     fn preference_updates_respect_independent_audio_and_clipboard_permissions() {
@@ -2377,6 +3072,7 @@ mod tests {
                     session.preference.quality_preset,
                     session.preference.target_fps,
                 ))),
+                Arc::new(SenderBackpressureState::default()),
                 cap_rx,
                 None,
                 HostSessionPolicy::default(),
@@ -2562,5 +3258,159 @@ mod tests {
         assert!(should_allow_desktop_media(false, PathMode::DirectP2p));
         assert!(should_allow_desktop_media(true, PathMode::RelayFallback));
         assert!(should_allow_desktop_media(true, PathMode::DirectP2p));
+    }
+
+    #[test]
+    fn capture_restart_waits_for_initial_capture_attempt_to_finish() {
+        let runtime = DisplaySwitchRuntime::test_capture_ownership_runtime(
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // DirectUpgrade can complete before the synchronous DXGI/NVENC initialization returns.
+        // Even though `stream_task_slot` is still None, no second pipeline may be launched.
+        assert!(!capture_restart_allowed(&runtime));
+
+        // Once the initial attempt publishes its result, a failed capture (slot remains None)
+        // becomes eligible for the bounded retry path.
+        runtime
+            .initial_capture_attempted
+            .store(true, Ordering::Release);
+        assert!(capture_restart_allowed(&runtime));
+
+        // A live stream task always owns capture; restart is suppressed until it is cleared.
+        let handle = tokio::runtime::Runtime::new()
+            .expect("test runtime")
+            .spawn(async {});
+        *runtime.stream_task_slot.lock().expect("slot") = Some(handle);
+        assert!(!capture_restart_allowed(&runtime));
+    }
+
+    #[tokio::test]
+    async fn capture_restart_waiter_unblocks_only_after_initial_attempt_publishes() {
+        let runtime = DisplaySwitchRuntime::test_capture_ownership_runtime(
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let waiter_rt = runtime.clone();
+        let waiter =
+            tokio::spawn(async move { wait_for_capture_restart_allowed(&waiter_rt).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "restart must wait for initial capture"
+        );
+
+        mark_initial_capture_attempted(&runtime);
+        let allowed = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("initial capture notification should wake waiter")
+            .expect("waiter task should complete");
+        assert!(allowed);
+    }
+
+    #[tokio::test]
+    async fn select_display_style_restart_serializes_live_capture_ownership() {
+        let runtime = DisplaySwitchRuntime::test_capture_ownership_runtime(
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Initial synchronous capture is still in flight and then succeeds, leaving a live
+        // pipeline in the slot. SelectDisplay must wait for that attempt, stop/drain the live
+        // pipeline, and only then report that a replacement may take ownership.
+        let restart_rt = runtime.clone();
+        let restarting = tokio::spawn(async move { prepare_capture_restart(&restart_rt).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !restarting.is_finished(),
+            "SelectDisplay restart must wait for the initial capture attempt"
+        );
+
+        let handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        *runtime.stream_task_slot.lock().expect("slot") = Some(handle);
+        mark_initial_capture_attempted(&runtime);
+
+        let guard = tokio::time::timeout(Duration::from_secs(2), restarting)
+            .await
+            .expect("SelectDisplay restart should stop and drain the live pipeline")
+            .expect("restart task should complete")
+            .expect("restart transition should acquire its exclusive guard");
+        assert!(!capture_restart_allowed(&runtime));
+        assert!(runtime.stream_task_slot.lock().expect("slot").is_none());
+        drop(guard);
+        assert!(capture_restart_allowed(&runtime));
+
+        // Once the initial attempt has completed, the same gate also drains a live pipeline that
+        // was installed later by a prior SelectDisplay/macOS virtual-display switch.
+        let handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        *runtime.stream_task_slot.lock().expect("slot") = Some(handle);
+        assert!(!capture_restart_allowed(&runtime));
+        let prepared =
+            tokio::time::timeout(Duration::from_secs(2), prepare_capture_restart(&runtime))
+                .await
+                .expect("restart preparation should finish");
+        let prepared_guard = prepared.expect("restart transition should acquire its guard");
+        assert!(!capture_restart_allowed(&runtime));
+        assert!(runtime.stream_task_slot.lock().expect("slot").is_none());
+        drop(prepared_guard);
+        assert!(capture_restart_allowed(&runtime));
+    }
+
+    #[test]
+    fn capture_transition_guard_blocks_concurrent_restart_paths_until_dropped() {
+        let initializing = DisplaySwitchRuntime::test_capture_ownership_runtime(
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(
+            try_begin_capture_transition(&initializing).is_none(),
+            "initial capture must publish before any transition can start"
+        );
+        assert!(try_begin_capture_restart(&initializing).is_none());
+
+        let runtime = DisplaySwitchRuntime::test_capture_ownership_runtime(
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(true)),
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for use_restart in [false, true] {
+            let rt = runtime.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                if use_restart {
+                    try_begin_capture_restart(&rt)
+                } else {
+                    try_begin_capture_transition(&rt)
+                }
+            }));
+        }
+        barrier.wait();
+        let mut guards: Vec<CaptureTransitionGuard> = handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("transition thread"))
+            .collect();
+        assert_eq!(
+            guards.len(),
+            1,
+            "exactly one concurrent capture transition may acquire the slot"
+        );
+        let winner = guards.pop().expect("winning transition guard");
+        assert!(
+            !capture_restart_allowed(&runtime),
+            "the losing caller must not observe capture ownership as free while a transition is active"
+        );
+        assert!(try_begin_capture_restart(&runtime).is_none());
+        drop(winner);
+        assert!(capture_restart_allowed(&runtime));
+        assert!(try_begin_capture_restart(&runtime).is_some());
     }
 }

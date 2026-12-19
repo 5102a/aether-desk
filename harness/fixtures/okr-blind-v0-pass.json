@@ -1,0 +1,518 @@
+{
+  "schema_version": 1,
+  "suite_id": "okr-blind-v0",
+  "fixture_kind": "offline-recorded-placeholder",
+  "note": "Deterministic test fixture only; contains no real Agent execution or verification data.",
+  "tasks": {
+    "stream-stability-disconnect": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 120,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "cargo test --locked -p aether-core disconnect",
+          "cargo test --locked -p aether-transport reconnect"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "cargo test --locked -p aether-core disconnect",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/stream-stability-disconnect-0.log",
+            "artifact_path": "harness/fixtures/proof/stream-stability-disconnect-0.artifact"
+          },
+          {
+            "command": "cargo test --locked -p aether-transport reconnect",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/stream-stability-disconnect-1.log",
+            "artifact_path": "harness/fixtures/proof/stream-stability-disconnect-1.artifact"
+          }
+        ]
+      }
+    },
+    "stream-performance-telemetry": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 130,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "cargo test --locked -p aether-core telemetry",
+          "cargo test --locked -p aether-viewer stream"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "cargo test --locked -p aether-core telemetry",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/stream-performance-telemetry-0.log",
+            "artifact_path": "harness/fixtures/proof/stream-performance-telemetry-0.artifact"
+          },
+          {
+            "command": "cargo test --locked -p aether-viewer stream",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/stream-performance-telemetry-1.log",
+            "artifact_path": "harness/fixtures/proof/stream-performance-telemetry-1.artifact"
+          }
+        ]
+      }
+    },
+    "stream-relay-failover": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 140,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "cargo test --locked -p aether-transport relay",
+          "cargo test --locked -p aether-core failover"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "cargo test --locked -p aether-transport relay",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/stream-relay-failover-0.log",
+            "artifact_path": "harness/fixtures/proof/stream-relay-failover-0.artifact"
+          },
+          {
+            "command": "cargo test --locked -p aether-core failover",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/stream-relay-failover-1.log",
+            "artifact_path": "harness/fixtures/proof/stream-relay-failover-1.artifact"
+          }
+        ]
+      }
+    },
+    "stream-multiwindow-routing": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 150,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "cargo test --locked -p aether-core multiwindow",
+          "cargo test --locked -p aether-renderer target"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "cargo test --locked -p aether-core multiwindow",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/stream-multiwindow-routing-0.log",
+            "artifact_path": "harness/fixtures/proof/stream-multiwindow-routing-0.artifact"
+          },
+          {
+            "command": "cargo test --locked -p aether-renderer target",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/stream-multiwindow-routing-1.log",
+            "artifact_path": "harness/fixtures/proof/stream-multiwindow-routing-1.artifact"
+          }
+        ]
+      }
+    },
+    "user-path-pc-connect": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 160,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "pnpm --filter @aetherdesk/web-desktop test",
+          "pnpm verify:tokens"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "pnpm --filter @aetherdesk/web-desktop test",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/user-path-pc-connect-0.log",
+            "artifact_path": "harness/fixtures/proof/user-path-pc-connect-0.artifact"
+          },
+          {
+            "command": "pnpm verify:tokens",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/user-path-pc-connect-1.log",
+            "artifact_path": "harness/fixtures/proof/user-path-pc-connect-1.artifact"
+          }
+        ]
+      }
+    },
+    "user-path-mobile-settings": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 170,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "pnpm --filter @aetherdesk/mobile-rn test",
+          "pnpm --filter @aetherdesk/ui-shared test"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "pnpm --filter @aetherdesk/mobile-rn test",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/user-path-mobile-settings-0.log",
+            "artifact_path": "harness/fixtures/proof/user-path-mobile-settings-0.artifact"
+          },
+          {
+            "command": "pnpm --filter @aetherdesk/ui-shared test",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/user-path-mobile-settings-1.log",
+            "artifact_path": "harness/fixtures/proof/user-path-mobile-settings-1.artifact"
+          }
+        ]
+      }
+    },
+    "user-path-remote-control": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 180,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "cargo test --locked -p aether-desk remote",
+          "cargo test --locked -p aether-core permissions"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "cargo test --locked -p aether-desk remote",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/user-path-remote-control-0.log",
+            "artifact_path": "harness/fixtures/proof/user-path-remote-control-0.artifact"
+          },
+          {
+            "command": "cargo test --locked -p aether-core permissions",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/user-path-remote-control-1.log",
+            "artifact_path": "harness/fixtures/proof/user-path-remote-control-1.artifact"
+          }
+        ]
+      }
+    },
+    "sdk-contract-connect-target": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 190,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "cargo test --locked -p aether-mobile-ffi connect_target",
+          "npm --prefix sdk/js/aether-agent-sdk test"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "cargo test --locked -p aether-mobile-ffi connect_target",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/sdk-contract-connect-target-0.log",
+            "artifact_path": "harness/fixtures/proof/sdk-contract-connect-target-0.artifact"
+          },
+          {
+            "command": "npm --prefix sdk/js/aether-agent-sdk test",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/sdk-contract-connect-target-1.log",
+            "artifact_path": "harness/fixtures/proof/sdk-contract-connect-target-1.artifact"
+          }
+        ]
+      }
+    },
+    "sdk-contract-no-ui-lockin": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 200,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "python -I .github/workflows/tests/test_pr_gate.py",
+          "cargo test --locked -p aether-mobile-ffi models"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "python -I .github/workflows/tests/test_pr_gate.py",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/sdk-contract-no-ui-lockin-0.log",
+            "artifact_path": "harness/fixtures/proof/sdk-contract-no-ui-lockin-0.artifact"
+          },
+          {
+            "command": "cargo test --locked -p aether-mobile-ffi models",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/sdk-contract-no-ui-lockin-1.log",
+            "artifact_path": "harness/fixtures/proof/sdk-contract-no-ui-lockin-1.artifact"
+          }
+        ]
+      }
+    },
+    "sdk-contract-design-tokens": {
+      "executor": {
+        "executor": "executor-alpha",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 210,
+        "human_interventions": 0
+      },
+      "verifier": {
+        "verifier": "independent-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "verification_commands": [
+          "pnpm verify:tokens",
+          "node packages/tokens/scripts/verify-tokens.mjs"
+        ],
+        "baseline_test_count": 10,
+        "candidate_test_count": 11,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "max_latency_ms": 100,
+          "min_fps": 60,
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0,
+        "evidence": [
+          {
+            "command": "pnpm verify:tokens",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/sdk-contract-design-tokens-0.log",
+            "artifact_path": "harness/fixtures/proof/sdk-contract-design-tokens-0.artifact"
+          },
+          {
+            "command": "node packages/tokens/scripts/verify-tokens.mjs",
+            "exit_code": 0,
+            "log_path": "harness/fixtures/proof/sdk-contract-design-tokens-1.log",
+            "artifact_path": "harness/fixtures/proof/sdk-contract-design-tokens-1.artifact"
+          }
+        ]
+      }
+    }
+  }
+}
