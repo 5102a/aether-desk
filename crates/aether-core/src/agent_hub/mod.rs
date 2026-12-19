@@ -1949,6 +1949,7 @@ impl AgentHubService {
     /// Forward a HITL v2 A2A JSON-RPC 2.0 request to a remote peer. The caller identity is bound
     /// to this endpoint and the request carries the explicit v2 capability flag and optional
     /// one-time approval ticket (never an implicit auto-approve fallback).
+    // reason: preserves flat explicit v2 RPC forwarding parameters matching gateway and tunnel call sites
     #[allow(clippy::too_many_arguments)]
     pub async fn call_remote_agent_rpc_v2(
         &self,
@@ -1978,6 +1979,7 @@ impl AgentHubService {
     /// Same as `call_remote_agent_rpc_v2`, but lets a caller pin a stable request_id across a
     /// challenge response and the subsequent approved retry. This is required so a one-time
     /// ticket remains bound to the exact original request instead of a newly derived ID.
+    // reason: extends call_remote_agent_rpc_v2 with explicit request_id to keep ticket binding visible
     #[allow(clippy::too_many_arguments)]
     pub async fn call_remote_agent_rpc_v2_with_request_id(
         &self,
@@ -2056,6 +2058,7 @@ impl AgentHubService {
     /// Forward a streaming A2A JSON-RPC 2.0 request through the HITL v2 unary gate, then emit the
     /// approved JSON-RPC result as SSE frames. This guarantees streaming paths cannot bypass
     /// approval or auto-approve fallback.
+    // reason: mirrors call_remote_agent_rpc_v2 plus stream sender to keep streaming v2 gate explicit
     #[allow(clippy::too_many_arguments)]
     pub async fn call_remote_agent_stream_v2(
         &self,
@@ -2086,6 +2089,7 @@ impl AgentHubService {
 
     /// Same as `call_remote_agent_stream_v2`, with a stable request_id shared by the gateway's
     /// challenge retry and streaming execution.
+    // reason: extends call_remote_agent_stream_v2 with explicit request_id for challenge retry binding
     #[allow(clippy::too_many_arguments)]
     pub async fn call_remote_agent_stream_v2_with_request_id(
         &self,

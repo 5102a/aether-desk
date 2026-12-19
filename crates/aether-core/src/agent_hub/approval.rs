@@ -1412,6 +1412,7 @@ impl ApprovalGate {
     }
 
     /// Atomically verify and consume a single-use ticket bound to an exact request/task.
+    // reason: keeps explicit ticket-binding fields flat across call sites to prevent accidental mismatch
     #[allow(clippy::too_many_arguments)]
     pub fn consume_ticket_bound(
         &self,
@@ -1442,6 +1443,7 @@ impl ApprovalGate {
 
     /// Atomically verify and consume a single-use ticket bound to caller kind, exact request,
     /// task, method, risk tier, and canonical argument hash.
+    // reason: keeps explicit caller_kind and ticket-binding parameters flat across call sites
     #[allow(clippy::too_many_arguments)]
     pub fn consume_ticket_bound_kind(
         &self,
@@ -1470,6 +1472,7 @@ impl ApprovalGate {
         )
     }
 
+    // reason: internal ticket verification helper taking explicit bound context fields
     #[allow(clippy::too_many_arguments)]
     fn consume_ticket_inner(
         &self,
@@ -1700,6 +1703,7 @@ impl ApprovalGate {
         })
     }
 
+    // reason: internal audit helper logging explicit ticket-binding context fields on bypass rejection
     #[allow(clippy::too_many_arguments)]
     fn reject_bypass(
         &self,
