@@ -1,0 +1,157 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.aetherdesk",
+    "module": "aether-client-sdk",
+    "version": "0.8.4",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.10.2"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "net.java.dev.jna",
+          "module": "jna",
+          "version": {
+            "requires": "5.17.0"
+          },
+          "excludes": [
+            {
+              "group": "*",
+              "module": "*"
+            }
+          ],
+          "thirdPartyCompatibility": {
+            "artifactSelector": {
+              "name": "jna",
+              "type": "aar",
+              "extension": "aar"
+            }
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-android",
+          "version": {
+            "requires": "1.9.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "aether-client-sdk-0.8.4.aar",
+          "url": "aether-client-sdk-0.8.4.aar",
+          "size": 9019170,
+          "sha512": "f5094a841a459c01e124afecc0b1d28402980e76e688ed5ca7a024e6c804ec50ff9c8e4220171335a209412d96c3c68abe507b02410bbaaf14a40306fa512edb",
+          "sha256": "b1ea910625662f50da6220f95f5456b9e446b0f370678c5e1f5232f2183dfce9",
+          "sha1": "9cdb37754b1bcbe05e45cd5a5bb371ec4b354762",
+          "md5": "22eba8331dde43c0792fc07dd6605706"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.annotation",
+          "module": "annotation",
+          "version": {
+            "requires": "1.8.2"
+          }
+        },
+        {
+          "group": "net.java.dev.jna",
+          "module": "jna",
+          "version": {
+            "requires": "5.17.0"
+          },
+          "excludes": [
+            {
+              "group": "*",
+              "module": "*"
+            }
+          ],
+          "thirdPartyCompatibility": {
+            "artifactSelector": {
+              "name": "jna",
+              "type": "aar",
+              "extension": "aar"
+            }
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-android",
+          "version": {
+            "requires": "1.9.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.0.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "aether-client-sdk-0.8.4.aar",
+          "url": "aether-client-sdk-0.8.4.aar",
+          "size": 9019170,
+          "sha512": "f5094a841a459c01e124afecc0b1d28402980e76e688ed5ca7a024e6c804ec50ff9c8e4220171335a209412d96c3c68abe507b02410bbaaf14a40306fa512edb",
+          "sha256": "b1ea910625662f50da6220f95f5456b9e446b0f370678c5e1f5232f2183dfce9",
+          "sha1": "9cdb37754b1bcbe05e45cd5a5bb371ec4b354762",
+          "md5": "22eba8331dde43c0792fc07dd6605706"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseSourcePublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "aether-client-sdk-0.8.4-sources.jar",
+          "url": "aether-client-sdk-0.8.4-sources.jar",
+          "size": 47537,
+          "sha512": "b16fc4bf1cbef9e7e15066cdb977bc49daa44130c091a446a2baf70eb413ca93fa067abbfdd2c4bb9754005dec482da7bafb33846381111310017688f359adb2",
+          "sha256": "9f76e7d16ace15fe42f1fa7fa38053f0880d2677d6b4ed548caea8ee58396d71",
+          "sha1": "f3fd1e0af4193c6e496a7cbb5bf7581eb957964a",
+          "md5": "b46b65c4fa9292063c6f0e2d5ebaa918"
+        }
+      ]
+    }
+  ]
+}

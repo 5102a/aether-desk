@@ -1,0 +1,4 @@
+b1ea910625662f50da6220f95f5456b9e446b0f370678c5e1f5232f2183dfce9  aether-client-sdk-0.8.4.aar
+28567220ef0341b15f31181e1a0823b1fb7ef9e61e8dca35d89d548f078d3af8  aether-client-sdk-0.8.4.pom
+dee70132c1565ae9fd1fa8647a15424311b3b1b3b1e684dc392a6efd2102fc5e  aether-client-sdk-0.8.4.module
+9f76e7d16ace15fe42f1fa7fa38053f0880d2677d6b4ed548caea8ee58396d71  aether-client-sdk-0.8.4-sources.jar
