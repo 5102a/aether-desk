@@ -60,11 +60,11 @@
 
 ## 3. 四大平台 SDK 规划与目录布局
 
-### 3.1 Android / XR 通用 SDK（本地制品版本 0.5.1）
+### 3.1 Android / XR 通用 SDK（当前版本基线 0.8.4）
 - **适用范围**：Android 8.0–17 手机/平板、Pico Space Pro（PICO OS 6）、Meta Quest、Android XR / TV / 车机。
 - **代码位置**：`apps/android/aether-client-sdk/`
 - **产物与坐标**：
-  - Maven：`com.aetherdesk:aether-client-sdk:0.5.1`（当前支持 `mavenLocal()`，后续可发 GitHub Packages / Maven Central）
+  - Maven：`com.aetherdesk:aether-client-sdk:0.8.4`（当前支持 `mavenLocal()`，后续可发 GitHub Packages / Maven Central）
   - 独立制品：`apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar`
   - 构建脚本：`scripts/android-build-sdk.ps1`
 - **关键技术规格**：`arm64-v8a`（16 KB 页对齐）、`minSdk = 26`、`compileSdk = 35`、`jvmTarget = 11`、零 `androidx.compose.*` 传递依赖。

@@ -36,6 +36,8 @@ GOVERNANCE_EXACT = {
     "docs/control-partition.md",
     "scripts/verify.py",
     "scripts/meta_gate.py",
+    "scripts/verify_sdk_contracts.py",
+    "scripts/verify_design_system_contracts.py",
 }
 GOVERNANCE_SUBJECT_PREFIXES = (
     "chore(harness):",
@@ -57,6 +59,11 @@ REASON_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 ASSERT_RE = re.compile(r"\bassert(?:_eq|_ne)?!\s*\(")
+JS_ASSERT_RE = re.compile(r"\b(?:expect|assert(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*\(")
+KT_ASSERT_RE = re.compile(
+    r"\bassert(?:Equals|NotEquals|True|False|Null|NotNull|Same|NotSame|Throws|FailsWith)\s*\("
+)
+JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs")
 BYPASS_FILENAME_RE = re.compile(r"(?:app-config\.json|device\.key|cli\.key)")
 PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
@@ -158,6 +165,24 @@ def parse_file_hunks(diff_text: str) -> dict[str, list[tuple[int, str, str]]]:
     return files
 
 
+def is_js_test_file(rel_path: str) -> bool:
+    if not rel_path.endswith(JS_EXTS):
+        return False
+    return (
+        "/__tests__/" in rel_path
+        or "/test/" in rel_path
+        or "/tests/" in rel_path
+        or ".test." in rel_path
+        or ".spec." in rel_path
+    )
+
+
+def is_kt_test_file(rel_path: str) -> bool:
+    if not rel_path.endswith(".kt"):
+        return False
+    return "/src/test/" in rel_path or "/src/androidTest/" in rel_path or rel_path.endswith("Test.kt")
+
+
 def cfg_test_start_line(rel_path: str) -> int | None:
     p = REPO_ROOT / rel_path
     if not p.is_file():
@@ -228,6 +253,8 @@ def main() -> int:
             continue
 
         is_rust = rel_path.endswith(".rs")
+        is_js_test = is_js_test_file(rel_path)
+        is_kt_test = is_kt_test_file(rel_path)
         test_start = cfg_test_start_line(rel_path) if is_rust else None
         is_test_file = is_rust and ("/tests/" in rel_path or rel_path.startswith("tests/"))
 
@@ -259,9 +286,21 @@ def main() -> int:
                             f"(add `// reason: ...` on same or preceding line)"
                         )
 
-            # Check 2: Net assertion reduction in Rust test modules
+            # Check 2: Net assertion reduction in Rust, JS/TS, and Kotlin test files
             if is_rust and in_test_section:
                 count = len(ASSERT_RE.findall(content))
+                if kind == "+":
+                    added_asserts += count
+                elif kind == "-":
+                    removed_asserts += count
+            elif is_js_test:
+                count = len(JS_ASSERT_RE.findall(content))
+                if kind == "+":
+                    added_asserts += count
+                elif kind == "-":
+                    removed_asserts += count
+            elif is_kt_test:
+                count = len(KT_ASSERT_RE.findall(content))
                 if kind == "+":
                     added_asserts += count
                 elif kind == "-":
@@ -313,7 +352,7 @@ def main() -> int:
             if kind in ("+", " "):
                 prev_line_content = content
 
-        if is_rust and removed_asserts > added_asserts:
+        if (is_rust or is_js_test or is_kt_test) and removed_asserts > added_asserts:
             violations.append(
                 f"{rel_path}: net test assertion reduction detected "
                 f"(removed={removed_asserts}, added={added_asserts})"

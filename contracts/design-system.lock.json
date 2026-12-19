@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "authoritativeSource": "design/design-tokens.json",
+  "verifierReuse": "packages/tokens/scripts/verify-tokens.mjs",
+  "meta": {
+    "schemaVersion": "2.0.0",
+    "id": "aetherdesk-unified-design-system",
+    "legacyAlias": "aetherdesk-fusion-spatial-bento",
+    "finalApprovedEditionId": "final-aetherdesk-v2",
+    "iconLibraryName": "Phosphor Icons Regular",
+    "iconLibraryVersion": "2.1.1",
+    "weights": {
+      "regular": 400,
+      "medium": 500,
+      "semibold": 600
+    },
+    "roleDomains": [
+      "viewer",
+      "host",
+      "app",
+      "diagnostics"
+    ],
+    "platforms": [
+      "windows",
+      "macos",
+      "linux",
+      "web",
+      "ios",
+      "android"
+    ]
+  },
+  "files": {
+    "design/design-tokens.json": {
+      "sha256": "e064ac5fd228626eaa00893b815eaf2f2666779b67f9a30517b9753d88f0027e",
+      "bytes": 7561
+    },
+    "design/tokens.css": {
+      "sha256": "72b585609036506750d84d2bd88d608b23a236f1c73e452e1f0f31404dffce7f",
+      "bytes": 6665
+    },
+    "design/DESIGN.md": {
+      "sha256": "0e17de88543d4ecb1a72c3b426f9ec433b548585c2c87720abef8a0c799e1f1b",
+      "bytes": 15637
+    },
+    "design/opendesign/aetherdesk-fusion-spatial-bento/design-tokens.json": {
+      "sha256": "e064ac5fd228626eaa00893b815eaf2f2666779b67f9a30517b9753d88f0027e",
+      "bytes": 7561
+    },
+    "design/opendesign/aetherdesk-fusion-spatial-bento/tokens.css": {
+      "sha256": "72b585609036506750d84d2bd88d608b23a236f1c73e452e1f0f31404dffce7f",
+      "bytes": 6665
+    },
+    "design/opendesign/aetherdesk-fusion-spatial-bento/DESIGN.md": {
+      "sha256": "0e17de88543d4ecb1a72c3b426f9ec433b548585c2c87720abef8a0c799e1f1b",
+      "bytes": 15637
+    },
+    "design/opendesign/aetherdesk-fusion-spatial-bento/manifest.json": {
+      "sha256": "9601a518ab657ea353351237edce5d1d1760039c282ebefb57a7a7080ba2e7ea",
+      "bytes": 1137
+    },
+    "packages/tokens/package.json": {
+      "sha256": "486f42c8ceeb49bbf0c93d1809a13641873196f91c63f205f4dd06b995b74373",
+      "bytes": 448
+    },
+    "packages/tokens/src/index.ts": {
+      "sha256": "b5f23d35c09353d65836b07197fabd9c0e90462a04e6723a0bd1ee1248b36be8",
+      "bytes": 3968
+    },
+    "packages/tokens/src/theme.css": {
+      "sha256": "94aed9e2c5d5fee2cea2938e3577fc600d4270523e8cadc9394c8e9c8af491fb",
+      "bytes": 8976
+    },
+    "packages/ui-shared/package.json": {
+      "sha256": "a07631983afe85c1885c20f1841cf0606ceaa8a063b8ff0b3759abe8e592b235",
+      "bytes": 589
+    },
+    "packages/ui-shared/src/index.ts": {
+      "sha256": "fb78fa439a2374ae4a24e1f660ac50ad11b791df7fbc287b09176d60bc56318f",
+      "bytes": 109
+    },
+    "packages/ui-shared/src/ai-native.ts": {
+      "sha256": "f1540e99dca50d29cd6dcaecf708e7c98fcc2536142a19c61a5dd6744050a918",
+      "bytes": 1442
+    },
+    "packages/ui-shared/src/cn.ts": {
+      "sha256": "025fb36f8bc01322aa8b747b566cfcbeb9c99727a6e225f32433dd5463c2eb16",
+      "bytes": 268
+    },
+    "packages/ui-shared/src/layout-spec.ts": {
+      "sha256": "68a36bb494329ca5de787580b57f9593f1a7714a494f957dde0d59faba960226",
+      "bytes": 2412
+    },
+    "packages/ui-shared/src/recipes.ts": {
+      "sha256": "7ba57cec8a4dd731b0d68fef287fc47eb60dc90f527251db6f9a78458c222b27",
+      "bytes": 4010
+    }
+  }
+}
