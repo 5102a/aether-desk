@@ -1,35 +1,32 @@
 {
-  "schema": "aetherdesk.e2e-external-references/v1",
-  "description": "Cross-worktree references consumed by OKR-M4. References are unmerged on the baseline branch; the resolver records external/unmerged state and never treats it as verified.",
+  "schema": "aetherdesk.e2e-external-references/v2",
+  "description": "AD-02 and M2 references consumed by OKR-M4. All three documents are merged into main; each entry is verified against its merged commit, baseline path, SHA-256 and required fields.",
   "references": [
     {
       "id": "ad02-user-paths",
       "owner": "AD-02",
       "title": "AetherDesk 用户路径分层与简化规范",
-      "worktree": "ad-02-ux-ds",
-      "branch": "5102a/ad-02-ux-ds",
+      "merged_commit_sha": "9d420a0071d0032813cc974b627983ecbe20b533",
       "path": "docs/USER_PATHS.md",
       "expected_sha256": "7e7fed6b66b0893c8214bb0a3459682148af5f5178193a988f18ea86a729b6a2",
       "required_fields": ["L0", "L1", "L2", "L3", "Safety Orb", "46pt", "防窥", "只读"],
-      "role": "AD-02 用户路径分层（L0-L3）设计输入；不是当前分支的已合并文件。"
+      "role": "AD-02 用户路径分层（L0-L3）设计输入；已合并进基线并参与接口约束验收。"
     },
     {
       "id": "ad02-interaction-design-system",
       "owner": "AD-02",
       "title": "AetherDesk 可复用交互设计系统规范",
-      "worktree": "ad-02-ux-ds",
-      "branch": "5102a/ad-02-ux-ds",
+      "merged_commit_sha": "9d420a0071d0032813cc974b627983ecbe20b533",
       "path": "design/INTERACTION_DESIGN_SYSTEM.md",
       "expected_sha256": "5a14607b42e073e9152888beeabff2545f281bb878b9695fa0ca52bff2514d41",
       "required_fields": ["L0", "L1", "L2", "L3", "Spatial Dark", "Safety Orb", "Spatial Workbench", "46pt"],
-      "role": "AD-02 PC/移动/Spatial 交互与安全控件约束；不是当前分支的已合并文件。"
+      "role": "AD-02 PC/移动/Spatial 交互与安全控件约束；已合并进基线并参与接口约束验收。"
     },
     {
       "id": "m2-contract-gates",
       "owner": "M2",
       "title": "AetherDesk 契约门禁规范（SDK / FFI / C ABI / Design System）",
-      "worktree": "okr-contract-gates",
-      "branch": "5102a/okr-contract-gates",
+      "merged_commit_sha": "6a11eea08a5a2d058eeaac4372905148575f502e",
       "path": "docs/CONTRACT_GATES.md",
       "expected_sha256": "ed8e017d6b173d7a24002688e269fd74d61f5189ac5a409833a201f09f3cc930",
       "required_fields": [
@@ -39,7 +36,7 @@
         "Spatial Workbench",
         "0.8.4"
       ],
-      "role": "M2 契约门禁与 SDK/Design System 校验输入；不是当前分支的已合并文件。"
+      "role": "M2 契约门禁与 SDK/Design System 校验输入；已合并进基线并参与接口约束验收。"
     }
   ]
 }
