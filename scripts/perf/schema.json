@@ -1,0 +1,366 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aetherdesk.local/schemas/perf-result-v1.json",
+  "title": "AetherDesk Streaming Performance Result Contract v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "status",
+    "profile",
+    "timestamp",
+    "provenance",
+    "environment",
+    "codec",
+    "network",
+    "policy",
+    "evidence",
+    "sample_count",
+    "metrics",
+    "checks",
+    "artifacts"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "status": { "enum": ["measured", "smoke", "blocked", "unavailable"] },
+    "status_reason": { "type": ["string", "null"] },
+    "smoke_only": { "type": "boolean" },
+    "notes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["name", "description", "runner_mode", "duration_sec", "warmup_sec", "video", "inputs"],
+      "properties": {
+        "name": { "enum": ["smoke", "lan-p2p-1080p60", "wan-relay-1080p60", "weak-net", "codec-resources", "input", "soak"] },
+        "description": { "type": "string" },
+        "runner_mode": { "type": "string" },
+        "duration_sec": { "type": "number", "exclusiveMinimum": 0 },
+        "warmup_sec": { "type": "number", "minimum": 0 },
+        "video": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["target_width", "target_height", "target_fps", "codec"],
+          "properties": {
+            "target_width": { "type": "integer", "minimum": 1 },
+            "target_height": { "type": "integer", "minimum": 1 },
+            "target_fps": { "type": "number", "exclusiveMinimum": 0 },
+            "codec": { "type": "string" }
+          }
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pointer", "clipboard", "display_switch", "audio", "reconnect"],
+          "properties": {
+            "pointer": { "type": "boolean" },
+            "clipboard": { "type": "boolean" },
+            "display_switch": { "type": "boolean" },
+            "audio": { "type": "boolean" },
+            "reconnect": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "timestamp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["utc", "monotonic_start_ns", "monotonic_end_ns"],
+      "properties": {
+        "utc": { "type": "string", "format": "date-time" },
+        "monotonic_start_ns": { "type": ["integer", "null"] },
+        "monotonic_end_ns": { "type": ["integer", "null"] }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "branch", "dirty", "tool"],
+      "properties": {
+        "commit": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+        "branch": { "type": ["string", "null"] },
+        "dirty": { "type": "boolean" },
+        "tool": { "type": "string" }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["os", "cpu", "memory_total_mb", "arch", "gpu", "gpu_driver", "host_isolation"],
+      "properties": {
+        "os": { "type": "string" },
+        "os_version": { "type": ["string", "null"] },
+        "cpu": { "type": ["string", "null"] },
+        "memory_total_mb": { "type": ["number", "null"] },
+        "arch": { "type": ["string", "null"] },
+        "gpu": { "type": ["string", "null"] },
+        "gpu_driver": { "type": ["string", "null"] },
+        "host_isolation": { "type": "string" },
+        "logical_cpus": { "type": ["integer", "null"], "minimum": 1 },
+        "gpu_memory_mb": { "type": ["number", "null"], "minimum": 0 },
+        "binary_build_target": { "type": ["string", "null"] },
+        "binary_release_target": { "type": ["string", "null"] }
+      }
+    },
+    "codec": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["encoder", "decoder", "negotiated_codec", "chroma", "bit_depth", "target"],
+      "properties": {
+        "encoder": { "type": "string" },
+        "decoder": { "type": "string" },
+        "negotiated_codec": { "type": ["string", "null"] },
+        "chroma": { "type": ["string", "null"] },
+        "bit_depth": { "type": ["string", "null"] },
+        "target": { "type": "string" }
+      }
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["name", "loopback_only", "injected", "seed", "rtt_ms", "jitter_ms", "loss_pct", "burst_pct"],
+      "properties": {
+        "name": { "type": "string" },
+        "loopback_only": { "type": "boolean" },
+        "injected": { "type": "boolean" },
+        "seed": { "type": "integer", "minimum": 0 },
+        "rtt_ms": { "type": ["number", "null"], "minimum": 0 },
+        "jitter_ms": { "type": ["number", "null"], "minimum": 0 },
+        "loss_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "burst_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["minimum_measured_samples", "frame_age_budget_ms", "ssim_min"],
+      "properties": {
+        "minimum_measured_samples": { "type": "integer", "minimum": 1 },
+        "frame_age_budget_ms": { "type": "number", "exclusiveMinimum": 0 },
+        "ssim_min": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["hardware_runner", "loopback_only", "synthetic", "mock", "binary", "binary_version", "binary_git_sha"],
+      "properties": {
+        "hardware_runner": { "type": "boolean" },
+        "loopback_only": { "type": "boolean" },
+        "synthetic": { "type": "boolean" },
+        "mock": { "type": "boolean" },
+        "binary": { "type": ["string", "null"] },
+        "binary_version": { "type": ["string", "null"] },
+        "binary_git_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,40}$" },
+        "binary_target": { "type": ["string", "null"] },
+        "runner_name": { "type": ["string", "null"] },
+        "runner_image": { "type": ["string", "null"] },
+        "workflow_run_id": { "type": ["string", "null"] },
+        "measured_clock": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "required": ["source", "monotonic_unit", "calibration"],
+          "properties": {
+            "source": { "type": "string" },
+            "monotonic_unit": { "type": "string" },
+            "calibration": { "type": "string" }
+          }
+        }
+      }
+    },
+    "sample_count": { "type": "integer", "minimum": 0 },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "latency_ms", "owd_queue_ms", "frame_age_ms", "fps", "cpu_percent", "gpu_percent",
+        "rss_mb", "input_latency_ms", "frame_age_over_budget_ratio", "dropped_frame_ratio",
+        "reconnect_recovery_ms", "quality_invariant"
+      ],
+      "properties": {
+        "latency_ms": { "$ref": "#/$defs/quantileMetric" },
+        "owd_queue_ms": { "$ref": "#/$defs/quantileMetric" },
+        "frame_age_ms": { "$ref": "#/$defs/quantileMetric" },
+        "fps": { "$ref": "#/$defs/quantileMetric" },
+        "cpu_percent": { "$ref": "#/$defs/quantileMetric" },
+        "gpu_percent": { "$ref": "#/$defs/quantileMetric" },
+        "rss_mb": { "$ref": "#/$defs/quantileMetric" },
+        "input_latency_ms": { "$ref": "#/$defs/quantileMetric" },
+        "frame_age_over_budget_ratio": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "budget_ms", "sample_count"],
+          "properties": {
+            "value": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+            "budget_ms": { "type": "number", "exclusiveMinimum": 0 },
+            "sample_count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "dropped_frame_ratio": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "sample_count"],
+          "properties": {
+            "value": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+            "sample_count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "reconnect_recovery_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "sample_count", "p50", "p95", "p99"],
+          "properties": {
+            "value": { "type": ["number", "null"] },
+            "sample_count": { "type": "integer", "minimum": 0 },
+            "p50": { "type": ["number", "null"] },
+            "p95": { "type": ["number", "null"] },
+            "p99": { "type": ["number", "null"] }
+          }
+        },
+        "quality_invariant": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ssim", "threshold", "passed", "sample_count"],
+          "properties": {
+            "ssim": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+            "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+            "passed": { "type": ["boolean", "null"] },
+            "sample_count": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["probe_pass", "probe_exit_code", "probe_failures", "release_gate_eligible", "release_gate_reasons"],
+      "properties": {
+        "probe_pass": { "type": ["boolean", "null"] },
+        "probe_exit_code": { "type": ["integer", "null"] },
+        "probe_failures": { "type": "array", "items": { "type": "string" } },
+        "release_gate_eligible": { "type": "boolean" },
+        "release_gate_reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["result_json", "log_file", "raw_probe_json"],
+      "properties": {
+        "result_json": { "type": ["string", "null"] },
+        "log_file": { "type": ["string", "null"] },
+        "raw_probe_json": { "type": ["string", "null"] }
+      }
+    },
+    "smoke_observations": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "required": [
+        "host_started", "viewer_connected", "capture_backend", "capture_started",
+        "capture_stopped_after_start", "capture_failed", "capture_duplicate_output",
+        "decoded_frames", "received_frames", "decode_none", "decode_errs",
+        "dgram_frames", "uni_frames", "lost_frames", "fec_recoveries", "probe_pass",
+        "probe_failures", "probe_rtt_ms", "probe_path_mode", "probe_video_width",
+        "probe_video_height", "probe_decoded_fps", "probe_codec", "probe_chroma",
+        "probe_bit_depth", "wall_elapsed_ms", "image_hash", "reconnect_ms", "input_samples",
+        "reconnect_run_elapsed_ms", "clock_ping_samples", "clock_offset_us",
+        "clock_calibrated", "frame_probe_samples", "frame_age_ms_p50", "frame_age_ms_p95",
+        "resource_sample_count", "resource_status", "gpu_sample_count", "ssim_status",
+        "ssim_sample_count", "ssim_mean", "protocol_pointer_events",
+        "hardware_injection_verified"
+      ],
+      "properties": {
+        "host_started": { "type": "boolean" },
+        "viewer_connected": { "type": "boolean" },
+        "capture_backend": { "type": ["string", "null"] },
+        "capture_started": { "type": "boolean" },
+        "capture_stopped_after_start": { "type": "boolean" },
+        "capture_failed": { "type": "boolean" },
+        "capture_duplicate_output": { "type": "boolean" },
+        "decoded_frames": { "type": "integer", "minimum": 0 },
+        "received_frames": { "type": "integer", "minimum": 0 },
+        "decode_none": { "type": "integer", "minimum": 0 },
+        "decode_errs": { "type": "integer", "minimum": 0 },
+        "dgram_frames": { "type": "integer", "minimum": 0 },
+        "uni_frames": { "type": "integer", "minimum": 0 },
+        "lost_frames": { "type": "integer", "minimum": 0 },
+        "fec_recoveries": { "type": "integer", "minimum": 0 },
+        "probe_pass": { "type": ["boolean", "null"] },
+        "probe_failures": { "type": "array", "items": { "type": "string" } },
+        "probe_rtt_ms": { "type": ["number", "null"] },
+        "probe_path_mode": { "type": ["string", "null"] },
+        "probe_video_width": { "type": ["integer", "null"] },
+        "probe_video_height": { "type": ["integer", "null"] },
+        "probe_decoded_fps": { "type": ["number", "null"] },
+        "probe_codec": { "type": ["string", "null"] },
+        "probe_chroma": { "type": ["string", "null"] },
+        "probe_bit_depth": { "type": ["string", "null"] },
+        "wall_elapsed_ms": { "type": ["number", "null"] },
+        "image_hash": { "type": ["string", "null"] },
+        "reconnect_ms": { "type": ["number", "null"] },
+        "input_samples": { "type": "integer", "minimum": 0 },
+        "reconnect_run_elapsed_ms": { "type": ["number", "null"] },
+        "clock_ping_samples": { "type": "integer", "minimum": 0 },
+        "clock_offset_us": { "type": ["integer", "null"] },
+        "clock_calibrated": { "type": "boolean" },
+        "frame_probe_samples": { "type": "integer", "minimum": 0 },
+        "frame_age_ms_p50": { "type": ["number", "null"] },
+        "frame_age_ms_p95": { "type": ["number", "null"] },
+        "resource_sample_count": { "type": "integer", "minimum": 0 },
+        "resource_status": { "type": "string" },
+        "gpu_sample_count": { "type": "integer", "minimum": 0 },
+        "ssim_status": { "type": "string" },
+        "ssim_sample_count": { "type": "integer", "minimum": 0 },
+        "ssim_mean": { "type": ["number", "null"] },
+        "protocol_pointer_events": { "type": "integer", "minimum": 0 },
+        "hardware_injection_verified": { "type": "boolean" }
+      }
+    },
+    "measurements": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "description": "Raw per-profile samples and calibration evidence. Required for measured status.",
+      "properties": {
+        "blocked_resources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["resource", "responsible_party", "unblock_condition"],
+            "properties": {
+              "resource": { "type": "string" },
+              "responsible_party": { "type": "string" },
+              "unblock_condition": { "type": "string" }
+            }
+          }
+        },
+        "hardware_profile": { "type": "string" },
+        "resources": { "type": ["object", "null"] },
+        "clock_calibration": { "type": ["object", "null"] },
+        "frame_probe": { "type": ["object", "null"] },
+        "input_probe": { "type": ["object", "null"] },
+        "ssim": { "type": ["object", "null"] }
+      }
+    }
+  },
+  "$defs": {
+    "quantileMetric": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["value", "unit", "sample_count", "mean", "min", "max", "p50", "p95", "p99"],
+      "properties": {
+        "value": { "type": ["number", "null"] },
+        "unit": { "type": "string" },
+        "sample_count": { "type": "integer", "minimum": 0 },
+        "mean": { "type": ["number", "null"] },
+        "min": { "type": ["number", "null"] },
+        "max": { "type": ["number", "null"] },
+        "p50": { "type": ["number", "null"] },
+        "p95": { "type": ["number", "null"] },
+        "p99": { "type": ["number", "null"] }
+      }
+    }
+  }
+}

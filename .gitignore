@@ -64,3 +64,6 @@ desktop.ini
 .env
 .env.*
 config.local.toml
+
+# Local streaming performance harness outputs (contain run logs & local hardware info)
+/artifacts/perf/

@@ -14,7 +14,7 @@ use aether_core::daemon_ipc::{
     SingleInstanceAcquire,
 };
 use aether_core::desktop_session::{
-    enumerate_host_displays, spawn_host_input_tasks_with_guard,
+    enumerate_host_displays, spawn_host_input_tasks_with_guard_and_injection,
     start_host_desktop_stream_with_policy, HostSessionPolicy, HostStreamEvent,
 };
 use aether_core::negotiation::HostMediaCapabilities;
@@ -60,6 +60,7 @@ struct CliArgs {
     allow_lan_forward: bool,
     disable_terminal: bool,
     disable_file_transfer: bool,
+    disable_os_input: bool,
 }
 
 fn parse_args() -> anyhow::Result<CliArgs> {
@@ -104,10 +105,11 @@ fn parse_args() -> anyhow::Result<CliArgs> {
             "--allow-lan-forward" => args.allow_lan_forward = true,
             "--disable-terminal" => args.disable_terminal = true,
             "--disable-file-transfer" => args.disable_file_transfer = true,
+            "--disable-os-input" => args.disable_os_input = true,
             "--help" | "-h" => {
                 println!(
                     "Usage:\n  \
-                     aether-host daemon [--system-service] [--config-dir PATH]\n  \
+                     aether-host daemon [--system-service] [--disable-os-input] [--config-dir PATH]\n  \
                      aether-host install-service [--config-dir PATH] [--allow-user-sid SID]\n  \
                      aether-host restart-service\n  \
                      aether-host uninstall-service\n  \
@@ -117,7 +119,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                      [--relay-url HTTPS_URL]... [--relay-token TOKEN] [--device-name NAME] \
                      [--virtual-display WxH] [--loopback] [--demo-frames N] [--once] \
                      [--print-addr-file PATH] [--disable-port-forward] [--allow-lan-forward] \
-                     [--disable-terminal] [--disable-file-transfer]"
+                     [--disable-terminal] [--disable-file-transfer] [--disable-os-input]"
                 );
                 std::process::exit(0);
             }
@@ -231,7 +233,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     if cli.daemon_mode {
-        return run_single_instance_daemon(cli.system_service_worker).await;
+        return run_single_instance_daemon(cli.system_service_worker, cli.disable_os_input).await;
     }
 
     let secret_key = match &cli.key_file {
@@ -341,6 +343,10 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     let privacy = PrivacyCurtainController::new();
     let audit_logger = AuditLogger::new(DeskAppConfig::audit_log_file_path());
     let standalone_cfg = DeskAppConfig::load_or_default(&DeskAppConfig::config_file_path());
+    // CLI `--disable-os-input` and persisted config are fail-safe ORed: either one disables
+    // OS input injection for every standalone session path.
+    let disable_os_input =
+        effective_disable_os_input(cli.disable_os_input, standalone_cfg.disable_os_input);
     let agent_hub = AgentHubService::new(
         endpoint.endpoint_id().to_string(),
         &standalone_cfg,
@@ -391,9 +397,14 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
         }
 
         if cli.once {
-            if let Err(e) =
-                handle_desktop_session(conn, host_cfg.clone(), host_caps.clone(), cli.demo_frames)
-                    .await
+            if let Err(e) = handle_desktop_session(
+                conn,
+                host_cfg.clone(),
+                host_caps.clone(),
+                cli.demo_frames,
+                disable_os_input,
+            )
+            .await
             {
                 warn!(error = %e, "desktop session error");
             }
@@ -403,8 +414,17 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
         let cfg_clone = host_cfg.clone();
         let caps_clone = host_caps.clone();
         let demo_frames = cli.demo_frames;
+        let session_disable_os_input = disable_os_input;
         tokio::spawn(async move {
-            if let Err(e) = handle_desktop_session(conn, cfg_clone, caps_clone, demo_frames).await {
+            if let Err(e) = handle_desktop_session(
+                conn,
+                cfg_clone,
+                caps_clone,
+                demo_frames,
+                session_disable_os_input,
+            )
+            .await
+            {
                 warn!(error = %e, "desktop session error");
             }
         });
@@ -428,6 +448,7 @@ struct DaemonHostSlot {
 
 struct DaemonRuntimeState {
     daemon_mode: DaemonMode,
+    disable_os_input: bool,
     config_path: PathBuf,
     key_path: PathBuf,
     endpoint_id: String,
@@ -640,6 +661,10 @@ impl DaemonRuntimeState {
                     allow_virtual_display_match: sess_cfg.enable_virtual_display
                         || sess_cfg.match_viewer_resolution,
                     allow_relay_media: sess_cfg.allow_relay_media,
+                    allow_os_input_injection: allow_os_input_injection(effective_disable_os_input(
+                        state_bg.disable_os_input,
+                        sess_cfg.disable_os_input,
+                    )),
                 };
                 tokio::spawn(async move {
                     if let Err(e) =
@@ -703,7 +728,10 @@ impl DaemonRuntimeState {
     }
 }
 
-async fn run_single_instance_daemon(system_service_worker: bool) -> anyhow::Result<()> {
+async fn run_single_instance_daemon(
+    system_service_worker: bool,
+    disable_os_input: bool,
+) -> anyhow::Result<()> {
     let desired_mode = if system_service_worker {
         DaemonMode::SystemService
     } else {
@@ -748,6 +776,7 @@ async fn run_single_instance_daemon(system_service_worker: bool) -> anyhow::Resu
     );
     let state = Arc::new(DaemonRuntimeState {
         daemon_mode: desired_mode,
+        disable_os_input,
         config_path,
         key_path,
         endpoint_id,
@@ -940,15 +969,21 @@ async fn handle_desktop_session(
     host_cfg: HostConfig,
     host_caps: HostMediaCapabilities,
     demo_frames: u32,
+    disable_os_input: bool,
 ) -> anyhow::Result<()> {
-    handle_desktop_session_with_policy(
-        conn,
-        host_cfg,
-        host_caps,
-        demo_frames,
-        HostSessionPolicy::default(),
-    )
-    .await
+    let policy = HostSessionPolicy {
+        allow_os_input_injection: allow_os_input_injection(disable_os_input),
+        ..Default::default()
+    };
+    handle_desktop_session_with_policy(conn, host_cfg, host_caps, demo_frames, policy).await
+}
+
+fn allow_os_input_injection(disable_os_input: bool) -> bool {
+    !disable_os_input
+}
+
+fn effective_disable_os_input(cli_disable_os_input: bool, config_disable_os_input: bool) -> bool {
+    cli_disable_os_input || config_disable_os_input
 }
 
 async fn handle_desktop_session_with_policy(
@@ -969,7 +1004,11 @@ async fn handle_desktop_session_with_policy(
         "Route A2 handshake completed"
     );
 
-    let input_tasks = spawn_host_input_tasks_with_guard(&conn, Arc::clone(&policy.view_only_flag));
+    let input_tasks = spawn_host_input_tasks_with_guard_and_injection(
+        &conn,
+        Arc::clone(&policy.view_only_flag),
+        policy.allow_os_input_injection,
+    );
     policy.shortcut_dispatcher = input_tasks.shortcut_dispatcher();
 
     if demo_frames > 0 {
@@ -1066,4 +1105,19 @@ async fn handle_desktop_session_with_policy(
     input_tasks.abort();
     info!("viewer session closed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disable_os_input_switch_is_respected_for_session_policies() {
+        assert!(!allow_os_input_injection(true));
+        assert!(allow_os_input_injection(false));
+        assert!(effective_disable_os_input(false, true));
+        assert!(effective_disable_os_input(true, false));
+        assert!(effective_disable_os_input(true, true));
+        assert!(!effective_disable_os_input(false, false));
+    }
 }
