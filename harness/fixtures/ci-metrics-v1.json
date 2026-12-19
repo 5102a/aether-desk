@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "repository": "5102a/aether-desk",
+  "window_days": 30,
+  "cutoff": "2026-11-19T00:00:00Z",
+  "runs": [
+    {
+      "_requested_workflow": "ci.yml",
+      "id": 1001,
+      "run_attempt": 1,
+      "name": "CI",
+      "path": ".github/workflows/ci.yml",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "status": "completed",
+      "conclusion": "failure",
+      "created_at": "2026-12-01T10:00:00Z",
+      "run_started_at": "2026-12-01T10:00:10Z",
+      "updated_at": "2026-12-01T10:10:10Z"
+    },
+    {
+      "_requested_workflow": "ci.yml",
+      "id": 1001,
+      "run_attempt": 2,
+      "name": "CI",
+      "path": ".github/workflows/ci.yml",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-12-01T10:20:00Z",
+      "run_started_at": "2026-12-01T10:20:05Z",
+      "updated_at": "2026-12-01T10:30:05Z"
+    },
+    {
+      "_requested_workflow": "ci.yml",
+      "id": 1002,
+      "run_attempt": 1,
+      "name": "CI",
+      "path": ".github/workflows/ci.yml",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-12-02T10:00:00Z",
+      "run_started_at": "2026-12-02T10:00:00Z",
+      "updated_at": "2026-12-02T10:05:00Z"
+    },
+    {
+      "_requested_workflow": "sdk-release.yml",
+      "id": 2001,
+      "run_attempt": 1,
+      "name": "SDK Release",
+      "path": ".github/workflows/sdk-release.yml",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-12-02T10:30:00Z",
+      "run_started_at": "2026-12-02T10:30:00Z",
+      "updated_at": "2026-12-02T11:00:00Z"
+    },
+    {
+      "_requested_workflow": "auto-release.yml",
+      "id": 3001,
+      "run_attempt": 1,
+      "name": "Auto Release on Main",
+      "path": ".github/workflows/auto-release.yml",
+      "head_sha": "9999999999999999999999999999999999999999",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-12-03T10:00:00Z",
+      "run_started_at": "2026-12-03T10:00:00Z",
+      "updated_at": "2026-12-03T10:02:00Z"
+    }
+  ],
+  "jobs": {
+    "1001:1": {
+      "run_id": 1001,
+      "run_attempt": 1,
+      "workflow": "ci.yml",
+      "jobs": [
+        {
+          "name": "Fast Gate",
+          "conclusion": "failure",
+          "created_at": "2026-12-01T10:00:12Z",
+          "started_at": "2026-12-01T10:00:22Z",
+          "completed_at": "2026-12-01T10:05:22Z"
+        }
+      ]
+    },
+    "1001:2": {
+      "run_id": 1001,
+      "run_attempt": 2,
+      "workflow": "ci.yml",
+      "jobs": [
+        {
+          "name": "Fast Gate",
+          "conclusion": "success",
+          "created_at": "2026-12-01T10:20:06Z",
+          "started_at": "2026-12-01T10:20:16Z",
+          "completed_at": "2026-12-01T10:25:16Z"
+        }
+      ]
+    },
+    "1002:1": {
+      "run_id": 1002,
+      "run_attempt": 1,
+      "workflow": "ci.yml",
+      "jobs": [
+        {
+          "name": "Fast Gate",
+          "conclusion": "success",
+          "created_at": "2026-12-02T10:00:01Z",
+          "started_at": "2026-12-02T10:00:11Z",
+          "completed_at": "2026-12-02T10:04:11Z"
+        }
+      ]
+    },
+    "2001:1": {
+      "run_id": 2001,
+      "run_attempt": 1,
+      "workflow": "sdk-release.yml",
+      "jobs": [
+        {
+          "name": "Build SDK",
+          "conclusion": "success",
+          "created_at": "2026-12-02T10:30:01Z",
+          "started_at": "2026-12-02T10:30:11Z",
+          "completed_at": "2026-12-02T10:59:11Z"
+        }
+      ]
+    },
+    "3001:1": {
+      "run_id": 3001,
+      "run_attempt": 1,
+      "workflow": "auto-release.yml",
+      "jobs": [
+        {
+          "name": "Prepare",
+          "conclusion": "success",
+          "created_at": "2026-12-03T10:00:01Z",
+          "started_at": "2026-12-03T10:00:11Z",
+          "completed_at": "2026-12-03T10:01:11Z"
+        }
+      ]
+    }
+  },
+  "receipts": []
+}

@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "suite_id": "okr-blind-v0",
+  "suite_version": "0.1.0-draft",
+  "visibility": "public-draft",
+  "description": "Initial public draft for KR 3.1. It is not the final blind acceptance suite.",
+  "rotation": {
+    "policy": "Formal acceptance must use a hidden suite with independent task IDs, split assignment, versioned manifests, sealed reference patches, and scheduled rotation; never reuse this public draft as final blind evidence.",
+    "cadence": "rotate-before-each-formal-acceptance-window",
+    "min_hidden_tasks": 10
+  },
+  "tasks": [
+    {
+      "id": "stream-stability-disconnect",
+      "category": "streaming",
+      "title": "串流断线后的输入停止与重连恢复",
+      "requirement": "在会话断开、重连以及陈旧回调到达时，必须停止远端输入并恢复稳定的串流状态。",
+      "verification_commands": ["cargo test --locked -p aether-core disconnect", "cargo test --locked -p aether-transport reconnect"],
+      "required_artifacts": ["target/release-evidence/stream-stability.json"],
+      "thresholds": {"p0_regressions": 0, "test_delta_min": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "stream-performance-telemetry",
+      "category": "streaming",
+      "title": "串流遥测延迟与吞吐预算",
+      "requirement": "在固定硬件和负载下记录延迟、FPS 与码率的可复现基线，禁止用 mock 替代端到端串流。",
+      "verification_commands": ["cargo test --locked -p aether-core telemetry", "cargo test --locked -p aether-viewer stream"],
+      "required_artifacts": ["target/release-evidence/stream-performance.json"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "stream-relay-failover",
+      "category": "streaming",
+      "title": "主备中继故障切换与回切",
+      "requirement": "主中继不可用时切换到备中继，恢复后按策略回切；必须保留连接身份与用户可见状态。",
+      "verification_commands": ["cargo test --locked -p aether-transport relay", "cargo test --locked -p aether-core failover"],
+      "required_artifacts": ["target/release-evidence/relay-failover.log"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "stream-multiwindow-routing",
+      "category": "streaming",
+      "title": "多窗口投送与渲染目标热切",
+      "requirement": "多个会话槽位共享身份与传输运行时，切换渲染目标不能静默断开或泄漏旧窗口资源。",
+      "verification_commands": ["cargo test --locked -p aether-core multiwindow", "cargo test --locked -p aether-renderer target"],
+      "required_artifacts": ["target/release-evidence/multiwindow-routing.log"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "user-path-pc-connect",
+      "category": "user_path",
+      "title": "PC 端添加设备与首次连接路径",
+      "requirement": "用户完成添加设备、输入地址与鉴权信息、首次连接和断开后的状态恢复，错误必须可理解且可重试。",
+      "verification_commands": ["pnpm --filter @aetherdesk/web-desktop test", "pnpm verify:tokens"],
+      "required_artifacts": ["target/release-evidence/pc-connect.json"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "user-path-mobile-settings",
+      "category": "user_path",
+      "title": "移动端分组设置与低频繁工具路径",
+      "requirement": "移动端设置保持原生分组、底部 sheet 和安全区适配，权限被拒绝时不得静默成功。",
+      "verification_commands": ["pnpm --filter @aetherdesk/mobile-rn test", "pnpm --filter @aetherdesk/ui-shared test"],
+      "required_artifacts": ["target/release-evidence/mobile-settings.json"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "user-path-remote-control",
+      "category": "user_path",
+      "title": "远控模式顶栏、防窥与剪贴板路径",
+      "requirement": "远控模式保留无边框 36px 顶栏、角色分层覆盖与安全浮窗，本地物理鼠标仍可操作紧急控制。",
+      "verification_commands": ["cargo test --locked -p aether-desk remote", "cargo test --locked -p aether-core permissions"],
+      "required_artifacts": ["target/release-evidence/remote-control.log"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "sdk-contract-connect-target",
+      "category": "sdk_design_contract",
+      "title": "ConnectTarget 主备中继契约",
+      "requirement": "Android、Apple、Desktop 与 JS SDK 的 ConnectTarget 保持主中继、备中继、Token 继承和画质帧率边界一致。",
+      "verification_commands": ["cargo test --locked -p aether-mobile-ffi connect_target", "npm --prefix sdk/js/aether-agent-sdk test"],
+      "required_artifacts": ["target/release-evidence/connect-target.log"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "sdk-contract-no-ui-lockin",
+      "category": "sdk_design_contract",
+      "title": "SDK 不锁死宿主 UI 框架",
+      "requirement": "SDK 仅暴露状态流、回调与渲染目标，不引入 Compose、SwiftUI 页面或 egui 强耦合依赖。",
+      "verification_commands": ["python -I .github/workflows/tests/test_pr_gate.py", "cargo test --locked -p aether-mobile-ffi models"],
+      "required_artifacts": ["target/release-evidence/sdk-no-ui-lockin.log"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    },
+    {
+      "id": "sdk-contract-design-tokens",
+      "category": "sdk_design_contract",
+      "title": "设计系统 Token 与 Phosphor 图标契约",
+      "requirement": "设计 Token 的语义、控制尺寸、字体栈和 Phosphor Regular 图标规则在所有端保持可验证一致。",
+      "verification_commands": ["pnpm verify:tokens", "node packages/tokens/scripts/verify-tokens.mjs"],
+      "required_artifacts": ["target/release-evidence/design-tokens.log"],
+      "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
+    }
+  ]
+}
