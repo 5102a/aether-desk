@@ -3,7 +3,7 @@
 These tests lock the facts recorded in docs/SPATIAL_WP00_DECISIONS_V2.md
 against the current source tree. They intentionally fail if a later code
 change turns a documented gap (for example, HITL T+1 "planned" status or
-the Windows wheel exclusion gap) into a false claim.
+the cross-platform Orb exclusion gaps) into a false claim.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ SDK_SNAPSHOT = ROOT / "contracts" / "sdk-contract-snapshot.json"
 DESIGN_LOCK = ROOT / "contracts" / "design-system.lock.json"
 HITL_T0 = ROOT / "docs" / "HITL_CONTRACT_T0.md"
 WINDOWS_HOST = ROOT / "crates" / "aether-platform" / "src" / "windows_host.rs"
+LINUX_PLATFORM = ROOT / "crates" / "aether-platform" / "src" / "linux.rs"
+MACOS_PLATFORM = ROOT / "crates" / "aether-platform" / "src" / "macos.rs"
 PRIVACY = ROOT / "crates" / "aether-platform" / "src" / "privacy.rs"
 ANDROID_A11Y = (
     ROOT
@@ -118,6 +120,8 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn("不得编造", self.doc)
         self.assertIn("planned_not_implemented", self.doc)
         self.assertIn("不得冒充 T+1 AAR", self.doc)
+        self.assertIn("feat/wp00-freeze", self.doc)
+        self.assertNotIn("5102a/wp00-freeze", self.doc)
 
     def test_legacy_alias_is_only_confirmed_alias_and_six_names_are_not_invented(self) -> None:
         meta = self.tokens["meta"]
@@ -147,6 +151,26 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         css = read_text(TOKENS_CSS)
         self.assertIn("--text-xs: 11px", css)
         self.assertNotIn("--text-base: 12.5px", css)
+        design_lines = read_text(TOKENS).splitlines()
+        css_lines = css.splitlines()
+        self.assertEqual(design_lines[49].strip(), '"controlScale": {')
+        self.assertEqual(design_lines[82].strip(), '},')
+        self.assertEqual(design_lines[153].strip(), '"platforms": [')
+        self.assertEqual(design_lines[160].strip(), '],')
+        self.assertEqual(css_lines[63].strip(), "--text-xs: 11px;")
+        self.assertEqual(css_lines[66].strip(), "--text-lg: 14px;")
+        for citation in (
+            "`design/design-tokens.json:50-83`",
+            "`design/design-tokens.json:154-161`",
+            "`design/tokens.css:64-67`",
+        ):
+            self.assertIn(citation, self.doc)
+        for stale in (
+            "`design/design-tokens.json:58-80`",
+            "`design/design-tokens.json:166-173`",
+            "CSS 桥（`design/tokens.css:77-84`）",
+        ):
+            self.assertNotIn(stale, self.doc)
         self.assertIn("12.5sp", self.doc)
         self.assertIn("平台显式覆盖", self.doc)
         ts = read_text(TOKENS_TS)
@@ -160,6 +184,32 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn("--gap-inline: 6px", css)
         self.assertIn("--pad-card-sm: 14px", css)
         self.assertIn("--pad-card-lg: 18px", css)
+        design_lines = read_text(TOKENS).splitlines()
+        css_lines = css.splitlines()
+        self.assertEqual(design_lines[83].strip(), '"spacing": {')
+        self.assertEqual(design_lines[91].strip(), '},')
+        self.assertEqual(design_lines[92].strip(), '"radii": {')
+        self.assertEqual(design_lines[97].strip(), '},')
+        self.assertEqual(css_lines[76].strip(), "--space-1: 4px;")
+        self.assertEqual(css_lines[83].strip(), "--space-12: 48px;")
+        self.assertEqual(css_lines[84].strip(), "--gap-inline: 6px;")
+        self.assertEqual(css_lines[90].strip(), "--gap-section: 18px;")
+        self.assertEqual(css_lines[93].strip(), "--ctrl-h-xs: 22px;")
+        self.assertEqual(css_lines[106].strip(), "--radius-pill: 9999px;")
+        for citation in (
+            "`design/design-tokens.json:50-98`",
+            "`design/tokens.css:77-84`",
+            "`design/tokens.css:85-91`",
+            "`design/tokens.css:94-107`",
+        ):
+            self.assertIn(citation, self.doc)
+        for stale in (
+            "`design/design-tokens.json:49-96`",
+            "`design/tokens.css:90-96`",
+            "`design/tokens.css:96-104`",
+            "`design/tokens.css:101-116`",
+        ):
+            self.assertNotIn(stale, self.doc)
         self.assertIn("光学间距", self.doc)
         self.assertIn("显式例外", self.doc)
 
@@ -177,7 +227,7 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn(EXPECTED_PHOSPHOR_SHA256, self.doc)
         self.assertIn("没有已证实的自动离线图标生成脚本", self.doc)
 
-    def test_desktop_and_android_input_isolation_and_windows_wheel_gap(self) -> None:
+    def test_desktop_and_android_input_isolation_and_platform_orb_gaps(self) -> None:
         privacy = read_text(PRIVACY)
         self.assertIn("pub fn point_in_local_safety_orb", privacy)
         self.assertIn("LLKHF_INJECTED", privacy)
@@ -192,8 +242,20 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertNotIn(
             "point_in_local_safety_orb", windows[wheel_start:next_arm]
         )
+        linux = read_text(LINUX_PLATFORM)
+        macos = read_text(MACOS_PLATFORM)
+        self.assertIn("impl InputInjector for LinuxInputInjector", linux)
+        self.assertIn("impl InputInjector for MacInputInjector", macos)
+        self.assertNotIn("point_in_local_safety_orb", linux)
+        self.assertNotIn("point_in_local_safety_orb", macos)
         self.assertIn("Windows `MouseWheel`", self.doc)
+        self.assertIn("LinuxInputInjector", self.doc)
+        self.assertIn("MacInputInjector", self.doc)
+        self.assertIn("`crates/aether-platform/src/linux.rs:132-264`", self.doc)
+        self.assertIn("`crates/aether-platform/src/macos.rs:665-729`", self.doc)
         self.assertIn("未调用 `point_in_local_safety_orb`", self.doc)
+        self.assertIn("桌面三端 Orb 输入隔离未完成", self.doc)
+        self.assertNotIn("一个 Windows 鼠标滚轮拦截残余缺口", self.doc)
         android_a11y = read_text(ANDROID_A11Y)
         self.assertIn("safetyOrbExclusionRect", android_a11y)
         self.assertIn("dispatchGesture", android_a11y)

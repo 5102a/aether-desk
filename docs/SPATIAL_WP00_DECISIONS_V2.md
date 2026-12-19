@@ -32,9 +32,9 @@
 **结论：无技术硬冲突；允许值为全局 base 与 PICO 显式覆盖分层，当前 PICO 覆盖尚未实现。**
 
 - 全局语义字号真源（`design/design-tokens.json:35-43`）：`pageTitle` `20`、`sectionTitle` `16`、`cardTitle` `14`、`body` `13`、`control` `13`、`caption` `11.5`、`telemetryMono` `11`。
-- 控件字号矩阵：XS `11`、SM `12`、MD `13`、LG `14`（`design/design-tokens.json:58-80`、`packages/tokens/src/index.ts:36-41`）。
-- CSS 桥（`design/tokens.css:77-84`）保留 `--text-xs: 11px`、`--text-sm: 12px`、`--text-base: 13px`、`--text-lg: 14px`；没有全局 `12.5` Token。
-- `meta.platforms` 当前仅 `windows/macos/linux/web/ios/android`，没有 `pico` 或平台字号覆盖配置（`design/design-tokens.json:166-173`）。
+- 控件字号矩阵：XS `11`、SM `12`、MD `13`、LG `14`（`design/design-tokens.json:50-83`、`packages/tokens/src/index.ts:36-41`）。
+- CSS 桥（`design/tokens.css:64-67`）保留 `--text-xs: 11px`、`--text-sm: 12px`、`--text-base: 13px`、`--text-lg: 14px`；没有全局 `12.5` Token。
+- `meta.platforms` 当前仅 `windows/macos/linux/web/ios/android`，没有 `pico` 或平台字号覆盖配置（`design/design-tokens.json:154-161`）。
 - Android 已有局部 `12.5.sp` 使用（`DevicesScreen.kt:226`、`SettingsScreen.kt:138,423`、`WorkspaceScreen.kt:212,250,306,365`），但尚未进入 Token 真源。
 
 **冻结规则**：
@@ -52,9 +52,9 @@
 
 **结论：无技术硬冲突；4dp 约束基础布局与间距阶梯，光学例外保留。**
 
-- 基础间距阶梯（`design/tokens.css:90-96`）：`4/8/12/16/20/24/32/48px`，全部为 4 的倍数。
-- 组件级间距含非 4 倍数光学值（`design/design-tokens.json:84-92`、`design/tokens.css:96-104`）：`6/8/12/10/14/18px`（inline icon-text、grid gap、card padding、section gap 等）。
-- 控件高度与圆角也并非全部为 4 倍数：高度 `22/28/34/40/48`，圆角 `7/9/11/14/18/9999`（`design/design-tokens.json:49-96`、`design/tokens.css:101-116`）。
+- 基础间距阶梯（`design/tokens.css:77-84`）：`4/8/12/16/20/24/32/48px`，全部为 4 的倍数。
+- 组件级间距含非 4 倍数光学值（`design/design-tokens.json:84-92`、`design/tokens.css:85-91`）：`6/8/12/10/14/18px`（inline icon-text、grid gap、card padding、section gap 等）。
+- 控件高度与圆角也并非全部为 4 倍数：高度 `22/28/34/40/48`，圆角 `7/9/11/14/18/9999`（`design/design-tokens.json:50-98`、`design/tokens.css:94-107`）。
 - 这三类都是明确的光学/可读性例外，现有公开校验器接受它们，未发现与 4dp 基础栅格相矛盾的硬约束。
 
 **冻结规则**：
@@ -90,7 +90,7 @@
 
 ## 5. HUD 原生 Compose 输入穿透与 Host Safety Orb 层级/隔离/锁键鼠
 
-**结论：设计层确认；发现一个 Windows 鼠标滚轮拦截残余缺口，必须明确记录，不得宣称全平台完全阻断。**
+**结论：设计层确认；桌面三端输入注入隔离尚未完整落地：Windows 指针/按键已有 Orb 检查但 `MouseWheel` 缺失，Linux 与 macOS 的 `InputInjector` 均未接入 `point_in_local_safety_orb`。必须明确记录为平台级残余缺口，不得宣称 Windows 或全平台已完整阻断。**
 
 **已有设计/源码约束**：
 
@@ -100,7 +100,7 @@
   - `Host Safety Orb` 46pt 为宿主最后控制面，本地物理输入始终可达，远端输入不可点击；锁键鼠/防窥状态下也必须可本地改权/断开。
 - Desktop egui：`apps/aether-desk/src/ui_panels.rs:8261-8262` 遥测 `Area` 明确 `.interactable(false)`。
 - Desktop 宿主安全隔离：
-  - `crates/aether-platform/src/privacy.rs:22-64` 维护 Safety Orb 物理矩形与 `4px` 安全 halo，`point_in_local_safety_orb` 供输入注入层统一判断。
+  - `crates/aether-platform/src/privacy.rs:22-64` 维护 Safety Orb 物理矩形与 `4px` 安全 halo，并提供 `point_in_local_safety_orb` 作为宿主输入隔离判定函数；当前仅 Windows 注入器的指针/按键路径实际调用它，其余平台与事件见下方缺口。
   - `windows_host.rs:558-580` `inject_pointer` 拒绝 Orb 内指针移动；`583-665` `MouseButton` 拒绝 Orb 内按键。
   - `privacy.rs:978-1007` 锁键鼠 `WH_KEYBOARD_LL` 放行远端注入事件与紧急解锁组合 `Ctrl+Alt+Shift+Esc`，拦阻本地物理非修饰键；`1009-1026` 鼠标钩子始终放行 Orb 内及移动中的本地物理鼠标，避免本机被锁死。
 - Android：`AetherAccessibilityService.kt:23-27,79-87` 对远端 pointer/click/scroll 命中 `safetyOrbExclusionRect`（`8f` padding）直接丢弃并重置拖动；`133-150` 是宿主远控触摸注入层；`QrAndBrandComponents.kt:557-620,768-790` 的 `HostSafetyOrbOverlay` 46dp 本机独享，通过 `boundsInWindow()` 上报 exclusion rect；`RemoteDesktopScreen.kt:321-349` 遥测浮层为非交互 pass-through，当前未消费输入。
@@ -108,7 +108,12 @@
 
 **已发现缺口（反证）**：
 
-- `crates/aether-platform/src/windows_host.rs:666-729` 的 `ReliableInputEvent::MouseWheel` 分支未调用 `point_in_local_safety_orb`，尽管该事件携带 `point` 字段。当前 Windows 宿主不能声称已完整阻断 Orb 内滚轮注入。该缺口已作为残余必须修复项登记，本轮不改源码行为。
+- Windows：`crates/aether-platform/src/windows_host.rs:666-729` 的 `ReliableInputEvent::MouseWheel` 分支未调用 `point_in_local_safety_orb`，尽管该事件携带 `point` 字段（由 `..` 忽略）。Windows 指针与按键路径已有检查，但不能声称已完整阻断 Orb 内滚轮注入。
+- Linux：`crates/aether-platform/src/linux.rs:132-264` 的 `LinuxInputInjector` 未调用 `point_in_local_safety_orb`；其中 `inject_pointer`（`:165-179`）直接执行 `xdotool mousemove`，`MouseButton`（`:186-215`）经 `inject_pointer` 后直接 `mousedown/mouseup`，`MouseWheel`（`:216-223`）以 `..` 忽略 `point` 直接执行 `xdotool click`，`Key`（`:224-238`）直接发送键盘事件。Linux 宿主当前无法阻断 Orb 内远端指针、按键、滚轮或键盘注入。
+- macOS：`crates/aether-platform/src/macos.rs:665-729` 的 `MacInputInjector` 未调用 `point_in_local_safety_orb`；其中 `inject_pointer`（`:670-675`）直接调用 `aether_mac_inject_pointer`，`MouseButton`（`:679-701`）直接调用 `aether_mac_inject_mouse_button`，`MouseWheel`（`:702-709`）以 `..` 忽略 `point` 直接调用 `aether_mac_inject_mouse_wheel`，`Key`（`:710-717`）直接调用 `aether_mac_inject_key`。macOS 宿主当前无法阻断 Orb 内远端指针、按键、滚轮或键盘注入。
+- 全仓 `git grep point_in_local_safety_orb` 仅命中定义（`privacy.rs:56`）与 Windows 调用点（`privacy.rs:1017`、`windows_host.rs:563,594`），Linux 与 macOS 均无调用；Android 虽已有 `safetyOrbExclusionRect` 隔离，但桌面三端当前不能宣称已完整阻断 Orb 内远端输入。
+
+以上缺口均作为残余必须修复项登记，本轮不改源码行为。
 
 **冻结规则**：
 
@@ -116,7 +121,7 @@
 2. 层级从高到低：宿主本机 `Host Safety Orb` / 宿主安全隔离层 > HUD 光学展示层 > 远控画面层；远端输入在宿主注入边界执行 exclusion 检查，不能只靠 UI hit-test。
 3. 锁定键鼠或防窥模式下，本地物理鼠标/触摸始终能到达并操作 Safety Orb；紧急解锁必须存在且不依赖远端自动化。
 4. Compose/HUD/Safety Orb 不得创建独立的 OS 级自动化通道；OS 级自动化仅由 AAP 承担。
-5. Windows `MouseWheel` 的 Orb 拦截缺口为已知未修复项；在补测通过前，本项结论为“规范冻结，但 Windows 滚轮防护未完成”。
+5. Windows `MouseWheel`、Linux 与 macOS `InputInjector` 的 Orb 隔离缺口均为已知未修复项；在补测通过前，本项结论为“规范冻结，但桌面三端 Orb 输入隔离未完成”，不得宣称 Windows 或全平台已完整阻断。
 
 ---
 
@@ -206,11 +211,11 @@
 
 ## 10. 验证记录
 
-以上验证均在 Windows 本地工作区 `C:\Users\lc5102a\orca\workspaces\aether-desk\wp00-freeze`、分支 `5102a/wp00-freeze`、基线 `main@6627c9e8` 上实际运行，未并行运行重型构建。以下退出码均为实际进程退出码：
+以上验证均在 Windows 本地工作区 `C:\Users\lc5102a\orca\workspaces\aether-desk\wp00-freeze`、分支 `feat/wp00-freeze`、基线 `main@6627c9e8` 上实际运行，未并行运行重型构建。以下退出码均为实际进程退出码：
 
 | 命令 | 退出码 | 结果摘要 |
 | --- | --- | --- |
-| `python -B -m unittest scripts.tests.test_spatial_wp00_contracts -v` | `0` | 9 项通过；固化八项文档与当前源码/Token/快照/标签事实，含 Windows `MouseWheel` 缺口断言 |
+| `python -B -m unittest scripts.tests.test_spatial_wp00_contracts -v` | `0` | 9 项通过；固化八项文档与当前源码/Token/快照/标签事实，含 Windows `MouseWheel` 及 Linux/macOS `InputInjector` 缺口断言、Token 行号断言 |
 | `python -B scripts/verify.py --static-only` | `0` | 静态边界检查通过，0 violations |
 | `python -B scripts/verify_sdk_contracts.py --check` | `0` | SDK 0.8.4、ALPN、控制变体、隧道标签、C ABI 与 FFI 与快照一致 |
 | `python -B scripts/verify_design_system_contracts.py --check` | `0` | 设计系统 schema 2.0.0、edition `final-aetherdesk-v2`、16 个文件通过 |
