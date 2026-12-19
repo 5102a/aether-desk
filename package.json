@@ -16,7 +16,10 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "verify:tokens": "node packages/tokens/scripts/verify-tokens.mjs",
-    "verify:frontend": "pnpm verify:tokens && pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+    "verify:frontend": "pnpm verify:tokens && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "perf:validate": "node scripts/perf/run-benchmark.mjs --profile smoke --validate-only",
+    "perf:smoke": "node scripts/perf/run-benchmark.mjs --profile smoke",
+    "perf:test": "node --test scripts/tests/perf-harness.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "catalog:",

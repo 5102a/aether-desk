@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aether_core::agent_hub::AgentHubService;
 use aether_core::audit::{AssistCodeManager, AuditLogger};
 use aether_core::desktop_session::{
-    enumerate_host_displays, spawn_host_input_tasks_with_guard, spawn_pointer_coalescer,
-    spawn_reliable_input_sender, spawn_viewer_direct_upgrade,
+    enumerate_host_displays, spawn_host_input_tasks_with_guard_and_injection,
+    spawn_pointer_coalescer, spawn_reliable_input_sender, spawn_viewer_direct_upgrade,
     start_host_desktop_stream_with_policy, HostSessionPolicy, HostStreamEvent, LatestFrameSlot,
     VideoFrameSequencer,
 };
@@ -545,6 +545,7 @@ async fn run_host_loop(
             shortcut_dispatcher: None,
             allow_virtual_display_match: cfg.enable_virtual_display || cfg.match_viewer_resolution,
             allow_relay_media: cfg.allow_relay_media,
+            allow_os_input_injection: allow_os_input_injection_for_config(&cfg),
         };
         tokio::spawn(async move {
             let _gate = gate_c.lock().await;
@@ -622,7 +623,11 @@ async fn run_gui_desktop_host_session(
         delivery_mode: metrics.delivery_mode,
     }));
 
-    let input_tasks = spawn_host_input_tasks_with_guard(&conn, Arc::clone(&policy.view_only_flag));
+    let input_tasks = spawn_host_input_tasks_with_guard_and_injection(
+        &conn,
+        Arc::clone(&policy.view_only_flag),
+        policy.allow_os_input_injection,
+    );
     policy.shortcut_dispatcher = input_tasks.shortcut_dispatcher();
     let proxy_ev = proxy.clone();
     let codec_ev = session.negotiated.codec;
@@ -683,6 +688,10 @@ async fn run_gui_desktop_host_session(
             direct_addrs,
         }));
     }
+}
+
+fn allow_os_input_injection_for_config(cfg: &AppConfig) -> bool {
+    !cfg.disable_os_input
 }
 
 pub fn start_viewer_session(
@@ -2129,4 +2138,21 @@ pub fn spawn_desktop_file_drop_upload(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_host_policy_disables_os_input_injection_when_configured() {
+        let enabled = AppConfig::default();
+        assert!(allow_os_input_injection_for_config(&enabled));
+
+        let disabled = AppConfig {
+            disable_os_input: true,
+            ..Default::default()
+        };
+        assert!(!allow_os_input_injection_for_config(&disabled));
+    }
 }

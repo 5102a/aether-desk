@@ -1,0 +1,239 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "smoke": {
+      "description": "Executable single-machine loopback smoke probe. Never eligible for release performance gates.",
+      "runner_mode": "single-machine-smoke",
+      "requires_hardware_runner": false,
+      "requires_dual_host": false,
+      "network": {
+        "name": "loopback",
+        "injected": false,
+        "rtt_ms": 0,
+        "jitter_ms": 0,
+        "loss_pct": 0,
+        "burst_pct": 0
+      },
+      "video": {
+        "target_width": 3840,
+        "target_height": 2160,
+        "target_fps": 60,
+        "codec": "auto"
+      },
+      "defaults": {
+        "duration_sec": 3,
+        "warmup_sec": 1,
+        "minimum_measured_samples": 1
+      },
+      "inputs": {
+        "pointer": false,
+        "clipboard": false,
+        "display_switch": false,
+        "audio": false,
+        "reconnect": false
+      },
+      "blocked_when_unavailable": false
+    },
+    "lan-p2p-1080p60": {
+      "description": "LAN DirectP2P 1080p60 end-to-end stream benchmark on two real endpoints.",
+      "runner_mode": "dual-endpoint-lan",
+      "requires_hardware_runner": true,
+      "requires_dual_host": true,
+      "network": {
+        "name": "lan-direct-p2p",
+        "injected": false,
+        "rtt_ms": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "burst_pct": null
+      },
+      "video": {
+        "target_width": 1920,
+        "target_height": 1080,
+        "target_fps": 60,
+        "codec": "auto"
+      },
+      "defaults": {
+        "duration_sec": 60,
+        "warmup_sec": 5,
+        "minimum_measured_samples": 3000
+      },
+      "inputs": {
+        "pointer": false,
+        "clipboard": false,
+        "display_switch": false,
+        "audio": true,
+        "reconnect": false
+      },
+      "blocked_when_unavailable": true
+    },
+    "wan-relay-1080p60": {
+      "description": "WAN relay-only 1080p60 benchmark using an isolated token-authenticated relay.",
+      "runner_mode": "dual-endpoint-wan-relay",
+      "requires_hardware_runner": true,
+      "requires_dual_host": true,
+      "network": {
+        "name": "wan-relay",
+        "injected": false,
+        "rtt_ms": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "burst_pct": null
+      },
+      "video": {
+        "target_width": 1920,
+        "target_height": 1080,
+        "target_fps": 60,
+        "codec": "auto"
+      },
+      "defaults": {
+        "duration_sec": 60,
+        "warmup_sec": 5,
+        "minimum_measured_samples": 3000
+      },
+      "inputs": {
+        "pointer": false,
+        "clipboard": false,
+        "display_switch": false,
+        "audio": true,
+        "reconnect": false
+      },
+      "requires_relay_probe": true,
+      "blocked_when_unavailable": true
+    },
+    "weak-net": {
+      "description": "Controlled weak-network injection over a real endpoint pair with recorded seed and netem parameters.",
+      "runner_mode": "dual-endpoint-controlled-impairment",
+      "requires_hardware_runner": true,
+      "requires_dual_host": true,
+      "network": {
+        "name": "weak-net-injected",
+        "injected": true,
+        "rtt_ms": 80,
+        "jitter_ms": 15,
+        "loss_pct": 3,
+        "burst_pct": 0.5
+      },
+      "video": {
+        "target_width": 1920,
+        "target_height": 1080,
+        "target_fps": 60,
+        "codec": "auto"
+      },
+      "defaults": {
+        "duration_sec": 120,
+        "warmup_sec": 10,
+        "minimum_measured_samples": 6000
+      },
+      "inputs": {
+        "pointer": false,
+        "clipboard": false,
+        "display_switch": false,
+        "audio": true,
+        "reconnect": true
+      },
+      "requires_impairment_controller": true,
+      "blocked_when_unavailable": true
+    },
+    "codec-resources": {
+      "description": "Codec negotiation matrix with CPU/GPU/RSS and quality-invariant measurements on real hardware.",
+      "runner_mode": "dual-endpoint-codec-matrix",
+      "requires_hardware_runner": true,
+      "requires_dual_host": true,
+      "network": {
+        "name": "lan-direct-p2p",
+        "injected": false,
+        "rtt_ms": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "burst_pct": null
+      },
+      "video": {
+        "target_width": 1920,
+        "target_height": 1080,
+        "target_fps": 60,
+        "codec": "matrix"
+      },
+      "defaults": {
+        "duration_sec": 60,
+        "warmup_sec": 5,
+        "minimum_measured_samples": 3000
+      },
+      "inputs": {
+        "pointer": false,
+        "clipboard": false,
+        "display_switch": false,
+        "audio": true,
+        "reconnect": false
+      },
+      "blocked_when_unavailable": true
+    },
+    "input": {
+      "description": "Pointer/keyboard input-to-photon latency on real hardware with monotonic timestamps and frame IDs.",
+      "runner_mode": "dual-endpoint-input-latency",
+      "requires_hardware_runner": true,
+      "requires_dual_host": true,
+      "network": {
+        "name": "lan-direct-p2p",
+        "injected": false,
+        "rtt_ms": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "burst_pct": null
+      },
+      "video": {
+        "target_width": 1920,
+        "target_height": 1080,
+        "target_fps": 60,
+        "codec": "auto"
+      },
+      "defaults": {
+        "duration_sec": 60,
+        "warmup_sec": 5,
+        "minimum_measured_samples": 300
+      },
+      "inputs": {
+        "pointer": true,
+        "clipboard": false,
+        "display_switch": false,
+        "audio": false,
+        "reconnect": false
+      },
+      "requires_input_injector": true,
+      "blocked_when_unavailable": true
+    },
+    "soak": {
+      "description": "Long-running stability benchmark for thermal drift, memory growth, reconnect and frame-age tails.",
+      "runner_mode": "dual-endpoint-soak",
+      "requires_hardware_runner": true,
+      "requires_dual_host": true,
+      "network": {
+        "name": "lan-direct-p2p",
+        "injected": false,
+        "rtt_ms": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "burst_pct": null
+      },
+      "video": {
+        "target_width": 1920,
+        "target_height": 1080,
+        "target_fps": 60,
+        "codec": "auto"
+      },
+      "defaults": {
+        "duration_sec": 3600,
+        "warmup_sec": 30,
+        "minimum_measured_samples": 180000
+      },
+      "inputs": {
+        "pointer": true,
+        "clipboard": false,
+        "display_switch": false,
+        "audio": true,
+        "reconnect": true
+      },
+      "blocked_when_unavailable": true
+    }
+  }
+}
