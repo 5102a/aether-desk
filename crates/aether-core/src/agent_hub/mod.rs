@@ -11,6 +11,7 @@
 
 pub mod a2a;
 pub mod adapters;
+pub mod approval;
 pub mod artifacts;
 pub mod gateway;
 
@@ -40,19 +41,113 @@ use crate::agent_hub::a2a::{
     JsonRpcRequest, JsonRpcResponse, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use crate::agent_hub::adapters::{
-    execute_cli_agent, probe_local_agent, probe_local_agents, proxy_http_a2a, AgentExecOverrides,
-    LocalAgentProbe,
+    execute_cli_agent_approved, probe_local_agent, probe_local_agents, proxy_http_a2a_with_context,
+    AgentExecOverrides, LocalAgentProbe,
+};
+use crate::agent_hub::approval::{
+    ApprovalGate, GateError, GatePermit, GateRequest, RiskClassifier,
 };
 use crate::agent_hub::artifacts::{ArtifactStore, StagedArtifact};
 use crate::app_config::{
     now_unix_secs, short_id, AgentHubConfig, DeskAppConfig, LocalAgentAdapter, LocalAgentConfig,
     SavedHost,
 };
-use crate::audit::AuditLogger;
+use crate::audit::{AuditLogger, ResilientAuditSink};
 use crate::tunnel::TunnelClient;
 use crate::CoreError;
+use aether_protocol::approval::{
+    AgentRpcRequestV2, AgentRpcResponseV2, ApprovalDecisionPayload, ApprovalState,
+    ApprovalStatusEvent, ApprovalStatusQuery, CallerKind, HitlErrorCode, RiskTier,
+    AGENT_RPC_V2_VERSION,
+};
 
 const MAX_RETAINED_TASKS: usize = 200;
+
+fn owner_peer_from_metadata(meta: &Value) -> Option<String> {
+    for key in ["ownerPeerId", "owner_peer_id", "ownerPeer", "owner_peer"] {
+        if let Some(s) = meta.get(key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_remote_peer(peer: &str) -> bool {
+    !peer.is_empty() && !peer.eq_ignore_ascii_case("local")
+}
+
+fn extract_task_id_for_method(method: &str, params: &Value) -> Option<String> {
+    let from = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    match method {
+        "message/send" | "message/stream" => from(
+            params
+                .get("message")
+                .and_then(|m| m.get("taskId").or_else(|| m.get("task_id"))),
+        )
+        .or_else(|| from(params.get("taskId").or_else(|| params.get("task_id")))),
+        "tasks/get" | "tasks/cancel" | "tasks/resubscribe" => from(
+            params
+                .get("id")
+                .or_else(|| params.get("taskId"))
+                .or_else(|| params.get("task_id")),
+        ),
+        _ => from(params.get("taskId").or_else(|| params.get("task_id")))
+            .or_else(|| from(params.get("id"))),
+    }
+}
+
+fn extract_task_id_from_body(rpc_body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(rpc_body).ok()?;
+    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = v.get("params")?;
+    extract_task_id_for_method(method, params)
+}
+
+fn extract_rpc_error_status(body: &str) -> (bool, Option<i64>, Option<String>) {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return (
+            false,
+            None,
+            Some("invalid JSON-RPC response body".to_string()),
+        );
+    };
+    let Some(err) = value.get("error") else {
+        return (true, None, None);
+    };
+    let code = err.get("code").and_then(Value::as_i64);
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    (false, code, message)
+}
+
+fn jsonrpc_error_with_data(
+    id: Value,
+    code: i64,
+    message: impl Into<String>,
+    data: Option<Value>,
+) -> String {
+    let response = JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: None,
+        error: Some(crate::agent_hub::a2a::JsonRpcError {
+            code,
+            message: message.into(),
+            data,
+        }),
+    };
+    serde_json::to_string(&response).unwrap_or_default()
+}
 
 /// Descriptor written atomically to `<config_dir>/agent-hub.json` (`0600` on Unix) while the
 /// local A2A HTTP/SSE Gateway is running.
@@ -131,6 +226,7 @@ struct ManagedTask {
     updated_at_unix: u64,
     cancel_tx: watch::Sender<bool>,
     events_tx: broadcast::Sender<String>,
+    owner_peer: Option<String>,
 }
 
 /// Central P2P A2A Agent Hub service shared across the daemon, QUIC tunnel host, GUI, and HTTP gateway.
@@ -145,6 +241,7 @@ pub struct AgentHubService {
     gateway_descriptor: RwLock<Option<AgentHubDescriptor>>,
     artifacts: ArtifactStore,
     audit_logger: Option<AuditLogger>,
+    approval_gate: Arc<ApprovalGate>,
     tasks: RwLock<HashMap<String, ManagedTask>>,
     remote_catalogs: RwLock<HashMap<String, RemotePeerCatalog>>,
 }
@@ -157,8 +254,30 @@ impl AgentHubService {
         artifacts_dir: PathBuf,
         audit_logger: Option<AuditLogger>,
     ) -> Arc<Self> {
+        let sink = match &audit_logger {
+            Some(logger) => ResilientAuditSink::new(Arc::new(logger.clone())),
+            None => {
+                // No configured logger: use an unavailable sink so T2/T3 fail closed (-32008)
+                // while T0 can still buffer in memory with a warning.
+                return Arc::new(Self {
+                    endpoint_id: endpoint_id.clone(),
+                    device_name: RwLock::new(cfg.effective_device_name()),
+                    config: RwLock::new(cfg.agent_hub.clone()),
+                    saved_hosts: RwLock::new(cfg.saved_hosts.clone()),
+                    app_config_snapshot: RwLock::new(cfg.clone()),
+                    outbound_key: Mutex::new(outbound_key),
+                    shared_endpoint: Mutex::new(None),
+                    gateway_descriptor: RwLock::new(None),
+                    artifacts: ArtifactStore::new(artifacts_dir),
+                    audit_logger,
+                    approval_gate: Arc::new(ApprovalGate::new_without_audit_sink(endpoint_id)),
+                    tasks: RwLock::new(HashMap::new()),
+                    remote_catalogs: RwLock::new(HashMap::new()),
+                });
+            }
+        };
         Arc::new(Self {
-            endpoint_id,
+            endpoint_id: endpoint_id.clone(),
             device_name: RwLock::new(cfg.effective_device_name()),
             config: RwLock::new(cfg.agent_hub.clone()),
             saved_hosts: RwLock::new(cfg.saved_hosts.clone()),
@@ -168,6 +287,7 @@ impl AgentHubService {
             gateway_descriptor: RwLock::new(None),
             artifacts: ArtifactStore::new(artifacts_dir),
             audit_logger,
+            approval_gate: Arc::new(ApprovalGate::new(endpoint_id, sink)),
             tasks: RwLock::new(HashMap::new()),
             remote_catalogs: RwLock::new(HashMap::new()),
         })
@@ -447,7 +567,12 @@ impl AgentHubService {
         self.tasks.read().ok()?.get(task_id).map(|m| m.task.clone())
     }
 
+    pub fn approval_gate(&self) -> &Arc<ApprovalGate> {
+        &self.approval_gate
+    }
+
     pub fn cancel_local_task(&self, task_id: &str) -> Option<A2aTask> {
+        let _ = self.approval_gate.cancel_by_task(task_id);
         let mut g = self.tasks.write().ok()?;
         let entry = g.get_mut(task_id)?;
         let _ = entry.cancel_tx.send(true);
@@ -468,6 +593,377 @@ impl AgentHubService {
         }
     }
 
+    fn caller_kind_for(&self, caller_peer: &str) -> CallerKind {
+        if caller_peer == "local" || caller_peer.eq_ignore_ascii_case(&self.endpoint_id) {
+            CallerKind::LocalUser
+        } else {
+            CallerKind::RemotePeer
+        }
+    }
+
+    fn task_owner(&self, task_id: &str) -> Option<String> {
+        let g = self.tasks.read().ok()?;
+        let m = g.get(task_id)?;
+        m.owner_peer
+            .clone()
+            .or_else(|| m.task.metadata.as_ref().and_then(owner_peer_from_metadata))
+            .or_else(|| {
+                if m.caller_peer.is_empty() {
+                    None
+                } else {
+                    Some(m.caller_peer.clone())
+                }
+            })
+    }
+
+    fn caller_owns_task(&self, task_id: &str, caller_peer: &str) -> bool {
+        if caller_peer == "local" || caller_peer.eq_ignore_ascii_case(&self.endpoint_id) {
+            return true;
+        }
+        match self.task_owner(task_id) {
+            Some(owner) => owner.eq_ignore_ascii_case(caller_peer),
+            None => false,
+        }
+    }
+
+    fn gate_error_response(
+        &self,
+        request_id: &str,
+        trace_id: &str,
+        rpc_id: Value,
+        err: GateError,
+    ) -> AgentRpcResponseV2 {
+        let mut data = serde_json::Map::new();
+        if let Some(task_state) = TaskState::from_hitl_error_code(err.code) {
+            data.insert(
+                "taskState".to_string(),
+                Value::String(task_state.as_str().to_string()),
+            );
+        }
+        if let Some(challenge) = &err.challenge {
+            data.insert(
+                "challenge".to_string(),
+                serde_json::to_value(challenge.as_ref()).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(anchor) = &err.audit_anchor {
+            data.insert(
+                "audit_anchor_hash".to_string(),
+                Value::String(anchor.tail_hash.clone()),
+            );
+        }
+        let error_data = (!data.is_empty()).then_some(Value::Object(data));
+        let jsonrpc_body =
+            jsonrpc_error_with_data(rpc_id, err.code.code(), err.message.clone(), error_data);
+        AgentRpcResponseV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id: request_id.to_string(),
+            trace_id: trace_id.to_string(),
+            ok: false,
+            jsonrpc_body,
+            error_code: Some(err.code.code()),
+            error: Some(err.message),
+            challenge: err.challenge.map(|c| *c),
+            audit_anchor_hash: err.audit_anchor.map(|a| a.tail_hash),
+        }
+    }
+
+    /// HITL v2 RPC entry point. Enforces risk classification and approval tickets before any
+    /// agent wake, CLI execution, HTTP proxy, or task mutation.
+    pub async fn on_agent_rpc_v2(self: &Arc<Self>, req: AgentRpcRequestV2) -> AgentRpcResponseV2 {
+        self.authorize_and_execute_v2(req, None).await
+    }
+
+    /// Internal HITL v2 entry point shared by unary tunnel calls, local gateway calls, and
+    /// streaming gateway calls. Public callers keep `on_agent_rpc_v2` unchanged.
+    pub(crate) async fn authorize_and_execute_v2(
+        self: &Arc<Self>,
+        req: AgentRpcRequestV2,
+        stream_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> AgentRpcResponseV2 {
+        if req.protocol_version != AGENT_RPC_V2_VERSION {
+            let msg = format!(
+                "unsupported HITL RPC protocol_version {} (expected {})",
+                req.protocol_version, AGENT_RPC_V2_VERSION
+            );
+            return AgentRpcResponseV2 {
+                protocol_version: AGENT_RPC_V2_VERSION,
+                request_id: req.request_id.clone(),
+                trace_id: req.trace_id.clone(),
+                ok: false,
+                jsonrpc_body: serde_json::to_string(&JsonRpcResponse::err(
+                    Value::String(req.request_id),
+                    HitlErrorCode::ApprovalBypassRejected.code(),
+                    msg.clone(),
+                ))
+                .unwrap_or_default(),
+                error_code: Some(HitlErrorCode::ApprovalBypassRejected.code()),
+                error: Some(msg),
+                challenge: None,
+                audit_anchor_hash: None,
+            };
+        }
+        let parsed: Result<JsonRpcRequest, _> = serde_json::from_str(&req.jsonrpc_body);
+        let (method, params, rpc_id) = match parsed {
+            Ok(r) => (r.method, r.params, r.id),
+            Err(e) => {
+                let msg = format!("invalid JSON-RPC 2.0 payload: {e}");
+                return AgentRpcResponseV2 {
+                    protocol_version: AGENT_RPC_V2_VERSION,
+                    request_id: req.request_id,
+                    trace_id: req.trace_id,
+                    ok: false,
+                    jsonrpc_body: serde_json::to_string(&JsonRpcResponse::err(
+                        Value::Null,
+                        -32700,
+                        msg.clone(),
+                    ))
+                    .unwrap_or_default(),
+                    error_code: None,
+                    error: Some(msg),
+                    challenge: None,
+                    audit_anchor_hash: None,
+                };
+            }
+        };
+
+        // Trust boundary: the caller identity is derived from the authenticated transport peer
+        // (or explicit local gateway marker), never from a self-declared wire `caller_kind`.
+        let caller_kind = if req.caller_kind == CallerKind::UnverifiedPeer {
+            CallerKind::UnverifiedPeer
+        } else {
+            self.caller_kind_for(&req.caller_peer)
+        };
+        let is_remote = caller_kind.is_remote_or_unverified();
+        let hub_cfg = self.hub_config();
+        if !hub_cfg.enabled {
+            let msg = "AetherDesk Agent Hub is disabled on this device".to_string();
+            return AgentRpcResponseV2 {
+                protocol_version: AGENT_RPC_V2_VERSION,
+                request_id: req.request_id,
+                trace_id: req.trace_id,
+                ok: false,
+                jsonrpc_body: serde_json::to_string(&JsonRpcResponse::err(
+                    rpc_id,
+                    -32001,
+                    msg.clone(),
+                ))
+                .unwrap_or_default(),
+                error_code: Some(-32001),
+                error: Some(msg),
+                challenge: None,
+                audit_anchor_hash: None,
+            };
+        }
+        if is_remote && !hub_cfg.expose_to_peers {
+            let msg = "Agent Hub remote peer access is disabled on this Host".to_string();
+            return AgentRpcResponseV2 {
+                protocol_version: AGENT_RPC_V2_VERSION,
+                request_id: req.request_id,
+                trace_id: req.trace_id,
+                ok: false,
+                jsonrpc_body: serde_json::to_string(&JsonRpcResponse::err(
+                    rpc_id,
+                    -32003,
+                    msg.clone(),
+                ))
+                .unwrap_or_default(),
+                error_code: Some(-32003),
+                error: Some(msg),
+                challenge: None,
+                audit_anchor_hash: None,
+            };
+        }
+
+        let explicit_task_id = extract_task_id_for_method(&method, &params);
+        let is_message_method = matches!(method.as_str(), "message/send" | "message/stream");
+        let task_id = explicit_task_id
+            .clone()
+            .unwrap_or_else(|| req.request_id.clone());
+        let local_auto = self
+            .hub_config()
+            .agents
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(&req.agent_id))
+            .is_some_and(|a| a.auto_approve);
+        let gate_req = GateRequest {
+            request_id: &req.request_id,
+            task_id: &task_id,
+            trace_id: &req.trace_id,
+            caller_peer: &req.caller_peer,
+            caller_kind,
+            method: &method,
+            params: &params,
+            peer_supports_v2: req.peer_supports_v2,
+            approval_ticket: req.approval_ticket.as_ref(),
+            local_auto_approve: local_auto,
+        };
+        let permit = match self.approval_gate.authorize_or_challenge(gate_req) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(task_state) = TaskState::from_hitl_error_code(e.code) {
+                    if let Some(ch) = &e.challenge {
+                        self.update_task_status(
+                            &ch.task_id,
+                            TaskStatus {
+                                state: task_state,
+                                message: Some(A2aMessage::agent_text(e.message.clone())),
+                                timestamp: iso8601_now(),
+                            },
+                        );
+                    }
+                }
+                let resp = self.gate_error_response(&req.request_id, &req.trace_id, rpc_id, e);
+                if let Some(tx) = &stream_tx {
+                    let _ = tx.send(resp.jsonrpc_body.clone());
+                }
+                return resp;
+            }
+        };
+
+        let execution_authorized = matches!(
+            permit,
+            GatePermit::AllowedT0 { .. }
+                | GatePermit::AutoApproved { .. }
+                | GatePermit::TicketConsumed { .. }
+        );
+        let dangerous_cli_flags_allowed = matches!(permit, GatePermit::TicketConsumed { .. });
+        let permit_anchor = match &permit {
+            GatePermit::AllowedT0 { audit_anchor, .. }
+            | GatePermit::AutoApproved { audit_anchor, .. }
+            | GatePermit::TicketConsumed { audit_anchor, .. } => {
+                audit_anchor.as_ref().map(|a| a.tail_hash.clone())
+            }
+        };
+
+        let caller_peer = req.caller_peer.clone();
+        let caller_agent = req.caller_agent.clone();
+        let trace_id = req.trace_id.clone();
+        let rpc_body = req.jsonrpc_body.clone();
+        let agent_id = req.agent_id.clone();
+        let request_id = req.request_id.clone();
+        let body = self
+            .execute_authorized_rpc(
+                &agent_id,
+                &rpc_body,
+                &caller_peer,
+                caller_agent.as_deref(),
+                Some(trace_id.as_str()),
+                req.hop_count,
+                stream_tx,
+                execution_authorized,
+                dangerous_cli_flags_allowed,
+                task_id.clone(),
+                Some(request_id.as_str()),
+                is_message_method.then_some(task_id.as_str()),
+            )
+            .await;
+        let (ok, error_code, error) = extract_rpc_error_status(&body);
+        AgentRpcResponseV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id: req.request_id,
+            trace_id: req.trace_id,
+            ok,
+            jsonrpc_body: body,
+            error_code,
+            error,
+            challenge: None,
+            audit_anchor_hash: permit_anchor.or_else(|| self.approval_gate.tail_hash()),
+        }
+    }
+
+    /// Process a human approval decision from a trusted local caller.
+    pub fn on_approval_decision(&self, decision: ApprovalDecisionPayload) -> ApprovalStatusEvent {
+        self.on_approval_decision_for_peer(decision, "local")
+    }
+
+    /// Process an approval decision over `TunnelStreamKind::ApprovalDecision` (`0x1C`),
+    /// enforcing that `caller_peer` owns the referenced challenge.
+    pub fn on_approval_decision_for_peer(
+        &self,
+        decision: ApprovalDecisionPayload,
+        caller_peer: &str,
+    ) -> ApprovalStatusEvent {
+        let challenge_id = decision.challenge_id.clone();
+        let request_id = decision.request_id.clone();
+        match self.approval_gate.decide_for_peer(decision, caller_peer) {
+            Ok(ev) => ev,
+            Err(err) => {
+                let state = match err.code {
+                    HitlErrorCode::ApprovalExpired => ApprovalState::Expired,
+                    HitlErrorCode::ApprovalDenied => ApprovalState::Denied,
+                    HitlErrorCode::RequestCanceledOrTimedOut => ApprovalState::Canceled,
+                    _ => ApprovalState::Denied,
+                };
+                ApprovalStatusEvent {
+                    challenge_id,
+                    request_id,
+                    task_id: String::new(),
+                    trace_id: String::new(),
+                    state,
+                    ticket: None,
+                    error_code: Some(err.code.code()),
+                    message: Some(err.message),
+                    updated_at_unix_ms: self.approval_gate.now_ms(),
+                }
+            }
+        }
+    }
+
+    /// Query an approval challenge state on behalf of a trusted local caller.
+    pub fn on_approval_status(&self, query: ApprovalStatusQuery) -> ApprovalStatusEvent {
+        self.on_approval_status_for_peer(query, "local")
+    }
+
+    /// Query an approval challenge state over `TunnelStreamKind::ApprovalStatus` (`0x1D`),
+    /// enforcing that only the owning peer (or trusted local host) can inspect it or obtain
+    /// its signed approval ticket.
+    pub fn on_approval_status_for_peer(
+        &self,
+        query: ApprovalStatusQuery,
+        caller_peer: &str,
+    ) -> ApprovalStatusEvent {
+        let challenge_id = query.challenge_id;
+        let request_id = query.request_id;
+        match self
+            .approval_gate
+            .query_status_for_peer(&challenge_id, &request_id, caller_peer)
+        {
+            Ok(ev) => ev,
+            Err(err) => {
+                let state = match err.code {
+                    HitlErrorCode::ApprovalExpired => ApprovalState::Expired,
+                    HitlErrorCode::RequestCanceledOrTimedOut => ApprovalState::Canceled,
+                    _ => ApprovalState::Denied,
+                };
+                ApprovalStatusEvent {
+                    challenge_id,
+                    request_id,
+                    task_id: String::new(),
+                    trace_id: String::new(),
+                    state,
+                    ticket: None,
+                    error_code: Some(err.code.code()),
+                    message: Some(err.message),
+                    updated_at_unix_ms: self.approval_gate.now_ms(),
+                }
+            }
+        }
+    }
+
+    /// Inspect the authorization state for a remote caller identity. Unverified peers (not paired
+    /// or not explicitly allowed) are marked so downstream policy never auto-approves them.
+    pub fn caller_kind_for_peer(&self, caller_peer: &str, verified: bool) -> CallerKind {
+        if !verified
+            && caller_peer != "local"
+            && !caller_peer.eq_ignore_ascii_case(&self.endpoint_id)
+        {
+            CallerKind::UnverifiedPeer
+        } else {
+            self.caller_kind_for(caller_peer)
+        }
+    }
+
     /// Execute a local A2A JSON-RPC 2.0 request (invoked either from local HTTP gateway or from
     /// an authorized remote peer over `TunnelStreamKind::AgentRpc` / `AgentRpcStream`).
     // reason: RPC dispatch carries caller identity, tracing, hop guard, and optional stream channel
@@ -481,6 +977,80 @@ impl AgentHubService {
         trace_id: Option<&str>,
         hop_count: u8,
         stream_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> String {
+        // Legacy/v1 local entry point: peers that have not negotiated HITL v2 are restricted to
+        // T0 read-only methods; anything else is rejected with -32011 (no auto-approve fallback).
+        self.execute_authorized_rpc(
+            agent_id,
+            rpc_body,
+            caller_peer,
+            caller_agent,
+            trace_id,
+            hop_count,
+            stream_tx,
+            false,
+            false,
+            extract_task_id_from_body(rpc_body).unwrap_or_default(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// HITL v2 local entry point for trusted in-process callers (Desktop GUI, CLI, MCP hub).
+    /// Local callers are trusted as `CallerKind::LocalUser` but still pass through the same
+    /// risk classification and approval gate as remote v2 requests (T2/T3 require HITL).
+    // reason: local v2 dispatch carries agent identity plus optional stream and approval ticket
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_local_a2a_rpc_v2(
+        self: &Arc<Self>,
+        agent_id: &str,
+        rpc_body: &str,
+        caller_agent: Option<&str>,
+        trace_id: Option<&str>,
+        hop_count: u8,
+        approval_ticket: Option<aether_protocol::approval::ApprovalTicket>,
+        stream_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> AgentRpcResponseV2 {
+        let trace_id = trace_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("trace_{}", short_id(&format!("{agent_id}:{rpc_body}"))));
+        let request_id = format!(
+            "req_{}",
+            short_id(&format!("{agent_id}:{trace_id}:{rpc_body}"))
+        );
+        let req = AgentRpcRequestV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id,
+            agent_id: agent_id.to_string(),
+            jsonrpc_body: rpc_body.to_string(),
+            caller_peer: "local".to_string(),
+            caller_agent: caller_agent.map(ToString::to_string),
+            caller_kind: CallerKind::LocalUser,
+            trace_id,
+            hop_count,
+            approval_ticket,
+            peer_supports_v2: true,
+        };
+        self.authorize_and_execute_v2(req, stream_tx).await
+    }
+
+    // reason: authorized dispatch shares the legacy signature plus approval context flags
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_authorized_rpc(
+        self: &Arc<Self>,
+        agent_id: &str,
+        rpc_body: &str,
+        caller_peer: &str,
+        caller_agent: Option<&str>,
+        trace_id: Option<&str>,
+        hop_count: u8,
+        stream_tx: Option<mpsc::UnboundedSender<String>>,
+        execution_authorized: bool,
+        dangerous_cli_flags_allowed: bool,
+        approval_task_id: String,
+        v2_request_id: Option<&str>,
+        approval_task_id_override: Option<&str>,
     ) -> String {
         let req: JsonRpcRequest = match serde_json::from_str(rpc_body) {
             Ok(r) => r,
@@ -496,6 +1066,39 @@ impl AgentHubService {
 
         let hub_cfg = self.hub_config();
         let is_remote = caller_peer != "local" && caller_peer != self.endpoint_id;
+
+        if !execution_authorized {
+            // v1 callers never get auto-approval: classify under peer_supports_v2=false and only
+            // T0 read-only is permitted; writes/high-risk are rejected with -32011.
+            let cls = RiskClassifier.classify(
+                &req.method,
+                &req.params,
+                self.caller_kind_for(caller_peer),
+                false,
+            );
+            if cls.tier != RiskTier::T0ReadOnly
+                || cls.disposition != aether_protocol::approval::ApprovalDisposition::Allow
+            {
+                let msg = "HITL v2 approval protocol is required for non-T0 operations";
+                self.record_audit(
+                    caller_peer,
+                    "agent_hub_v1_reject",
+                    format!(
+                        "agent={agent_id} method={} tier={} code={}",
+                        req.method,
+                        cls.tier.as_str(),
+                        HitlErrorCode::ApprovalBypassRejected.code()
+                    ),
+                    false,
+                );
+                return serde_json::to_string(&JsonRpcResponse::err(
+                    req.id,
+                    HitlErrorCode::ApprovalBypassRejected.code(),
+                    msg,
+                ))
+                .unwrap_or_default();
+            }
+        }
 
         if !hub_cfg.enabled {
             return serde_json::to_string(&JsonRpcResponse::err(
@@ -572,7 +1175,18 @@ impl AgentHubService {
                 true,
             );
             let timeout = Duration::from_secs(hub_cfg.task_timeout_secs.max(30));
-            return match proxy_http_a2a(&agent_cfg, rpc_body, timeout, stream_tx).await {
+            let ctx = crate::agent_hub::adapters::A2aHttpProxyContext {
+                caller_peer: caller_peer.to_string(),
+                trace_id: trace_id.unwrap_or("").to_string(),
+                hop_count,
+                request_id: v2_request_id
+                    .map(ToString::to_string)
+                    .or_else(|| req.id.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| approval_task_id.clone()),
+            };
+            return match proxy_http_a2a_with_context(&agent_cfg, rpc_body, timeout, stream_tx, &ctx)
+                .await
+            {
                 Ok(body) => body,
                 Err(e) => serde_json::to_string(&JsonRpcResponse::err(
                     req.id,
@@ -591,6 +1205,14 @@ impl AgentHubService {
                     .or_else(|| req.params.get("taskId"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if !self.caller_owns_task(tid, caller_peer) {
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        HitlErrorCode::ApprovalDenied.code(),
+                        "caller peer is not the owner of this task",
+                    ))
+                    .unwrap_or_default();
+                }
                 match self.get_task(tid) {
                     Some(task) => serde_json::to_string(&JsonRpcResponse::ok(
                         req.id,
@@ -612,6 +1234,14 @@ impl AgentHubService {
                     .or_else(|| req.params.get("taskId"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if !self.caller_owns_task(tid, caller_peer) {
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        HitlErrorCode::ApprovalDenied.code(),
+                        "caller peer is not the owner of this task",
+                    ))
+                    .unwrap_or_default();
+                }
                 match self.cancel_local_task(tid) {
                     Some(task) => serde_json::to_string(&JsonRpcResponse::ok(
                         req.id,
@@ -633,6 +1263,14 @@ impl AgentHubService {
                     .or_else(|| req.params.get("taskId"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if !self.caller_owns_task(tid, caller_peer) {
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        HitlErrorCode::ApprovalDenied.code(),
+                        "caller peer is not the owner of this task",
+                    ))
+                    .unwrap_or_default();
+                }
                 let sub = {
                     let g = self.tasks.read().ok();
                     g.and_then(|map| {
@@ -682,6 +1320,8 @@ impl AgentHubService {
                     caller_agent,
                     trace_id,
                     stream_tx,
+                    dangerous_cli_flags_allowed,
+                    approval_task_id_override,
                 )
                 .await
             }
@@ -705,7 +1345,21 @@ impl AgentHubService {
         caller_agent: Option<&str>,
         trace_id: Option<&str>,
         stream_tx: Option<mpsc::UnboundedSender<String>>,
+        dangerous_cli_flags_allowed: bool,
+        approval_task_id_override: Option<&str>,
     ) -> String {
+        // Screen forbidden CLI approval-bypass flags before parsing the message, materializing
+        // artifacts, or inserting a managed task. A rejected request must have zero side effects.
+        if let Some(flag) =
+            crate::agent_hub::approval::detect_forbidden_bypass_flag(&agent_cfg.extra_args)
+        {
+            return serde_json::to_string(&JsonRpcResponse::err(
+                req.id,
+                HitlErrorCode::ApprovalBypassRejected.code(),
+                format!("forbidden CLI approval bypass flag rejected: {flag}"),
+            ))
+            .unwrap_or_default();
+        }
         let msg = match parse_message_from_params(&req.params) {
             Ok(m) => m,
             Err(e) => {
@@ -718,7 +1372,41 @@ impl AgentHubService {
             .task_id
             .clone()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| approval_task_id_override.map(ToString::to_string))
             .unwrap_or_else(generate_task_id);
+        // If the caller is resuming/updating an existing task, enforce ownerPeerId binding.
+        if msg.task_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && !self.caller_owns_task(&task_id, caller_peer)
+        {
+            return serde_json::to_string(&JsonRpcResponse::err(
+                req.id,
+                HitlErrorCode::ApprovalDenied.code(),
+                "caller peer is not the owner of this task",
+            ))
+            .unwrap_or_default();
+        }
+        let owner_peer = msg
+            .metadata
+            .as_ref()
+            .and_then(owner_peer_from_metadata)
+            .or_else(|| {
+                req.params
+                    .get("ownerPeerId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| caller_peer.to_string());
+        if is_remote_peer(owner_peer.as_str())
+            && !owner_peer.eq_ignore_ascii_case(caller_peer)
+            && caller_peer != "local"
+        {
+            return serde_json::to_string(&JsonRpcResponse::err(
+                req.id,
+                HitlErrorCode::ApprovalDenied.code(),
+                "ownerPeerId does not match caller peer",
+            ))
+            .unwrap_or_default();
+        }
         let context_id = msg
             .context_id
             .clone()
@@ -790,6 +1478,7 @@ impl AgentHubService {
                 "callerPeer": caller_peer,
                 "callerAgent": caller_agent.unwrap_or("unknown"),
                 "traceId": trace_id.unwrap_or(""),
+                "ownerPeerId": owner_peer,
             })),
         };
 
@@ -803,6 +1492,7 @@ impl AgentHubService {
             updated_at_unix: now_unix_secs(),
             cancel_tx,
             events_tx: events_tx.clone(),
+            owner_peer: Some(owner_peer.clone()),
         });
 
         self.record_audit(
@@ -861,13 +1551,14 @@ impl AgentHubService {
 
         let exec_overrides = AgentExecOverrides::from_metadata(msg.metadata.as_ref());
         let timeout = Duration::from_secs(hub_cfg.task_timeout_secs.max(30));
-        let exec_res = execute_cli_agent(
+        let exec_res = execute_cli_agent_approved(
             &agent_cfg,
             &prompt,
             &exec_overrides,
             timeout,
             cancel_rx,
             chunk_tx,
+            dangerous_cli_flags_allowed,
         )
         .await;
         let _ = stream_pump.await;
@@ -1040,6 +1731,7 @@ impl AgentHubService {
             updated_at_unix: now_unix_secs(),
             cancel_tx,
             events_tx,
+            owner_peer: None,
         });
     }
 
@@ -1254,6 +1946,83 @@ impl AgentHubService {
         res
     }
 
+    /// Forward a HITL v2 A2A JSON-RPC 2.0 request to a remote peer. The caller identity is bound
+    /// to this endpoint and the request carries the explicit v2 capability flag and optional
+    /// one-time approval ticket (never an implicit auto-approve fallback).
+    // reason: preserves flat explicit v2 RPC forwarding parameters matching gateway and tunnel call sites
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_remote_agent_rpc_v2(
+        &self,
+        peer_ref: &str,
+        agent_id: &str,
+        rpc_body: String,
+        caller_agent: Option<String>,
+        trace_id: Option<String>,
+        hop_count: u8,
+        approval_ticket: Option<aether_protocol::approval::ApprovalTicket>,
+        peer_supports_v2: bool,
+    ) -> Result<AgentRpcResponseV2, CoreError> {
+        self.call_remote_agent_rpc_v2_with_request_id(
+            peer_ref,
+            agent_id,
+            rpc_body,
+            caller_agent,
+            trace_id,
+            hop_count,
+            approval_ticket,
+            peer_supports_v2,
+            None,
+        )
+        .await
+    }
+
+    /// Same as `call_remote_agent_rpc_v2`, but lets a caller pin a stable request_id across a
+    /// challenge response and the subsequent approved retry. This is required so a one-time
+    /// ticket remains bound to the exact original request instead of a newly derived ID.
+    // reason: extends call_remote_agent_rpc_v2 with explicit request_id to keep ticket binding visible
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_remote_agent_rpc_v2_with_request_id(
+        &self,
+        peer_ref: &str,
+        agent_id: &str,
+        rpc_body: String,
+        caller_agent: Option<String>,
+        trace_id: Option<String>,
+        hop_count: u8,
+        approval_ticket: Option<aether_protocol::approval::ApprovalTicket>,
+        peer_supports_v2: bool,
+        request_id: Option<String>,
+    ) -> Result<AgentRpcResponseV2, CoreError> {
+        let (peer_id, direct_addr) = self.resolve_peer_target(peer_ref)?;
+        let (client, owned_ep) = self
+            .connect_peer_tunnel(&peer_id, direct_addr.as_deref())
+            .await?;
+        let request_id = request_id.unwrap_or_else(|| {
+            format!(
+                "req_{}",
+                short_id(&format!("{peer_id}:{agent_id}:{trace_id:?}"))
+            )
+        });
+        let req = AgentRpcRequestV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id,
+            agent_id: agent_id.to_string(),
+            jsonrpc_body: rpc_body,
+            caller_peer: self.endpoint_id.clone(),
+            caller_agent,
+            caller_kind: CallerKind::RemotePeer,
+            trace_id: trace_id.unwrap_or_default(),
+            hop_count: hop_count.saturating_add(1),
+            approval_ticket,
+            peer_supports_v2,
+        };
+        let res = client.call_agent_rpc_v2(req).await;
+        if let Some(ep) = owned_ep {
+            ep.close().await;
+        }
+        res
+    }
+
     /// Forward a streaming A2A JSON-RPC 2.0 request (`message/stream` / `tasks/resubscribe`) to a
     /// remote peer, pushing each received SSE JSON event payload into `event_tx`.
     // reason: streaming RPC forwarding mirrors local dispatch signature plus remote stream sink
@@ -1284,6 +2053,92 @@ impl AgentHubService {
             ep.close().await;
         }
         res
+    }
+
+    /// Forward a streaming A2A JSON-RPC 2.0 request through the HITL v2 unary gate, then emit the
+    /// approved JSON-RPC result as SSE frames. This guarantees streaming paths cannot bypass
+    /// approval or auto-approve fallback.
+    // reason: mirrors call_remote_agent_rpc_v2 plus stream sender to keep streaming v2 gate explicit
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_remote_agent_stream_v2(
+        &self,
+        peer_ref: &str,
+        agent_id: &str,
+        rpc_body: String,
+        caller_agent: Option<String>,
+        trace_id: Option<String>,
+        hop_count: u8,
+        approval_ticket: Option<aether_protocol::approval::ApprovalTicket>,
+        peer_supports_v2: bool,
+        event_tx: mpsc::UnboundedSender<AgentStreamFrame>,
+    ) -> Result<(), CoreError> {
+        self.call_remote_agent_stream_v2_with_request_id(
+            peer_ref,
+            agent_id,
+            rpc_body,
+            caller_agent,
+            trace_id,
+            hop_count,
+            approval_ticket,
+            peer_supports_v2,
+            None,
+            event_tx,
+        )
+        .await
+    }
+
+    /// Same as `call_remote_agent_stream_v2`, with a stable request_id shared by the gateway's
+    /// challenge retry and streaming execution.
+    // reason: extends call_remote_agent_stream_v2 with explicit request_id for challenge retry binding
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_remote_agent_stream_v2_with_request_id(
+        &self,
+        peer_ref: &str,
+        agent_id: &str,
+        rpc_body: String,
+        caller_agent: Option<String>,
+        trace_id: Option<String>,
+        hop_count: u8,
+        approval_ticket: Option<aether_protocol::approval::ApprovalTicket>,
+        peer_supports_v2: bool,
+        request_id: Option<String>,
+        event_tx: mpsc::UnboundedSender<AgentStreamFrame>,
+    ) -> Result<(), CoreError> {
+        let resp = self
+            .call_remote_agent_rpc_v2_with_request_id(
+                peer_ref,
+                agent_id,
+                rpc_body,
+                caller_agent,
+                trace_id,
+                hop_count,
+                approval_ticket,
+                peer_supports_v2,
+                request_id,
+            )
+            .await?;
+        if resp.ok {
+            let _ = event_tx.send(AgentStreamFrame::Event {
+                data_json: resp.jsonrpc_body,
+            });
+            let _ = event_tx.send(AgentStreamFrame::End);
+        } else {
+            // Preserve the canonical JSON-RPC error body (code, message, challenge/anchor data)
+            // verbatim instead of collapsing it into a transport error.
+            let body = if resp.jsonrpc_body.trim().is_empty() {
+                jsonrpc_error_with_data(
+                    Value::Null,
+                    resp.error_code.unwrap_or(-32020),
+                    resp.error
+                        .unwrap_or_else(|| "remote agent RPC rejected".to_string()),
+                    None,
+                )
+            } else {
+                resp.jsonrpc_body
+            };
+            let _ = event_tx.send(AgentStreamFrame::Error { message: body });
+        }
+        Ok(())
     }
 
     /// Fetch a staged artifact (`aether://artifact/<endpoint_id>/<artifact_id>/<filename>`)
@@ -1433,14 +2288,19 @@ mod tests {
 
     use crate::agent_hub::a2a::build_message_rpc_request;
     use crate::agent_hub::gateway::{
-        gateway_get_json, gateway_post_raw, load_live_gateway_descriptor,
+        gateway_get_json, gateway_post_raw, gateway_post_raw_with_headers,
+        load_live_gateway_descriptor, GatewayRequestHeaders,
     };
     use crate::tunnel::{serve_tunnel_connection, TunnelHostContext};
+    use aether_protocol::approval::{ApprovalDecisionPayload, ApprovalMode, ConfirmationChannel};
 
     #[tokio::test]
     async fn p2p_quic_a2a_discovery_rpc_artifact_and_http_gateway_e2e() {
-        let tmp_root =
-            std::env::temp_dir().join(format!("aether-agent-hub-e2e-{}", std::process::id()));
+        let tmp_root = std::env::temp_dir().join(format!(
+            "aether-agent-hub-e2e-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
         let _ = std::fs::remove_dir_all(&tmp_root);
         let host_art_dir = tmp_root.join("host-art");
         let client_art_dir = tmp_root.join("client-art");
@@ -1505,12 +2365,13 @@ mod tests {
             },
         ];
 
+        let host_audit = AuditLogger::new(tmp_root.join("host-audit").join("audit.jsonl"));
         let host_hub = AgentHubService::new(
             host_id.clone(),
             &host_cfg,
             Some(host_key),
             host_art_dir,
-            None,
+            Some(host_audit),
         );
         host_hub.set_shared_endpoint(Some(host_ep.clone()));
 
@@ -1615,43 +2476,129 @@ mod tests {
             None,
             None,
         );
-        let rpc_resp_raw = gateway_post_raw(
+        let pending_headers = GatewayRequestHeaders {
+            caller_agent: Some("win-codex".to_string()),
+            trace_id: Some("trace-e2e-rpc-1".to_string()),
+            request_id: Some("req-e2e-rpc-1".to_string()),
+            hop_count: Some(0),
+            approval_ticket: None,
+        };
+        let pending_raw = gateway_post_raw_with_headers(
             &live,
             "/a2a/peers/Remote-Mac/echo/rpc",
-            rpc_req,
-            Some("win-codex"),
+            rpc_req.clone(),
+            &pending_headers,
             Duration::from_secs(20),
         )
         .await
-        .expect("remote A2A message/send");
-        let rpc_resp: Value = serde_json::from_str(&rpc_resp_raw).expect("parse rpc resp");
+        .expect("remote A2A message/send pending approval");
+        let pending_resp: Value = serde_json::from_str(&pending_raw).expect("parse pending resp");
         assert_eq!(
-            rpc_resp["result"]["status"]["state"].as_str(),
-            Some("completed")
+            pending_resp["error"]["code"].as_i64(),
+            Some(HitlErrorCode::ApprovalRequired.code()),
+            "unapproved remote T2 call must return -32005: {pending_raw}"
         );
-        let reply_text = rpc_resp["result"]["status"]["message"]["parts"][0]["text"]
+        assert_eq!(
+            pending_resp["error"]["data"]["taskState"].as_str(),
+            Some("input-required"),
+            "HITL -32005 must expose A2A TaskState::InputRequired: {pending_raw}"
+        );
+        let challenge_value = &pending_resp["error"]["data"]["challenge"];
+        let challenge: aether_protocol::approval::ApprovalChallenge =
+            serde_json::from_value(challenge_value.clone()).expect("challenge in error.data");
+        assert_eq!(
+            challenge.risk_tier,
+            aether_protocol::approval::RiskTier::T2RemoteControl
+        );
+        assert_eq!(host_hub.approval_gate().pending_count(), 1);
+
+        let status = host_hub.on_approval_decision(ApprovalDecisionPayload {
+            challenge_id: challenge.challenge_id.clone(),
+            request_id: challenge.request_id.clone(),
+            mode: ApprovalMode::ApproveOnce,
+            channel: ConfirmationChannel::PhysicalConfirm,
+            approver_id: "local-owner".to_string(),
+            decided_at_unix_ms: now_unix_secs() * 1000,
+            reason: Some("e2e physical confirmation".to_string()),
+        });
+        assert_eq!(
+            status.state,
+            ApprovalState::Approved,
+            "decision status: {status:?}"
+        );
+        let ticket = status.ticket.expect("approved ticket");
+        assert_eq!(ticket.request_id, "req-e2e-rpc-1");
+
+        let approved_headers = GatewayRequestHeaders {
+            approval_ticket: Some(ticket),
+            ..pending_headers.clone()
+        };
+        let approved_raw = gateway_post_raw_with_headers(
+            &live,
+            "/a2a/peers/Remote-Mac/echo/rpc",
+            rpc_req.clone(),
+            &approved_headers,
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("approved remote A2A message/send");
+        let approved_resp: Value = serde_json::from_str(&approved_raw).expect("parse rpc resp");
+        assert_eq!(
+            approved_resp["result"]["status"]["state"].as_str(),
+            Some("completed"),
+            "approved response: {approved_raw}"
+        );
+        let reply_text = approved_resp["result"]["status"]["message"]["parts"][0]["text"]
             .as_str()
             .unwrap_or("");
         assert!(
             reply_text.contains("ECHO:ping from windows agent"),
             "unexpected echo reply: {reply_text}"
         );
+        // Replaying the same one-time ticket must be rejected with -32011.
+        let replay_raw = gateway_post_raw_with_headers(
+            &live,
+            "/a2a/peers/Remote-Mac/echo/rpc",
+            rpc_req,
+            &approved_headers,
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("replay should return JSON-RPC error");
+        let replay_val: Value = serde_json::from_str(&replay_raw).expect("parse replay resp");
+        assert_eq!(
+            replay_val["error"]["code"].as_i64(),
+            Some(HitlErrorCode::ApprovalBypassRejected.code())
+        );
 
-        // 5. Verify hop limit loop guard rejects excessive hop_count.
-        let loop_res = host_hub
-            .handle_local_a2a_rpc(
-                "echo",
-                &build_message_rpc_request("loop-1", "message/send", "loop", vec![], None, None),
-                &client_id,
-                Some("loop-agent"),
-                None,
-                99,
-                None,
-            )
+        // 5. Verify hop limit loop guard rejects excessive hop_count on a T0 read so the
+        // approval gate (which runs first for T2/T3) cannot mask the hop guard.
+        let loop_body = serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("loop-1".to_string()),
+            method: "tasks/get".to_string(),
+            params: serde_json::json!({ "id": "loop-task" }),
+        })
+        .unwrap();
+        let loop_resp = host_hub
+            .on_agent_rpc_v2(AgentRpcRequestV2 {
+                protocol_version: AGENT_RPC_V2_VERSION,
+                request_id: "loop-1".to_string(),
+                agent_id: "echo".to_string(),
+                jsonrpc_body: loop_body,
+                caller_peer: client_id.clone(),
+                caller_agent: Some("loop-agent".to_string()),
+                caller_kind: CallerKind::RemotePeer,
+                trace_id: "trace-loop-1".to_string(),
+                hop_count: 99,
+                approval_ticket: None,
+                peer_supports_v2: true,
+            })
             .await;
         assert!(
-            loop_res.contains("hop limit"),
-            "expected hop limit error: {loop_res}"
+            loop_resp.jsonrpc_body.contains("hop limit"),
+            "expected hop limit error: {}",
+            loop_resp.jsonrpc_body
         );
 
         drop(gw);

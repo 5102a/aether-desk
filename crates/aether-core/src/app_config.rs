@@ -290,7 +290,7 @@ impl Default for LocalAgentConfig {
             model: String::new(),
             extra_args: Vec::new(),
             skills: vec!["general".to_string()],
-            auto_approve: true,
+            auto_approve: false,
         }
     }
 }
@@ -316,7 +316,7 @@ impl LocalAgentConfig {
                 "review".to_string(),
                 "shell".to_string(),
             ],
-            auto_approve: true,
+            auto_approve: false,
         }
     }
 
@@ -340,7 +340,7 @@ impl LocalAgentConfig {
                 "debugging".to_string(),
                 "review".to_string(),
             ],
-            auto_approve: true,
+            auto_approve: false,
         }
     }
 
@@ -364,7 +364,7 @@ impl LocalAgentConfig {
                 "automation".to_string(),
                 "orchestration".to_string(),
             ],
-            auto_approve: true,
+            auto_approve: false,
         }
     }
 }

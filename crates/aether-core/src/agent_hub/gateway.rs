@@ -10,6 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aether_protocol::agent::AgentStreamFrame;
+use aether_protocol::approval::{
+    AgentRpcRequestV2, ApprovalTicket, CallerKind, HitlErrorCode, AGENT_RPC_V2_VERSION,
+};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,7 +25,7 @@ use crate::agent_hub::a2a::{
     A2A_PROTOCOL_VERSION,
 };
 use crate::agent_hub::{AgentHubDescriptor, AgentHubService};
-use crate::app_config::LocalAgentConfig;
+use crate::app_config::{short_id, LocalAgentConfig};
 use crate::version::APP_VERSION;
 use crate::CoreError;
 
@@ -142,6 +145,115 @@ struct HttpRequest {
     path: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+/// HITL v2 headers accepted by the loopback HTTP gateway.
+#[derive(Debug, Clone, Default)]
+pub struct GatewayRequestHeaders {
+    pub caller_agent: Option<String>,
+    pub trace_id: Option<String>,
+    pub request_id: Option<String>,
+    pub hop_count: Option<u8>,
+    pub approval_ticket: Option<ApprovalTicket>,
+}
+
+/// Encode an approval ticket for `X-Aether-Approval-Ticket`: lowercase hex of UTF-8 JSON.
+pub fn encode_approval_ticket_header(ticket: &ApprovalTicket) -> Result<String, String> {
+    let json = serde_json::to_vec(ticket).map_err(|e| format!("serialize approval ticket: {e}"))?;
+    let mut out = String::with_capacity(json.len() * 2);
+    for b in json {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn decode_approval_ticket_header(raw: &str) -> Result<ApprovalTicket, String> {
+    let compact: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if compact.is_empty() || !compact.len().is_multiple_of(2) {
+        return Err("invalid approval ticket header length".to_string());
+    }
+    let mut bytes = Vec::with_capacity(compact.len() / 2);
+    for pair in compact.as_chunks::<2>().0 {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "approval ticket header is not valid hex".to_string())?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "approval ticket header is not valid hex".to_string())?;
+        bytes.push((hi * 16 + lo) as u8);
+    }
+    let json = String::from_utf8(bytes)
+        .map_err(|_| "approval ticket header is not valid UTF-8".to_string())?;
+    serde_json::from_str(&json)
+        .map_err(|e| format!("approval ticket header is not valid JSON: {e}"))
+}
+
+fn parse_gateway_hitl_headers(
+    headers: &HashMap<String, String>,
+) -> Result<GatewayRequestHeaders, String> {
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let approval_ticket = match get("x-aether-approval-ticket") {
+        Some(raw) => Some(decode_approval_ticket_header(&raw)?),
+        None => None,
+    };
+    let hop_count = match get("x-aether-hop-count") {
+        Some(raw) => raw
+            .parse::<u8>()
+            .map_err(|_| format!("invalid x-aether-hop-count header: '{raw}'"))?,
+        None => 0,
+    };
+    Ok(GatewayRequestHeaders {
+        caller_agent: get("x-aether-caller-agent"),
+        trace_id: get("x-aether-trace-id"),
+        request_id: get("x-aether-request-id"),
+        hop_count: Some(hop_count),
+        approval_ticket,
+    })
+}
+
+fn stable_request_id(agent_id: &str, trace_id: &str, body: &str) -> String {
+    format!("req_{}", short_id(&format!("{agent_id}:{trace_id}:{body}")))
+}
+
+fn stable_trace_id(agent_id: &str, body: &str) -> String {
+    format!("trace_{}", short_id(&format!("{agent_id}:{body}")))
+}
+
+fn is_canonical_hitl_code(code: i64) -> bool {
+    (-32011..=-32005).contains(&code)
+}
+
+fn jsonrpc_error_body(code: i64, message: impl Into<String>) -> String {
+    serde_json::to_string(&JsonRpcResponse::err(Value::Null, code, message.into()))
+        .unwrap_or_default()
+}
+
+fn canonical_body_or_error(
+    body: &str,
+    fallback_code: i64,
+    fallback_message: &str,
+) -> (String, bool) {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_i64);
+    if parsed.as_ref().is_some_and(|v| v.get("error").is_some())
+        && body.trim_start().starts_with('{')
+    {
+        if code.is_some_and(is_canonical_hitl_code) {
+            return (body.to_string(), true);
+        }
+        return (jsonrpc_error_body(fallback_code, fallback_message), false);
+    }
+    (jsonrpc_error_body(fallback_code, fallback_message), false)
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, CoreError> {
@@ -524,8 +636,33 @@ async fn handle_local_rpc_http(
 ) -> Result<(), CoreError> {
     let body_str = String::from_utf8_lossy(&req.body).to_string();
     let wants_stream = is_streaming_rpc(&body_str);
-    let caller_agent = req.headers.get("x-aether-caller-agent").map(String::as_str);
-    let trace_id = req.headers.get("x-aether-trace-id").map(String::as_str);
+    let parsed_headers = match parse_gateway_hitl_headers(&req.headers) {
+        Ok(h) => h,
+        Err(e) => {
+            let err_body = jsonrpc_error_body(
+                HitlErrorCode::ApprovalBypassRejected.code(),
+                format!("invalid HITL approval header: {e}"),
+            );
+            return write_http_response(
+                stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                err_body.as_bytes(),
+            )
+            .await;
+        }
+    };
+    let trace_id = parsed_headers
+        .trace_id
+        .clone()
+        .unwrap_or_else(|| stable_trace_id(agent_id, &body_str));
+    let request_id = parsed_headers
+        .request_id
+        .clone()
+        .unwrap_or_else(|| stable_request_id(agent_id, &trace_id, &body_str));
+    let hop_count = parsed_headers.hop_count.unwrap_or(0);
+    let caller_agent = parsed_headers.caller_agent.clone();
+    let approval_ticket = parsed_headers.approval_ticket.clone();
 
     if wants_stream {
         let head = "HTTP/1.1 200 OK\r\n\
@@ -538,21 +675,21 @@ async fn handle_local_rpc_http(
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let svc_c = Arc::clone(&svc);
         let aid = agent_id.to_string();
-        let caller = caller_agent.map(ToString::to_string);
-        let trace = trace_id.map(ToString::to_string);
-        let exec_task = tokio::spawn(async move {
-            svc_c
-                .handle_local_a2a_rpc(
-                    &aid,
-                    &body_str,
-                    "local",
-                    caller.as_deref(),
-                    trace.as_deref(),
-                    0,
-                    Some(tx),
-                )
-                .await
-        });
+        let req_v2 = AgentRpcRequestV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id,
+            agent_id: aid.clone(),
+            jsonrpc_body: body_str,
+            caller_peer: "local".to_string(),
+            caller_agent,
+            caller_kind: CallerKind::LocalUser,
+            trace_id,
+            hop_count,
+            approval_ticket,
+            peer_supports_v2: true,
+        };
+        let exec_task =
+            tokio::spawn(async move { svc_c.authorize_and_execute_v2(req_v2, Some(tx)).await });
 
         while let Some(ev) = rx.recv().await {
             let frame = format!("data: {ev}\n\n");
@@ -565,22 +702,25 @@ async fn handle_local_rpc_http(
         return Ok(());
     }
 
-    let resp_json = svc
-        .handle_local_a2a_rpc(
-            agent_id,
-            &body_str,
-            "local",
-            caller_agent,
-            trace_id,
-            0,
-            None,
-        )
-        .await;
+    let req_v2 = AgentRpcRequestV2 {
+        protocol_version: AGENT_RPC_V2_VERSION,
+        request_id,
+        agent_id: agent_id.to_string(),
+        jsonrpc_body: body_str,
+        caller_peer: "local".to_string(),
+        caller_agent,
+        caller_kind: CallerKind::LocalUser,
+        trace_id,
+        hop_count,
+        approval_ticket,
+        peer_supports_v2: true,
+    };
+    let resp = svc.authorize_and_execute_v2(req_v2, None).await;
     write_http_response(
         stream,
         "200 OK",
         "application/json; charset=utf-8",
-        resp_json.as_bytes(),
+        resp.jsonrpc_body.as_bytes(),
     )
     .await
 }
@@ -594,8 +734,33 @@ async fn handle_remote_rpc_http(
 ) -> Result<(), CoreError> {
     let body_str = String::from_utf8_lossy(&req.body).to_string();
     let wants_stream = is_streaming_rpc(&body_str);
-    let caller_agent = req.headers.get("x-aether-caller-agent").cloned();
-    let trace_id = req.headers.get("x-aether-trace-id").cloned();
+    let parsed_headers = match parse_gateway_hitl_headers(&req.headers) {
+        Ok(h) => h,
+        Err(e) => {
+            let err_body = jsonrpc_error_body(
+                HitlErrorCode::ApprovalBypassRejected.code(),
+                format!("invalid HITL approval header: {e}"),
+            );
+            return write_http_response(
+                stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                err_body.as_bytes(),
+            )
+            .await;
+        }
+    };
+    let trace_id = parsed_headers
+        .trace_id
+        .clone()
+        .unwrap_or_else(|| stable_trace_id(agent_id, &body_str));
+    let request_id = parsed_headers
+        .request_id
+        .clone()
+        .unwrap_or_else(|| stable_request_id(agent_id, &trace_id, &body_str));
+    let hop_count = parsed_headers.hop_count.unwrap_or(0);
+    let caller_agent = parsed_headers.caller_agent.clone();
+    let approval_ticket = parsed_headers.approval_ticket.clone();
 
     if wants_stream {
         let head = "HTTP/1.1 200 OK\r\n\
@@ -610,21 +775,28 @@ async fn handle_remote_rpc_http(
         let peer_s = peer_ref.to_string();
         let agent_s = agent_id.to_string();
         let body_c = body_str.clone();
+        let trace_c = trace_id.clone();
+        let request_c = request_id.clone();
+        let caller_c = caller_agent.clone();
+        let ticket_c = approval_ticket.clone();
         let worker = tokio::spawn(async move {
             if let Err(e) = svc_c
-                .call_remote_agent_stream(
+                .call_remote_agent_stream_v2_with_request_id(
                     &peer_s,
                     &agent_s,
                     body_c,
-                    caller_agent,
-                    trace_id,
-                    0,
+                    caller_c,
+                    Some(trace_c),
+                    hop_count,
+                    ticket_c,
+                    true,
+                    Some(request_c),
                     tx.clone(),
                 )
                 .await
             {
                 let _ = tx.send(AgentStreamFrame::Error {
-                    message: e.to_string(),
+                    message: jsonrpc_error_body(-32020, e.to_string()),
                 });
             }
         });
@@ -640,9 +812,8 @@ async fn handle_remote_rpc_http(
                 }
                 AgentStreamFrame::End => break,
                 AgentStreamFrame::Error { message } => {
-                    let err_json =
-                        serde_json::to_string(&JsonRpcResponse::err(Value::Null, -32020, message))
-                            .unwrap_or_default();
+                    let (err_json, _) =
+                        canonical_body_or_error(&message, -32020, "remote agent RPC error");
                     let _ = stream
                         .write_all(format!("data: {err_json}\n\n").as_bytes())
                         .await;
@@ -656,7 +827,17 @@ async fn handle_remote_rpc_http(
     }
 
     match svc
-        .call_remote_agent_rpc(peer_ref, agent_id, body_str, caller_agent, trace_id, 0)
+        .call_remote_agent_rpc_v2_with_request_id(
+            peer_ref,
+            agent_id,
+            body_str,
+            caller_agent,
+            Some(trace_id),
+            hop_count,
+            approval_ticket,
+            true,
+            Some(request_id),
+        )
         .await
     {
         Ok(resp) if resp.ok => {
@@ -669,25 +850,25 @@ async fn handle_remote_rpc_http(
             .await
         }
         Ok(resp) => {
-            let err_body = serde_json::to_string(&JsonRpcResponse::err(
-                Value::Null,
-                -32020,
-                resp.error
-                    .unwrap_or_else(|| "remote agent RPC error".into()),
-            ))
-            .unwrap_or_default();
+            let (err_body, is_canonical) = canonical_body_or_error(
+                &resp.jsonrpc_body,
+                resp.error_code.unwrap_or(-32020),
+                resp.error.as_deref().unwrap_or("remote agent RPC error"),
+            );
             write_http_response(
                 stream,
-                "502 Bad Gateway",
+                if is_canonical {
+                    "200 OK"
+                } else {
+                    "502 Bad Gateway"
+                },
                 "application/json; charset=utf-8",
                 err_body.as_bytes(),
             )
             .await
         }
         Err(e) => {
-            let err_body =
-                serde_json::to_string(&JsonRpcResponse::err(Value::Null, -32020, e.to_string()))
-                    .unwrap_or_default();
+            let err_body = jsonrpc_error_body(-32020, e.to_string());
             write_http_response(
                 stream,
                 "502 Bad Gateway",
@@ -838,12 +1019,37 @@ pub async fn gateway_get_json(
     serde_json::from_str(&text).map_err(|e| CoreError::Tunnel(format!("parse gateway JSON: {e}")))
 }
 
-/// Send an authenticated POST request with raw JSON body to the local A2A Hub Gateway.
-pub async fn gateway_post_raw(
+fn apply_gateway_hitl_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &GatewayRequestHeaders,
+) -> Result<reqwest::RequestBuilder, CoreError> {
+    if let Some(ca) = &headers.caller_agent {
+        req = req.header("X-Aether-Caller-Agent", ca);
+    }
+    if let Some(trace) = &headers.trace_id {
+        req = req.header("X-Aether-Trace-Id", trace);
+    }
+    if let Some(request_id) = &headers.request_id {
+        req = req.header("X-Aether-Request-Id", request_id);
+    }
+    if let Some(hop) = headers.hop_count {
+        req = req.header("X-Aether-Hop-Count", hop.to_string());
+    }
+    if let Some(ticket) = &headers.approval_ticket {
+        let encoded = encode_approval_ticket_header(ticket)
+            .map_err(|e| CoreError::Tunnel(format!("encode approval ticket header: {e}")))?;
+        req = req.header("X-Aether-Approval-Ticket", encoded);
+    }
+    Ok(req)
+}
+
+/// Send an authenticated POST request with raw JSON body and HITL v2 headers to the local
+/// A2A Hub Gateway.
+pub async fn gateway_post_raw_with_headers(
     desc: &AgentHubDescriptor,
     route: &str,
     json_body: String,
-    caller_agent: Option<&str>,
+    headers: &GatewayRequestHeaders,
     timeout: Duration,
 ) -> Result<String, CoreError> {
     let client = build_loopback_http_client(timeout)?;
@@ -852,14 +1058,12 @@ pub async fn gateway_post_raw(
         desc.base_url.trim_end_matches('/'),
         route.trim_start_matches('/')
     );
-    let mut req = client
+    let req = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", desc.auth_token))
         .header("Content-Type", "application/json")
         .body(json_body);
-    if let Some(ca) = caller_agent {
-        req = req.header("X-Aether-Caller-Agent", ca);
-    }
+    let req = apply_gateway_hitl_headers(req, headers)?;
     let resp = req
         .send()
         .await
@@ -877,12 +1081,28 @@ pub async fn gateway_post_raw(
     Ok(text)
 }
 
-/// Send an authenticated streaming A2A POST request (`text/event-stream`) and forward each `data:` payload.
-pub async fn gateway_post_sse(
+/// Send an authenticated POST request with raw JSON body to the local A2A Hub Gateway.
+pub async fn gateway_post_raw(
     desc: &AgentHubDescriptor,
     route: &str,
     json_body: String,
     caller_agent: Option<&str>,
+    timeout: Duration,
+) -> Result<String, CoreError> {
+    let headers = GatewayRequestHeaders {
+        caller_agent: caller_agent.map(ToString::to_string),
+        ..Default::default()
+    };
+    gateway_post_raw_with_headers(desc, route, json_body, &headers, timeout).await
+}
+
+/// Send an authenticated streaming A2A POST request (`text/event-stream`) with HITL v2 headers and
+/// forward each `data:` payload.
+pub async fn gateway_post_sse_with_headers(
+    desc: &AgentHubDescriptor,
+    route: &str,
+    json_body: String,
+    headers: &GatewayRequestHeaders,
     timeout: Duration,
     mut on_event: impl FnMut(&str),
 ) -> Result<String, CoreError> {
@@ -892,15 +1112,13 @@ pub async fn gateway_post_sse(
         desc.base_url.trim_end_matches('/'),
         route.trim_start_matches('/')
     );
-    let mut req = client
+    let req = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", desc.auth_token))
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
         .body(json_body);
-    if let Some(ca) = caller_agent {
-        req = req.header("X-Aether-Caller-Agent", ca);
-    }
+    let req = apply_gateway_hitl_headers(req, headers)?;
     let mut resp = req
         .send()
         .await
@@ -933,6 +1151,22 @@ pub async fn gateway_post_sse(
         }
     }
     Ok(last)
+}
+
+/// Send an authenticated streaming A2A POST request (`text/event-stream`) and forward each `data:` payload.
+pub async fn gateway_post_sse(
+    desc: &AgentHubDescriptor,
+    route: &str,
+    json_body: String,
+    caller_agent: Option<&str>,
+    timeout: Duration,
+    on_event: impl FnMut(&str),
+) -> Result<String, CoreError> {
+    let headers = GatewayRequestHeaders {
+        caller_agent: caller_agent.map(ToString::to_string),
+        ..Default::default()
+    };
+    gateway_post_sse_with_headers(desc, route, json_body, &headers, timeout, on_event).await
 }
 
 /// Stage a local file on the running A2A Hub Gateway and return `(artifact_id, uri, size_bytes, blake3_hex)`.
@@ -974,4 +1208,30 @@ pub async fn gateway_stage_file(
     let size = val["size_bytes"].as_u64().unwrap_or(0);
     let hash = val["blake3_hex"].as_str().unwrap_or("").to_string();
     Ok((id, uri, size, hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_hop_count_header_is_rejected_instead_of_defaulting_to_zero() {
+        let mut headers = HashMap::new();
+        let ok_absent = parse_gateway_hitl_headers(&headers).expect("absent hop_count defaults 0");
+        assert_eq!(ok_absent.hop_count, Some(0));
+
+        headers.insert("x-aether-hop-count".to_string(), "3".to_string());
+        let ok_valid = parse_gateway_hitl_headers(&headers).expect("valid hop_count");
+        assert_eq!(ok_valid.hop_count, Some(3));
+
+        for bad in ["abc", "-1", "256", "999"] {
+            headers.insert("x-aether-hop-count".to_string(), bad.to_string());
+            let err = parse_gateway_hitl_headers(&headers)
+                .expect_err("invalid hop_count must be rejected");
+            assert!(
+                err.contains("x-aether-hop-count"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+    }
 }

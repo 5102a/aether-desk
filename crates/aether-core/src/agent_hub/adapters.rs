@@ -48,6 +48,15 @@ pub struct AgentExecOverrides {
     pub reasoning_effort: Option<String>,
 }
 
+/// Forwarded caller/trace context for `LocalAgentAdapter::A2aHttp` upstream requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct A2aHttpProxyContext {
+    pub caller_peer: String,
+    pub trace_id: String,
+    pub hop_count: u8,
+    pub request_id: String,
+}
+
 impl AgentExecOverrides {
     /// Safely extract validated `model` and `reasoningEffort` overrides from A2A metadata.
     pub fn from_metadata(meta: Option<&Value>) -> Self {
@@ -350,9 +359,29 @@ pub async fn execute_cli_agent(
     prompt: &str,
     overrides: &AgentExecOverrides,
     timeout: Duration,
-    mut cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
     chunk_tx: mpsc::UnboundedSender<String>,
 ) -> Result<AdapterExecResult, CoreError> {
+    execute_cli_agent_approved(cfg, prompt, overrides, timeout, cancel_rx, chunk_tx, false).await
+}
+
+/// Execute a local CLI agent with an explicit HITL approval decision.
+/// Dangerous CLI auto-approval flags are injected only when `approval_granted` is true, and
+/// `extra_args` are always screened for forbidden bypass flags before spawning any child process.
+pub async fn execute_cli_agent_approved(
+    cfg: &LocalAgentConfig,
+    prompt: &str,
+    overrides: &AgentExecOverrides,
+    timeout: Duration,
+    mut cancel_rx: watch::Receiver<bool>,
+    chunk_tx: mpsc::UnboundedSender<String>,
+    approval_granted: bool,
+) -> Result<AdapterExecResult, CoreError> {
+    if let Some(flag) = crate::agent_hub::approval::detect_forbidden_bypass_flag(&cfg.extra_args) {
+        return Err(CoreError::PermissionDenied(format!(
+            "forbidden CLI approval bypass flag rejected: {flag}"
+        )));
+    }
     let binary = resolve_agent_binary(cfg.adapter, &cfg.executable).ok_or_else(|| {
         CoreError::Tunnel(format!(
             "local agent '{}' ({}) executable not found",
@@ -367,7 +396,13 @@ pub async fn execute_cli_agent(
         Some(expand_tilde(&cfg.default_cwd))
     };
 
-    let (args, pipe_prompt_stdin) = build_adapter_args(cfg, prompt, cwd_path.as_deref(), overrides);
+    let (args, pipe_prompt_stdin) = build_adapter_args_with_approval(
+        cfg,
+        prompt,
+        cwd_path.as_deref(),
+        overrides,
+        approval_granted,
+    );
     let mut cmd = build_spawn_command(&binary, &args, cwd_path.as_deref());
     let mut child = cmd.spawn().map_err(|e| {
         CoreError::Tunnel(format!(
@@ -503,6 +538,25 @@ pub async fn proxy_http_a2a(
     timeout: Duration,
     stream_tx: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<String, CoreError> {
+    proxy_http_a2a_with_context(
+        cfg,
+        rpc_body,
+        timeout,
+        stream_tx,
+        &A2aHttpProxyContext::default(),
+    )
+    .await
+}
+
+/// Forward a raw A2A JSON-RPC 2.0 request to an upstream HTTP A2A server with caller/trace
+/// propagation headers so upstream agents can enforce their own HITL and ownership checks.
+pub async fn proxy_http_a2a_with_context(
+    cfg: &LocalAgentConfig,
+    rpc_body: &str,
+    timeout: Duration,
+    stream_tx: Option<mpsc::UnboundedSender<String>>,
+    ctx: &A2aHttpProxyContext,
+) -> Result<String, CoreError> {
     let url = cfg.endpoint_url.trim();
     if url.is_empty() {
         return Err(CoreError::Tunnel(format!(
@@ -532,6 +586,16 @@ pub async fn proxy_http_a2a(
         .body(rpc_body.to_string());
     if !cfg.auth_token.trim().is_empty() {
         req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
+    }
+    if !ctx.caller_peer.trim().is_empty() {
+        req = req.header("X-Aether-Caller-Peer", ctx.caller_peer.trim());
+    }
+    if !ctx.trace_id.trim().is_empty() {
+        req = req.header("X-Aether-Trace-Id", ctx.trace_id.trim());
+    }
+    req = req.header("X-Aether-Hop-Count", ctx.hop_count.to_string());
+    if !ctx.request_id.trim().is_empty() {
+        req = req.header("X-Aether-Request-Id", ctx.request_id.trim());
     }
 
     let mut resp = req
@@ -582,11 +646,22 @@ pub async fn proxy_http_a2a(
     Ok(body)
 }
 
+#[cfg(test)]
 fn build_adapter_args(
     cfg: &LocalAgentConfig,
     prompt: &str,
     cwd: Option<&Path>,
     overrides: &AgentExecOverrides,
+) -> (Vec<String>, bool) {
+    build_adapter_args_with_approval(cfg, prompt, cwd, overrides, false)
+}
+
+fn build_adapter_args_with_approval(
+    cfg: &LocalAgentConfig,
+    prompt: &str,
+    cwd: Option<&Path>,
+    overrides: &AgentExecOverrides,
+    approval_granted: bool,
 ) -> (Vec<String>, bool) {
     let effective_model = overrides
         .model
@@ -643,7 +718,7 @@ fn build_adapter_args(
                 args.push("--effort".to_string());
                 args.push(claude_effort.to_string());
             }
-            if cfg.auto_approve && !cfg.extra_args.iter().any(|a| a.contains("permission")) {
+            if approval_granted && !cfg.extra_args.iter().any(|a| a.contains("permission")) {
                 args.push("--permission-mode".to_string());
                 args.push("acceptEdits".to_string());
             }
@@ -663,7 +738,7 @@ fn build_adapter_args(
                 args.push("--effort".to_string());
                 args.push(effort.to_string());
             }
-            if cfg.auto_approve {
+            if approval_granted {
                 if !cfg.extra_args.iter().any(|a| a == "--mode") {
                     args.push("--mode".to_string());
                     args.push("auto".to_string());
@@ -1093,7 +1168,61 @@ mod tests {
         assert!(!aargs.contains(&"--print".to_string()));
         assert!(aargs.contains(&"--output-format".to_string()));
         assert!(aargs.contains(&"stream-json".to_string()));
-        assert!(aargs.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!aargs.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!aargs.contains(&"auto".to_string()));
+        assert!(!cargs.contains(&"acceptEdits".to_string()));
+    }
+
+    #[test]
+    fn approval_grant_gates_dangerous_cli_flags_and_auto_approve_cannot_bypass() {
+        let none = AgentExecOverrides::default();
+        let mut agy = LocalAgentConfig::preset_agy();
+        agy.auto_approve = true;
+        let (ungranted, _) = build_adapter_args_with_approval(&agy, "task", None, &none, false);
+        assert!(!ungranted.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!ungranted.contains(&"auto".to_string()));
+        let (granted, _) = build_adapter_args_with_approval(&agy, "task", None, &none, true);
+        assert!(granted.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(granted.contains(&"auto".to_string()));
+
+        let mut claude = LocalAgentConfig::preset_claude();
+        claude.auto_approve = true;
+        let (ungranted, _) = build_adapter_args_with_approval(&claude, "task", None, &none, false);
+        assert!(!ungranted.contains(&"acceptEdits".to_string()));
+        let (granted, _) = build_adapter_args_with_approval(&claude, "task", None, &none, true);
+        assert!(granted.contains(&"--permission-mode".to_string()));
+        assert!(granted.contains(&"acceptEdits".to_string()));
+    }
+
+    #[tokio::test]
+    async fn forbidden_bypass_flags_in_extra_args_are_rejected_before_spawn() {
+        let bypass_args: &[&[&str]] = &[
+            &["--dangerously-skip-permissions"],
+            &["--mode", "auto"],
+            &["--mode=bypassPermissions"],
+            &["--permission-mode", "acceptEdits"],
+            &["--permission-mode=bypassPermissions"],
+        ];
+        for args in bypass_args {
+            let mut cfg = LocalAgentConfig::preset_agy();
+            cfg.extra_args = args.iter().map(|s| s.to_string()).collect();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let res = execute_cli_agent_approved(
+                &cfg,
+                "hello",
+                &AgentExecOverrides::default(),
+                Duration::from_secs(1),
+                cancel_rx,
+                tx,
+                true,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(CoreError::PermissionDenied(_))),
+                "bypass flags {args:?} must be rejected before spawning: {res:?}"
+            );
+        }
     }
 
     #[test]

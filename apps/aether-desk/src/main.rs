@@ -1578,16 +1578,17 @@ impl AetherDeskApp {
                         }
                     });
                     let final_json = hub
-                        .handle_local_a2a_rpc(
+                        .handle_local_a2a_rpc_v2(
                             &agent_id,
                             &rpc_body,
-                            "local",
                             Some("aether-desk-gui"),
                             None,
                             0,
+                            None,
                             Some(tx),
                         )
-                        .await;
+                        .await
+                        .jsonrpc_body;
                     let _ = pump.await;
                     let summary = extract_a2a_text(&final_json).unwrap_or(final_json);
                     let _ = proxy.send_event(AppEvent::AgentTaskFinished {

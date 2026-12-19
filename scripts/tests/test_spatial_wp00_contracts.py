@@ -60,6 +60,7 @@ AGENT_HUB_FFI = (
 )
 AUDIT_RS = ROOT / "crates" / "aether-core" / "src" / "audit.rs"
 AGENT_HUB_MOD = ROOT / "crates" / "aether-core" / "src" / "agent_hub" / "mod.rs"
+APPROVAL_RS = ROOT / "crates" / "aether-core" / "src" / "agent_hub" / "approval.rs"
 PROTOCOL_LIB = ROOT / "crates" / "aether-protocol" / "src" / "lib.rs"
 PROTOCOL_TUNNEL = ROOT / "crates" / "aether-protocol" / "src" / "tunnel.rs"
 PROTOCOL_WIRE = ROOT / "crates" / "aether-protocol" / "src" / "wire.rs"
@@ -267,7 +268,7 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn("OS 级自动化", self.doc)
         self.assertIn("AAP", self.doc)
 
-    def test_hitl_is_still_planned_not_implemented_in_source(self) -> None:
+    def test_hitl_t1_implemented_while_ffi_v2_remains_pending(self) -> None:
         reservations = self.snapshot["planned_reservations"]
         self.assertEqual(reservations["status"], "planned_not_implemented")
         self.assertEqual(set(reservations["tunnel_stream_kinds"]), {"0x1B", "0x1C", "0x1D"})
@@ -277,15 +278,21 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         )
         tunnel = read_text(PROTOCOL_TUNNEL)
         self.assertIn("AgentArtifactFetch = 0x1A", tunnel)
-        self.assertNotIn("ApprovalRequest", tunnel)
+        self.assertIn("ApprovalRequest = 0x1B", tunnel)
+        self.assertIn("ApprovalDecision = 0x1C", tunnel)
+        self.assertIn("ApprovalStatus = 0x1D", tunnel)
+        approval = read_text(APPROVAL_RS)
+        self.assertIn("pub struct ApprovalGate", approval)
         ffi = read_text(AGENT_HUB_FFI)
         self.assertIn("fn on_agent_rpc(", ffi)
         self.assertNotIn("fn on_agent_rpc_v2", ffi)
-        self.assertIn("auto_approve: true", ffi)
+        self.assertIn("auto_approve: false", ffi)
+        self.assertNotIn("auto_approve: true", ffi)
         self.assertIn("audit_logger", read_text(AGENT_HUB_MOD))
         audit = read_text(AUDIT_RS)
-        self.assertIn("jsonl.prev", audit)
-        self.assertNotIn("canonical_args_sha256", audit)
+        self.assertIn("prev_hash", audit)
+        self.assertIn("manifest.json", audit)
+        self.assertIn("canonical_args_sha256", audit)
         self.assertIn("spawn_blocking", ffi)
         self.assertIn("-32010", ffi)
         hitl = read_text(HITL_T0)

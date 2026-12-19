@@ -149,7 +149,10 @@
       "AgentCatalog": "0x17",
       "AgentRpc": "0x18",
       "AgentRpcStream": "0x19",
-      "AgentArtifactFetch": "0x1A"
+      "AgentArtifactFetch": "0x1A",
+      "ApprovalRequest": "0x1B",
+      "ApprovalDecision": "0x1C",
+      "ApprovalStatus": "0x1D"
     }
   },
   "android_sdk": {

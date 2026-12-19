@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -125,11 +126,17 @@ class SdkContractGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = make_fixture(pathlib.Path(tmp))
             tunnel_rs = root / "crates/aether-protocol/src/tunnel.rs"
-            text = tunnel_rs.read_text(encoding="utf-8").replace(
-                "    AgentArtifactFetch = 0x1A,\n}",
-                "    AgentArtifactFetch = 0x1A,\n    CustomCollidingStream = 0x1B,\n}",
+            original = tunnel_rs.read_text(encoding="utf-8")
+            updated, count = re.subn(
+                r"(pub\s+enum\s+TunnelStreamKind\s*\{[^}]*?)(^\})",
+                r"\1    CustomCollidingStream = 0x1B,\n\2",
+                original,
+                count=1,
+                flags=re.MULTILINE | re.DOTALL,
             )
-            tunnel_rs.write_text(text, encoding="utf-8")
+            self.assertEqual(count, 1, "expected to inject colliding variant into TunnelStreamKind")
+            self.assertIn("CustomCollidingStream = 0x1B,", updated)
+            tunnel_rs.write_text(updated, encoding="utf-8")
             proc = run_verifier(root)
             self.assertEqual(proc.returncode, 1)
             self.assertIn("reserved tag 0x1B", proc.stderr)
