@@ -1006,6 +1006,7 @@ mod tests {
 
     struct EchoHostCallback {
         ready_tx: Mutex<Option<std::sync::mpsc::Sender<Vec<String>>>>,
+        rpc_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MobileAgentHostCallback for EchoHostCallback {
@@ -1024,6 +1025,8 @@ mod tests {
         }
 
         fn on_agent_rpc(&self, agent_id: String, jsonrpc_body: String) -> String {
+            self.rpc_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             format!(
                 r#"{{"jsonrpc":"2.0","id":"1","result":{{"id":"task_mobile_1","contextId":"ctx_1","status":{{"state":"completed","message":{{"role":"agent","parts":[{{"kind":"text","text":"mobile:{agent_id}:ok ({} bytes)"}}]}},"timestamp":"0"}}}}}}"#,
                 jsonrpc_body.len()
@@ -1051,6 +1054,7 @@ mod tests {
                 .expect("unauth core");
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let rpc_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // Start with empty allowlist, then call set_allowed_peers immediately (exercises pre-acquire sync).
         let host_session = host_core
             .start_agent_hub_host(
@@ -1067,6 +1071,7 @@ mod tests {
                 }],
                 Box::new(EchoHostCallback {
                     ready_tx: Mutex::new(Some(ready_tx)),
+                    rpc_calls: Arc::clone(&rpc_calls),
                 }),
             )
             .expect("start mobile agent host");
@@ -1105,22 +1110,69 @@ mod tests {
         assert_eq!(catalog.agents.len(), 1);
         assert_eq!(catalog.agents[0].id, "spatial-assistant");
 
-        let rpc_body = r#"{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"switch to cinema"}]}}}"#;
-        let rpc_resp = client_core
+        // T2 mutating RPC (`message/send`) over v1 `AgentRpc (0x18)` must be rejected with -32011
+        // and must NOT invoke the host callback (v2 FFI approval API is scheduled for T+2).
+        let t2_rpc_body = r#"{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"switch to cinema"}]}}}"#;
+        let t2_resp = client_core
+            .call_remote_agent_rpc(
+                host_core.local_endpoint_id(),
+                direct_addr.clone(),
+                String::new(),
+                String::new(),
+                "spatial-assistant".into(),
+                t2_rpc_body.into(),
+                Some("codex".into()),
+            )
+            .expect("v1 T2 RPC framed response over QUIC");
+        let expected_bypass_code =
+            aether_core::protocol::approval::HitlErrorCode::ApprovalBypassRejected.code();
+        assert_eq!(expected_bypass_code, -32011);
+        assert!(
+            !t2_resp.ok,
+            "v1 T2 message/send must be rejected, got ok=true: {t2_resp:?}"
+        );
+        assert!(
+            t2_resp
+                .jsonrpc_body
+                .contains(&format!(r#""code":{expected_bypass_code}"#)),
+            "expected JSON-RPC error code -32011, got: {}",
+            t2_resp.jsonrpc_body
+        );
+        assert!(
+            t2_resp.error.is_some(),
+            "expected non-empty error summary on v1 rejection: {t2_resp:?}"
+        );
+        assert_eq!(
+            rpc_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "rejected v1 T2 request must not invoke host callback"
+        );
+
+        // T0 read-only RPC (`workspace.get_state`) over v1 `AgentRpc (0x18)` must complete a full
+        // QUIC -> Host -> loopback HTTP bridge -> host callback roundtrip.
+        let t0_rpc_body =
+            r#"{"jsonrpc":"2.0","id":"2","method":"workspace.get_state","params":{}}"#;
+        let t0_resp = client_core
             .call_remote_agent_rpc(
                 host_core.local_endpoint_id(),
                 direct_addr,
                 String::new(),
                 String::new(),
                 "spatial-assistant".into(),
-                rpc_body.into(),
+                t0_rpc_body.into(),
                 Some("codex".into()),
             )
-            .expect("call mobile agent RPC over QUIC");
-        assert!(rpc_resp.ok);
-        assert!(rpc_resp
-            .jsonrpc_body
-            .contains("mobile:spatial-assistant:ok"));
+            .expect("v1 T0 RPC roundtrip over QUIC");
+        assert!(
+            t0_resp.ok,
+            "T0 read-only RPC must succeed over v1: {t0_resp:?}"
+        );
+        assert!(t0_resp.jsonrpc_body.contains("mobile:spatial-assistant:ok"));
+        assert_eq!(
+            rpc_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "allowed T0 request must invoke host callback exactly once"
+        );
 
         host_session.stop();
         let _ = std::fs::remove_dir_all(&base);
@@ -1138,6 +1190,7 @@ mod tests {
             let sem = Arc::new(Semaphore::new(2));
             let cb: Arc<dyn MobileAgentHostCallback> = Arc::new(EchoHostCallback {
                 ready_tx: Mutex::new(None),
+                rpc_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             });
 
             let server = tokio::spawn(async move {

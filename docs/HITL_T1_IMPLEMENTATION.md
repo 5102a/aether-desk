@@ -95,15 +95,45 @@
 | `cargo clippy --locked -p aether-core --all-targets -- -D warnings` | `0` | 零警告零错误，6.77s（已移除 `result_large_err` allow） |
 | `cargo clippy --locked -p aether-protocol --all-targets -- -D warnings` | `0` | 零警告零错误，0.16s |
 
-## 6. 未验证项
+## 6. PR #73 CI 失败整改（HITL-T1-CI-FIX，run 50551732907）
 
-- 全量 `cargo test --workspace` 与全量 workspace `cargo clippy --all-targets -- -D warnings`（仅对 `aether-protocol` 与 `aether-core` 跑了完整单测/集成测试与 clippy；其余成员已通过 `cargo check --workspace --all-targets`）。
+承接 PR #73（分支 `feat/hitl-t1-impl`，已合并 `origin/main@eb476af`）run `50551732907` 失败，逐条修复如下：
+
+| 编号 | 失败 Job | 根因与修复位置 | 做法 | 对应验证 |
+| --- | --- | --- | --- | --- |
+| CI-1a | Fast Gate | `contracts/sdk-contract-snapshot.json:152-155` | HITL-T1 新增 `TunnelStreamKind::{ApprovalRequest=0x1B, ApprovalDecision=0x1C, ApprovalStatus=0x1D}` 未写入基线快照，触发 `verify_sdk_contracts.py --check` 3 项漂移。使用官方脚本 `python -I -B scripts/verify_sdk_contracts.py --write` 重生成快照（仅追加 3 个已冻结的预留流标签，不改动 `scripts/verify_sdk_contracts.py` 及其 `planned_reservations`）。 | `python -I -B scripts/verify_sdk_contracts.py --check`（退出码 `0`，`tunnel_tags=29`） |
+| CI-1b | Fast Gate（被前置失败掩盖） | `scripts/tests/test_sdk_contracts.py:125-144` | 负例 `test_tunnel_stream_kind_reserved_tag_collision_fails` 原先锚定 `"    AgentArtifactFetch = 0x1A,\n}"`，新增 `0x1B..=0x1D` 后替换静默失效。改为按枚举结构正则插入 `CustomCollidingStream = 0x1B,` 并显式断言 `count == 1` 与包含新变体，确保负向碰撞检查（退出码 `1`、`reserved tag 0x1B`）不再静默空跑。 | `test_sdk_contracts.SdkContractGateTests.test_tunnel_stream_kind_reserved_tag_collision_fails`（通过） |
+| CI-1c | Fast Gate（被前置失败掩盖） | `scripts/tests/test_spatial_wp00_contracts.py:63,270-310` | 原 `test_hitl_is_still_planned_not_implemented_in_source` 锁死 T+1 之前的 4 条断言（无 `ApprovalRequest`、`auto_approve: true`、`jsonl.prev`、无 `canonical_args_sha256`）。经协调器批准重命名为 `test_hitl_t1_implemented_while_ffi_v2_remains_pending`，将该 4 条更新为 T+1 正向证据（`0x1B..=0x1D`、`ApprovalGate`、`auto_approve: false`、`prev_hash`、`manifest.json`、`canonical_args_sha256`），断言总数增加且完整保留 `planned_reservations`、`fn on_agent_rpc(`、非 `on_agent_rpc_v2`、`spawn_blocking`、`-32010` 约束。未修改 `scripts/verify_sdk_contracts.py`。 | `python -I -B -m unittest discover -s scripts/tests -p "test_*contracts.py" -v`（29/29 通过，退出码 `0`） |
+| CI-2 | Build & Test ×3 OS | `crates/aether-mobile-ffi/src/agent_hub_ffi.rs:1007-1174` | `mobile_agent_host_and_client_roundtrip_over_quic` 通过 v1 `0x18 AgentRpc`（`call_remote_agent_rpc`）发送 T2 `message/send`；HITL-T1 正确拒绝非 T0 的 v1 调用（返回 `-32011 ApprovalBypassRejected`），且 `tunnel.rs:433-436` 将 JSON-RPC 错误如实透传为 `ok=false`，导致旧断言 `assert!(rpc_resp.ok)` 在三平台一致失败。按批准口径不绕过审批、不放宽 `caller_peer`、不新增 v2 FFI：为 `EchoHostCallback` 增加 `rpc_calls: Arc<AtomicUsize>`，断言 T2 `message/send` 返回 `!ok` + 精确 `-32011` + `error.is_some()` + `rpc_calls == 0`；并追加 T0 只读 `workspace.get_state` 走同一 QUIC 链路返回 `ok` + `"mobile:spatial-assistant:ok"` + `rpc_calls == 1`。 | `cargo test --locked -p aether-mobile-ffi --lib`（14 通过 / 0 失败，退出码 `0`） |
+
+> 冻结契约变更理由：`0x1B ApprovalRequest`、`0x1C ApprovalDecision`、`0x1D ApprovalStatus` 为 `docs/HITL_CONTRACT_T0.md` 预先冻结并保留的 `TunnelStreamKind` 标签，此次仅是 T+1 实现落地后的正式入快照同步（向后兼容增量，未重排或修改既有 `0x01..=0x1A` 标签）。`v2` FFI 方法（如 `on_agent_rpc_v2` / `call_agent_rpc_v2`）与 `agent_hub_ffi.rs` 注入 `audit_logger` 仍属 **T+2 范畴，当前未实现也未验证**。
+
+### 第 2 轮复验命令与真实退出码（`CARGO_BUILD_JOBS=1`，单进程串行）
+
+| 命令 | 退出码 | 关键结果 |
+| --- | --- | --- |
+| `cargo fmt --all -- --check` | `0` | 全部格式检查通过 |
+| `python -B scripts/verify.py --static-only` | `0` | `PASS [static-guards] 0 violations` |
+| `python -I -B scripts/verify_sdk_contracts.py --check` | `0` | `PASS [verify-sdk-contracts] version=0.8.4 tunnel_tags=29 c_abi=21 ffi_funcs=9` |
+| `python -I -B scripts/verify_design_system_contracts.py --check` | `0` | `PASS [verify-design-system-contracts] schema=2.0.0 edition=final-aetherdesk-v2 files=16` |
+| `python -I -B -m unittest discover -s scripts/tests -p "test_*contracts.py" -v` | `0` | `Ran 29 tests — OK` |
+| `cargo check --workspace --all-targets` | `0` | 全 workspace 检查通过，9.99s |
+| `cargo test --locked -p aether-mobile-ffi --lib` | `0` | 14 通过 / 0 失败 / 0 忽略（含 `mobile_agent_host_and_client_roundtrip_over_quic`） |
+| `cargo test --locked -p aether-protocol -p aether-core` | `0` | 见下表（与全量 workspace 一致） |
+| `cargo test --locked --workspace` | `0` | 合计 **228 通过 / 0 失败 / 6 忽略**（`aether-c-abi` 3、`aether-core` lib 83/1 ignored + `session_recovery` 2 + `update_recovery` 1+1、`aether-desk` 7/2 ignored、`aether-desk-runtime` 10/1 ignored、`aether-host` 1、`aether-media` 9/1 ignored、`aether-mobile-ffi` 14、`aether-platform` 20、`aether-protocol` 5+4+5、`aether-renderer` 1、`aether-transport` 54/1 ignored、`aether-uniffi-bindgen` 0、`aether-viewer` 8；doc-tests 全 0 通过） |
+| `cargo clippy --locked -p aether-protocol --all-targets -- -D warnings` | `0` | 零警告零错误，4.57s |
+| `cargo clippy --locked -p aether-core --all-targets -- -D warnings` | `0` | 零警告零错误，15.42s |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | `0` | 零警告零错误，42.82s |
+
+## 7. 未验证项
+
+- **v2 FFI 方法（T+2）**：`MobileAgentHostCallback::on_agent_rpc_v2`、UniFFI `call_agent_rpc_v2` 及 `agent_hub_ffi.rs` `audit_logger` 注入均属 T+2，未实现且未验证（移动 Host 当前对 T2/T3 保持 fail-closed）。
 - `apps/desktop-tauri`（在 `Cargo.toml` 的 `workspace.exclude` 中）未修改、未编译验证，其本地 A2A 调用仍走旧 v1 入口。
-- `packages/contracts` TS 侧构建/测试未在本次运行（仅改了 `auto_approve` 默认值为 `false`）。
-- T+2：FFI/UniFFI 审批接口、Android AAR / 调试 APK、iOS 未签名构建、PICO 真机与 Spatial 联调、TS 前端审批 UI、二维码/共享链接审批流。
+- `packages/contracts` TS 侧构建/测试未在本次运行（仅在 T+1 改了 `auto_approve` 默认值为 `false`）。
+- T+2：Android AAR / 调试 APK 真机验证、iOS 未签名构建运行、PICO 真机与 Spatial 联调、TS 前端审批 UI、二维码/共享链接审批流。
 - 真实桌面/GUI/host/viewer/输入/媒体路径未运行（遵循本机黑屏红线，仅编译与单测）。
 
-## 7. 遗留风险与后续
+## 8. 遗留风险与后续
 
 1. **本地 T2 审批 UI 缺口**：`message/send`、`message/stream` 等 T2 调用在 T+1 缺少桌面审批弹窗，本地 GUI/CLI 会收到 `-32005` 挑战（`error.data.taskState = "input-required"`）；需在 T+2 接入本地审批 UI 或物理确认面板。
 2. **v1 兼容窗口**：`handle_local_a2a_rpc` 与非 v2 远端对端仅允许 T0；拒绝时已写 `agent_hub_v1_reject` 审计并正确回传 `-32011`（`0x18 ok=false`、`0x19 Error` 帧）；需与 Spatial/Android 侧约定下线窗口（建议 ≥1 minor/release）。
