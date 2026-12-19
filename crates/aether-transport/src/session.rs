@@ -153,6 +153,8 @@ pub struct TransportConfig {
     /// Adaptive FEC policy for video frames carried on P2P QUIC datagrams.
     pub fec: FecPolicy,
     /// Sender-side stale frame budget (in ms) before dropping/cancelling obsolete video frames.
+    /// `0` disables stale-frame dropping.
+    #[serde(default = "default_max_frame_age_ms")]
     pub max_frame_age_ms: u64,
     /// Bind only to `127.0.0.1:0` (useful for local loopback integration tests and dev smoke checks).
     pub bind_loopback_only: bool,
@@ -167,6 +169,10 @@ pub struct TransportConfig {
     pub legacy_v1_alpn_only: bool,
 }
 
+const fn default_max_frame_age_ms() -> u64 {
+    25
+}
+
 impl Default for TransportConfig {
     fn default() -> Self {
         Self {
@@ -178,7 +184,7 @@ impl Default for TransportConfig {
             use_default_public_relays: true,
             allowed_peer_ids: Vec::new(),
             fec: FecPolicy::adaptive_low_overhead(),
-            max_frame_age_ms: 25,
+            max_frame_age_ms: default_max_frame_age_ms(),
             bind_loopback_only: false,
             respect_env_proxy: false,
             legacy_v1_alpn_only: false,
@@ -253,7 +259,7 @@ impl TransportConfig {
             use_default_public_relays: false,
             allowed_peer_ids: Vec::new(),
             fec: FecPolicy::adaptive_low_overhead(),
-            max_frame_age_ms: 25,
+            max_frame_age_ms: default_max_frame_age_ms(),
             bind_loopback_only: true,
             respect_env_proxy: false,
             legacy_v1_alpn_only: false,
@@ -396,5 +402,39 @@ mod tests {
         cfg.allowed_peer_ids.push("AbCdEf1234".to_string());
         assert!(verify_peer_allowed(&cfg, "abcdef1234").is_ok());
         assert!(verify_peer_allowed(&cfg, "other-peer").is_err());
+    }
+
+    #[test]
+    fn max_frame_age_defaults_to_25_ms_and_explicit_zero_disables_stale_drop() {
+        assert_eq!(TransportConfig::default().max_frame_age_ms, 25);
+        assert_eq!(TransportConfig::loopback().max_frame_age_ms, 25);
+        assert_eq!(default_max_frame_age_ms(), 25);
+
+        #[derive(serde::Deserialize)]
+        struct PartialFrameAgeConfig {
+            #[serde(default = "default_max_frame_age_ms")]
+            max_frame_age_ms: u64,
+        }
+
+        use serde::de::value::{Error as DeError, MapDeserializer};
+        use serde::Deserialize;
+
+        let missing = PartialFrameAgeConfig::deserialize(MapDeserializer::<_, DeError>::new(
+            std::iter::empty::<(&str, u64)>(),
+        ))
+        .expect("decode config");
+        assert_eq!(missing.max_frame_age_ms, 25);
+
+        let disabled = PartialFrameAgeConfig::deserialize(MapDeserializer::<_, DeError>::new(
+            [("max_frame_age_ms", 0u64)].into_iter(),
+        ))
+        .expect("decode zero budget");
+        assert_eq!(disabled.max_frame_age_ms, 0);
+
+        let custom = PartialFrameAgeConfig::deserialize(MapDeserializer::<_, DeError>::new(
+            [("max_frame_age_ms", 80u64)].into_iter(),
+        ))
+        .expect("decode custom budget");
+        assert_eq!(custom.max_frame_age_ms, 80);
     }
 }

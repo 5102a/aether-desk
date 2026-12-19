@@ -35,7 +35,7 @@ pub enum AppEvent {
     ViewerDisplaysUpdated(Vec<DisplayDescriptor>),
     ViewerHostNotice(u8, String),
     ViewerDisconnected(String),
-    ViewerReconnectTick,
+    ViewerReconnectTick(u64),
     HostOnlineProbeResult {
         id: String,
         online: bool,
@@ -46,7 +46,7 @@ pub enum AppEvent {
     },
     TunnelConnected(TunnelConnectedInfo),
     TunnelDisconnected(String),
-    TunnelReconnectTick,
+    TunnelReconnectTick(u64),
     TunnelForwardAdded(GuiForwardEntry),
     TunnelForwardRemoved(u64),
     TunnelForwardError(String),

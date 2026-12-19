@@ -46,6 +46,9 @@ use aether_core::transport::iroh_backend::AetherEndpoint;
 use aether_core::transport::SecretKey;
 use aether_core::updater::UpdateRelaunchMode;
 use aether_core::version::GIT_SHA;
+use aether_desk_runtime::reconnect::{
+    tunnel_reconnect_delay, viewer_reconnect_delay, ReconnectGate,
+};
 use aether_renderer::{DisplayScaleMode, SecondarySurface, WindowPresenter};
 use backend::{
     spawn_desktop_file_drop_upload, spawn_saved_hosts_online_probe, start_host_service,
@@ -408,6 +411,7 @@ pub(crate) struct AetherDeskApp {
     pub(crate) viewer_connecting_target: Option<String>,
     pub(crate) viewer_last_target: Option<(String, String, String)>,
     pub(crate) viewer_reconnect_attempt: u32,
+    pub(crate) viewer_reconnect_gate: ReconnectGate,
     pub(crate) viewer_reconnect_reason: Option<String>,
     pub(crate) viewer_user_disconnected: bool,
     pub(crate) viewer_session_info: Option<ViewerSessionInfo>,
@@ -451,6 +455,7 @@ pub(crate) struct AetherDeskApp {
     pub(crate) tunnel_last_target: Option<(String, String, String)>,
     pub(crate) tunnel_saved_forwards: Vec<TunnelWorkspaceCmd>,
     pub(crate) tunnel_reconnect_attempt: u32,
+    pub(crate) tunnel_reconnect_gate: ReconnectGate,
     pub(crate) tunnel_user_disconnected: bool,
     pub(crate) tunnel_info: Option<TunnelConnectedInfo>,
     pub(crate) tunnel_forwards: Vec<GuiForwardEntry>,
@@ -640,6 +645,7 @@ impl AetherDeskApp {
             viewer_connecting_target: None,
             viewer_last_target: None,
             viewer_reconnect_attempt: 0,
+            viewer_reconnect_gate: ReconnectGate::new(),
             viewer_reconnect_reason: None,
             viewer_user_disconnected: false,
             viewer_session_info: None,
@@ -677,6 +683,7 @@ impl AetherDeskApp {
             tunnel_last_target: None,
             tunnel_saved_forwards: Vec::new(),
             tunnel_reconnect_attempt: 0,
+            tunnel_reconnect_gate: ReconnectGate::new(),
             tunnel_user_disconnected: false,
             tunnel_info: None,
             tunnel_forwards: Vec::new(),
@@ -1687,7 +1694,8 @@ impl AetherDeskApp {
         label: String,
         direct_addr: String,
         is_reconnect: bool,
-    ) {
+    ) -> bool {
+        self.viewer_reconnect_gate.invalidate();
         if let Some(handle) = self.viewer_handle.take() {
             for ev in self.held_keys.drain_release_events() {
                 let _ = handle.reliable_tx.send(ev);
@@ -1703,7 +1711,7 @@ impl AetherDeskApp {
             Ok(ep) => Some(ep),
             Err(e) => {
                 self.set_toast(format!("初始化网络端点失败：{e}"), true);
-                return;
+                return false;
             }
         };
 
@@ -1765,15 +1773,18 @@ impl AetherDeskApp {
                     ));
                 }
                 self.update_window_title();
+                true
             }
             Err(e) => {
                 self.set_toast(format!("{e}"), true);
+                false
             }
         }
     }
 
     fn disconnect_viewer(&mut self) {
         self.viewer_user_disconnected = true;
+        self.viewer_reconnect_gate.invalidate();
         self.viewer_reconnect_attempt = 0;
         self.viewer_reconnect_reason = None;
         self.viewer_host_notice = None;
@@ -1819,6 +1830,9 @@ impl AetherDeskApp {
     }
 
     fn schedule_viewer_reconnect(&mut self, reason: String) {
+        if self.viewer_reconnect_gate.is_pending() {
+            return;
+        }
         if let Some(handle) = self.viewer_handle.take() {
             for ev in self.held_keys.drain_release_events() {
                 let _ = handle.reliable_tx.send(ev);
@@ -1838,17 +1852,12 @@ impl AetherDeskApp {
         }
         self.viewer_reconnect_attempt = self.viewer_reconnect_attempt.saturating_add(1);
         self.viewer_reconnect_reason = Some(reason);
-        let delay_secs = match self.viewer_reconnect_attempt {
-            1 => 1,
-            2 => 2,
-            3 => 4,
-            4 => 6,
-            _ => 10,
-        };
+        let delay = viewer_reconnect_delay(self.viewer_reconnect_attempt);
+        let generation = self.viewer_reconnect_gate.schedule();
         let proxy = self.proxy.clone();
         self.rt_handle.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            let _ = proxy.send_event(AppEvent::ViewerReconnectTick);
+            tokio::time::sleep(delay).await;
+            let _ = proxy.send_event(AppEvent::ViewerReconnectTick(generation));
         });
         self.update_window_title();
         self.request_redraw();
@@ -1864,7 +1873,8 @@ impl AetherDeskApp {
         label: String,
         direct_addr: String,
         is_reconnect: bool,
-    ) {
+    ) -> bool {
+        self.tunnel_reconnect_gate.invalidate();
         if let Some(handle) = self.tunnel_handle.take() {
             handle.disconnect();
         }
@@ -1872,7 +1882,7 @@ impl AetherDeskApp {
             Ok(ep) => Some(ep),
             Err(e) => {
                 self.set_toast(format!("初始化网络端点失败：{e}"), true);
-                return;
+                return false;
             }
         };
 
@@ -1916,15 +1926,18 @@ impl AetherDeskApp {
                     self.view_mode = ViewMode::Dashboard;
                 }
                 self.update_window_title();
+                true
             }
             Err(e) => {
                 self.set_toast(format!("{e}"), true);
+                false
             }
         }
     }
 
     fn disconnect_tunnel(&mut self) {
         self.tunnel_user_disconnected = true;
+        self.tunnel_reconnect_gate.invalidate();
         self.tunnel_reconnect_attempt = 0;
         self.tunnel_last_target = None;
         self.tunnel_saved_forwards.clear();
@@ -1943,6 +1956,28 @@ impl AetherDeskApp {
         self.exec_running = false;
         self.close_shared_endpoint_if_idle();
         self.update_window_title();
+    }
+
+    fn schedule_tunnel_reconnect(&mut self, reason: String) {
+        if self.tunnel_reconnect_gate.is_pending() {
+            return;
+        }
+        self.tunnel_reconnect_attempt = self.tunnel_reconnect_attempt.saturating_add(1);
+        let delay = tunnel_reconnect_delay(self.tunnel_reconnect_attempt);
+        let generation = self.tunnel_reconnect_gate.schedule();
+        self.set_toast(
+            format!(
+                "隧道中断，{}s 后自动重连（第 {} 次）：{reason}",
+                delay.as_secs(),
+                self.tunnel_reconnect_attempt
+            ),
+            true,
+        );
+        let proxy = self.proxy.clone();
+        self.rt_handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = proxy.send_event(AppEvent::TunnelReconnectTick(generation));
+        });
     }
 
     fn set_fullscreen(&mut self, fullscreen: bool) {
@@ -3245,6 +3280,7 @@ impl ApplicationHandler<AppEvent> for AetherDeskApp {
             }
             AppEvent::ViewerConnected(info) => {
                 let was_reconnect = self.viewer_reconnect_attempt > 0;
+                self.viewer_reconnect_gate.invalidate();
                 let prev_disp = self.active_display_id;
                 let primary_disp = info.displays.first().map(|d| d.display_id).unwrap_or(0);
                 self.active_display_id =
@@ -3441,18 +3477,30 @@ impl ApplicationHandler<AppEvent> for AetherDeskApp {
                     self.schedule_viewer_reconnect(reason);
                 }
             }
-            AppEvent::ViewerReconnectTick => {
-                if !self.viewer_user_disconnected
-                    && self.view_mode == ViewMode::RemoteSession
-                    && self.viewer_handle.is_none()
+            AppEvent::ViewerReconnectTick(generation) => {
+                if !self.viewer_reconnect_gate.accept(generation) {
+                    return;
+                }
+                if self.viewer_user_disconnected
+                    || self.view_mode != ViewMode::RemoteSession
+                    || self.viewer_handle.is_some()
+                    || self.viewer_last_target.is_none()
                 {
-                    if let Some((id, label, direct)) = self.viewer_last_target.clone() {
-                        self.connect_to_host_inner(id, label, direct, true);
+                    return;
+                }
+                if let Some((id, label, direct)) = self.viewer_last_target.clone() {
+                    if !self.connect_to_host_inner(id, label, direct, true) {
+                        self.schedule_viewer_reconnect(
+                            self.viewer_reconnect_reason
+                                .clone()
+                                .unwrap_or_else(|| "自动重连启动失败".to_string()),
+                        );
                     }
                 }
             }
             AppEvent::TunnelConnected(info) => {
                 let was_reconnect = self.tunnel_reconnect_attempt > 0;
+                self.tunnel_reconnect_gate.invalidate();
                 self.tunnel_connecting = false;
                 self.tunnel_reconnect_attempt = 0;
                 let dev_name = info.info.device_name.clone();
@@ -3537,6 +3585,7 @@ impl ApplicationHandler<AppEvent> for AetherDeskApp {
                 }
                 self.exec_running = false;
                 if fatal_or_user {
+                    self.tunnel_reconnect_gate.invalidate();
                     self.tunnel_reconnect_attempt = 0;
                     self.tunnel_saved_forwards.clear();
                     self.tunnel_last_target = None;
@@ -3544,28 +3593,24 @@ impl ApplicationHandler<AppEvent> for AetherDeskApp {
                     self.close_shared_endpoint_if_idle();
                     self.set_toast(reason, is_err);
                 } else {
-                    self.tunnel_reconnect_attempt = self.tunnel_reconnect_attempt.saturating_add(1);
-                    let delay_secs = (self.tunnel_reconnect_attempt.min(5) as u64) * 2;
-                    self.set_toast(
-                        format!(
-                            "隧道中断，{delay_secs}s 后自动重连（第 {} 次）：{reason}",
-                            self.tunnel_reconnect_attempt
-                        ),
-                        true,
-                    );
-                    let proxy = self.proxy.clone();
-                    self.rt_handle.spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                        let _ = proxy.send_event(AppEvent::TunnelReconnectTick);
-                    });
+                    self.schedule_tunnel_reconnect(reason);
                 }
                 self.update_window_title();
                 self.request_redraw();
             }
-            AppEvent::TunnelReconnectTick => {
-                if !self.tunnel_user_disconnected && self.tunnel_handle.is_none() {
-                    if let Some((id, label, direct)) = self.tunnel_last_target.clone() {
-                        self.connect_tunnel_inner(id, label, direct, true);
+            AppEvent::TunnelReconnectTick(generation) => {
+                if !self.tunnel_reconnect_gate.accept(generation) {
+                    return;
+                }
+                if self.tunnel_user_disconnected
+                    || self.tunnel_handle.is_some()
+                    || self.tunnel_last_target.is_none()
+                {
+                    return;
+                }
+                if let Some((id, label, direct)) = self.tunnel_last_target.clone() {
+                    if !self.connect_tunnel_inner(id, label, direct, true) {
+                        self.schedule_tunnel_reconnect("隧道自动重连启动失败".to_string());
                     }
                 }
             }

@@ -2417,6 +2417,7 @@ async fn run_mobile_viewer_single_connection(
     let mut fps_window_start = Instant::now();
     let mut last_peer_activity = Instant::now();
     let mut last_rtt_ms = 0.0f32;
+    let mut queue_delay_tracker = aether_core::media::adaptive::DelayGradientTracker::default();
     let mut last_pli_sent = Instant::now() - Duration::from_secs(1);
     let mut end_reason = "远端已关闭会话".to_string();
 
@@ -2544,7 +2545,7 @@ async fn run_mobile_viewer_single_connection(
                         path_mode: metrics.path_mode,
                         delivery_mode: metrics.delivery_mode,
                         rtt_ms,
-                        queuing_delay_ms: 0.0,
+                        queuing_delay_ms: queue_delay_tracker.queuing_delay_ms(),
                         packet_loss_pct: loss_pct,
                         encode_ms: 0.0,
                         decode_ms: 0.0,
@@ -2621,7 +2622,13 @@ async fn run_mobile_viewer_single_connection(
                     DatagramKind::PingProbe => {
                         if let Ok((_, probe)) = decode_datagram_payload::<PingProbePayload>(raw) {
                             if probe.is_reply {
-                                last_rtt_ms = now_us().saturating_sub(probe.echoed_timestamp_us) as f32 / 1000.0;
+                                let receive_us = now_us();
+                                last_rtt_ms = receive_us.saturating_sub(probe.echoed_timestamp_us) as f32 / 1000.0;
+                                if probe.sender_timestamp_us > 0 {
+                                    queue_delay_tracker.update(
+                                        receive_us as i64 - probe.sender_timestamp_us as i64,
+                                    );
+                                }
                             }
                         }
                     }
