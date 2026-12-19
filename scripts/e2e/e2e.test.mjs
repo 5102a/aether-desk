@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -37,6 +38,12 @@ import {
   loadReferences,
   validateReferences,
 } from "./lib/external-refs.mjs";
+import {
+  countMatches,
+  evaluateLoopbackResult,
+  parseArgs as parseLoopbackArgs,
+  sanitizeLog,
+} from "./run-loopback-smoke.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,37 +61,40 @@ function writeEvidence(dir, name, content = "real evidence\n") {
 
 function createFakeExternalWorktree({
   root,
-  worktree = "external-worktree",
-  branch = "5102a/external-worktree",
   relativePath = "docs/EXTERNAL.md",
   content = "L0 L1 L2 L3 Safety Orb 46pt alpha beta\n",
-  commitSha = "a".repeat(40),
 }) {
-  const worktreeDir = path.join(root, worktree);
-  const docPath = path.join(worktreeDir, relativePath);
+  const docPath = path.join(root, relativePath);
   fs.mkdirSync(path.dirname(docPath), { recursive: true });
   fs.writeFileSync(docPath, content, "utf8");
-  const gitDir = path.join(root, ".git-meta", "worktrees", worktree);
-  const commonDir = path.join(root, ".git-meta", "common");
-  fs.mkdirSync(gitDir, { recursive: true });
-  fs.mkdirSync(path.join(commonDir, "refs", "heads"), { recursive: true });
-  fs.writeFileSync(path.join(worktreeDir, ".git"), `gitdir: ${gitDir}\n`, "utf8");
-  fs.writeFileSync(path.join(gitDir, "commondir"), `${path.relative(gitDir, commonDir)}\n`, "utf8");
-  fs.writeFileSync(path.join(gitDir, "HEAD"), `ref: refs/heads/${branch}\n`, "utf8");
-  const refPath = path.join(commonDir, "refs", "heads", ...branch.split("/"));
-  fs.mkdirSync(path.dirname(refPath), { recursive: true });
-  fs.writeFileSync(refPath, `${commitSha}\n`, "utf8");
+  const git = (args) => {
+    const result = spawnSync("git", ["-C", root, ...args], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  git(["init", "--quiet"]);
+  git(["config", "core.autocrlf", "false"]);
+  git(["config", "user.name", "Fixture"]);
+  git(["config", "user.email", "fixture@example.invalid"]);
+  git(["add", relativePath]);
+  git(["commit", "--quiet", "-m", "add fixture reference"]);
+  const mergedCommitSha = git(["rev-parse", "HEAD"]);
+  const initialBranch = git(["branch", "--show-current"]);
   return {
-    worktreeDir,
     docPath,
+    mergedCommitSha,
+    initialBranch,
+    git,
     actualSha256: crypto.createHash("sha256").update(fs.readFileSync(docPath)).digest("hex"),
   };
 }
 
 function externalManifest({
-  worktree = "external-worktree",
-  branch = "5102a/external-worktree",
   relativePath = "docs/EXTERNAL.md",
+  mergedCommitSha,
   expectedSha256,
   requiredFields = ["L0", "L1", "L2", "L3", "Safety Orb", "46pt"],
 }) {
@@ -95,8 +105,7 @@ function externalManifest({
         id: "external-reference",
         owner: "TEST",
         title: "External reference fixture",
-        worktree,
-        branch,
+        merged_commit_sha: mergedCommitSha,
         path: relativePath,
         expected_sha256: expectedSha256,
         required_fields: requiredFields,
@@ -463,61 +472,141 @@ test("external reference manifest is valid and covers AD-02 and M2 documents", (
   assert.deepEqual(validateReferences(manifest), []);
   const ids = manifest.references.map((ref) => ref.id);
   assert.deepEqual(ids, ["ad02-user-paths", "ad02-interaction-design-system", "m2-contract-gates"]);
-  assert.ok(manifest.references.every((ref) => ref.path && ref.worktree && ref.branch));
+  assert.ok(manifest.references.every((ref) => ref.path && ref.merged_commit_sha));
   assert.ok(manifest.references.every((ref) => /^[0-9a-f]{64}$/.test(ref.expected_sha256)));
   assert.ok(manifest.references.every((ref) => ref.required_fields.length > 0));
 });
 
-test("present external worktree reference is verified but remains unmerged and blocked by default", () => {
+test("merged baseline references verify against their commits and count as M4 reference integrity", () => {
+  const report = evaluateExternalReferences({
+    now: "2026-01-01T00:00:00.000Z",
+  });
+  assert.equal(report.schema, REFERENCE_REPORT_SCHEMA);
+  assert.deepEqual(report.validation_errors, []);
+  assert.equal(report.references.length, 3);
+  for (const ref of report.references) {
+    assert.equal(ref.status, "merged_verified");
+    assert.equal(ref.availability, "baseline/merged");
+    assert.equal(ref.commit_is_ancestor, true);
+    assert.equal(ref.commit_hash_matches, true);
+    assert.equal(ref.hash_matches, true);
+    assert.equal(ref.fields_match, true);
+    assert.equal(ref.verified, true);
+    assert.equal(ref.external_only, false);
+    assert.equal(ref.merged_into_baseline, true);
+    assert.equal(ref.counts_as_m4_acceptance, true);
+    assert.equal(ref.blocked, false);
+  }
+  assert.deepEqual(report.summary, {
+    total: 3,
+    verified: 3,
+    missing: 0,
+    mismatched: 0,
+    blocked: 0,
+    all_present_and_matching: true,
+    external_only: false,
+    merged_into_baseline: true,
+    counts_as_m4_acceptance: true,
+    acceptance_scope: "merged_reference_integrity_only",
+  });
+  assert.equal(externalReferenceExitCode(report), 0);
+  assert.equal(externalReferenceExitCode(report, { allowUnmerged: true }), 0);
+});
+
+test("present committed reference verifies only when the commit is an ancestor of HEAD", () => {
   const root = tempDir();
   const fixture = createFakeExternalWorktree({ root });
-  const manifest = externalManifest({ expectedSha256: fixture.actualSha256 });
+  const manifest = externalManifest({
+    mergedCommitSha: fixture.mergedCommitSha,
+    expectedSha256: fixture.actualSha256,
+  });
   const report = evaluateExternalReferences({
     manifest,
-    externalRoot: root,
+    repoRoot: root,
     now: "2026-01-01T00:00:00.000Z",
   });
   assert.equal(report.schema, REFERENCE_REPORT_SCHEMA);
   assert.deepEqual(report.validation_errors, []);
   const [ref] = report.references;
-  assert.equal(ref.status, "external_unmerged_present_verified");
-  assert.equal(ref.availability, "external/unmerged");
-  assert.equal(ref.branch, "5102a/external-worktree");
-  assert.equal(ref.commit_sha, "a".repeat(40));
-  assert.equal(ref.branch_matches, true);
+  assert.equal(ref.status, "merged_verified");
+  assert.equal(ref.availability, "baseline/merged");
+  assert.equal(ref.head_commit_sha, fixture.mergedCommitSha);
+  assert.equal(ref.commit_exists, true);
+  assert.equal(ref.commit_is_ancestor, true);
+  assert.equal(ref.commit_hash_matches, true);
+  assert.equal(ref.head_blob_matches, true);
+  assert.equal(ref.working_tree_clean, true);
   assert.equal(ref.hash_matches, true);
   assert.equal(ref.fields_match, true);
   assert.equal(ref.verified, true);
-  assert.equal(ref.external_only, true);
-  assert.equal(ref.merged_into_baseline, false);
-  assert.equal(ref.counts_as_m4_acceptance, false);
-  assert.equal(ref.blocked, true);
-  assert.match(ref.reason, /not merged into the baseline/);
+  assert.equal(ref.external_only, false);
+  assert.equal(ref.merged_into_baseline, true);
+  assert.equal(ref.counts_as_m4_acceptance, true);
+  assert.equal(ref.blocked, false);
+  assert.match(ref.reason, /merged into the baseline/);
   assert.deepEqual(report.summary, {
     total: 1,
     verified: 1,
     missing: 0,
     mismatched: 0,
-    blocked: 1,
+    blocked: 0,
     all_present_and_matching: true,
-    external_only: true,
-    merged_into_baseline: false,
-    counts_as_m4_acceptance: false,
-    acceptance_scope: "baseline_matrix_and_static_audit_only",
+    external_only: false,
+    merged_into_baseline: true,
+    counts_as_m4_acceptance: true,
+    acceptance_scope: "merged_reference_integrity_only",
   });
-  assert.equal(externalReferenceExitCode(report), 1);
+  assert.equal(externalReferenceExitCode(report), 0);
   assert.equal(externalReferenceExitCode(report, { allowUnmerged: true }), 0);
 });
 
-test("missing external worktree reference stays explicitly blocked in every mode", () => {
+test("committed reference from a non-ancestor branch fails closed", () => {
   const root = tempDir();
-  const manifest = externalManifest({ expectedSha256: "b".repeat(64) });
-  const report = evaluateExternalReferences({ manifest, externalRoot: root });
+  const fixture = createFakeExternalWorktree({ root });
+  fixture.git(["checkout", "--quiet", "-b", "unmerged-reference"]);
+  fs.appendFileSync(fixture.docPath, "unmerged commit change\n", "utf8");
+  fixture.git(["add", "docs/EXTERNAL.md"]);
+  fixture.git(["commit", "--quiet", "-m", "change unmerged reference"]);
+  const unmergedCommitSha = fixture.git(["rev-parse", "HEAD"]);
+  const unmergedSha256 = crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(fixture.docPath))
+    .digest("hex");
+  fixture.git(["checkout", "--quiet", fixture.initialBranch]);
+
+  const manifest = externalManifest({
+    mergedCommitSha: unmergedCommitSha,
+    expectedSha256: unmergedSha256,
+  });
+  const report = evaluateExternalReferences({ manifest, repoRoot: root });
   const [ref] = report.references;
-  assert.equal(ref.status, "external_unmerged_missing");
-  assert.equal(ref.availability, "external/unmerged");
+  assert.equal(ref.commit_exists, true);
+  assert.equal(ref.commit_is_ancestor, false);
+  assert.equal(ref.commit_hash_matches, true);
+  assert.equal(ref.head_blob_matches, false);
+  assert.equal(ref.status, "merged_commit_unverified");
   assert.equal(ref.verified, false);
-  assert.equal(ref.external_only, true);
+  assert.equal(ref.blocked, true);
+  assert.equal(ref.merged_into_baseline, false);
+  assert.equal(ref.counts_as_m4_acceptance, false);
+  assert.match(ref.reason, /not an ancestor of HEAD/);
+  assert.equal(report.summary.mismatched, 1);
+  assert.equal(externalReferenceExitCode(report), 1);
+  assert.equal(externalReferenceExitCode(report, { allowUnmerged: true }), 1);
+});
+
+test("missing merged reference fails closed in every mode", () => {
+  const root = tempDir();
+  const manifest = externalManifest({
+    mergedCommitSha: "b".repeat(40),
+    expectedSha256: "b".repeat(64),
+  });
+  const report = evaluateExternalReferences({ manifest, repoRoot: root });
+  const [ref] = report.references;
+  assert.equal(ref.status, "merged_missing");
+  assert.equal(ref.availability, "baseline/merged");
+  assert.equal(ref.verified, false);
+  assert.equal(ref.external_only, false);
   assert.equal(ref.merged_into_baseline, false);
   assert.equal(ref.counts_as_m4_acceptance, false);
   assert.equal(ref.blocked, true);
@@ -529,7 +618,7 @@ test("missing external worktree reference stays explicitly blocked in every mode
   assert.equal(externalReferenceExitCode(report, { allowUnmerged: true }), 1);
 });
 
-test("external reference hash, required field and branch mismatches fail closed", () => {
+test("merged reference hash, required field, commit and working-tree drift fail closed", () => {
   const scenarios = [
     {
       name: "hash mismatch",
@@ -538,50 +627,101 @@ test("external reference hash, required field and branch mismatches fail closed"
     },
     {
       name: "missing required field",
-      mutateManifest: (manifest) => ({
-        ...manifest,
-        required_fields: [...manifest.required_fields, "MISSING_FIELD"],
-      }),
+      mutateManifest: (manifest) => ({ ...manifest, required_fields: ["MISSING_FIELD"] }),
       assertRef: (ref) => {
         assert.equal(ref.fields_match, false);
         assert.deepEqual(ref.missing_fields, ["MISSING_FIELD"]);
       },
     },
     {
-      name: "branch mismatch",
-      mutateManifest: (manifest) => ({ ...manifest, branch: "5102a/other-branch" }),
-      assertRef: (ref) => assert.equal(ref.branch_matches, false),
+      name: "merged commit mismatch",
+      mutateManifest: (manifest) => ({ ...manifest, merged_commit_sha: "f".repeat(40) }),
+      assertRef: (ref) => {
+        assert.equal(ref.commit_exists, false);
+        assert.equal(ref.commit_is_ancestor, false);
+      },
     },
   ];
 
   for (const scenario of scenarios) {
     const root = tempDir();
     const fixture = createFakeExternalWorktree({ root });
-    const base = externalManifest({ expectedSha256: fixture.actualSha256 }).references[0];
+    const base = externalManifest({
+      mergedCommitSha: fixture.mergedCommitSha,
+      expectedSha256: fixture.actualSha256,
+    }).references[0];
     const manifest = {
       schema: REFERENCE_SCHEMA,
       references: [scenario.mutateManifest(base)],
     };
-    const report = evaluateExternalReferences({ manifest, externalRoot: root });
+    const report = evaluateExternalReferences({ manifest, repoRoot: root });
     const [ref] = report.references;
-    assert.equal(ref.status, "external_unmerged_mismatch", scenario.name);
-    assert.equal(ref.availability, "external/unmerged", scenario.name);
+    assert.equal(
+      ref.status,
+      scenario.name === "merged commit mismatch" ? "merged_commit_unverified" : "merged_mismatch",
+      scenario.name,
+    );
+    assert.equal(ref.availability, "baseline/merged", scenario.name);
     assert.equal(ref.verified, false, scenario.name);
     assert.equal(ref.blocked, true, scenario.name);
-    assert.equal(ref.merged_into_baseline, false, scenario.name);
+    assert.equal(
+      ref.merged_into_baseline,
+      false,
+      scenario.name,
+    );
     assert.equal(ref.counts_as_m4_acceptance, false, scenario.name);
     scenario.assertRef(ref);
     assert.equal(report.summary.mismatched, 1, scenario.name);
     assert.equal(externalReferenceExitCode(report), 1, scenario.name);
     assert.equal(externalReferenceExitCode(report, { allowUnmerged: true }), 1, scenario.name);
   }
+
+  const root = tempDir();
+  const fixture = createFakeExternalWorktree({ root });
+  fs.appendFileSync(fixture.docPath, "unexpected working tree drift\n", "utf8");
+  const manifest = externalManifest({
+    mergedCommitSha: fixture.mergedCommitSha,
+    expectedSha256: fixture.actualSha256,
+  });
+  const report = evaluateExternalReferences({ manifest, repoRoot: root });
+  const [ref] = report.references;
+  assert.equal(ref.status, "merged_mismatch");
+  assert.equal(ref.commit_hash_matches, true);
+  assert.equal(ref.head_blob_matches, true);
+  assert.equal(ref.hash_matches, false);
+  assert.equal(ref.verified, false);
+  assert.equal(ref.counts_as_m4_acceptance, false);
+  assert.equal(ref.blocked, true);
+  assert.match(ref.reason, /working tree file is dirty against HEAD/);
+  assert.equal(externalReferenceExitCode(report), 1);
+});
+
+test("merged reference accepts an auto-CRLF working tree when the committed LF blob matches", () => {
+  const root = tempDir();
+  const lfContent = "L0 L1 L2 L3 Safety Orb 46pt alpha beta\n";
+  const fixture = createFakeExternalWorktree({ root, content: lfContent });
+  const manifest = externalManifest({
+    mergedCommitSha: fixture.mergedCommitSha,
+    expectedSha256: fixture.actualSha256,
+  });
+  fs.writeFileSync(fixture.docPath, lfContent.replace(/\n/g, "\r\n"), "utf8");
+  const report = evaluateExternalReferences({ manifest, repoRoot: root });
+  const [ref] = report.references;
+  assert.equal(ref.status, "merged_verified");
+  assert.equal(ref.head_blob_matches, true);
+  assert.equal(ref.working_tree_hash_matches, true);
+  assert.equal(ref.verified, true);
+  assert.equal(externalReferenceExitCode(report), 0);
 });
 
 test("invalid external reference manifests return validation errors with exit code 2", () => {
   assert.ok(validateReferences(null).length > 0);
   assert.ok(validateReferences({ schema: "wrong", references: [] }).length >= 2);
 
-  const valid = externalManifest({ expectedSha256: "c".repeat(64) });
+  const valid = externalManifest({
+    mergedCommitSha: "d".repeat(40),
+    expectedSha256: "c".repeat(64),
+  });
   const duplicate = structuredClone(valid);
   duplicate.references.push(structuredClone(valid.references[0]));
   assert.ok(validateReferences(duplicate).some((error) => error.includes("external-reference")));
@@ -590,9 +730,157 @@ test("invalid external reference manifests return validation errors with exit co
   badSha.references[0].expected_sha256 = "not-a-sha";
   assert.ok(validateReferences(badSha).some((error) => error.includes("expected_sha256")));
 
+  const badCommit = structuredClone(valid);
+  badCommit.references[0].merged_commit_sha = "not-a-commit";
+  assert.ok(validateReferences(badCommit).some((error) => error.includes("merged_commit_sha")));
+
+  const traversal = structuredClone(valid);
+  traversal.references[0].path = "../outside.md";
+  assert.ok(validateReferences(traversal).some((error) => error.includes("path")));
+
   const report = evaluateExternalReferences({ manifest: duplicate });
   assert.equal(report.references.length, 0);
   assert.ok(report.validation_errors.length > 0);
   assert.equal(report.summary.blocked, 0);
   assert.equal(externalReferenceExitCode(report), 2);
+});
+
+test("loopback runner parses strict CLI arguments and never invents success", () => {
+  const parsed = parseLoopbackArgs([
+    "--host",
+    "host.exe",
+    "--viewer",
+    "viewer.exe",
+    "--frames",
+    "5",
+    "--timeout-ms",
+    "12000",
+    "--out",
+    "evidence.json",
+  ]);
+  assert.equal(parsed.frames, 5);
+  assert.equal(parsed.timeoutMs, 12000);
+  assert.equal(parsed.out, "evidence.json");
+  assert.throws(() => parseLoopbackArgs(["--frames", "0"]), /正整数/);
+  assert.throws(() => parseLoopbackArgs(["--frames", "1"]), /必须提供/);
+
+  const completeLog = [
+    "received MoQ relay video frame frame_id=1 bytes=100",
+    "received P2P FEC video frame frame_id=2 bytes=100",
+    "received P2P FEC video frame frame_id=3 bytes=100",
+    "received lossless RGB StillRefinementFrame base_frame_id=3",
+    "E2E Route A2 verification completed successfully frames_received=3",
+  ].join("\n");
+  const hostLog = [
+    "sent synthetic demo frame frame_id=1 mode=RelayCancellableStream",
+    "sent synthetic demo frame frame_id=2 mode=P2pDatagramFec",
+    "sent synthetic demo frame frame_id=3 mode=P2pDatagramFec",
+  ].join("\n");
+  const passed = evaluateLoopbackResult({
+    exitCodes: { viewer_print_id: 0, viewer: 0, host: 0 },
+    expectedFrames: 3,
+    viewerLog: completeLog,
+    hostLog,
+  });
+  assert.equal(passed.status, "pass");
+  assert.deepEqual(passed.frames, {
+    sent: 3,
+    received: 3,
+    received_p2p_fec: 2,
+    received_relay_cancellable: 1,
+    still_refinement_received: true,
+  });
+  assert.equal(passed.frame_chain_passed, true);
+
+  const failed = evaluateLoopbackResult({
+    exitCodes: { viewer_print_id: 0, viewer: 0, host: 0 },
+    expectedFrames: 4,
+    viewerLog: completeLog,
+    hostLog,
+  });
+  assert.equal(failed.status, "fail");
+  assert.equal(failed.frame_chain_passed, false);
+  assert.equal(countMatches(completeLog, /received (?:P2P FEC|MoQ relay) video frame/g), 3);
+});
+
+test("loopback log sanitizer keeps whitelisted frame evidence and redacts endpoints", () => {
+  const raw = [
+    "aether-host ready endpoint_id=abcdef0123456789abcdef0123456789 direct_addr=198.51.100.10:4444",
+    "received MoQ relay video frame frame_id=1 bytes=6500",
+    "arrived at http://198.51.100.10:12345?endpoint_id=abcdef0123456789abcdef0123456789",
+    "unrelated line without a whitelisted marker",
+  ].join("\n");
+  const lines = sanitizeLog(raw);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /endpoint_id=<redacted>/);
+  assert.match(lines[0], /direct_addrs?=<redacted>/);
+  assert.doesNotMatch(lines.join("\n"), /198\.51\.100\.10|abcdef0123456789/);
+  assert.match(lines[1], /received MoQ relay video frame/);
+});
+
+function sha256File(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+test("repository Maven artifacts for Android SDK 0.8.4 are self-contained and checksum-verified", () => {
+  const versionDir = path.join(
+    REPO_ROOT,
+    "sdk",
+    "android",
+    "maven",
+    "com",
+    "aetherdesk",
+    "aether-client-sdk",
+    "0.8.4",
+  );
+  const expectedFiles = [
+    "aether-client-sdk-0.8.4.aar",
+    "aether-client-sdk-0.8.4.pom",
+    "aether-client-sdk-0.8.4.module",
+    "aether-client-sdk-0.8.4-sources.jar",
+  ];
+  for (const name of expectedFiles) {
+    assert.ok(fs.existsSync(path.join(versionDir, name)), `missing Maven artifact: ${name}`);
+  }
+  const sums = fs.readFileSync(path.join(versionDir, "SHA256SUMS.txt"), "utf8");
+  const checksumMap = new Map(
+    sums
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const [hash, file] = line.trim().split(/\s+/);
+        return [file, hash];
+      }),
+  );
+  assert.equal(checksumMap.size, expectedFiles.length);
+  for (const name of expectedFiles) {
+    assert.equal(checksumMap.get(name), sha256File(path.join(versionDir, name)), name);
+  }
+
+  const aarPath = path.join(versionDir, "aether-client-sdk-0.8.4.aar");
+  const aarBytes = fs.readFileSync(aarPath);
+  // ZIP central directory / local file header uses plain ASCII filenames for these entries.
+  assert.ok(
+    aarBytes.includes(Buffer.from("jni/arm64-v8a/libaether_mobile_ffi.so")),
+    "AAR must embed the arm64-v8a mobile FFI library",
+  );
+
+  const pom = fs.readFileSync(path.join(versionDir, "aether-client-sdk-0.8.4.pom"), "utf8");
+  const moduleText = fs.readFileSync(path.join(versionDir, "aether-client-sdk-0.8.4.module"), "utf8");
+  assert.match(pom, /<groupId>com\.aetherdesk<\/groupId>/);
+  assert.match(pom, /<artifactId>aether-client-sdk<\/artifactId>/);
+  assert.match(pom, /<version>0\.8\.4<\/version>/);
+  assert.match(pom, /<packaging>aar<\/packaging>/);
+  assert.doesNotMatch(pom, /androidx\.compose/);
+  assert.doesNotMatch(moduleText, /androidx\.compose/);
+  const module = JSON.parse(moduleText);
+  assert.equal(module.component.group, "com.aetherdesk");
+  assert.equal(module.component.module, "aether-client-sdk");
+  assert.equal(module.component.version, "0.8.4");
+  const aarFileRecord = module.variants
+    .flatMap((variant) => variant.files || [])
+    .find((file) => file.name === "aether-client-sdk-0.8.4.aar");
+  assert.ok(aarFileRecord, "Gradle module metadata must list the AAR");
+  assert.equal(aarFileRecord.sha256, checksumMap.get("aether-client-sdk-0.8.4.aar"));
+  assert.equal(aarFileRecord.size, aarBytes.length);
 });
