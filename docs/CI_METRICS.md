@@ -1,6 +1,6 @@
 # CI/CD 效率度量（OKR-01 / KR 3.4）
 
-本文说明 `harness/ci_metrics.py` 的只读采集方式、KR 3.4 指标定义、真实 GitHub Actions 首版基线、局限性以及尚未确认的正式目标。
+本文说明 `harness/ci_metrics.py` 的只读采集方式、KR 3.4 指标定义、真实 GitHub Actions 30 天基线、2026-12-19 冻结的正式数值目标、局限性及验收红线。
 
 ## 1. 工具与数据来源
 
@@ -82,7 +82,36 @@ python -B harness/ci_metrics.py --window 30 --no-proxy --workers 4 --timeout 30 
 - CI→release/SDK canary lead time：`7` 个样本，P50 `1236` 秒、P95 `3037` 秒；其中 `release.yml` 1 个样本，`auto-release.yml` 6 个样本，`sdk-release.yml` 当前窗口无可配对样本。
 - PR merge→canary lead time：`11` 个样本，P50 `40` 秒、P95 `3144` 秒；`sdk-release.yml` 2 个（P50 30 秒）、`release.yml` 3 个（P50 96 秒）、`auto-release.yml` 6 个（P50 34 秒，P95 3144 秒）。
 
-## 4. 局限、未实测项与目标状态
+## 4. 冻结的 KR 3.4 正式数值目标（2026-12-19）
+
+正式目标以 `harness/suites/okr-kr-targets-v1.json` 为机器可读真源，基线为上节 30 天只读快照（`ci.yml` 177 个唯一 run）。目标窗口为 30 天、每个 workflow 至少 20 个唯一 run；样本不足时只观察、不宣称达标。
+
+| 指标 | 基线（2026-12-19 快照） | 冻结目标 | 口径 |
+| --- | ---: | ---: | --- |
+| `ci.yml` 时长 P50 | 390s | `<= 390s` | 唯一 run 最终 attempt 的 `updated_at - run_started_at` |
+| `ci.yml` 时长 P95 | 904s | `<= 850s` | nearest-rank P95 |
+| `ci.yml` failure rate | 9/177 = 5.08% | `<= 5.0%` | 唯一 run 最终 conclusion |
+| Fast Gate P95 | 227s | `<= 220s` | final attempt job duration |
+| Linux x86_64 P95 | 363s | `<= 350s` | final attempt job duration |
+| Windows x86_64 P95 | 824s | `<= 800s` | final attempt job duration |
+| macOS Apple Silicon P95 | 584s | `<= 560s` | final attempt job duration |
+| Build & Verify Android APK P95 | 342s | `<= 330s` | final attempt job duration |
+| iOS device build P95 | 727s | `<= 700s` | final attempt job duration |
+| CI→canary lead time P95 | 3037s（7 样本） | `<= 3000s` | 成功 canary 与 `ci.yml` 时间差 |
+| merge→canary lead time P95 | 3144s（11 样本） | `<= 3100s` | PR merged_at 到 canary 启动 |
+| `cache_hit` | `status=unavailable`、`value=null` | **unavailable（不设数值目标）** | GitHub Actions API 不提供每次 run 的缓存命中率 |
+
+测量命令：
+
+```powershell
+python -B harness/ci_metrics.py --window 30 --no-proxy --workers 4 --timeout 30 --json-out artifacts/ci-metrics-live-<date>.json
+```
+
+小样本规则：`sdk-release.yml`（4 个唯一 run）与 `release.yml`（7 个唯一 run）低于 20 个最小样本，仅作观察记录，不据此冻结长期 P95 目标；`auto-release.yml` 亦以原始样本和上述最小样本规则呈现。
+
+验收红线：不伪造、不估算、不把 `cache_hit=unavailable` 写成 0% 或 100%；不删除/跳过测试、不放宽或移除必需门禁、不把 attempt 样本与唯一 run 混算时长/失败率，也不为改善耗时删减覆盖面。达标判断必须同时保留采集时间、窗口、样本数和机器可读 receipt。
+
+## 5. 局限、未实测项与目标状态
 
 - `sdk-release.yml`（4 个唯一 run）与 `release.yml`（7 个唯一 run）样本极少，P95 仅是样本内观测值，不能代表长期稳定分布；随着数据积累应周期性重跑并保留窗口与采集时间。
 - Actions 列表 API 只给每个 run 的最新 attempt，脚本会补查历史 attempts，但只统计 API 实际返回的记录；如果历史记录被清理、分页达到 20 页或字段缺失，报告会置空并给出 warning，不能解释为“没有失败/没有重跑”。
@@ -91,9 +120,9 @@ python -B harness/ci_metrics.py --window 30 --no-proxy --workers 4 --timeout 30 
 - merge→canary 查询最多 50 个唯一 SHA；无合并 PR（例如直接推送）或 API 受限的提交不会产生配对样本，也不能被当成 0 秒 lead time。
 - lead time 使用同一仓库运行记录与时间戳计算，未验证发布制品签名、真机安装、应用商店审核或对外发布结果；这些不属于本只读采集器的已验证范围。
 - `artifacts/` 下的真实 JSON 是本地采集快照，包含运行元数据与 receipts，但已通过 `.gitignore` 排除，不作为跟踪文件提交；当前未发现需写入仓库的敏感字段。
-- 仓库与任务说明没有给出 KR 3.4 的正式数值目标，因此本文只报告首版真实基线 `current baseline`，不自行编造目标值；正式目标与验收窗口应由 OKR 负责人冻结后，再对比本工具输出的 P50/P95、失败率、重跑率和 lead time。
+- KR 3.4 正式数值目标已于 2026-12-19 冻结于 `harness/suites/okr-kr-targets-v1.json`；后续周期按同一测量命令与 30 天窗口重跑并对比 P50/P95、失败率、重跑率和 lead time，不能用单次偶发样本替代窗口结论。
 
-## 5. 确定性测试
+## 6. 确定性测试
 
 离线测试不访问网络：
 

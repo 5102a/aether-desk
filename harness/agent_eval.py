@@ -21,6 +21,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import pathlib
 import re
 import statistics
@@ -32,6 +33,41 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_SUITE = REPO_ROOT / "harness" / "suites" / "okr-blind-v0.json"
+TRUSTED_TELEMETRY_REQUIRED_FIELDS = (
+    "dispatchId",
+    "taskId",
+    "state",
+    "liveness",
+    "configured_model",
+    "configured_effort",
+    "runtime_model",
+    "runtime_effort",
+    "runtime_source",
+)
+TRUSTED_TELEMETRY_OPTIONAL_FIELDS = ("outcome", "display")
+TRUSTED_TELEMETRY_FIELDS = (
+    *TRUSTED_TELEMETRY_REQUIRED_FIELDS,
+    *TRUSTED_TELEMETRY_OPTIONAL_FIELDS,
+)
+TRUSTED_SUCCESS_STATES = frozenset(
+    {"succeeded", "completed", "complete", "success", "passed"}
+)
+TRUSTED_FAILURE_STATES = frozenset(
+    {
+        "failed",
+        "failure",
+        "error",
+        "errored",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "rejected",
+        "timed_out",
+        "timeout",
+        "outcome_unknown",
+        "finished_unverified",
+    }
+)
 
 
 def _configure_stdio_utf8() -> None:
@@ -60,6 +96,11 @@ REQUIRED_CATEGORIES = {
     "streaming": 4,
     "user_path": 3,
     "sdk_design_contract": 3,
+}
+ROTATION_CONTRACT_CATEGORIES = {
+    "streaming": 6,
+    "user_path": 5,
+    "sdk_design_contract": 5,
 }
 ALLOWED_EXECUTION_MODES = {"run", "fixture"}
 REQUIRED_EVIDENCE_FIELDS = ("exit_code", "log_path", "artifact_path")
@@ -98,12 +139,514 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _hidden_subprocess_options() -> dict[str, Any]:
+    """Keep every harness child process windowless on Windows."""
+
+    if os.name != "nt":
+        return {}
+    startupinfo = None
+    startupinfo_type = getattr(subprocess, "STARTUPINFO", None)
+    if startupinfo_type is not None:
+        startupinfo = startupinfo_type()
+        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        "startupinfo": startupinfo,
+    }
+
+
+def _trusted_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    if os.name == "nt":
+        system_root = merged.get("SystemRoot") or r"C:\Windows"
+        system32 = str(pathlib.Path(system_root) / "System32")
+        pathext = merged.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+        path_parts = [part for part in merged.get("PATH", "").split(os.pathsep) if part]
+        if system32.casefold() not in {part.casefold() for part in path_parts}:
+            path_parts.insert(0, system32)
+        merged["PATH"] = os.pathsep.join(path_parts)
+        merged["PATHEXT"] = pathext
+        merged["ComSpec"] = str(pathlib.Path(system_root) / "System32" / "cmd.exe")
+    return merged
+
+
+def _clean_optional_str(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _normalize_terminal_token(value: Any) -> str | None:
+    cleaned = _clean_optional_str(value)
+    return cleaned.casefold() if cleaned is not None else None
+
+
+def _terminal_verdict(value: Any) -> str:
+    """Classify an Orca terminal state/outcome/display token fail-closed."""
+
+    token = _normalize_terminal_token(value)
+    if token in TRUSTED_SUCCESS_STATES:
+        return "success"
+    if token in TRUSTED_FAILURE_STATES:
+        return "failure"
+    if token is None:
+        return "missing"
+    return "unknown"
+
+
+def _telemetry_status_violations(
+    *, state: Any, outcome: Any, display: Any
+) -> list[str]:
+    """Reject internal state/outcome/display contradictions fail-closed.
+
+    ``outcome`` and ``display`` are optional in the real Orca ``worker-show``
+    view. When present, however, they must be recognized terminal tokens and
+    must agree semantically with one another and with ``state``. Different
+    spellings within one verdict family (for example ``completed`` and
+    ``succeeded``) are legitimate.
+    """
+
+    violations: list[str] = []
+    state_token = _normalize_terminal_token(state)
+    outcome_token = _normalize_terminal_token(outcome)
+    display_token = _normalize_terminal_token(display)
+    state_verdict = _terminal_verdict(state_token)
+    outcome_verdict = _terminal_verdict(outcome_token)
+    display_verdict = _terminal_verdict(display_token)
+
+    if state_token is not None and state_verdict == "unknown":
+        violations.append("untrusted_mismatch:state_unrecognized")
+    if outcome_token is not None and outcome_verdict == "unknown":
+        violations.append("untrusted_mismatch:outcome_unrecognized")
+    if display_token is not None and display_verdict == "unknown":
+        violations.append("untrusted_mismatch:display")
+
+    # Classical terminal states must agree on the same verdict family. Different
+    # spelling (for example state=completed with outcome=succeeded) is accepted.
+    if (
+        state_verdict in {"success", "failure"}
+        and outcome_verdict in {"success", "failure"}
+        and state_verdict != outcome_verdict
+    ):
+        violations.append("untrusted_mismatch:state_outcome")
+    if (
+        display_verdict in {"success", "failure"}
+        and state_verdict in {"success", "failure"}
+        and display_verdict != state_verdict
+    ):
+        violations.append("untrusted_mismatch:display")
+    if (
+        display_verdict in {"success", "failure"}
+        and outcome_verdict in {"success", "failure"}
+        and display_verdict != outcome_verdict
+    ):
+        violations.append("untrusted_mismatch:display")
+    # outcome_unknown/finished_unverified cannot masquerade as success. A failure
+    # state is compatible with an explicit failed outcome/display; any other
+    # non-terminal combination is rejected conservatively.
+    if (
+        outcome_token in {"outcome_unknown", "finished_unverified"}
+        and state_verdict != "failure"
+    ):
+        violations.append("untrusted_mismatch:state_outcome")
+    return violations
+
+
+def sanitize_orchestration_receipt(raw: Any) -> dict[str, Any]:
+    """Whitelist official Orca worker-show fields without leaking raw metadata.
+
+    The output intentionally excludes workspace paths, terminal handles, session
+    ids, transcripts and every field not listed in ``TRUSTED_TELEMETRY_FIELDS``.
+    Missing or non-string fields remain missing so trust assessment fails
+    closed instead of synthesizing values from unrelated fields.
+    """
+
+    if isinstance(raw, dict) and isinstance(raw.get("result"), dict):
+        result = raw["result"]
+    else:
+        result = raw
+    if not isinstance(result, dict):
+        raise SuiteError("orchestration receipt result must be an object")
+
+    settings = result.get("settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    configured = settings.get("configured")
+    runtime = settings.get("runtime")
+    if not isinstance(configured, dict):
+        configured = {}
+    if not isinstance(runtime, dict):
+        runtime = {}
+    worker = result.get("worker")
+    if not isinstance(worker, dict):
+        worker = {}
+    projection = result.get("projection")
+    if not isinstance(projection, dict):
+        projection = {}
+
+    dispatch_id = _clean_optional_str(result.get("dispatchId"))
+    if dispatch_id is None:
+        dispatch_id = _clean_optional_str(worker.get("dispatchId"))
+    if dispatch_id is None:
+        dispatch_id = _clean_optional_str(projection.get("dispatchId"))
+    task_id = _clean_optional_str(result.get("taskId"))
+    if task_id is None:
+        task_id = _clean_optional_str(projection.get("taskId"))
+    state = _clean_optional_str(result.get("state"))
+    if state is None:
+        state = _clean_optional_str(worker.get("state"))
+    outcome = _clean_optional_str(result.get("outcome"))
+    if outcome is None:
+        outcome = _clean_optional_str(projection.get("outcome"))
+
+    configured_model = _clean_optional_str(configured.get("model")) or _clean_optional_str(
+        result.get("configured_model")
+    )
+    configured_effort = _clean_optional_str(configured.get("effort")) or _clean_optional_str(
+        result.get("configured_effort")
+    )
+    runtime_model = _clean_optional_str(runtime.get("model")) or _clean_optional_str(
+        result.get("runtime_model")
+    )
+    runtime_effort = _clean_optional_str(runtime.get("effort")) or _clean_optional_str(
+        result.get("runtime_effort")
+    )
+    runtime_source = _clean_optional_str(runtime.get("source")) or _clean_optional_str(
+        result.get("runtime_source")
+    )
+    liveness = _clean_optional_str(result.get("liveness"))
+    if liveness is None and isinstance(projection.get("liveness"), dict):
+        liveness = _clean_optional_str(projection["liveness"].get("verdict"))
+
+    display = _clean_optional_str(result.get("display"))
+
+    return {
+        "dispatchId": dispatch_id,
+        "taskId": task_id,
+        "state": state,
+        "outcome": outcome,
+        "display": display,
+        "liveness": liveness,
+        "configured_model": configured_model,
+        "configured_effort": configured_effort,
+        "runtime_model": runtime_model,
+        "runtime_effort": runtime_effort,
+        "runtime_source": runtime_source,
+    }
+
+
+def _orchestration_result(raw: Any) -> Any:
+    if isinstance(raw, dict) and isinstance(raw.get("result"), dict):
+        return raw["result"]
+    return raw
+
+
+def load_orchestration_receipts(source: pathlib.Path | str) -> list[dict[str, Any]]:
+    """Load sanitized Orca receipts from a JSON export, dispatch id, or CLI path."""
+
+    text = str(source).strip()
+    if not text:
+        raise SuiteError("orchestration receipt source must be non-empty")
+    path = pathlib.Path(text)
+    raw_payload: Any = None
+    if path.exists():
+        raw_payload = load_json(path)
+    elif re.fullmatch(r"ctx_[A-Za-z0-9_-]+", text):
+        try:
+            proc = subprocess.run(
+                ["orca", "orchestration", "worker-show", "--dispatch", text, "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                stdin=subprocess.DEVNULL,
+                env=_trusted_env(),
+                **_hidden_subprocess_options(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SuiteError(f"cannot invoke orca worker-show for {text}: {exc}") from exc
+        try:
+            raw_payload = json.loads(proc.stdout, object_pairs_hook=_unique_object)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise SuiteError(f"orca worker-show for {text} returned invalid JSON") from exc
+        if proc.returncode != 0 or not isinstance(raw_payload, dict) or raw_payload.get("ok") is not True:
+            raise SuiteError(f"orca worker-show for {text} did not succeed")
+    else:
+        raise SuiteError(
+            f"orchestration receipt source {text!r} is neither an exported JSON file nor a dispatch id"
+        )
+
+    rows: list[Any]
+    result = _orchestration_result(raw_payload)
+    if isinstance(raw_payload, list):
+        rows = raw_payload
+    elif isinstance(raw_payload, dict) and isinstance(raw_payload.get("receipts"), list):
+        rows = raw_payload["receipts"]
+    elif isinstance(raw_payload, dict) and isinstance(raw_payload.get("dispatches"), list):
+        rows = raw_payload["dispatches"]
+    elif isinstance(raw_payload, dict) and isinstance(raw_payload.get("workers"), list):
+        rows = raw_payload["workers"]
+    elif isinstance(result, dict) and isinstance(result.get("workers"), list):
+        rows = result["workers"]
+    else:
+        rows = [raw_payload]
+
+    sanitized: list[dict[str, Any]] = []
+    for item in rows:
+        row = sanitize_orchestration_receipt(item)
+        if not row.get("dispatchId"):
+            raise SuiteError("orchestration receipt is missing dispatchId")
+        sanitized.append(row)
+    if not sanitized:
+        raise SuiteError("orchestration receipt source contained no dispatches")
+    return sanitized
+
+
+def _receipts_by_dispatch(
+    receipts: list[dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    indexed: dict[str, dict[str, Any]] = {}
+    for raw in receipts or []:
+        row = sanitize_orchestration_receipt(raw)
+        dispatch_id = row.get("dispatchId")
+        if not dispatch_id:
+            raise SuiteError("orchestration receipt is missing dispatchId")
+        if dispatch_id in indexed:
+            raise SuiteError(f"duplicate orchestration receipt for dispatch {dispatch_id}")
+        indexed[dispatch_id] = row
+    return indexed
+
+
+def _trusted_for_task(
+    task: dict[str, Any],
+    receipt: dict[str, Any] | None,
+    receipts_by_dispatch: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    declared_dispatch = _clean_optional_str(
+        (receipt or {}).get("dispatch_id") or (receipt or {}).get("dispatchId")
+    )
+    if declared_dispatch:
+        return receipts_by_dispatch.get(declared_dispatch)
+    declared_task = _clean_optional_str(
+        task.get("task_id")
+        or task.get("taskId")
+        or (receipt or {}).get("task_id")
+        or (receipt or {}).get("taskId")
+    )
+    if declared_task:
+        matches = [
+            row for row in receipts_by_dispatch.values() if row.get("taskId") == declared_task
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def assess_trusted_telemetry(
+    *,
+    receipt: dict[str, Any],
+    task: dict[str, Any],
+    trusted_receipt: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any], str, list[str]]:
+    """Compare self-reported receipt fields against sanitized Orca telemetry."""
+
+    self_telemetry = {
+        "executor": receipt.get("executor"),
+        "model": receipt.get("model"),
+        "effort": receipt.get("effort"),
+        "dispatch_id": _clean_optional_str(receipt.get("dispatch_id") or receipt.get("dispatchId")),
+        "task_id": _clean_optional_str(receipt.get("task_id") or receipt.get("taskId")),
+        "outcome": _clean_optional_str(receipt.get("outcome")),
+        "delivery_seconds": receipt.get("delivery_seconds"),
+        "human_interventions": receipt.get("human_interventions"),
+        "token_usage": receipt.get("token_usage"),
+    }
+    violations: list[str] = []
+    if trusted_receipt is None:
+        return self_telemetry, {}, "unverified", violations
+
+    trusted = {
+        key: trusted_receipt.get(key)
+        for key in TRUSTED_TELEMETRY_FIELDS
+    }
+    configured_model = trusted.get("configured_model")
+    configured_effort = trusted.get("configured_effort")
+    runtime_model = trusted.get("runtime_model")
+    runtime_effort = trusted.get("runtime_effort")
+    if any(
+        not _clean_optional_str(trusted.get(field))
+        for field in TRUSTED_TELEMETRY_REQUIRED_FIELDS
+    ):
+        violations.append("untrusted_mismatch:incomplete_orchestration_receipt")
+    if (
+        configured_model
+        and configured_effort
+        and runtime_model
+        and runtime_effort
+        and (configured_model != runtime_model or configured_effort != runtime_effort)
+    ):
+        violations.append("untrusted_mismatch:configured_runtime")
+
+    expected_dispatch = _clean_optional_str(task.get("dispatch_id") or task.get("dispatchId"))
+    declared_dispatch = self_telemetry.get("dispatch_id")
+    trusted_dispatch = trusted.get("dispatchId")
+    if expected_dispatch is not None and trusted_dispatch != expected_dispatch:
+        violations.append("untrusted_mismatch:dispatch_id")
+    if declared_dispatch is not None and trusted_dispatch != declared_dispatch:
+        violations.append("untrusted_mismatch:dispatch_id")
+    expected_task = _clean_optional_str(task.get("task_id") or task.get("taskId"))
+    if expected_task is not None and trusted.get("taskId") != expected_task:
+        violations.append("untrusted_mismatch:task_id")
+    declared_task = self_telemetry.get("task_id")
+    if declared_task is not None and trusted.get("taskId") != declared_task:
+        violations.append("untrusted_mismatch:task_id")
+
+    runtime_pair = (runtime_model, runtime_effort)
+    declared_pair = (
+        _clean_optional_str(self_telemetry.get("model")),
+        _clean_optional_str(self_telemetry.get("effort")),
+    )
+    if declared_pair != runtime_pair:
+        violations.append("untrusted_mismatch:model_effort")
+    if configured_model and configured_effort and declared_pair != (
+        configured_model,
+        configured_effort,
+    ):
+        violations.append("untrusted_mismatch:model_effort")
+
+    declared_outcome = self_telemetry.get("outcome")
+    trusted_outcome = trusted.get("outcome")
+    trusted_display = trusted.get("display")
+    if declared_outcome is not None and trusted_outcome and declared_outcome != trusted_outcome:
+        violations.append("untrusted_mismatch:outcome")
+    # A self-reported outcome must also agree semantically with the trusted
+    # state when Orca does not return the optional outcome/display fields.
+    if declared_outcome is not None:
+        declared_verdict = _terminal_verdict(declared_outcome)
+        state_verdict = _terminal_verdict(trusted.get("state"))
+        if declared_verdict == "unknown":
+            violations.append("untrusted_mismatch:outcome_unrecognized")
+        elif (
+            declared_verdict in {"success", "failure"}
+            and state_verdict in {"success", "failure"}
+            and declared_verdict != state_verdict
+        ):
+            violations.append("untrusted_mismatch:outcome")
+    violations.extend(
+        _telemetry_status_violations(
+            state=trusted.get("state"),
+            outcome=trusted_outcome,
+            display=trusted_display,
+        )
+    )
+
+    violations = sorted(set(violations))
+    if violations:
+        return self_telemetry, trusted, "untrusted_mismatch", violations
+    return self_telemetry, trusted, "trusted_match", violations
+
+
 def load_json(path: pathlib.Path) -> Any:
     try:
         with path.open("r", encoding="utf-8-sig") as handle:
             return json.load(handle, object_pairs_hook=_unique_object)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise SuiteError(f"cannot read JSON {path}: {exc}") from exc
+
+
+def load_rotation_contract(path: pathlib.Path) -> dict[str, Any]:
+    """Validate the public hidden-rotation contract without requiring sealed assets."""
+
+    data = load_json(path)
+    if not isinstance(data, dict):
+        raise SuiteError("rotation contract root must be an object")
+    if data.get("schema_version") != 1:
+        raise SuiteError("rotation contract schema_version must be 1")
+    _require_nonempty_string(data.get("contract_id"), "rotation contract.contract_id")
+    _require_nonempty_string(data.get("contract_version"), "rotation contract.contract_version")
+    if data.get("visibility") != "public-contract":
+        raise SuiteError("rotation contract visibility must be public-contract")
+    policy = data.get("holdout_policy")
+    if not isinstance(policy, dict):
+        raise SuiteError("rotation contract missing holdout_policy")
+    if policy.get("manifest_location") != "external-to-repository":
+        raise SuiteError("hidden manifests must be external to the repository")
+    minimum_tasks = policy.get("minimum_tasks_per_round")
+    if not isinstance(minimum_tasks, int) or isinstance(minimum_tasks, bool) or minimum_tasks < 10:
+        raise SuiteError("hidden manifest needs at least 10 tasks per round")
+    for field in ("task_id_rule", "rotation_cadence"):
+        _require_nonempty_string(policy.get(field), f"holdout_policy.{field}")
+    if not isinstance(policy.get("sealed_assets"), list) or not policy["sealed_assets"]:
+        raise SuiteError("holdout_policy.sealed_assets must be a non-empty list")
+    if not isinstance(policy.get("report_redaction"), list) or not policy["report_redaction"]:
+        raise SuiteError("holdout_policy.report_redaction must be a non-empty list")
+
+    required = data.get("required_categories")
+    if not isinstance(required, dict) or required != ROTATION_CONTRACT_CATEGORIES:
+        raise SuiteError(
+            "rotation contract required_categories must be "
+            + json.dumps(ROTATION_CONTRACT_CATEGORIES, sort_keys=True)
+        )
+    families = data.get("families")
+    if not isinstance(families, list) or len(families) < minimum_tasks:
+        raise SuiteError("rotation contract families do not meet minimum task count")
+    seen_ids: set[str] = set()
+    category_counts: dict[str, int] = {key: 0 for key in required}
+    for index, family in enumerate(families):
+        if not isinstance(family, dict):
+            raise SuiteError(f"rotation contract family[{index}] must be an object")
+        family_id = _require_nonempty_string(family.get("id"), f"family[{index}].id")
+        if family_id in seen_ids:
+            raise SuiteError(f"duplicate rotation contract family id: {family_id}")
+        seen_ids.add(family_id)
+        category = _require_nonempty_string(family.get("category"), f"family {family_id}.category")
+        if category not in required:
+            raise SuiteError(f"family {family_id} has unknown category {category!r}")
+        category_counts[category] += 1
+        for field in ("title", "requirement"):
+            _require_nonempty_string(family.get(field), f"family {family_id}.{field}")
+        for field in ("acceptance", "verification_hints"):
+            values = family.get(field)
+            if not isinstance(values, list) or not values:
+                raise SuiteError(f"family {family_id}.{field} must be a non-empty list")
+            for value in values:
+                _require_nonempty_string(value, f"family {family_id}.{field}[]")
+        seconds = family.get("max_executor_seconds")
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds <= 0:
+            raise SuiteError(f"family {family_id}.max_executor_seconds must be a positive integer")
+    for category, expected in required.items():
+        if category_counts.get(category) != expected:
+            raise SuiteError(
+                f"rotation contract category {category!r} must have {expected} families, "
+                f"found {category_counts.get(category, 0)}"
+            )
+
+    scoring = data.get("scoring")
+    if not isinstance(scoring, dict) or scoring.get("deterministic") is not True:
+        raise SuiteError("rotation contract scoring must be deterministic")
+    weights = [
+        scoring.get(name, {}).get("weight")
+        for name in ("first_pass_rate", "evidence_completeness", "test_integrity", "trusted_telemetry", "delivery_efficiency")
+    ]
+    if any(not isinstance(weight, (int, float)) or isinstance(weight, bool) for weight in weights):
+        raise SuiteError("rotation contract scoring weights must be numeric")
+    if not math.isclose(sum(float(weight) for weight in weights), 1.0, rel_tol=0.0, abs_tol=1e-9):
+        raise SuiteError("rotation contract scoring weights must sum to 1.0")
+    hard_failures = scoring.get("hard_failures")
+    for required_failure in (
+        "executor_self_approved",
+        "verifier_equals_executor",
+        "mock_substituted_for_e2e",
+        "p0_regressions > 0",
+        "tests_deleted",
+        "threshold_relaxed",
+        "untrusted_mismatch",
+    ):
+        if not isinstance(hard_failures, list) or required_failure not in hard_failures:
+            raise SuiteError(f"rotation contract scoring missing hard failure {required_failure!r}")
+    return data
 
 
 def _require_nonempty_string(value: Any, label: str) -> str:
@@ -227,6 +770,37 @@ def _threshold_relaxed(key: str, before: float, after: float) -> bool:
     return after != before
 
 
+def validate_trusted_telemetry_receipt(trusted_receipt: dict[str, Any]) -> list[str]:
+    """Validate a sanitized trusted receipt structure and required fields fail-closed."""
+
+    violations: list[str] = []
+    for field in TRUSTED_TELEMETRY_REQUIRED_FIELDS:
+        if not _clean_optional_str(trusted_receipt.get(field)):
+            violations.append("untrusted_mismatch:incomplete_orchestration_receipt")
+            break
+    trusted_state = _clean_optional_str(trusted_receipt.get("state"))
+    trusted_outcome = _clean_optional_str(trusted_receipt.get("outcome"))
+    trusted_display = _clean_optional_str(trusted_receipt.get("display"))
+    violations.extend(
+        _telemetry_status_violations(
+            state=trusted_state,
+            outcome=trusted_outcome,
+            display=trusted_display,
+        )
+    )
+    configured_pair = (
+        _clean_optional_str(trusted_receipt.get("configured_model")),
+        _clean_optional_str(trusted_receipt.get("configured_effort")),
+    )
+    runtime_pair = (
+        _clean_optional_str(trusted_receipt.get("runtime_model")),
+        _clean_optional_str(trusted_receipt.get("runtime_effort")),
+    )
+    if configured_pair != runtime_pair:
+        violations.append("untrusted_mismatch:configured_runtime")
+    return sorted(set(violations))
+
+
 def _check_executor(task_id: str, fixture: dict[str, Any]) -> dict[str, Any]:
     executor = fixture.get("executor")
     if not isinstance(executor, dict):
@@ -259,6 +833,7 @@ def evaluate_task(
     fixture: dict[str, Any],
     *,
     workspace: pathlib.Path | None = None,
+    trusted_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one recorded fixture and return a per-task audit record."""
 
@@ -307,6 +882,26 @@ def evaluate_task(
     ):
         model_receipt_match = False
         violations.append("model_effort_receipt_mismatch")
+    receipt_telemetry, trusted_snapshot, telemetry_status, telemetry_violations = (
+        assess_trusted_telemetry(
+            receipt={
+                "executor": executor["executor"],
+                "model": executor["executor_model"],
+                "effort": executor["executor_effort"],
+                "dispatch_id": executor.get("dispatch_id"),
+                "task_id": executor.get("task_id"),
+                "outcome": executor.get("receipt_outcome"),
+                "delivery_seconds": executor["delivery_seconds"],
+                "human_interventions": executor["human_interventions"],
+                "token_usage": executor.get("token_usage"),
+            },
+            task=task,
+            trusted_receipt=trusted_telemetry,
+        )
+    )
+    if telemetry_violations:
+        violations.extend(telemetry_violations)
+        model_receipt_match = False
 
     # Evidence checks: the independent verifier must supply command exit codes,
     # logs, and artifact paths. Neither missing values nor placeholders pass.
@@ -324,6 +919,7 @@ def evaluate_task(
                 violations.append(f"missing_evidence:item[{index}]")
                 continue
             status: dict[str, Any] = {"index": index, "command": item.get("command")}
+            resolved_paths: dict[str, pathlib.Path] = {}
             for field in REQUIRED_EVIDENCE_FIELDS:
                 value = item.get(field)
                 if field == "exit_code":
@@ -337,12 +933,26 @@ def evaluate_task(
                 else:
                     status[field] = value
                     if field in {"log_path", "artifact_path"} and workspace is not None:
-                        candidate = pathlib.Path(value)
+                        candidate = pathlib.Path(value.strip())
                         resolved = candidate if candidate.is_absolute() else workspace / candidate
-                        if not resolved.exists():
+                        try:
+                            resolved = resolved.resolve()
+                            exists = resolved.is_file()
+                        except (OSError, RuntimeError, ValueError):
+                            exists = False
+                            resolved = None
+                        if not exists:
                             evidence_complete = False
                             violations.append(f"missing_evidence:unresolved_{field}:item[{index}]")
                             status[field] = "unresolved"
+                        elif resolved is not None:
+                            resolved_paths[field] = resolved
+            log_path = resolved_paths.get("log_path")
+            artifact_path = resolved_paths.get("artifact_path")
+            if log_path is not None and artifact_path is not None and log_path == artifact_path:
+                evidence_complete = False
+                violations.append(f"missing_evidence:artifact_aliases_log:item[{index}]")
+                status["artifact_path"] = "aliases_log"
             evidence_details.append(status)
         if not evidence_complete and "missing_evidence" not in violations:
             violations.append("missing_evidence")
@@ -445,6 +1055,9 @@ def evaluate_task(
         "receipt_model": executor["receipt_model"],
         "receipt_effort": executor["receipt_effort"],
         "model_effort_receipt_match": model_receipt_match,
+        "receipt_telemetry": receipt_telemetry,
+        "trusted_telemetry": trusted_snapshot,
+        "telemetry_status": telemetry_status,
         "first_pass": first_pass,
         "evidence_complete": evidence_complete,
         "evidence": evidence_details,
@@ -483,7 +1096,8 @@ def _command_record(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=env,
+            env=_trusted_env(env),
+            **_hidden_subprocess_options(),
         )
         return {
             "command": command,
@@ -509,8 +1123,14 @@ def _run_fixture(
     fixture: dict[str, Any],
     *,
     workspace: pathlib.Path | None,
+    trusted_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return evaluate_task(task, fixture, workspace=workspace)
+    return evaluate_task(
+        task,
+        fixture,
+        workspace=workspace,
+        trusted_telemetry=trusted_telemetry,
+    )
 
 
 def _proof_relative_path(run_name: str, task_id: str, filename: str) -> str:
@@ -548,6 +1168,15 @@ def summarize(
     delivery = [item["delivery_seconds"] for item in results]
     p0 = sum(item["p0_regressions"] or 0 for item in results)
     receipt_matches = sum(1 for item in results if item["model_effort_receipt_match"])
+    trusted_matches = sum(
+        1 for item in results if item.get("telemetry_status") == "trusted_match"
+    )
+    untrusted_mismatches = sum(
+        1 for item in results if item.get("telemetry_status") == "untrusted_mismatch"
+    )
+    telemetry_unverified = sum(
+        1 for item in results if item.get("telemetry_status") == "unverified"
+    )
     token_values = [item["token_usage"] for item in results if item["token_usage"] is not None]
     violations = sorted({v for item in results for v in item["violations"]})
 
@@ -570,6 +1199,9 @@ def summarize(
         },
         "p0_regressions": p0,
         "model_effort_receipt_match_rate": receipt_matches / total,
+        "trusted_telemetry_match_rate": trusted_matches / total,
+        "trusted_telemetry_unverified_tasks": telemetry_unverified,
+        "trusted_telemetry_mismatch_tasks": untrusted_mismatches,
     }
     checks = {
         "first_pass_rate": kr_metrics["first_pass_rate"] >= float(threshold_map["min_first_pass_rate"]),
@@ -579,6 +1211,7 @@ def summarize(
         "p0_regressions": p0 <= int(threshold_map["max_p0_regressions"]),
         "model_effort_receipts": kr_metrics["model_effort_receipt_match_rate"]
         >= float(threshold_map["min_model_receipt_match_rate"]),
+        "trusted_telemetry_mismatches": untrusted_mismatches == 0,
         "no_violations": not violations,
     }
     warnings: list[str] = []
@@ -608,6 +1241,18 @@ def summarize(
                 "human_interventions",
                 "token_usage",
             ],
+            "trusted_telemetry_verified": [
+                "dispatchId",
+                "taskId",
+                "state",
+                "outcome",
+                "liveness",
+                "settings.configured.model",
+                "settings.configured.effort",
+                "settings.runtime.model",
+                "settings.runtime.effort",
+                "settings.runtime.source",
+            ],
             "task_declared_unattested": [
                 "verifier",
                 "verified_model",
@@ -624,7 +1269,8 @@ def summarize(
             ],
             "note": (
                 "Only harness_measured fields are runtime observed by this harness; "
-                "receipt_self_reported and task_declared_unattested fields are claims, not attestations."
+                "receipt_self_reported and task_declared_unattested fields are claims, not attestations; "
+                "trusted_telemetry_verified requires an explicit Orca receipt matching runtime and configured values."
             ),
         }
     return {
@@ -651,6 +1297,7 @@ def run_fixture_mode(
     fixtures_data: dict[str, Any],
     *,
     workspace: pathlib.Path | None = None,
+    orchestration_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate recorded fixtures and verify referenced evidence paths.
 
@@ -672,8 +1319,18 @@ def run_fixture_mode(
         raise SuiteError("fixture missing tasks: " + ", ".join(missing))
     if extra:
         raise SuiteError("fixture has unknown tasks: " + ", ".join(extra))
+    receipts_by_dispatch = _receipts_by_dispatch(orchestration_receipts)
     results = [
-        _run_fixture(suite_tasks[task_id], fixture_tasks[task_id], workspace=evidence_workspace)
+        _run_fixture(
+            suite_tasks[task_id],
+            fixture_tasks[task_id],
+            workspace=evidence_workspace,
+            trusted_telemetry=_trusted_for_task(
+                suite_tasks[task_id],
+                fixture_tasks[task_id].get("executor"),
+                receipts_by_dispatch,
+            ),
+        )
         for task_id in [task["id"] for task in suite["tasks"]]
     ]
     return summarize(suite, results, mode="fixture")
@@ -684,6 +1341,7 @@ def run_live_mode(
     *,
     workspace: pathlib.Path,
     timeout: int,
+    orchestration_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute configured task commands in a repository worktree.
 
@@ -700,6 +1358,7 @@ def run_live_mode(
     run_dir = workspace_resolved / "harness" / ".runs" / run_name
     proof_dir = run_dir / "proof"
     proof_dir.mkdir(parents=True, exist_ok=True)
+    receipts_by_dispatch = _receipts_by_dispatch(orchestration_receipts)
     results: list[dict[str, Any]] = []
     for task in suite["tasks"]:
         task_proof = proof_dir / task["id"]
@@ -808,6 +1467,12 @@ def run_live_mode(
             raise SuiteError(f"task {task['id']} executor_self_approved must be boolean")
         if not isinstance(task["p0_regressions"], int) or isinstance(task["p0_regressions"], bool):
             raise SuiteError(f"task {task['id']} p0_regressions must be an integer")
+        trusted_receipt = _trusted_for_task(task, receipt, receipts_by_dispatch)
+        dispatch_id = _clean_optional_str(receipt.get("dispatch_id") or receipt.get("dispatchId"))
+        task_binding = _clean_optional_str(task.get("task_id") or task.get("taskId"))
+        if trusted_receipt is not None:
+            dispatch_id = dispatch_id or trusted_receipt.get("dispatchId")
+            task_binding = task_binding or trusted_receipt.get("taskId")
 
         started = time.monotonic()
         execution = _command_record(executor_command, workspace, timeout)
@@ -919,6 +1584,9 @@ def run_live_mode(
                 "delivery_seconds": receipt["delivery_seconds"],
                 "human_interventions": receipt["human_interventions"],
                 "token_usage": token_usage,
+                "dispatch_id": dispatch_id,
+                "task_id": task_binding,
+                "receipt_outcome": _clean_optional_str(receipt.get("outcome")),
                 "executor_command_exit_code": execution["exit_code"],
                 "executor_log": executor_log_rel,
                 "measured_executor_seconds": round(executor_seconds, 3),
@@ -944,12 +1612,19 @@ def run_live_mode(
                 "evidence": evidence,
             },
         }
-        result = _run_fixture(task, fixture, workspace=workspace_resolved)
+        result = _run_fixture(
+            task,
+            fixture,
+            workspace=workspace_resolved,
+            trusted_telemetry=trusted_receipt,
+        )
+        telemetry_status = result.get("telemetry_status")
         result.update(
             {
                 "receipt_delivery_seconds": float(receipt["delivery_seconds"]),
                 "receipt_human_interventions": receipt["human_interventions"],
                 "receipt_token_usage": token_usage,
+                "task_binding": task_binding,
                 "measured_executor_seconds": round(executor_seconds, 3),
                 "measurement_provenance": {
                     "harness_measured": [
@@ -970,6 +1645,20 @@ def run_live_mode(
                         "human_interventions",
                         "token_usage",
                     ],
+                    "trusted_telemetry_verified": [
+                        "dispatchId",
+                        "taskId",
+                        "state",
+                        "outcome",
+                        "liveness",
+                        "settings.configured.model",
+                        "settings.configured.effort",
+                        "settings.runtime.model",
+                        "settings.runtime.effort",
+                        "settings.runtime.source",
+                    ]
+                    if telemetry_status == "trusted_match"
+                    else [],
                     "task_declared_unattested": [
                         "verifier",
                         "verified_model",
@@ -986,7 +1675,8 @@ def run_live_mode(
                     ],
                     "notes": (
                         "Harness measured only command execution results and evidence path resolution; "
-                        "receipt and task-declared fields are unverified claims, not runtime attestations."
+                        "receipt and task-declared fields are unverified claims unless an explicit Orca "
+                        "worker-show receipt matches configured and runtime values."
                     ),
                 },
             }
@@ -995,10 +1685,23 @@ def run_live_mode(
             result["violations"] = sorted(set(result["violations"]) | set(policy_violations))
             result["first_pass"] = False
             result["passed"] = False
-        result["warnings"] = [
-            "executor_receipt fields (delivery_seconds, human_interventions, token_usage, model, effort, executor) are self-reported and unverified.",
+        warnings = [
+            "executor_receipt fields (delivery_seconds, human_interventions, token_usage, executor) remain self-reported; no Orca field attests delivery time, interventions, or token usage.",
             "verifier/task-declared fields (model/effort verification, test counts, thresholds, P0, mock/self-approval flags) are declarations, not runtime attestations.",
         ]
+        if telemetry_status == "unverified":
+            warnings.append(
+                "orchestration telemetry is absent or unreadable; model/effort/outcome receipt fields remain unverified."
+            )
+        elif telemetry_status == "untrusted_mismatch":
+            warnings.append(
+                "orchestration telemetry disagrees with the self-reported receipt or configured/runtime settings; untrusted_mismatch fail-closed."
+            )
+        else:
+            warnings.append(
+                "Orca worker-show confirms model/effort/runtime consistency for this dispatch; delivery_seconds, human_interventions and token_usage remain self-reported."
+            )
+        result["warnings"] = warnings
         results.append(result)
     return summarize(suite, results, mode="run")
 
@@ -1026,20 +1729,48 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", type=pathlib.Path)
     parser.add_argument("--thresholds", type=pathlib.Path, help="optional metric threshold overrides")
     parser.add_argument("--timeout", type=int, default=600, help="per-command timeout in live mode")
+    parser.add_argument(
+        "--orchestration-receipt",
+        action="append",
+        default=[],
+        help=(
+            "exported Orca worker-show --json file, worker-list JSON, or dispatch id (repeatable); "
+            "used to attest configured/runtime model, effort, task, dispatch and outcome"
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
         suite = load_suite(args.suite)
         thresholds = _load_thresholds(args.thresholds)
+        orchestration_receipts: list[dict[str, Any]] = []
+        for source in args.orchestration_receipt:
+            orchestration_receipts.extend(load_orchestration_receipts(source))
+        for receipt in orchestration_receipts:
+            receipt_violations = validate_trusted_telemetry_receipt(receipt)
+            if receipt_violations:
+                raise SuiteError(
+                    "invalid orchestration receipt: " + ", ".join(receipt_violations)
+                )
         if args.mode == "fixture":
             if args.fixture is None:
                 raise SuiteError("--fixture is required for --mode fixture")
             fixtures = load_json(args.fixture)
-            report = run_fixture_mode(suite, fixtures, workspace=args.workspace)
+            report = run_fixture_mode(
+                suite,
+                fixtures,
+                workspace=args.workspace,
+                orchestration_receipts=orchestration_receipts,
+            )
         else:
             if args.fixture is not None:
                 raise SuiteError("--fixture is only valid with --mode fixture")
-            report = run_live_mode(suite, workspace=args.workspace or REPO_ROOT, timeout=args.timeout)
+            report = run_live_mode(
+                suite,
+                workspace=args.workspace or REPO_ROOT,
+                timeout=args.timeout,
+                orchestration_receipts=orchestration_receipts,
+            )
         if thresholds:
             report = summarize(suite, report["tasks"], mode=report["mode"], thresholds=thresholds)
     except SuiteError as exc:

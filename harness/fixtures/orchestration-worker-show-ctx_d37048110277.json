@@ -1,0 +1,26 @@
+{
+  "ok": true,
+  "result": {
+    "dispatchId": "ctx_d37048110277",
+    "taskId": "task_56f9ea3b1683",
+    "runId": "run_c4f63bdbc2ec",
+    "state": "succeeded",
+    "stage": "settled",
+    "settings": {
+      "configured": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "runtime": {
+        "source": "admitted",
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      }
+    },
+    "liveness": "exited",
+    "terminal": "terminal-secret",
+    "terminalState": "released",
+    "workspace": "private/workspace/not-for-reports",
+    "waitingOnHuman": "unknown"
+  }
+}

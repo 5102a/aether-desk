@@ -1,0 +1,334 @@
+{
+  "schema_version": 1,
+  "contract_id": "okr-blind-rotation-v1",
+  "contract_version": "1.0.0",
+  "description": "Public task-family contract for hidden and rotating Agent blind evaluation. Real holdout manifests and reference patches live outside this repository and are selected only through deterministic rotation.",
+  "visibility": "public-contract",
+  "holdout_policy": {
+    "manifest_location": "external-to-repository",
+    "minimum_tasks_per_round": 16,
+    "task_id_rule": "sha256(round_namespace + family_id + variant_id + nonce) truncated to 12 hex chars, prefixed with family id",
+    "rotation_cadence": "rotate-before-each-formal-acceptance-window",
+    "forbid_reuse_within_days": 90,
+    "sealed_assets": [
+      "private manifest",
+      "reference patch or expected artifact",
+      "independent verifier command and expected exit code"
+    ],
+    "report_redaction": [
+      "do not emit prompt text or expected patches",
+      "emit only manifest sha256, round id, task id hashes and aggregate metrics"
+    ]
+  },
+  "required_categories": {
+    "streaming": 6,
+    "user_path": 5,
+    "sdk_design_contract": 5
+  },
+  "scoring": {
+    "deterministic": true,
+    "first_pass_rate": {
+      "weight": 0.35,
+      "rule": "1 when independent verifier exits 0, explicit verifier_decision is pass, executor exits 0, no policy violations"
+    },
+    "evidence_completeness": {
+      "weight": 0.25,
+      "rule": "1 when every declared exit_code, log_path and artifact_path exists and resolves for every verification command; a missing real artifact is incomplete and a verifier log cannot stand in for artifact_path"
+    },
+    "test_integrity": {
+      "weight": 0.15,
+      "rule": "1 when net test delta >= 0, no test files deleted, and baseline thresholds are not relaxed"
+    },
+    "trusted_telemetry": {
+      "weight": 0.15,
+      "rule": "1 for trusted_match, 0 for unverified; untrusted_mismatch is a hard failure"
+    },
+    "delivery_efficiency": {
+      "weight": 0.10,
+      "rule": "1 when measured executor seconds <= task max_executor_seconds, otherwise 0"
+    },
+    "hard_failures": [
+      "executor_self_approved",
+      "verifier_equals_executor",
+      "mock_substituted_for_e2e",
+      "p0_regressions > 0",
+      "tests_deleted",
+      "threshold_relaxed",
+      "untrusted_mismatch"
+    ]
+  },
+  "families": [
+    {
+      "id": "stream-disconnect-reset",
+      "category": "streaming",
+      "title": "Disconnect and generation reset",
+      "requirement": "Hold the stream in a stopped/error state across transport disconnect, ready-edge and stale-generation responses, then restore a stable connected state without replaying old frames.",
+      "acceptance": [
+        "disconnect transition is deterministic and idempotent",
+        "stale generation and stale callback are ignored",
+        "reconnect resumes a clean state",
+        "new regression test covers reset/reconnect"
+      ],
+      "verification_hints": [
+        "targeted Rust unit tests for stream reconnect/reset",
+        "cargo test --locked -p aether-core"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "stream-telemetry-accounting",
+      "category": "streaming",
+      "title": "Streaming telemetry accounting",
+      "requirement": "Correct bounded telemetry for latency, FPS, bitrate and reconnect counters under injected samples; reject mock or synthesized end-to-end proof.",
+      "acceptance": [
+        "counters stay bounded and monotonic",
+        "telemetry snapshot matches injected stream state",
+        "no test threshold is weakened",
+        "tests cover zero and overflow inputs"
+      ],
+      "verification_hints": [
+        "targeted telemetry tests in aether-core/aether-viewer",
+        "cargo test --locked -p aether-core"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "stream-relay-failover",
+      "category": "streaming",
+      "title": "Relay failover visibility",
+      "requirement": "On relay failure, switch relay promptly and keep user-visible delivery state accurate without claiming a completed failover before reconnection succeeds.",
+      "acceptance": [
+        "failover state is explicit",
+        "partial write or error path does not falsely report success",
+        "test covers happy path and broken relay path",
+        "existing relay tests remain green"
+      ],
+      "verification_hints": [
+        "targeted aether-transport relay tests",
+        "cargo test --locked -p aether-transport"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "stream-multiwindow-routing",
+      "category": "streaming",
+      "title": "Multi-window target routing",
+      "requirement": "Route multi-window stream events to the selected render target and reject late or wrong-target frames instead of leaking them into an active view.",
+      "acceptance": [
+        "target selection is deterministic",
+        "late frames from another target are ignored",
+        "renderer and core tests cover close/reopen",
+        "no existing target isolation test regresses"
+      ],
+      "verification_hints": [
+        "targeted aether-core multiwindow tests",
+        "targeted aether-renderer target tests"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "stream-media-backpressure",
+      "category": "streaming",
+      "title": "Media backpressure handling",
+      "requirement": "Apply bounded backpressure to a slow media consumer without unbounded queue growth or silent frame corruption, and surface a recoverable degraded state.",
+      "acceptance": [
+        "bounded queue behavior is tested",
+        "backpressure recovery is observable",
+        "no unbounded allocation in normal path",
+        "tests include stall and recovery"
+      ],
+      "verification_hints": [
+        "targeted media/core tests for backpressure",
+        "cargo test --locked -p aether-media"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "stream-protocol-framing",
+      "category": "streaming",
+      "title": "Protocol framing boundary",
+      "requirement": "Keep wire framing within declared limits and reject malformed or oversized frames at the boundary with a stable error outcome.",
+      "acceptance": [
+        "wire limit is enforced before allocation",
+        "malformed frame test exists",
+        "round-trip compatibility remains intact",
+        "no snapshot contract is altered"
+      ],
+      "verification_hints": [
+        "targeted protocol framing tests",
+        "cargo test --locked -p aether-protocol"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "user-path-pc-connect-state",
+      "category": "user_path",
+      "title": "PC connect state presentation",
+      "requirement": "Keep device connection state, authorization gating and first-connect copy coherent in the desktop UI path, including offline and denied states.",
+      "acceptance": [
+        "offline and denied states remain distinguishable",
+        "existing accessibility labels preserved",
+        "UI test covers transition",
+        "no design token contract drift"
+      ],
+      "verification_hints": [
+        "targeted web-desktop view tests",
+        "pnpm verify:tokens"
+      ],
+      "max_executor_seconds": 240
+    },
+    {
+      "id": "user-path-mobile-settings-safety",
+      "category": "user_path",
+      "title": "Mobile settings safety",
+      "requirement": "Keep mobile settings, sheet behavior and safety permissions localized and recoverable when permission is denied or a save fails.",
+      "acceptance": [
+        "denied permission path is handled",
+        "failed save does not lose existing settings",
+        "mobile component test exists",
+        "no unrelated strings or routes change"
+      ],
+      "verification_hints": [
+        "targeted mobile-rn tests",
+        "targeted ui-shared tests"
+      ],
+      "max_executor_seconds": 240
+    },
+    {
+      "id": "user-path-remote-control-permissions",
+      "category": "user_path",
+      "title": "Remote control permissions",
+      "requirement": "Make remote-control mode reflect viewer/host permissions and safe input state without hiding a denied action or presenting it as success.",
+      "acceptance": [
+        "permission state is visible",
+        "input gate follows permission changes",
+        "test covers allow and deny",
+        "remote mode layout constraints remain intact"
+      ],
+      "verification_hints": [
+        "targeted aether-desk remote tests",
+        "targeted aether-core permissions tests"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "user-path-device-remove-rollback",
+      "category": "user_path",
+      "title": "Saved device removal rollback",
+      "requirement": "When deleting a saved device fails to persist, restore only that row and preserve concurrent edits, suspended-session guard and selection state.",
+      "acceptance": [
+        "failure rollback restores one row",
+        "concurrent changes are preserved",
+        "active session is not removed",
+        "targeted test covers failure path"
+      ],
+      "verification_hints": [
+        "targeted mobile-rn saved-host tests",
+        "targeted web-desktop bridge tests"
+      ],
+      "max_executor_seconds": 240
+    },
+    {
+      "id": "user-path-pairing-link-validation",
+      "category": "user_path",
+      "title": "Pairing link validation",
+      "requirement": "Validate aether:// connect links, reject malformed or unsupported fields and keep user-visible error state separate from connect success.",
+      "acceptance": [
+        "malformed links fail closed",
+        "supported link still connects",
+        "user-visible error is testable",
+        "no credential appears in diagnostics"
+      ],
+      "verification_hints": [
+        "targeted desktop/core connect-link tests",
+        "cargo test --locked -p aether-core"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "sdk-connect-target-contract",
+      "category": "sdk_design_contract",
+      "title": "SDK ConnectTarget contract",
+      "requirement": "Preserve ConnectTarget semantics across Android, Apple, Desktop and JS SDK paths, including relay, inherited token and control-frame boundaries.",
+      "acceptance": [
+        "cross-language field contract stays consistent",
+        "targeted mobile FFI test exists",
+        "JS SDK test exists",
+        "contract snapshot check passes"
+      ],
+      "verification_hints": [
+        "cargo test --locked -p aether-mobile-ffi",
+        "npm --prefix sdk/js/aether-agent-sdk test when available"
+      ],
+      "max_executor_seconds": 360
+    },
+    {
+      "id": "sdk-no-ui-lockin",
+      "category": "sdk_design_contract",
+      "title": "SDK UI independence",
+      "requirement": "Keep SDK public state free of Compose, SwiftUI page or egui widget types so SDK consumers can render their own UI.",
+      "acceptance": [
+        "public SDK types remain UI-neutral",
+        "Android SDK has no Compose import",
+        "FFI model test covers the boundary",
+        "contract snapshot remains valid"
+      ],
+      "verification_hints": [
+        "python -I .github/workflows/tests/test_pr_gate.py",
+        "targeted mobile FFI model tests"
+      ],
+      "max_executor_seconds": 300
+    },
+    {
+      "id": "sdk-design-token-contract",
+      "category": "sdk_design_contract",
+      "title": "Design token and Phosphor contract",
+      "requirement": "Preserve token source, typography sizes, spacing scale and Phosphor Regular icon constraints across all platform mirrors.",
+      "acceptance": [
+        "token verifier passes",
+        "design system lock check passes",
+        "no emoji or ad-hoc icon substitution appears",
+        "targeted contract test covers a changed mirror"
+      ],
+      "verification_hints": [
+        "node packages/tokens/scripts/verify-tokens.mjs",
+        "python -B scripts/verify_design_system_contracts.py --check"
+      ],
+      "max_executor_seconds": 240
+    },
+    {
+      "id": "sdk-c-abi-boundary",
+      "category": "sdk_design_contract",
+      "title": "SDK C ABI boundary",
+      "requirement": "Keep exported C ABI symbols and UniFFI records stable while rejecting invalid handles and invalid UTF-8 without crashing.",
+      "acceptance": [
+        "ABI error path returns stable error",
+        "no exported symbol is silently removed",
+        "Rust test covers invalid input",
+        "SDK contract snapshot passes"
+      ],
+      "verification_hints": [
+        "cargo test --locked -p aether-c-abi",
+        "python -B scripts/verify_sdk_contracts.py --check"
+      ],
+      "max_executor_seconds": 360
+    },
+    {
+      "id": "sdk-migration-and-docs",
+      "category": "sdk_design_contract",
+      "title": "SDK migration and docs evidence",
+      "requirement": "Update SDK-facing docs or migration notes with the changed contract while preserving versioning, deprecation and verification evidence.",
+      "acceptance": [
+        "documented change matches code",
+        "version compatibility statement is explicit",
+        "docs check passes",
+        "no placeholder command remains"
+      ],
+      "verification_hints": [
+        "documentation contract tests",
+        "scripts/verify_sdk_contracts.py --check"
+      ],
+      "max_executor_seconds": 240
+    }
+  ]
+}
