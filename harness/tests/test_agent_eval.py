@@ -667,6 +667,146 @@ class AgentEvalTests(unittest.TestCase):
         self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
         self.assertIn("untrusted_mismatch:display", report["violations"])
 
+    def test_real_worker_show_shape_forged_outcome_and_display_fails_closed(self) -> None:
+        """ctx_d37048110277 has no outcome/display; forged failure values must not pass."""
+
+        base_fixture, _ = self._bind_first_task_to_fixture_receipt()
+        first_task_id = next(iter(base_fixture["tasks"]))
+        first = base_fixture["tasks"][first_task_id]
+        first["executor"]["dispatch_id"] = "ctx_d37048110277"
+        first["executor"]["task_id"] = "task_56f9ea3b1683"
+        first["executor"].pop("receipt_outcome", None)
+        base_receipt = agent_eval.load_json(REAL_ORCHESTRATION_FIXTURE_PATH)["result"]
+        self.assertEqual(base_receipt["state"], "succeeded")
+        self.assertNotIn("outcome", base_receipt)
+        self.assertNotIn("display", base_receipt)
+
+        cases = (
+            ("forged_outcome_and_display", "succeeded", "failed", "failed"),
+            ("state_outcome_conflict", "failed", "succeeded", None),
+            ("failed_state_succeeded_display", "failed", None, "succeeded"),
+            ("succeeded_state_unrecognized_outcome", "succeeded", "mystery", None),
+            ("unrecognized_state", "mystery", "succeeded", None),
+        )
+        expected_violations = {
+            "forged_outcome_and_display": {
+                "untrusted_mismatch:state_outcome",
+                "untrusted_mismatch:display",
+            },
+            "state_outcome_conflict": {"untrusted_mismatch:state_outcome"},
+            "failed_state_succeeded_display": {"untrusted_mismatch:display"},
+            "succeeded_state_unrecognized_outcome": {
+                "untrusted_mismatch:outcome_unrecognized"
+            },
+            "unrecognized_state": {"untrusted_mismatch:state_unrecognized"},
+        }
+        for case, state, outcome, display in cases:
+            with self.subTest(case=case):
+                receipt = copy.deepcopy(base_receipt)
+                receipt["state"] = state
+                if outcome is not None:
+                    receipt["outcome"] = outcome
+                if display is not None:
+                    receipt["display"] = display
+                sanitized = agent_eval.sanitize_orchestration_receipt(receipt)
+                report = self._run(
+                    copy.deepcopy(base_fixture), orchestration_receipts=[sanitized]
+                )
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
+                self.assertEqual(report["metrics"]["trusted_telemetry_match_rate"], 0.0)
+                self.assertTrue(
+                    expected_violations[case].issubset(set(report["violations"])),
+                    (case, report["violations"]),
+                )
+
+        # Conflicting outcomes must be rejected before any self-reported outcome is needed.
+        receipt = copy.deepcopy(base_receipt)
+        receipt["outcome"] = "failed"
+        receipt["display"] = "failed"
+        sanitized = agent_eval.sanitize_orchestration_receipt(receipt)
+        report = self._run(
+            copy.deepcopy(base_fixture), orchestration_receipts=[sanitized]
+        )
+        self.assertIn("untrusted_mismatch:state_outcome", report["violations"])
+        self.assertIn("untrusted_mismatch:display", report["violations"])
+        self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
+
+        # The raw receipt validator must apply the same fail-closed rules.
+        for receipt in (
+            {**base_receipt, "outcome": "failed", "display": "failed"},
+            {**base_receipt, "state": "failed", "outcome": "succeeded"},
+            {**base_receipt, "state": "mystery"},
+        ):
+            with self.subTest(validator="raw"):
+                sanitized = agent_eval.sanitize_orchestration_receipt(receipt)
+                violations = agent_eval.validate_trusted_telemetry_receipt(sanitized)
+                self.assertTrue(
+                    any(v.startswith("untrusted_mismatch:") for v in violations),
+                    violations,
+                )
+        # The actual real worker-show fixture sanitizes to a clean trusted receipt.
+        actual = agent_eval.load_json(REAL_ORCHESTRATION_FIXTURE_PATH)
+        self.assertEqual(
+            agent_eval.validate_trusted_telemetry_receipt(
+                agent_eval.sanitize_orchestration_receipt(actual)
+            ),
+            [],
+        )
+
+    def test_consistent_terminal_state_spellings_remain_trusted(self) -> None:
+        base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
+        base_receipt = copy.deepcopy(kwargs["orchestration_receipts"][0])
+        cases = (
+            ("completed_succeeded_succeeded", "completed", "succeeded", "succeeded"),
+            ("completed_only", "completed", None, None),
+            ("succeeded_only", "succeeded", None, None),
+            ("succeeded_completed_completed", "succeeded", "completed", "completed"),
+            ("failed_failed_failed", "failed", "failed", "failed"),
+        )
+        for case, state, outcome, display in cases:
+            with self.subTest(case=case):
+                fixture = copy.deepcopy(base_fixture)
+                first_task_id = next(iter(fixture["tasks"]))
+                fixture["tasks"][first_task_id]["executor"].pop(
+                    "receipt_outcome", None
+                )
+                receipt = copy.deepcopy(base_receipt)
+                receipt["state"] = state
+                if outcome is None:
+                    receipt.pop("outcome", None)
+                else:
+                    receipt["outcome"] = outcome
+                if display is None:
+                    receipt.pop("display", None)
+                else:
+                    receipt["display"] = display
+                report = self._run(
+                    fixture, orchestration_receipts=[receipt]
+                )
+                self.assertEqual(report["tasks"][0]["telemetry_status"], "trusted_match")
+
+    def test_self_reported_outcome_must_agree_with_trusted_state(self) -> None:
+        base_fixture, kwargs = self._bind_first_task_to_fixture_receipt()
+        base_receipt = copy.deepcopy(kwargs["orchestration_receipts"][0])
+
+        forged = copy.deepcopy(base_fixture)
+        first_task_id = next(iter(forged["tasks"]))
+        forged["tasks"][first_task_id]["executor"]["receipt_outcome"] = "failed"
+        report = self._run(forged, orchestration_receipts=[base_receipt])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
+        self.assertIn("untrusted_mismatch:outcome", report["violations"])
+
+        unknown = copy.deepcopy(base_fixture)
+        unknown["tasks"][first_task_id]["executor"]["receipt_outcome"] = "mystery"
+        report = self._run(unknown, orchestration_receipts=[base_receipt])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["tasks"][0]["telemetry_status"], "untrusted_mismatch")
+        self.assertIn(
+            "untrusted_mismatch:outcome_unrecognized", report["violations"]
+        )
+
     def test_unbindable_dispatch_stays_unverified(self) -> None:
         fixture = copy.deepcopy(self.fixture)
         first_task_id = next(iter(fixture["tasks"]))

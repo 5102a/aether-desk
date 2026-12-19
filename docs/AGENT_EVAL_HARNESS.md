@@ -43,7 +43,7 @@ python -B -m unittest discover -s harness/tests -v
 | `token_usage` | 仅在执行器提供非负有限数值时统计 `total`、`mean`、`reported_tasks`；若存在 `total_tokens` 则优先使用，否则按 `input_tokens + output_tokens`（兼容 `prompt_tokens + completion_tokens`）计算，不重复计入 `cached_input_tokens` 或 `reasoning_output_tokens` 等子集字段；缺失时明确输出 `null`，`missing_tasks` 记录缺失数，禁止编造或把未知值当 0；live 模式下该值来自 receipt 自报，未由 Harness 验证。 |
 | `p0_regressions` | P0 回归总数；任何大于 0 的值直接判失败。 |
 | `model_effort_receipt_match_rate` | 执行器声明的模型/effort、receipt 字段与 verifier 声明核对结果一致的任务比例；仅表示声明字段一致，不是独立运行时 attestation。 |
-| `trusted_telemetry_match_rate` | 同时具有匹配的 Orca official `worker-show` 回执，且必需字段 `dispatchId`、`taskId`、`state`、`liveness`、`runtime_source`、configured/runtime model 与 effort 全部存在并一致，dispatch/task 对照通过的任务比例；`outcome`/`display` 为真实 `worker-show` 可不返回的可选字段，缺失时不判失败，存在时须合法且与 `state`/`outcome` 一致；缺失回执不计为匹配。 |
+| `trusted_telemetry_match_rate` | 同时具有匹配的 Orca official `worker-show` 回执，且必需字段 `dispatchId`、`taskId`、`state`、`liveness`、`runtime_source`、configured/runtime model 与 effort 全部存在并一致，dispatch/task 对照通过，且 `state`/`outcome`/`display` 成功失败语义自洽的任务比例；`outcome`/`display` 为真实 `worker-show` 可不返回的可选字段，缺失时不判失败，存在时须为可识别终态且与 `state`/`outcome` 一致，状态与自报 `outcome` 冲突也 fail-closed；缺失回执不计为匹配。 |
 | `trusted_telemetry_unverified_tasks` / `trusted_telemetry_mismatch_tasks` | 未取得可信回执的任务数 / 信任字段冲突或 `untrusted_mismatch` 的任务数；后者大于 0 时 fail-closed。 |
 
 `harness/agent_eval.py` 内的默认阈值是 Harness 运行时的安全底线；**OKR KR 3.1 的正式数值目标已于 2026-12-19 冻结**在 `harness/suites/okr-kr-targets-v1.json`：
@@ -73,7 +73,7 @@ python -B -m unittest discover -s harness/tests -v
 - `mock_substituted_for_e2e`：`used_mock_for_e2e` 不为 `false`，禁止以 mock 替代端到端验证。
 - `executor_self_approved`：执行器自评通过不算独立验收，必须为 `false`。
 - `model_effort_receipt_mismatch` 及 `verifier_model_mismatch` / `verifier_effort_mismatch`：模型或 effort 回执与声明、核验结果不一致。
-- `untrusted_mismatch:...`：通过 `--orchestration-receipt` 绑定了 Orca 可信遥测后，任一必需字段（`dispatchId`、`taskId`、`state`、`liveness`、`runtime_source`、configured/runtime model 与 effort）缺失、configured/runtime model 或 effort 不一致、dispatch/task 不匹配，或存在的可选字段 `outcome` 不符、`display` 不在 `{state, outcome}` 内；全部 fail-closed。`outcome`/`display` 缺失或空白不算缺必需字段，真实 `worker-show` 回执仍可判定为 `trusted_match`。
+- `untrusted_mismatch:...`：通过 `--orchestration-receipt` 绑定了 Orca 可信遥测后，任一必需字段（`dispatchId`、`taskId`、`state`、`liveness`、`runtime_source`、configured/runtime model 与 effort）缺失、configured/runtime model 或 effort 不一致、dispatch/task 不匹配，或存在的可选字段 `outcome`/`display` 不是可识别终态、与 `state`/`outcome` 的成功失败语义自相矛盾，或自报 `outcome` 与 trusted `outcome`/`state` 冲突；全部 fail-closed。`outcome`/`display` 缺失或空白不算缺必需字段，真实 `worker-show` 回执仍可判定为 `trusted_match`。
 - `p0_regressions:...`：任何 P0 回归。
 - `verifier_not_passed:...`：独立 verifier 未明确给出 `pass`。
 - `invalid_*`：测试数量、阈值、token 用量或 P0 字段格式非法时失败关闭，不进行容错猜测。
@@ -87,8 +87,8 @@ live 模式明确区分“Harness 实测”“receipt/任务声明”与“Orca 
 - **Harness 实测**：执行器命令的退出码与超时状态、执行器日志路径、`measured_executor_seconds`、验证命令的退出码与日志路径、证据文件/制品路径存在性。
 - **receipt 自报（未验证）**：`executor`、`model`、`effort`、`delivery_seconds`、`human_interventions`、`token_usage`；这些字段只做格式检查和字段一致性比对，不能证明执行器实际使用了声明的模型/effort 或真实发生了相应耗时/人工接管。原 receipt 值同时保留在 `receipt_delivery_seconds`、`receipt_human_interventions`、`receipt_token_usage` 中供审计。
 - **任务声明（未运行时证明）**：`verifier`、`verified_model`、`verified_effort`、测试数量、删除测试文件列表、阈值、`p0_regressions`、`used_mock_for_e2e`、`executor_self_approved`、`verifier_decision`。Harness 能验证其内部一致性和规则违规，但不能从命令输出独立证明这些声明的真实性；正式验收必须由独立 verifier 与隔离执行环境提供可信回执。
-- **Orca official trusted telemetry**：`--orchestration-receipt <path|dispatch_id>` 可以读取导出的 `orca orchestration worker-show --dispatch <id> --json` JSON，或直接传入 `ctx_...` dispatch id（Harness 以无窗口子进程调用同一命令）。`sanitize_orchestration_receipt()` 只保留白名单字段：`dispatchId`、`taskId`、`state`、`liveness`、`settings.configured.model/effort`、`settings.runtime.model/effort/source`，以及真实 `worker-show` 可不返回的可选字段 `outcome`、`display`；workspace、terminal、runId、sessionId、transcript 等原始字段一律丢弃。
-- **冲突处理**：当绑定到任务的自报 receipt 与 Orca trusted 字段在 model、effort、configured/runtime、dispatch、task 上不一致，或 trusted 回执缺少任一必需字段（`dispatchId`、`taskId`、`state`、`liveness`、`runtime_source`、configured/runtime model 与 effort）时，记录 `untrusted_mismatch` 并判失败，不能静默采信任何一侧。`outcome`、`display` 是可选字段：真实 `worker-show`（例如 `ctx_d37048110277`）不返回二者时仍按必需字段契约判定 `trusted_match`；二者若存在则仍严格校验，伪造或与 `state`/自报矛盾时 fail-closed。
+- **Orca official trusted telemetry**：`--orchestration-receipt <path|dispatch_id>` 可以读取导出的 `orca orchestration worker-show --dispatch <id> --json` JSON，或直接传入 `ctx_...` dispatch id（Harness 以无窗口子进程调用同一命令）。`sanitize_orchestration_receipt()` 只保留白名单字段：`dispatchId`、`taskId`、`state`、`liveness`、`settings.configured.model/effort`、`settings.runtime.model/effort/source`，以及真实 `worker-show` 可不返回的可选字段 `outcome`、`display`；workspace、terminal、runId、sessionId、transcript 等原始字段一律丢弃。`state`、`outcome`、`display` 若存在，必须为已知成功/失败终态，并且成功失败语义彼此一致；`outcome_unknown`/`finished_unverified` 不能伪装为成功。
+- **冲突处理**：当绑定到任务的自报 receipt 与 Orca trusted 字段在 model、effort、configured/runtime、dispatch、task 上不一致，或 trusted 回执缺少任一必需字段（`dispatchId`、`taskId`、`state`、`liveness`、`runtime_source`、configured/runtime model 与 effort）时，记录 `untrusted_mismatch` 并判失败，不能静默采信任何一侧。`outcome`、`display` 是可选字段：真实 `worker-show`（例如 `ctx_d37048110277`）不返回二者时仍按必需字段契约判定 `trusted_match`；二者若存在则仍严格校验，必须可识别且与 `state`/自报语义一致，出现伪造、未知值或 `state`/`outcome`/`display` 自相矛盾时 fail-closed。
 - **无法读取时**：没有提供回执、回执无法读取或任务无法绑定到 dispatch 时，保持 `telemetry_status=unverified` 与 `trusted_telemetry={}`；不计作可信匹配，也不伪造模型/耗时/outcome。
 - **仍属自报/未验证的字段**：Orca `worker-show` 只可证明 configured/runtime model、effort、task/dispatch/state/liveness 等运行元数据（`outcome` 若存在才可核对）；`delivery_seconds`、`human_interventions`、`token_usage` 与 verifier 自评仍不被 Orca 字段 attest，必须继续如实标为自报或未验证，正式数值需由可信时钟/人工审计补齐。
 

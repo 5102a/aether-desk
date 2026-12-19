@@ -49,6 +49,25 @@ TRUSTED_TELEMETRY_FIELDS = (
     *TRUSTED_TELEMETRY_REQUIRED_FIELDS,
     *TRUSTED_TELEMETRY_OPTIONAL_FIELDS,
 )
+TRUSTED_SUCCESS_STATES = frozenset(
+    {"succeeded", "completed", "complete", "success", "passed"}
+)
+TRUSTED_FAILURE_STATES = frozenset(
+    {
+        "failed",
+        "failure",
+        "error",
+        "errored",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "rejected",
+        "timed_out",
+        "timeout",
+        "outcome_unknown",
+        "finished_unverified",
+    }
+)
 
 
 def _configure_stdio_utf8() -> None:
@@ -156,6 +175,82 @@ def _clean_optional_str(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
+
+
+def _normalize_terminal_token(value: Any) -> str | None:
+    cleaned = _clean_optional_str(value)
+    return cleaned.casefold() if cleaned is not None else None
+
+
+def _terminal_verdict(value: Any) -> str:
+    """Classify an Orca terminal state/outcome/display token fail-closed."""
+
+    token = _normalize_terminal_token(value)
+    if token in TRUSTED_SUCCESS_STATES:
+        return "success"
+    if token in TRUSTED_FAILURE_STATES:
+        return "failure"
+    if token is None:
+        return "missing"
+    return "unknown"
+
+
+def _telemetry_status_violations(
+    *, state: Any, outcome: Any, display: Any
+) -> list[str]:
+    """Reject internal state/outcome/display contradictions fail-closed.
+
+    ``outcome`` and ``display`` are optional in the real Orca ``worker-show``
+    view. When present, however, they must be recognized terminal tokens and
+    must agree semantically with one another and with ``state``. Different
+    spellings within one verdict family (for example ``completed`` and
+    ``succeeded``) are legitimate.
+    """
+
+    violations: list[str] = []
+    state_token = _normalize_terminal_token(state)
+    outcome_token = _normalize_terminal_token(outcome)
+    display_token = _normalize_terminal_token(display)
+    state_verdict = _terminal_verdict(state_token)
+    outcome_verdict = _terminal_verdict(outcome_token)
+    display_verdict = _terminal_verdict(display_token)
+
+    if state_token is not None and state_verdict == "unknown":
+        violations.append("untrusted_mismatch:state_unrecognized")
+    if outcome_token is not None and outcome_verdict == "unknown":
+        violations.append("untrusted_mismatch:outcome_unrecognized")
+    if display_token is not None and display_verdict == "unknown":
+        violations.append("untrusted_mismatch:display")
+
+    # Classical terminal states must agree on the same verdict family. Different
+    # spelling (for example state=completed with outcome=succeeded) is accepted.
+    if (
+        state_verdict in {"success", "failure"}
+        and outcome_verdict in {"success", "failure"}
+        and state_verdict != outcome_verdict
+    ):
+        violations.append("untrusted_mismatch:state_outcome")
+    if (
+        display_verdict in {"success", "failure"}
+        and state_verdict in {"success", "failure"}
+        and display_verdict != state_verdict
+    ):
+        violations.append("untrusted_mismatch:display")
+    if (
+        display_verdict in {"success", "failure"}
+        and outcome_verdict in {"success", "failure"}
+        and display_verdict != outcome_verdict
+    ):
+        violations.append("untrusted_mismatch:display")
+    # outcome_unknown/finished_unverified cannot masquerade as success. A failure
+    # state is compatible with an explicit failed outcome/display; any other
+    # non-terminal combination is rejected conservatively.
+    if (
+        outcome_token in {"outcome_unknown", "finished_unverified"}
+        and state_verdict != "failure"
+    ):
+        violations.append("untrusted_mismatch:state_outcome")
+    return violations
 
 
 def sanitize_orchestration_receipt(raw: Any) -> dict[str, Any]:
@@ -426,8 +521,26 @@ def assess_trusted_telemetry(
     trusted_display = trusted.get("display")
     if declared_outcome is not None and trusted_outcome and declared_outcome != trusted_outcome:
         violations.append("untrusted_mismatch:outcome")
-    if trusted_display and trusted_display not in {trusted.get("state"), trusted_outcome}:
-        violations.append("untrusted_mismatch:display")
+    # A self-reported outcome must also agree semantically with the trusted
+    # state when Orca does not return the optional outcome/display fields.
+    if declared_outcome is not None:
+        declared_verdict = _terminal_verdict(declared_outcome)
+        state_verdict = _terminal_verdict(trusted.get("state"))
+        if declared_verdict == "unknown":
+            violations.append("untrusted_mismatch:outcome_unrecognized")
+        elif (
+            declared_verdict in {"success", "failure"}
+            and state_verdict in {"success", "failure"}
+            and declared_verdict != state_verdict
+        ):
+            violations.append("untrusted_mismatch:outcome")
+    violations.extend(
+        _telemetry_status_violations(
+            state=trusted.get("state"),
+            outcome=trusted_outcome,
+            display=trusted_display,
+        )
+    )
 
     violations = sorted(set(violations))
     if violations:
@@ -658,7 +771,7 @@ def _threshold_relaxed(key: str, before: float, after: float) -> bool:
 
 
 def validate_trusted_telemetry_receipt(trusted_receipt: dict[str, Any]) -> list[str]:
-    """Validate raw trusted receipt structure and required fields fail-closed."""
+    """Validate a sanitized trusted receipt structure and required fields fail-closed."""
 
     violations: list[str] = []
     for field in TRUSTED_TELEMETRY_REQUIRED_FIELDS:
@@ -668,8 +781,13 @@ def validate_trusted_telemetry_receipt(trusted_receipt: dict[str, Any]) -> list[
     trusted_state = _clean_optional_str(trusted_receipt.get("state"))
     trusted_outcome = _clean_optional_str(trusted_receipt.get("outcome"))
     trusted_display = _clean_optional_str(trusted_receipt.get("display"))
-    if trusted_display and trusted_display not in {trusted_state, trusted_outcome}:
-        violations.append("untrusted_mismatch:display")
+    violations.extend(
+        _telemetry_status_violations(
+            state=trusted_state,
+            outcome=trusted_outcome,
+            display=trusted_display,
+        )
+    )
     configured_pair = (
         _clean_optional_str(trusted_receipt.get("configured_model")),
         _clean_optional_str(trusted_receipt.get("configured_effort")),
