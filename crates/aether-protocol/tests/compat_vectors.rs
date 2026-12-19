@@ -234,6 +234,9 @@ fn tunnel_stream_kind_tags_remain_frozen() {
         (0x18, TunnelStreamKind::AgentRpc),
         (0x19, TunnelStreamKind::AgentRpcStream),
         (0x1A, TunnelStreamKind::AgentArtifactFetch),
+        (0x1B, TunnelStreamKind::ApprovalRequest),
+        (0x1C, TunnelStreamKind::ApprovalDecision),
+        (0x1D, TunnelStreamKind::ApprovalStatus),
     ];
     for &(byte, expected) in frozen {
         assert_eq!(TunnelStreamKind::try_from(byte).unwrap(), expected);

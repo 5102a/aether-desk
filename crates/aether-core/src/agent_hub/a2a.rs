@@ -134,6 +134,27 @@ impl TaskState {
             Self::Canceled => "canceled",
         }
     }
+
+    /// Map an A2A task state to its canonical HITL JSON-RPC error code, if any.
+    pub const fn hitl_error_code(self) -> Option<aether_protocol::approval::HitlErrorCode> {
+        match self {
+            Self::InputRequired => Some(aether_protocol::approval::HitlErrorCode::ApprovalRequired),
+            _ => None,
+        }
+    }
+
+    /// Map a canonical HITL JSON-RPC error code to its corresponding A2A task state, if any.
+    pub const fn from_hitl_error_code(
+        code: aether_protocol::approval::HitlErrorCode,
+    ) -> Option<Self> {
+        match code {
+            aether_protocol::approval::HitlErrorCode::ApprovalRequired => Some(Self::InputRequired),
+            aether_protocol::approval::HitlErrorCode::RequestCanceledOrTimedOut => {
+                Some(Self::Canceled)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -666,6 +687,28 @@ mod tests {
         assert_eq!(parsed.artifact_id, "art_01ab");
         assert_eq!(parsed.filename, "build_report.pdf");
         assert!(parse_artifact_uri("aether://artifact/peer1234/../etc/passwd").is_none());
+    }
+
+    #[test]
+    fn task_state_input_required_maps_to_hitl_approval_required() {
+        use aether_protocol::approval::HitlErrorCode;
+        assert_eq!(
+            TaskState::InputRequired.hitl_error_code(),
+            Some(HitlErrorCode::ApprovalRequired)
+        );
+        assert_eq!(
+            TaskState::from_hitl_error_code(HitlErrorCode::ApprovalRequired),
+            Some(TaskState::InputRequired)
+        );
+        assert_eq!(
+            TaskState::from_hitl_error_code(HitlErrorCode::RequestCanceledOrTimedOut),
+            Some(TaskState::Canceled)
+        );
+        assert_eq!(TaskState::Completed.hitl_error_code(), None);
+        assert_eq!(
+            TaskState::from_hitl_error_code(HitlErrorCode::ApprovalBypassRejected),
+            None
+        );
     }
 
     #[test]

@@ -591,7 +591,7 @@ fn to_local_agent_config(
         } else {
             spec.skills.clone()
         },
-        auto_approve: true,
+        auto_approve: false,
     }
 }
 

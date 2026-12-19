@@ -19,6 +19,11 @@ use aether_protocol::agent::{
     AgentArtifactFetchRequest, AgentArtifactFrame, AgentArtifactHeader, AgentCatalogRequest,
     AgentCatalogResponse, AgentRpcRequest, AgentRpcResponse, AgentStreamFrame,
 };
+use aether_protocol::approval::{
+    AgentRpcRequestV2, AgentRpcResponseV2, ApprovalDecisionPayload, ApprovalMode, ApprovalState,
+    ApprovalStatusEvent, ApprovalStatusQuery, CallerKind, ConfirmationChannel, HitlErrorCode,
+    AGENT_RPC_V2_VERSION,
+};
 use aether_protocol::control::{
     DirectPunchOffer, PathMode, PrivacyScreenConfig, PrivacyScreenStatus, RemotePowerAction,
 };
@@ -284,7 +289,18 @@ async fn dispatch_host_stream(
         TunnelStreamKind::PowerAction => {
             handle_host_power_action(conn, send, recv, &ctx, peer_short).await
         }
-        TunnelStreamKind::AuditQuery => handle_host_audit_query(send, recv, &ctx).await,
+        TunnelStreamKind::AuditQuery => {
+            handle_host_audit_query(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::ApprovalRequest => {
+            handle_host_approval_request(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::ApprovalDecision => {
+            handle_host_approval_decision(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::ApprovalStatus => {
+            handle_host_approval_status(conn, send, recv, &ctx, peer_short).await
+        }
         TunnelStreamKind::AssistPair => {
             handle_host_assist_pair(conn, send, recv, &ctx, peer_short).await
         }
@@ -357,6 +373,18 @@ async fn handle_host_agent_catalog(
     Ok(())
 }
 
+fn extract_jsonrpc_error(body: &str) -> Option<(Option<i64>, String)> {
+    let val = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let err = val.get("error")?;
+    let code = err.get("code").and_then(serde_json::Value::as_i64);
+    let message = err
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("AgentRpc returned a JSON-RPC error")
+        .to_string();
+    Some((code, message))
+}
+
 async fn handle_host_agent_rpc(
     conn: AetherConnection,
     mut send: SendStream,
@@ -402,10 +430,14 @@ async fn handle_host_agent_rpc(
                     None,
                 )
                 .await;
+            let (ok, error) = match extract_jsonrpc_error(&body) {
+                Some((_code, msg)) => (false, Some(msg)),
+                None => (true, None),
+            };
             AgentRpcResponse {
-                ok: true,
+                ok,
                 jsonrpc_body: body,
-                error: None,
+                error,
             }
         }
         None => AgentRpcResponse {
@@ -479,16 +511,287 @@ async fn handle_host_agent_rpc_stream(
             )
             .await
     });
+    let mut write_failed = false;
     while let Some(ev) = rx.recv().await {
         if write_framed_message(&mut send, &AgentStreamFrame::Event { data_json: ev })
             .await
             .is_err()
         {
+            write_failed = true;
             break;
         }
     }
-    let _ = worker.await;
-    let _ = write_framed_message(&mut send, &AgentStreamFrame::End).await;
+    if !write_failed {
+        match worker.await {
+            Ok(body) if extract_jsonrpc_error(&body).is_some() => {
+                let _ = write_framed_message(&mut send, &AgentStreamFrame::Error { message: body })
+                    .await;
+            }
+            Ok(_) => {
+                let _ = write_framed_message(&mut send, &AgentStreamFrame::End).await;
+            }
+            Err(join_err) => {
+                let err_body = serde_json::to_string(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": {
+                        "code": HitlErrorCode::UpstreamOrCallbackError.code(),
+                        "message": format!("agent RPC stream task failed: {join_err}")
+                    }
+                }))
+                .unwrap_or_default();
+                let _ =
+                    write_framed_message(&mut send, &AgentStreamFrame::Error { message: err_body })
+                        .await;
+            }
+        }
+    } else {
+        let _ = worker.await;
+    }
+    let _ = send.finish();
+    Ok(())
+}
+
+fn v2_error_response(
+    request_id: &str,
+    trace_id: &str,
+    code: HitlErrorCode,
+    message: impl Into<String>,
+) -> AgentRpcResponseV2 {
+    let message = message.into();
+    let body = serde_json::to_string(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": code.code(), "message": message}
+    }))
+    .unwrap_or_default();
+    AgentRpcResponseV2 {
+        protocol_version: AGENT_RPC_V2_VERSION,
+        request_id: request_id.to_string(),
+        trace_id: trace_id.to_string(),
+        ok: false,
+        jsonrpc_body: body,
+        error_code: Some(code.code()),
+        error: Some(message),
+        challenge: None,
+        audit_anchor_hash: None,
+    }
+}
+
+async fn handle_host_approval_request(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let mut req: AgentRpcRequestV2 = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before AgentRpcRequestV2".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let perm = ctx.peer_permissions_for(&peer_full);
+    if !perm.agent_hub {
+        ctx.record_structured_audit(
+            &peer_full,
+            "approval_request",
+            format!("agent={} denied (agent_hub permission)", req.agent_id),
+            false,
+        );
+        let resp = v2_error_response(
+            &req.request_id,
+            &req.trace_id,
+            HitlErrorCode::ApprovalBypassRejected,
+            "peer lacks Agent Hub permission for HITL v2 RPC",
+        );
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    // Bind caller identity to the authenticated QUIC peer. Remote peers cannot impersonate the
+    // local user or another device by claiming a different caller_peer/caller_kind on the wire.
+    req.caller_peer = peer_full.clone();
+    if req.caller_kind != CallerKind::UnverifiedPeer {
+        req.caller_kind = CallerKind::RemotePeer;
+    }
+    let resp = match &ctx.agent_hub {
+        Some(hub) => {
+            ctx.log_audit(format!(
+                "ApprovalRequest({peer_short}) -> agent={} (hop={})",
+                req.agent_id, req.hop_count
+            ));
+            hub.on_agent_rpc_v2(req).await
+        }
+        None => v2_error_response(
+            &req.request_id,
+            &req.trace_id,
+            HitlErrorCode::UpstreamOrCallbackError,
+            "Agent Hub is not initialized on this Host",
+        ),
+    };
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+fn approval_status_error(
+    challenge_id: &str,
+    request_id: &str,
+    code: HitlErrorCode,
+    message: impl Into<String>,
+) -> ApprovalStatusEvent {
+    ApprovalStatusEvent {
+        challenge_id: challenge_id.to_string(),
+        request_id: request_id.to_string(),
+        task_id: String::new(),
+        trace_id: String::new(),
+        state: match code {
+            HitlErrorCode::ApprovalExpired => ApprovalState::Expired,
+            HitlErrorCode::ApprovalDenied => ApprovalState::Denied,
+            HitlErrorCode::RequestCanceledOrTimedOut => ApprovalState::Canceled,
+            _ => ApprovalState::Denied,
+        },
+        ticket: None,
+        error_code: Some(code.code()),
+        message: Some(message.into()),
+        updated_at_unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+    }
+}
+
+async fn handle_host_approval_decision(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let decision: ApprovalDecisionPayload = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before ApprovalDecisionPayload".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let perm = ctx.peer_permissions_for(&peer_full);
+    let event = if !perm.agent_hub {
+        ctx.record_structured_audit(
+            &peer_full,
+            "approval_decision",
+            format!(
+                "challenge={} denied (agent_hub permission)",
+                decision.challenge_id
+            ),
+            false,
+        );
+        approval_status_error(
+            &decision.challenge_id,
+            &decision.request_id,
+            HitlErrorCode::ApprovalBypassRejected,
+            "peer lacks Agent Hub permission for approval decision",
+        )
+    } else if decision.mode == ApprovalMode::ApproveOnce
+        || decision.channel == ConfirmationChannel::PhysicalConfirm
+    {
+        ctx.record_structured_audit(
+            &peer_full,
+            "approval_decision",
+            format!(
+                "challenge={} denied (remote peers cannot approve or forge physical confirmation)",
+                decision.challenge_id
+            ),
+            false,
+        );
+        approval_status_error(
+            &decision.challenge_id,
+            &decision.request_id,
+            HitlErrorCode::ApprovalBypassRejected,
+            "remote peer cannot approve or forge physical confirmation",
+        )
+    } else if let Some(hub) = &ctx.agent_hub {
+        ctx.log_audit(format!(
+            "ApprovalDecision({peer_short}) challenge={} mode={:?}",
+            decision.challenge_id, decision.mode
+        ));
+        let event = hub.on_approval_decision_for_peer(decision, &peer_full);
+        if event.error_code == Some(HitlErrorCode::ApprovalBypassRejected.code()) {
+            ctx.record_structured_audit(
+                &peer_full,
+                "approval_decision",
+                format!(
+                    "challenge={} rejected (bypass/non-owner)",
+                    event.challenge_id
+                ),
+                false,
+            );
+        }
+        event
+    } else {
+        approval_status_error(
+            &decision.challenge_id,
+            &decision.request_id,
+            HitlErrorCode::UpstreamOrCallbackError,
+            "Agent Hub is not initialized on this Host",
+        )
+    };
+    write_framed_message(&mut send, &event).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_host_approval_status(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let query: ApprovalStatusQuery = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before ApprovalStatusQuery".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let perm = ctx.peer_permissions_for(&peer_full);
+    let event = if !perm.agent_hub {
+        ctx.record_structured_audit(
+            &peer_full,
+            "approval_status",
+            format!(
+                "challenge={} denied (agent_hub permission)",
+                query.challenge_id
+            ),
+            false,
+        );
+        approval_status_error(
+            &query.challenge_id,
+            &query.request_id,
+            HitlErrorCode::ApprovalBypassRejected,
+            "peer lacks Agent Hub permission for approval status",
+        )
+    } else if let Some(hub) = &ctx.agent_hub {
+        ctx.log_audit(format!(
+            "ApprovalStatus({peer_short}) challenge={}",
+            query.challenge_id
+        ));
+        let event = hub.on_approval_status_for_peer(query, &peer_full);
+        if event.error_code == Some(HitlErrorCode::ApprovalBypassRejected.code()) {
+            ctx.record_structured_audit(
+                &peer_full,
+                "approval_status",
+                format!(
+                    "challenge={} rejected (bypass/non-owner)",
+                    event.challenge_id
+                ),
+                false,
+            );
+        }
+        event
+    } else {
+        approval_status_error(
+            &query.challenge_id,
+            &query.request_id,
+            HitlErrorCode::UpstreamOrCallbackError,
+            "Agent Hub is not initialized on this Host",
+        )
+    };
+    write_framed_message(&mut send, &event).await?;
     let _ = send.finish();
     Ok(())
 }
@@ -932,18 +1235,35 @@ async fn handle_host_power_action(
 }
 
 async fn handle_host_audit_query(
+    conn: AetherConnection,
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
+    peer_short: &str,
 ) -> Result<(), CoreError> {
     let req: AuditQueryRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
         .ok_or_else(|| CoreError::Tunnel("EOF before AuditQueryRequest".into()))?;
-    let entries = ctx
-        .audit_logger
-        .as_ref()
-        .map(|l| l.read_recent(req.limit.clamp(1, 500) as usize))
-        .unwrap_or_default();
+    let peer_full = conn.remote_id().to_string();
+    let perm = ctx.peer_permissions_for(&peer_full);
+    let entries = if !perm.audit_read {
+        ctx.record_structured_audit(
+            &peer_full,
+            "audit_query",
+            format!("denied (peer_short={peer_short}, missing audit_read permission)"),
+            false,
+        );
+        Vec::new()
+    } else {
+        ctx.log_audit(format!(
+            "AuditQuery({peer_short}) limit={}",
+            req.limit.clamp(1, 500)
+        ));
+        ctx.audit_logger
+            .as_ref()
+            .map(|l| l.read_recent(req.limit.clamp(1, 500) as usize))
+            .unwrap_or_default()
+    };
     write_framed_message(&mut send, &AuditQueryResponse { entries }).await?;
     let _ = send.finish();
     Ok(())
@@ -3401,6 +3721,54 @@ impl TunnelClient {
         Ok(resp)
     }
 
+    /// Execute a HITL v2 Agent RPC request on a remote Host (`TunnelStreamKind::ApprovalRequest`,
+    /// `0x1B`). Unlike the legacy v1 path, the v2 response carries canonical HITL error codes
+    /// (`-32005..-32011`), an optional approval challenge, and only a hash-chain tail anchor.
+    pub async fn call_agent_rpc_v2(
+        &self,
+        req: AgentRpcRequestV2,
+    ) -> Result<AgentRpcResponseV2, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::ApprovalRequest)
+            .await?;
+        write_framed_message(&mut send, &req).await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed ApprovalRequest stream".into()))
+    }
+
+    /// Submit a human approval decision on `TunnelStreamKind::ApprovalDecision` (`0x1C`).
+    /// Remote peers may only deny/cancel; physical approval is accepted exclusively on the Host.
+    pub async fn send_approval_decision(
+        &self,
+        decision: ApprovalDecisionPayload,
+    ) -> Result<ApprovalStatusEvent, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::ApprovalDecision)
+            .await?;
+        write_framed_message(&mut send, &decision).await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed ApprovalDecision stream".into()))
+    }
+
+    /// Query pending/approved challenge status on `TunnelStreamKind::ApprovalStatus` (`0x1D`).
+    pub async fn query_approval_status(
+        &self,
+        query: ApprovalStatusQuery,
+    ) -> Result<ApprovalStatusEvent, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::ApprovalStatus)
+            .await?;
+        write_framed_message(&mut send, &query).await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed ApprovalStatus stream".into()))
+    }
+
     /// Execute a streaming A2A JSON-RPC 2.0 call on a remote Host (`TunnelStreamKind::AgentRpcStream`).
     pub async fn call_agent_rpc_stream(
         &self,
@@ -4873,17 +5241,32 @@ mod tests {
         let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
             .await
             .unwrap();
-        host_ep.set_allowed_peer_ids(vec![client_ep.endpoint_id().to_string()]);
+        let client_endpoint_id = client_ep.endpoint_id().to_string();
+        host_ep.set_allowed_peer_ids(vec![client_endpoint_id.clone()]);
 
-        let audit_path =
-            std::env::temp_dir().join(format!("aether-tunnel-audit-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&audit_path);
+        let audit_dir = std::env::temp_dir().join(format!(
+            "aether-tunnel-audit-{}-{}",
+            std::process::id(),
+            crate::app_config::now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&audit_dir);
+        let _ = std::fs::create_dir_all(&audit_dir);
+        let audit_path = audit_dir.join("audit.jsonl");
+        let mut peer_permissions = HashMap::new();
+        peer_permissions.insert(
+            client_endpoint_id.to_ascii_lowercase(),
+            PeerPermissions {
+                audit_read: true,
+                ..Default::default()
+            },
+        );
         let ctx = TunnelHostContext::new(
             "PowerHost",
             Arc::new(RwLock::new(TunnelCapabilities::default())),
             None,
         )
-        .with_audit_logger(AuditLogger::new(audit_path.clone()));
+        .with_audit_logger(AuditLogger::new(audit_path.clone()))
+        .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)));
 
         let host_addr = host_ep.endpoint_addr();
         let host_ep_bg = host_ep.clone();
@@ -4985,7 +5368,125 @@ mod tests {
 
         client.close();
         let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
-        let _ = std::fs::remove_file(&audit_path);
+        let _ = std::fs::remove_dir_all(&audit_dir);
+        client_ep.close().await;
+        host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn audit_query_without_audit_read_permission_is_rejected_and_logged() {
+        let host_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let client_endpoint_id = client_ep.endpoint_id().to_string();
+        host_ep.set_allowed_peer_ids(vec![client_endpoint_id.clone()]);
+
+        let audit_dir = std::env::temp_dir().join(format!(
+            "aether-tunnel-audit-denied-{}-{}",
+            std::process::id(),
+            crate::app_config::now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&audit_dir);
+        let _ = std::fs::create_dir_all(&audit_dir);
+        let audit_path = audit_dir.join("audit.jsonl");
+        let mut peer_permissions = HashMap::new();
+        peer_permissions.insert(
+            client_endpoint_id.to_ascii_lowercase(),
+            PeerPermissions {
+                audit_read: false,
+                ..Default::default()
+            },
+        );
+        let ctx = TunnelHostContext::new(
+            "PowerHost",
+            Arc::new(RwLock::new(TunnelCapabilities::default())),
+            None,
+        )
+        .with_audit_logger(AuditLogger::new(audit_path.clone()))
+        .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)));
+
+        let host_addr = host_ep.endpoint_addr();
+        let host_ep_bg = host_ep.clone();
+        let host_task = tokio::spawn(async move {
+            let conn = host_ep_bg.accept_once().await.unwrap();
+            serve_tunnel_connection(conn, ctx).await;
+        });
+
+        let client_conn = client_ep.connect_tunnel(host_addr).await.unwrap();
+        let client = TunnelClient::new(client_conn);
+        let denied_entries = client.query_audit(20).await.unwrap();
+        assert!(
+            denied_entries.is_empty(),
+            "audit query without audit_read must not disclose entries"
+        );
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        let persisted = crate::audit::read_recent_audit_entries(&audit_path, 20);
+        assert!(persisted
+            .iter()
+            .any(|e| e.action == "audit_query" && !e.allowed));
+        let _ = std::fs::remove_dir_all(&audit_dir);
+        client_ep.close().await;
+        host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_peer_unknown_stream_kind_closes_only_substream_preserving_0x17_0x18() {
+        let (host_ep, client_ep, client, _caps) =
+            setup_tunnel_pair(TunnelCapabilities::default()).await;
+
+        // A legacy v1 peer does not recognise the HITL v2 stream kinds (0x1B..0x1D). Opening an
+        // unrecognised tag exercises the same forward-compat branch: the Host must close only
+        // that single substream and keep the shared ALPN_AETHER_TUNNEL_V1 session alive.
+        let (mut probe_send, mut probe_recv) = client.inner.conn.open_raw_bi().await.unwrap();
+        probe_send.write_all(&[0x1E]).await.unwrap();
+        let _ = probe_send.finish();
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(3), probe_recv.read(&mut buf))
+            .await
+            .expect("unknown-tag stream must close promptly");
+        assert!(
+            !matches!(read, Ok(Some(_))),
+            "unknown stream kind should end cleanly with EOF, got {read:?}"
+        );
+
+        // 0x17 AgentCatalog and 0x18 AgentRpc remain fully operational on the same connection.
+        let catalog = client
+            .query_agent_catalog(AgentCatalogRequest { skill_filter: None })
+            .await
+            .expect("0x17 AgentCatalog still works after unknown-tag substream");
+        assert!(!catalog.ok || !catalog.hub_enabled);
+
+        let (mut rpc_send, mut rpc_recv) = client
+            .open_tagged_stream(TunnelStreamKind::AgentRpc)
+            .await
+            .unwrap();
+        write_framed_message(
+            &mut rpc_send,
+            &AgentRpcRequest {
+                agent_id: "missing".to_string(),
+                jsonrpc_body: "{}".to_string(),
+                caller_agent: None,
+                trace_id: None,
+                hop_count: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let _ = rpc_send.finish();
+        let rpc_resp: AgentRpcResponse = read_framed_message(&mut rpc_recv, MAX_TUNNEL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .expect("0x18 AgentRpc still returns a framed response");
+        assert!(!rpc_resp.ok);
+
+        let info = client.info().await.expect("0x01 Info still works");
+        assert_eq!(info.device_name, "test-host");
+
+        client.close();
         client_ep.close().await;
         host_ep.close().await;
     }
@@ -4994,5 +5495,259 @@ mod tests {
     fn ansi_stripping_cleans_csi_and_osc_sequences() {
         let raw = "\x1b]0;Window Title\x07\x1b[32muser@mac\x1b[0m:~$ hello\r\n";
         assert_eq!(strip_ansi_escapes(raw), "user@mac:~$ hello\n");
+    }
+
+    #[tokio::test]
+    async fn hitl_tunnel_ownership_0x1c_0x1d_and_v1_0x18_0x19_error_propagation() {
+        use crate::agent_hub::AgentHubService;
+        use crate::app_config::{DeskAppConfig, LocalAgentAdapter, LocalAgentConfig};
+        use aether_protocol::approval::{
+            AgentRpcRequestV2, ApprovalStatusQuery, CallerKind, AGENT_RPC_V2_VERSION,
+        };
+
+        let host_key = SecretKey::generate();
+        let host_id = host_key.public().to_string();
+        let owner_key = SecretKey::generate();
+        let owner_id = owner_key.public().to_string();
+        let other_key = SecretKey::generate();
+        let other_id = other_key.public().to_string();
+
+        let host_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(host_key))
+            .await
+            .unwrap();
+        host_ep.set_allowed_peer_ids(vec![owner_id.clone(), other_id.clone()]);
+        let owner_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(owner_key))
+            .await
+            .unwrap();
+        let other_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(other_key))
+            .await
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aether-tunnel-hitl-f1-f3-{}-{}",
+            std::process::id(),
+            crate::app_config::now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let audit_path = tmp.join("audit.jsonl");
+
+        let mut host_cfg = DeskAppConfig {
+            device_name: "HitlHost".into(),
+            ..Default::default()
+        };
+        host_cfg.agent_hub.enabled = true;
+        host_cfg.agent_hub.expose_to_peers = true;
+        host_cfg.agent_hub.agents.push(LocalAgentConfig {
+            id: "echo".into(),
+            name: "Echo".into(),
+            description: "Echo".into(),
+            adapter: LocalAgentAdapter::CustomCli,
+            skills: vec!["echo".into()],
+            expose_to_peers: true,
+            auto_approve: false,
+            enabled: true,
+            ..Default::default()
+        });
+
+        let audit_logger = AuditLogger::new(audit_path.clone());
+        let host_hub = AgentHubService::new(
+            host_id.clone(),
+            &host_cfg,
+            None,
+            tmp.join("artifacts"),
+            Some(audit_logger.clone()),
+        );
+        let mut perms = HashMap::new();
+        for pid in [&owner_id, &other_id] {
+            perms.insert(
+                pid.to_ascii_lowercase(),
+                PeerPermissions {
+                    agent_hub: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let ctx = TunnelHostContext::new(
+            "HitlHost",
+            Arc::new(RwLock::new(TunnelCapabilities::default())),
+            None,
+        )
+        .with_audit_logger(audit_logger)
+        .with_peer_permissions(Arc::new(RwLock::new(perms)))
+        .with_agent_hub(Arc::clone(&host_hub));
+
+        let host_addr = host_ep.endpoint_addr();
+        let host_ep_bg = host_ep.clone();
+        let host_task = tokio::spawn(async move {
+            while let Ok(conn) = host_ep_bg.accept_authorized().await {
+                let ctx_c = ctx.clone();
+                tokio::spawn(async move { serve_tunnel_connection(conn, ctx_c).await });
+            }
+        });
+
+        let owner = TunnelClient::new(owner_ep.connect_tunnel(host_addr.clone()).await.unwrap());
+        let other = TunnelClient::new(other_ep.connect_tunnel(host_addr).await.unwrap());
+
+        let send_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "t2-1",
+            "method": "message/send",
+            "params": { "message": { "role": "user", "parts": [{ "kind": "text", "text": "hi" }] } }
+        })
+        .to_string();
+
+        // F3 & F7: v1 0x18 returns ok=false with -32011; v1 0x19 emits Error frame with -32011 (not empty End).
+        let v1_resp = owner
+            .call_agent_rpc(AgentRpcRequest {
+                agent_id: "echo".into(),
+                jsonrpc_body: send_body.clone(),
+                caller_agent: None,
+                trace_id: Some("trace-v1".into()),
+                hop_count: 0,
+            })
+            .await
+            .expect("v1 rpc framed response");
+        assert!(
+            !v1_resp.ok,
+            "v1 error must not be wrapped as ok=true: {v1_resp:?}"
+        );
+        let v1_json: serde_json::Value = serde_json::from_str(&v1_resp.jsonrpc_body).unwrap();
+        assert_eq!(
+            v1_json["error"]["code"].as_i64(),
+            Some(HitlErrorCode::ApprovalBypassRejected.code())
+        );
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        owner
+            .call_agent_rpc_stream(
+                AgentRpcRequest {
+                    agent_id: "echo".into(),
+                    jsonrpc_body: send_body.clone(),
+                    caller_agent: None,
+                    trace_id: Some("trace-v1-stream".into()),
+                    hop_count: 0,
+                },
+                ev_tx,
+            )
+            .await
+            .expect("v1 stream completes");
+        let first_frame = ev_rx.recv().await.expect("must emit error frame");
+        match first_frame {
+            AgentStreamFrame::Error { message } => {
+                let err_val: serde_json::Value = serde_json::from_str(&message).unwrap();
+                assert_eq!(
+                    err_val["error"]["code"].as_i64(),
+                    Some(HitlErrorCode::ApprovalBypassRejected.code())
+                );
+            }
+            other => panic!("expected AgentStreamFrame::Error with -32011, got {other:?}"),
+        }
+
+        // Owner creates a T2 challenge via 0x1B.
+        let v2_resp = owner
+            .call_agent_rpc_v2(AgentRpcRequestV2 {
+                protocol_version: AGENT_RPC_V2_VERSION,
+                request_id: "req-owner-1".into(),
+                agent_id: "echo".into(),
+                jsonrpc_body: send_body,
+                caller_peer: owner_id.clone(),
+                caller_agent: Some("owner-agent".into()),
+                caller_kind: CallerKind::RemotePeer,
+                trace_id: "trace-owner-1".into(),
+                hop_count: 0,
+                approval_ticket: None,
+                peer_supports_v2: true,
+            })
+            .await
+            .expect("v2 challenge");
+        assert_eq!(
+            v2_resp.error_code,
+            Some(HitlErrorCode::ApprovalRequired.code())
+        );
+        let challenge = v2_resp.challenge.expect("challenge");
+
+        // F2: Other peer cannot Deny or Cancel owner's challenge via 0x1C.
+        for mode in [ApprovalMode::Deny, ApprovalMode::Cancel] {
+            let denied = other
+                .send_approval_decision(ApprovalDecisionPayload {
+                    challenge_id: challenge.challenge_id.clone(),
+                    request_id: challenge.request_id.clone(),
+                    mode,
+                    channel: ConfirmationChannel::VoiceHintOnly,
+                    approver_id: other_id.clone(),
+                    decided_at_unix_ms: 1,
+                    reason: None,
+                })
+                .await
+                .expect("0x1C response");
+            assert_eq!(
+                denied.error_code,
+                Some(HitlErrorCode::ApprovalBypassRejected.code())
+            );
+            assert!(denied.ticket.is_none());
+        }
+        assert_eq!(host_hub.approval_gate().pending_count(), 1);
+
+        // Local host approves the challenge.
+        let local_approved = host_hub.on_approval_decision(ApprovalDecisionPayload {
+            challenge_id: challenge.challenge_id.clone(),
+            request_id: challenge.request_id.clone(),
+            mode: ApprovalMode::ApproveOnce,
+            channel: ConfirmationChannel::PhysicalConfirm,
+            approver_id: "host-user".into(),
+            decided_at_unix_ms: 2,
+            reason: None,
+        });
+        assert_eq!(local_approved.state, ApprovalState::Approved);
+        assert!(local_approved.ticket.is_some());
+
+        // F1: Other peer cannot query 0x1D or steal the signed ticket.
+        let non_owner_status = other
+            .query_approval_status(ApprovalStatusQuery {
+                challenge_id: challenge.challenge_id.clone(),
+                request_id: challenge.request_id.clone(),
+            })
+            .await
+            .expect("0x1D response");
+        assert_eq!(
+            non_owner_status.error_code,
+            Some(HitlErrorCode::ApprovalBypassRejected.code())
+        );
+        assert!(
+            non_owner_status.ticket.is_none(),
+            "0x1D must never leak signed ticket to non-owner peer"
+        );
+
+        // F1: Owner peer receives its approved status and ticket.
+        let owner_status = owner
+            .query_approval_status(ApprovalStatusQuery {
+                challenge_id: challenge.challenge_id.clone(),
+                request_id: challenge.request_id.clone(),
+            })
+            .await
+            .expect("owner 0x1D response");
+        assert_eq!(owner_status.state, ApprovalState::Approved);
+        assert!(owner_status.ticket.is_some());
+
+        // Verify audit entries persisted for v1 reject, 0x1C reject, and 0x1D reject.
+        let persisted = crate::audit::read_recent_audit_entries(&audit_path, 100);
+        assert!(persisted
+            .iter()
+            .any(|e| e.action == "agent_hub_v1_reject" && !e.allowed));
+        assert!(persisted
+            .iter()
+            .any(|e| e.action == "approval_decision_rejected" && !e.allowed));
+        assert!(persisted
+            .iter()
+            .any(|e| e.action == "approval_status_rejected" && !e.allowed));
+
+        owner.close();
+        other.close();
+        host_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+        owner_ep.close().await;
+        other_ep.close().await;
+        host_ep.close().await;
     }
 }

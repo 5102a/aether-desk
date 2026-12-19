@@ -131,7 +131,7 @@ export const LocalAgentConfigSchema = z.object({
   model: z.string().default(""),
   extra_args: z.array(z.string()).default([]),
   skills: z.array(z.string()).default(["general"]),
-  auto_approve: z.boolean().default(true),
+  auto_approve: z.boolean().default(false),
 });
 export type LocalAgentConfig = z.infer<typeof LocalAgentConfigSchema>;
 

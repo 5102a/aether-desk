@@ -73,6 +73,12 @@ pub enum TunnelStreamKind {
     AgentRpcStream = 0x19,
     /// Fetch a task-scoped A2A artifact (`aether://artifact/...`) with BLAKE3 integrity verification.
     AgentArtifactFetch = 0x1A,
+    /// HITL v2 approval challenge request stream (`AgentRpcRequestV2` / `ApprovalChallenge`).
+    ApprovalRequest = 0x1B,
+    /// HITL v2 human approval decision stream (`ApprovalDecisionPayload`).
+    ApprovalDecision = 0x1C,
+    /// HITL v2 approval status and event notification stream (`ApprovalStatusEvent`).
+    ApprovalStatus = 0x1D,
 }
 
 impl TryFrom<u8> for TunnelStreamKind {
@@ -106,6 +112,9 @@ impl TryFrom<u8> for TunnelStreamKind {
             0x18 => Ok(Self::AgentRpc),
             0x19 => Ok(Self::AgentRpcStream),
             0x1A => Ok(Self::AgentArtifactFetch),
+            0x1B => Ok(Self::ApprovalRequest),
+            0x1C => Ok(Self::ApprovalDecision),
+            0x1D => Ok(Self::ApprovalStatus),
             other => Err(ProtocolError::UnsupportedStreamKind(other)),
         }
     }
@@ -413,6 +422,9 @@ pub struct PeerPermissions {
     /// Allow discovering and invoking exposed local A2A Agents on this Host.
     #[serde(default = "default_perm_true")]
     pub agent_hub: bool,
+    /// Allow querying structured security audit logs over `TunnelStreamKind::AuditQuery` (`0x15`).
+    #[serde(default)]
+    pub audit_read: bool,
 }
 
 fn default_perm_true() -> bool {
@@ -432,6 +444,7 @@ impl Default for PeerPermissions {
             privacy_screen: true,
             power_control: false,
             agent_hub: true,
+            audit_read: false,
         }
     }
 }
@@ -450,6 +463,7 @@ impl PeerPermissions {
             privacy_screen: false,
             power_control: false,
             agent_hub: false,
+            audit_read: false,
         }
     }
 }
@@ -495,7 +509,7 @@ mod tests {
 
     #[test]
     fn tunnel_stream_kinds_and_payloads_roundtrip() {
-        for tag in 0x01u8..=0x1Au8 {
+        for tag in 0x01u8..=0x1Du8 {
             let kind = TunnelStreamKind::try_from(tag).expect("valid tag");
             assert_eq!(kind as u8, tag);
         }

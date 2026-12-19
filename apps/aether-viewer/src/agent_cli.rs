@@ -569,16 +569,17 @@ async fn cmd_send(args: &[String]) -> anyhow::Result<i32> {
             r.jsonrpc_body
         }
         None => {
-            hub.handle_local_a2a_rpc(
+            hub.handle_local_a2a_rpc_v2(
                 &agent_id,
                 &rpc_body,
-                "local",
                 Some("aether-cli"),
                 None,
                 0,
                 None,
+                None,
             )
             .await
+            .jsonrpc_body
         }
     };
     if as_json {
@@ -1056,16 +1057,17 @@ async fn execute_mcp_tool(name: &str, args: Value) -> anyhow::Result<String> {
                         Ok(r.jsonrpc_body)
                     }
                     None => Ok(hub
-                        .handle_local_a2a_rpc(
+                        .handle_local_a2a_rpc_v2(
                             &agent_id,
                             &rpc,
-                            "local",
                             Some("mcp-hub"),
                             None,
                             0,
                             None,
+                            None,
                         )
-                        .await),
+                        .await
+                        .jsonrpc_body),
                 }
             }
         }
@@ -1116,16 +1118,17 @@ async fn execute_mcp_tool(name: &str, args: Value) -> anyhow::Result<String> {
                         Ok(r.jsonrpc_body)
                     }
                     None => Ok(hub
-                        .handle_local_a2a_rpc(
+                        .handle_local_a2a_rpc_v2(
                             &agent_id,
                             &rpc,
-                            "local",
                             Some("mcp-hub"),
                             None,
                             0,
                             None,
+                            None,
                         )
-                        .await),
+                        .await
+                        .jsonrpc_body),
                 }
             }
         }

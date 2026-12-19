@@ -839,7 +839,7 @@ impl AetherDeskApp {
                             } else {
                                 skills
                             },
-                            auto_approve: true,
+                            auto_approve: false,
                         };
                         if self.config.upsert_local_agent(new_cfg) {
                             actions.save_config = true;

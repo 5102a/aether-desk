@@ -4,6 +4,7 @@
 //! strict wire compatibility across all endpoints.
 
 pub mod agent;
+pub mod approval;
 pub mod control;
 pub mod input;
 pub mod media;
