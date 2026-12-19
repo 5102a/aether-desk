@@ -34,13 +34,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
-import java.net.HttpURLConnection
-import java.net.URL
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * React Native NativeModule bridging `apps/mobile-rn` directly to Rust `aether-mobile-ffi`
@@ -55,6 +55,7 @@ class AetherNativeModule(
         private const val TAG = "AetherNativeModule"
     }
 
+    private val updateInProgress = AtomicBoolean()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val configDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val configFile = AtomicFile(File(reactCtx.filesDir, "aether_mobile_rn_config.json"))
@@ -721,6 +722,10 @@ class AetherNativeModule(
             .replace(Regex("[^a-zA-Z0-9._-]"), "_")
             .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
 
+        if (!updateInProgress.compareAndSet(false, true)) {
+            promise.reject("UPDATE_BUSY", "已有更新正在下载，请稍候")
+            return
+        }
         scope.launch {
             try {
                 val updatesDir = File(reactCtx.cacheDir, "updates").apply { mkdirs() }
@@ -731,69 +736,42 @@ class AetherNativeModule(
 
                 if (!cachedValid) {
                     emitUpdateProgress("downloading", 0L, null, "正在连接发布服务器下载 APK…")
-                    val partFile = File(updatesDir, "$safeName.part")
-                    if (partFile.exists()) partFile.delete()
-
-                    val conn = openFollowingRedirects(url)
-                    try {
-                        val code = conn.responseCode
-                        if (code !in 200..299) {
-                            throw IllegalStateException("更新包下载失败（HTTP $code）")
-                        }
-                        val totalBytes = conn.contentLengthLong.takeIf { it > 0L }
-                        val digest = MessageDigest.getInstance("SHA-256")
-                        var downloaded = 0L
-                        var lastPct = -1
-                        var lastBytes = 0L
-
-                        conn.inputStream.use { input ->
-                            FileOutputStream(partFile).use { output ->
-                                val buf = ByteArray(64 * 1024)
-                                while (true) {
-                                    val read = input.read(buf)
-                                    if (read <= 0) break
-                                    output.write(buf, 0, read)
-                                    digest.update(buf, 0, read)
-                                    downloaded += read
-                                    val pct = totalBytes?.let { ((downloaded * 100L) / it).toInt().coerceIn(0, 100) }
-                                    if ((pct != null && pct != lastPct) || downloaded - lastBytes >= 512 * 1024L) {
-                                        lastPct = pct ?: lastPct
-                                        lastBytes = downloaded
-                                        val msg = if (pct != null && totalBytes != null) {
-                                            "正在下载更新包 %.1f MB / %.1f MB (%d%%)".format(
-                                                downloaded / (1024.0 * 1024.0),
-                                                totalBytes / (1024.0 * 1024.0),
-                                                pct,
-                                            )
-                                        } else {
-                                            "正在下载更新包 %.1f MB…".format(downloaded / (1024.0 * 1024.0))
-                                        }
-                                        emitUpdateProgress("downloading", downloaded, totalBytes, msg)
-                                    }
-                                }
-                                output.flush()
+                    val partFile = File(updatesDir, "$expectedNorm.part")
+                    var lastPct = -1
+                    var lastBytes = 0L
+                    downloadApk(url, partFile) { downloaded, totalBytes ->
+                        val pct = totalBytes?.let { ((downloaded * 100L) / it).toInt().coerceIn(0, 100) }
+                        if ((pct != null && pct != lastPct) || downloaded - lastBytes >= 512 * 1024L) {
+                            lastPct = pct ?: lastPct
+                            lastBytes = downloaded
+                            val msg = if (pct != null && totalBytes != null) {
+                                "正在下载更新包 %.1f MB / %.1f MB (%d%%)".format(
+                                    downloaded / (1024.0 * 1024.0),
+                                    totalBytes / (1024.0 * 1024.0),
+                                    pct,
+                                )
+                            } else {
+                                "正在下载更新包 %.1f MB…".format(downloaded / (1024.0 * 1024.0))
                             }
+                            emitUpdateProgress("downloading", downloaded, totalBytes, msg)
                         }
+                    }
+                    emitUpdateProgress("verifying", partFile.length(), partFile.length(), "正在校验 APK SHA-256 完整性…")
+                    val actualSha = computeFileSha256(partFile)
+                    if (actualSha != expectedNorm) {
+                        partFile.delete()
+                        emitUpdateProgress("error", 0L, null, "SHA-256 校验不匹配，已删除损坏文件")
+                        promise.reject(
+                            "UPDATE_SHA256_MISMATCH",
+                            "APK SHA-256 校验失败：期望 $expectedNorm，实际 $actualSha",
+                        )
+                        return@launch
+                    }
 
-                        emitUpdateProgress("verifying", downloaded, totalBytes, "正在校验 APK SHA-256 完整性…")
-                        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                        if (actualSha != expectedNorm) {
-                            partFile.delete()
-                            emitUpdateProgress("error", 0L, null, "SHA-256 校验不匹配，已删除损坏文件")
-                            promise.reject(
-                                "UPDATE_SHA256_MISMATCH",
-                                "APK SHA-256 校验失败：期望 $expectedNorm，实际 $actualSha",
-                            )
-                            return@launch
-                        }
-
-                        if (targetFile.exists()) targetFile.delete()
-                        if (!partFile.renameTo(targetFile)) {
-                            partFile.copyTo(targetFile, overwrite = true)
-                            partFile.delete()
-                        }
-                    } finally {
-                        conn.disconnect()
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        partFile.delete()
                     }
                 } else {
                     emitUpdateProgress("verifying", targetFile.length(), targetFile.length(), "已复用通过 SHA-256 校验的本地安装包")
@@ -833,32 +811,17 @@ class AetherNativeModule(
                 res.putString("message", msg)
                 promise.resolve(res)
             } catch (e: Exception) {
-                emitUpdateProgress("error", 0L, null, "应用内升级失败：${e.message ?: "未知错误"}")
-                promise.reject("UPDATE_INSTALL_ERROR", e.message, e)
+                val reason = when (e) {
+                    is SocketTimeoutException -> "下载超时，请检查网络后重试"
+                    is SocketException -> "网络连接中断，请重试"
+                    else -> e.message ?: "未知错误"
+                }
+                emitUpdateProgress("error", 0L, null, "应用内升级失败：$reason")
+                promise.reject("UPDATE_INSTALL_ERROR", reason, e)
+            } finally {
+                updateInProgress.set(false)
             }
         }
-    }
-
-    private fun openFollowingRedirects(startUrl: String): HttpURLConnection {
-        var current = startUrl
-        repeat(6) {
-            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 20_000
-                readTimeout = 60_000
-                setRequestProperty("User-Agent", "AetherDesk-Android")
-            }
-            val code = conn.responseCode
-            if (code in 300..399) {
-                val loc = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (loc.isNullOrBlank()) throw IllegalStateException("重定向缺少 Location 头")
-                current = URL(URL(current), loc).toString()
-            } else {
-                return conn
-            }
-        }
-        throw IllegalStateException("更新包下载重定向次数过多")
     }
 
     private fun computeFileSha256(file: File): String {
