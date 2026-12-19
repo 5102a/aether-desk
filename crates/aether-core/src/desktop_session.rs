@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "host-platform")]
-use aether_media::adaptive::{AdaptiveRateController, NetworkFeedback};
+use aether_media::adaptive::{AdaptiveRateController, DelayGradientTracker};
 use aether_media::traits::{EncodedFrame, NativeFrameHandle};
 #[cfg(feature = "host-platform")]
 use aether_platform::privacy::{
@@ -52,7 +52,9 @@ use aether_transport::direct_p2p::DirectPunchPrepared;
 use aether_transport::fec::FecFrameDescriptor;
 use aether_transport::iroh_backend::{AetherConnection, ReliableInputSender};
 #[cfg(feature = "host-platform")]
-use aether_transport::iroh_backend::{ControlReceiver, ControlSender, IncomingUniChannel};
+use aether_transport::iroh_backend::{
+    ControlReceiver, ControlSender, FrameDisposition, IncomingUniChannel, VideoSenderStats,
+};
 use tokio::sync::mpsc;
 #[cfg(feature = "host-platform")]
 use tokio::sync::Notify;
@@ -71,6 +73,219 @@ fn now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
+}
+
+#[cfg(feature = "host-platform")]
+// reason: epoch timestamp guard is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+const EPOCH_TIMESTAMP_THRESHOLD_US: u64 = 1_000_000_000_000;
+#[cfg(feature = "host-platform")]
+// reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+const KEYFRAME_REQUEST_MIN_INTERVAL_US: u64 = 150_000;
+
+#[cfg(feature = "host-platform")]
+#[derive(Debug, Default)]
+struct SenderBackpressureSnapshot {
+    queue_depth: usize,
+    peak_queue_depth: usize,
+    queue_wait_max_ms: f32,
+    stale_dropped: u64,
+    backpressure_dropped: u64,
+    awaiting_keyframe_skipped: u64,
+    inflight_moq: usize,
+    peak_inflight_moq: usize,
+    permit_wait_total_us: u64,
+    permit_wait_max_us: u64,
+    keyframe_resets: u64,
+    keyframe_requests: u64,
+}
+
+/// Host-side video queue and sender backpressure telemetry shared by the capture sender and
+/// control loop. The control loop folds local queue delay into adaptive bitrate feedback so
+/// congestion on the Host's own encoded-frame queue is not invisible when the Viewer reports 0.
+#[cfg(feature = "host-platform")]
+pub(crate) struct SenderBackpressureState {
+    queue_depth: std::sync::atomic::AtomicUsize,
+    peak_queue_depth: std::sync::atomic::AtomicUsize,
+    queue_wait_max_us: std::sync::atomic::AtomicU64,
+    local_queue_tracker: Mutex<DelayGradientTracker>,
+    stale_dropped: std::sync::atomic::AtomicU64,
+    backpressure_dropped: std::sync::atomic::AtomicU64,
+    awaiting_keyframe_skipped: std::sync::atomic::AtomicU64,
+    inflight_moq: std::sync::atomic::AtomicUsize,
+    peak_inflight_moq: std::sync::atomic::AtomicUsize,
+    permit_wait_total_us: std::sync::atomic::AtomicU64,
+    permit_wait_max_us: std::sync::atomic::AtomicU64,
+    keyframe_resets: std::sync::atomic::AtomicU64,
+    keyframe_requests: std::sync::atomic::AtomicU64,
+    // reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    last_keyframe_request_us: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "host-platform")]
+impl Default for SenderBackpressureState {
+    fn default() -> Self {
+        Self {
+            queue_depth: std::sync::atomic::AtomicUsize::new(0),
+            peak_queue_depth: std::sync::atomic::AtomicUsize::new(0),
+            queue_wait_max_us: std::sync::atomic::AtomicU64::new(0),
+            local_queue_tracker: Mutex::new(DelayGradientTracker::default()),
+            stale_dropped: std::sync::atomic::AtomicU64::new(0),
+            backpressure_dropped: std::sync::atomic::AtomicU64::new(0),
+            awaiting_keyframe_skipped: std::sync::atomic::AtomicU64::new(0),
+            inflight_moq: std::sync::atomic::AtomicUsize::new(0),
+            peak_inflight_moq: std::sync::atomic::AtomicUsize::new(0),
+            permit_wait_total_us: std::sync::atomic::AtomicU64::new(0),
+            permit_wait_max_us: std::sync::atomic::AtomicU64::new(0),
+            keyframe_resets: std::sync::atomic::AtomicU64::new(0),
+            keyframe_requests: std::sync::atomic::AtomicU64::new(0),
+            last_keyframe_request_us: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(feature = "host-platform")]
+impl SenderBackpressureState {
+    // reason: sender queue telemetry is driven by the desktop capture sender, while tests cover it on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn observe_queue_depth(&self, depth: usize) {
+        use std::sync::atomic::Ordering as A;
+        self.queue_depth.store(depth, A::Relaxed);
+        self.peak_queue_depth.fetch_max(depth, A::Relaxed);
+    }
+
+    // reason: sender queue telemetry is driven by the desktop capture sender, while tests cover it on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn observe_queue_wait_us(&self, wait_us: u64) {
+        self.queue_wait_max_us
+            .fetch_max(wait_us, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut tracker) = self.local_queue_tracker.lock() {
+            tracker.update(wait_us.min(i64::MAX as u64) as i64);
+        }
+    }
+
+    // reason: sender statistics are driven by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn observe_sender_stats(&self, stats: VideoSenderStats) {
+        use std::sync::atomic::Ordering as A;
+        self.inflight_moq.store(stats.inflight_moq, A::Relaxed);
+        self.peak_inflight_moq
+            .fetch_max(stats.peak_inflight_moq, A::Relaxed);
+        self.permit_wait_total_us
+            .fetch_max(stats.permit_wait_total_us, A::Relaxed);
+        self.permit_wait_max_us
+            .fetch_max(stats.permit_wait_max_us, A::Relaxed);
+        self.keyframe_resets
+            .fetch_max(stats.keyframe_resets, A::Relaxed);
+    }
+
+    // reason: sender dispositions are recorded by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn record_disposition(&self, disposition: FrameDisposition) {
+        use std::sync::atomic::Ordering as A;
+        match disposition {
+            FrameDisposition::Sent => {}
+            FrameDisposition::DroppedStale => {
+                self.stale_dropped.fetch_add(1, A::Relaxed);
+            }
+            FrameDisposition::DroppedBackpressure => {
+                self.backpressure_dropped.fetch_add(1, A::Relaxed);
+            }
+            FrameDisposition::SkippedAwaitingKeyframe => {
+                self.awaiting_keyframe_skipped.fetch_add(1, A::Relaxed);
+            }
+        }
+    }
+
+    // reason: throttled keyframe requests are issued by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn request_keyframe_throttled(
+        &self,
+        capture_ctrl: Option<&PlatformCaptureControl>,
+        now_us: u64,
+    ) {
+        let Some(ctrl) = capture_ctrl else {
+            return;
+        };
+        if !self.claim_keyframe_request_slot(now_us) {
+            return;
+        }
+        ctrl.force_keyframe();
+        self.keyframe_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    fn claim_keyframe_request_slot(&self, now_us: u64) -> bool {
+        use std::sync::atomic::Ordering as A;
+        let last = self.last_keyframe_request_us.load(A::Relaxed);
+        if last != 0 && now_us.saturating_sub(last) < KEYFRAME_REQUEST_MIN_INTERVAL_US {
+            return false;
+        }
+        if self
+            .last_keyframe_request_us
+            .compare_exchange(last, now_us, A::AcqRel, A::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        true
+    }
+
+    fn local_queue_delay_ms(&self) -> f32 {
+        self.local_queue_tracker
+            .lock()
+            .map(|tracker| tracker.queuing_delay_ms())
+            .unwrap_or(0.0)
+    }
+
+    // reason: retained as the complete diagnostics snapshot for tests and telemetry inspection
+    #[allow(dead_code)]
+    fn snapshot(&self) -> SenderBackpressureSnapshot {
+        use std::sync::atomic::Ordering as A;
+        SenderBackpressureSnapshot {
+            queue_depth: self.queue_depth.load(A::Relaxed),
+            peak_queue_depth: self.peak_queue_depth.load(A::Relaxed),
+            queue_wait_max_ms: self.queue_wait_max_us.load(A::Relaxed) as f32 / 1000.0,
+            stale_dropped: self.stale_dropped.load(A::Relaxed),
+            backpressure_dropped: self.backpressure_dropped.load(A::Relaxed),
+            awaiting_keyframe_skipped: self.awaiting_keyframe_skipped.load(A::Relaxed),
+            inflight_moq: self.inflight_moq.load(A::Relaxed),
+            peak_inflight_moq: self.peak_inflight_moq.load(A::Relaxed),
+            permit_wait_total_us: self.permit_wait_total_us.load(A::Relaxed),
+            permit_wait_max_us: self.permit_wait_max_us.load(A::Relaxed),
+            keyframe_resets: self.keyframe_resets.load(A::Relaxed),
+            keyframe_requests: self.keyframe_requests.load(A::Relaxed),
+        }
+    }
+}
+
+#[cfg(feature = "host-platform")]
+// reason: queue wait calculation is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn frame_queue_wait_us(timestamp_us: u64, now_us: u64) -> Option<u64> {
+    if timestamp_us < EPOCH_TIMESTAMP_THRESHOLD_US || now_us < timestamp_us {
+        return None;
+    }
+    Some(now_us - timestamp_us)
+}
+
+#[cfg(feature = "host-platform")]
+fn combined_queue_delay_ms(viewer_queue_delay_ms: f32, local_queue_delay_ms: f32) -> Option<f32> {
+    let viewer = if viewer_queue_delay_ms.is_finite() {
+        viewer_queue_delay_ms.max(0.0)
+    } else {
+        0.0
+    };
+    let local = if local_queue_delay_ms.is_finite() {
+        local_queue_delay_ms.max(0.0)
+    } else {
+        0.0
+    };
+    Some(viewer.max(local))
 }
 
 /// Coalescing latest-frame slot between the blocking hardware decoder thread and the `winit`/`wgpu`
@@ -807,6 +1022,7 @@ mod host_runtime {
         stream_task_slot: Arc<Mutex<Option<JoinHandle<()>>>>,
         capture_done_slot: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
         capture_ctrl_tx: tokio::sync::watch::Sender<Option<PlatformCaptureControl>>,
+        sender_backpressure: Arc<SenderBackpressureState>,
     }
 
     /// Start the OS-native hardware screen capture pipeline with default policy.
@@ -870,6 +1086,7 @@ mod host_runtime {
         let stream_task_slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
         let capture_done_slot: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>> =
             Arc::new(Mutex::new(None));
+        let sender_backpressure = Arc::new(SenderBackpressureState::default());
 
         // Wrap `on_event` so capture failures are ALWAYS logged to tracing (`aether-desk.log`) AND
         // forwarded as `ControlMessage::HostNotice` to the Viewer (deduplicated so retries never spam).
@@ -932,6 +1149,7 @@ mod host_runtime {
             stream_task_slot: Arc::clone(&stream_task_slot),
             capture_done_slot: Arc::clone(&capture_done_slot),
             capture_ctrl_tx: capture_ctrl_tx.clone(),
+            sender_backpressure: Arc::clone(&sender_backpressure),
         };
 
         // Spawn Windows WASAPI Loopback audio streamer independently of display switches so audio
@@ -993,6 +1211,7 @@ mod host_runtime {
             Arc::clone(&audio_enabled),
             observed_loss_bits.clone(),
             rate_ctrl,
+            Arc::clone(&sender_backpressure),
             capture_ctrl_rx,
             Some(switch_rt),
             policy,
@@ -1013,6 +1232,7 @@ mod host_runtime {
                 allow_relay_media,
                 notice_tx.clone(),
                 capture_ctrl_rx_sender,
+                Arc::clone(&sender_backpressure),
                 on_event,
             );
             if let Ok(mut guard) = stream_task_slot.lock() {
@@ -1085,6 +1305,7 @@ mod host_runtime {
         allow_relay_media: bool,
         notice_tx: mpsc::Sender<ControlMessage>,
         capture_ctrl_rx: tokio::sync::watch::Receiver<Option<PlatformCaptureControl>>,
+        sender_backpressure: Arc<SenderBackpressureState>,
         on_event: Arc<dyn Fn(HostStreamEvent) + Send + Sync>,
     ) -> (
         Option<JoinHandle<()>>,
@@ -1189,6 +1410,7 @@ mod host_runtime {
                         observed_loss_bits,
                         notice_tx,
                         capture_ctrl_rx,
+                        sender_backpressure.clone(),
                         on_event,
                     );
                     (Some(task), Some(ctrl), Some(done_rx))
@@ -1277,6 +1499,7 @@ mod host_runtime {
                         observed_loss_bits,
                         notice_tx,
                         capture_ctrl_rx,
+                        sender_backpressure.clone(),
                         on_event,
                     );
                     (Some(task), Some(ctrl), Some(done_rx))
@@ -1303,6 +1526,7 @@ mod host_runtime {
                 allow_relay_media,
                 notice_tx,
                 capture_ctrl_rx,
+                sender_backpressure,
                 on_event,
             );
             (None, None, None)
@@ -1321,6 +1545,7 @@ mod host_runtime {
         observed_loss_bits: Arc<AtomicU32>,
         notice_tx: mpsc::Sender<ControlMessage>,
         capture_ctrl_rx: tokio::sync::watch::Receiver<Option<PlatformCaptureControl>>,
+        sender_backpressure: Arc<SenderBackpressureState>,
         on_event: Arc<dyn Fn(HostStreamEvent) + Send + Sync>,
     ) -> JoinHandle<()> {
         const MAX_RELAY_STILL_BYTES: usize = 384 * 1024;
@@ -1375,6 +1600,10 @@ mod host_runtime {
                     biased;
                     maybe_frame = v_rx.recv() => {
                         let Some(frame) = maybe_frame else { break };
+                        sender_backpressure.observe_queue_depth(v_rx.len());
+                        if let Some(wait_us) = frame_queue_wait_us(frame.timestamp_us, now_us()) {
+                            sender_backpressure.observe_queue_wait_us(wait_us);
+                        }
                         let loss_pct = f32::from_bits(observed_loss_bits.load(Ordering::Relaxed));
                         let live = conn.link_metrics(loss_pct);
                         if !should_allow_desktop_media(allow_relay_media, live.path_mode) {
@@ -1433,23 +1662,42 @@ mod host_runtime {
                         {
                             Ok(rep) => {
                                 consecutive_errs = 0;
-                                sent_frames += 1;
-                                if sent_frames == 1 {
-                                    info!(
-                                        frame_id = frame.frame_id,
-                                        bytes = payload_len,
-                                        delivery_mode = ?rep.delivery_mode,
-                                        "host sent first desktop video frame"
-                                    );
-                                    on_event(HostStreamEvent::FirstFrameSent {
-                                        frame_id: frame.frame_id,
-                                        bytes: payload_len,
-                                        delivery_mode: rep.delivery_mode,
-                                    });
+                                sender_backpressure.observe_sender_stats(sender.stats());
+                                sender_backpressure.record_disposition(rep.disposition);
+                                match rep.disposition {
+                                    FrameDisposition::Sent => {
+                                        sent_frames += 1;
+                                        if sent_frames == 1 {
+                                            info!(
+                                                frame_id = frame.frame_id,
+                                                bytes = payload_len,
+                                                delivery_mode = ?rep.delivery_mode,
+                                                "host sent first desktop video frame"
+                                            );
+                                            on_event(HostStreamEvent::FirstFrameSent {
+                                                frame_id: frame.frame_id,
+                                                bytes: payload_len,
+                                                delivery_mode: rep.delivery_mode,
+                                            });
+                                        }
+                                    }
+                                    disposition => {
+                                        debug!(
+                                            frame_id = frame.frame_id,
+                                            ?disposition,
+                                            queue_depth = v_rx.len(),
+                                            "host video frame skipped by sender backpressure policy"
+                                        );
+                                        sender_backpressure.request_keyframe_throttled(
+                                            capture_ctrl_rx.borrow().as_ref(),
+                                            now_us(),
+                                        );
+                                    }
                                 }
                             }
                             Err(e) => {
                                 consecutive_errs += 1;
+                                sender_backpressure.observe_sender_stats(sender.stats());
                                 warn!(error = %e, frame_id = frame.frame_id, "failed sending video frame");
                                 if consecutive_errs == 1 {
                                     on_event(HostStreamEvent::SendError(e.to_string()));
@@ -1487,6 +1735,7 @@ mod host_runtime {
         audio_enabled: Arc<AtomicBool>,
         observed_loss_bits: Arc<AtomicU32>,
         rate_ctrl: Arc<Mutex<AdaptiveRateController>>,
+        sender_backpressure: Arc<SenderBackpressureState>,
         capture_ctrl_rx: tokio::sync::watch::Receiver<Option<PlatformCaptureControl>>,
         display_switch_rt: Option<DisplaySwitchRuntime>,
         policy: HostSessionPolicy,
@@ -1602,6 +1851,7 @@ mod host_runtime {
                                             rt.allow_relay_media,
                                             rt.notice_tx.clone(),
                                             capture_ctrl_rx.clone(),
+                                            rt.sender_backpressure.clone(),
                                             rt.on_event.clone(),
                                         );
                                         if new_task.is_some() {
@@ -1654,6 +1904,7 @@ mod host_runtime {
                                             rt.allow_relay_media,
                                             rt.notice_tx.clone(),
                                             capture_ctrl_rx.clone(),
+                                            rt.sender_backpressure.clone(),
                                             rt.on_event.clone(),
                                         );
                                         if new_task.is_some() {
@@ -1789,14 +2040,33 @@ mod host_runtime {
                             Ordering::Relaxed,
                         );
                         let new_kbps = if let Ok(mut rc) = rate_ctrl.lock() {
-                            rc.on_feedback(NetworkFeedback {
-                                rtt_ms: tel.rtt_ms,
-                                loss_pct: tel.packet_loss_pct,
-                                raw_owd_us: None,
-                            })
+                            rc.on_network_feedback_with_queue_delay(
+                                tel.rtt_ms,
+                                tel.packet_loss_pct,
+                                combined_queue_delay_ms(
+                                    tel.queuing_delay_ms,
+                                    sender_backpressure.local_queue_delay_ms(),
+                                ),
+                            )
                         } else {
                             last_applied_kbps
                         };
+                        let snapshot = sender_backpressure.snapshot();
+                        debug!(
+                            queue_depth = snapshot.queue_depth,
+                            peak_queue_depth = snapshot.peak_queue_depth,
+                            queue_wait_max_ms = snapshot.queue_wait_max_ms,
+                            stale_dropped = snapshot.stale_dropped,
+                            backpressure_dropped = snapshot.backpressure_dropped,
+                            awaiting_keyframe_skipped = snapshot.awaiting_keyframe_skipped,
+                            inflight_moq = snapshot.inflight_moq,
+                            peak_inflight_moq = snapshot.peak_inflight_moq,
+                            permit_wait_total_us = snapshot.permit_wait_total_us,
+                            permit_wait_max_us = snapshot.permit_wait_max_us,
+                            keyframe_resets = snapshot.keyframe_resets,
+                            keyframe_requests = snapshot.keyframe_requests,
+                            "host video queue and sender backpressure snapshot"
+                        );
                         let delta = new_kbps.abs_diff(last_applied_kbps);
                         if delta * 20 >= last_applied_kbps.max(1) {
                             last_applied_kbps = new_kbps;
@@ -1892,6 +2162,7 @@ mod host_runtime {
                                 rt.allow_relay_media,
                                 rt.notice_tx.clone(),
                                 capture_ctrl_rx.clone(),
+                                rt.sender_backpressure.clone(),
                                 rt.on_event.clone(),
                             );
                             if let Ok(mut guard) = rt.stream_task_slot.lock() {
@@ -2057,6 +2328,7 @@ mod host_runtime {
                                                         rt.allow_relay_media,
                                                         rt.notice_tx.clone(),
                                                         capture_ctrl_rx.clone(),
+                                                        rt.sender_backpressure.clone(),
                                                         rt.on_event.clone(),
                                                     );
                                                 if let Ok(mut guard) = rt.stream_task_slot.lock() {
@@ -2222,6 +2494,84 @@ mod tests {
     use crate::session::{host_perform_handshake, viewer_perform_handshake};
 
     #[test]
+    fn combined_queue_delay_uses_the_larger_finite_positive_observation() {
+        assert_eq!(combined_queue_delay_ms(12.0, 4.0), Some(12.0));
+        assert_eq!(combined_queue_delay_ms(3.0, 18.0), Some(18.0));
+        assert_eq!(combined_queue_delay_ms(0.0, 0.0), Some(0.0));
+        assert_eq!(combined_queue_delay_ms(-5.0, -1.0), Some(0.0));
+        assert_eq!(combined_queue_delay_ms(f32::NAN, 7.0), Some(7.0));
+        assert_eq!(combined_queue_delay_ms(f32::INFINITY, f32::NAN), Some(0.0));
+    }
+
+    #[test]
+    fn frame_queue_wait_accepts_only_sane_epoch_timestamps() {
+        let now = 1_700_000_000_000_000u64;
+        assert_eq!(frame_queue_wait_us(now - 30_000, now), Some(30_000));
+        assert_eq!(frame_queue_wait_us(now, now), Some(0));
+        assert_eq!(frame_queue_wait_us(now + 1, now), None);
+        assert_eq!(frame_queue_wait_us(2_000_000, now), None);
+    }
+
+    #[test]
+    fn sender_backpressure_tracks_queue_watermarks_and_does_not_double_count_dispositions() {
+        let state = SenderBackpressureState::default();
+        state.observe_queue_depth(3);
+        state.observe_queue_depth(1);
+        state.observe_queue_wait_us(10_000);
+        state.observe_queue_wait_us(70_000);
+
+        let stats = VideoSenderStats {
+            inflight_moq: 2,
+            peak_inflight_moq: 4,
+            stale_dropped: 99,
+            backpressure_dropped: 99,
+            awaiting_keyframe_skipped: 99,
+            permit_wait_total_us: 125_000,
+            permit_wait_max_us: 80_000,
+            keyframe_resets: 3,
+        };
+        state.observe_sender_stats(stats);
+        state.observe_sender_stats(stats);
+        state.record_disposition(FrameDisposition::DroppedStale);
+        state.record_disposition(FrameDisposition::DroppedBackpressure);
+        state.record_disposition(FrameDisposition::SkippedAwaitingKeyframe);
+        state.record_disposition(FrameDisposition::Sent);
+
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.queue_depth, 1);
+        assert_eq!(snapshot.peak_queue_depth, 3);
+        assert_eq!(snapshot.queue_wait_max_ms, 70.0);
+        assert_eq!(snapshot.inflight_moq, 2);
+        assert_eq!(snapshot.peak_inflight_moq, 4);
+        assert_eq!(snapshot.permit_wait_total_us, 125_000);
+        assert_eq!(snapshot.permit_wait_max_us, 80_000);
+        assert_eq!(snapshot.keyframe_resets, 3);
+        assert_eq!(snapshot.stale_dropped, 1);
+        assert_eq!(snapshot.backpressure_dropped, 1);
+        assert_eq!(snapshot.awaiting_keyframe_skipped, 1);
+        assert!(state.local_queue_delay_ms() > 20.0);
+    }
+
+    #[test]
+    fn keyframe_request_slot_is_throttled_for_150ms() {
+        let state = SenderBackpressureState::default();
+        let now = 1_000_000;
+        assert!(state.claim_keyframe_request_slot(now));
+        assert!(!state.claim_keyframe_request_slot(now + 149_999));
+        assert!(!state.claim_keyframe_request_slot(now + 149_999));
+        assert!(state.claim_keyframe_request_slot(now + 150_000));
+        assert!(!state.claim_keyframe_request_slot(now + 299_999));
+    }
+
+    #[test]
+    fn missing_capture_control_does_not_consume_keyframe_request_cooldown() {
+        let state = SenderBackpressureState::default();
+        state.request_keyframe_throttled(None, 1_000_000);
+        assert_eq!(state.last_keyframe_request_us.load(Ordering::Relaxed), 0);
+        assert!(state.claim_keyframe_request_slot(1_000_000));
+    }
+
+    #[test]
     fn preference_updates_respect_independent_audio_and_clipboard_permissions() {
         let mut policy = HostSessionPolicy::default();
         for mask in 0u8..16 {
@@ -2377,6 +2727,7 @@ mod tests {
                     session.preference.quality_preset,
                     session.preference.target_fps,
                 ))),
+                Arc::new(SenderBackpressureState::default()),
                 cap_rx,
                 None,
                 HostSessionPolicy::default(),

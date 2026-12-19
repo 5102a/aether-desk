@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod backend;
 pub mod diagnostics;
 pub mod events;
+pub mod reconnect;
 pub mod tunnel_backend;
 
 pub use aether_core::app_config::{short_id, DeskAppConfig as AppConfig, PeerEntry};

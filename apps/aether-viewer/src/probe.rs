@@ -68,6 +68,7 @@ pub struct ProbeReport {
     pub still_rgb_enabled: bool,
     pub path_mode: String,
     pub rtt_ms: f32,
+    pub queuing_delay_ms: f32,
     pub direct_upgrade_ms: Option<u64>,
     pub dgram_frames: u32,
     pub uni_frames: u32,
@@ -135,6 +136,7 @@ struct SingleRunMetrics {
     still_rgb_enabled: bool,
     path_mode: PathMode,
     rtt_ms: f32,
+    queuing_delay_ms: f32,
     direct_upgrade_ms: Option<u64>,
     dgram_frames: u32,
     uni_frames: u32,
@@ -403,6 +405,7 @@ async fn run_single_desktop_probe(
     let mut ping_interval = tokio::time::interval(Duration::from_millis(250));
     let mut ping_seq = 0u32;
     let mut last_rtt_ms = 0.0f32;
+    let mut queue_delay_tracker = aether_core::media::adaptive::DelayGradientTracker::default();
     let mut direct_upgrade_ms: Option<u64> = if conn.has_direct_link() {
         Some(start_connect.elapsed().as_millis() as u64)
     } else {
@@ -564,7 +567,13 @@ async fn run_single_desktop_probe(
                     DatagramKind::PingProbe => {
                         if let Ok((_, probe)) = decode_datagram_payload::<PingProbePayload>(raw) {
                             if probe.is_reply {
-                                last_rtt_ms = now_us().saturating_sub(probe.echoed_timestamp_us) as f32 / 1000.0;
+                                let receive_us = now_us();
+                                last_rtt_ms = receive_us.saturating_sub(probe.echoed_timestamp_us) as f32 / 1000.0;
+                                if probe.sender_timestamp_us > 0 {
+                                    queue_delay_tracker.update(
+                                        receive_us as i64 - probe.sender_timestamp_us as i64,
+                                    );
+                                }
                             }
                         }
                     }
@@ -627,6 +636,7 @@ async fn run_single_desktop_probe(
     } else {
         metrics.rtt_ms
     };
+    let queuing_delay_ms = queue_delay_tracker.queuing_delay_ms();
     let elapsed_secs = loop_start.elapsed().as_secs_f32().max(0.001);
 
     drop(reliable_tx);
@@ -664,6 +674,7 @@ async fn run_single_desktop_probe(
         still_rgb_enabled: negotiated.still_rgb_refinement_enabled,
         path_mode: metrics.path_mode,
         rtt_ms,
+        queuing_delay_ms,
         direct_upgrade_ms,
         dgram_frames,
         uni_frames,
@@ -754,6 +765,7 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
         still_rgb_enabled: run1.still_rgb_enabled,
         path_mode: format!("{:?}", run1.path_mode),
         rtt_ms: run1.rtt_ms,
+        queuing_delay_ms: run1.queuing_delay_ms,
         direct_upgrade_ms: run1.direct_upgrade_ms,
         dgram_frames: run1.dgram_frames,
         uni_frames: run1.uni_frames,
@@ -786,8 +798,8 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
             report.host_os
         );
         println!(
-            "  Link:    {} | RTT {:.1}ms | DirectUpgrade {:?}ms",
-            report.path_mode, report.rtt_ms, report.direct_upgrade_ms
+            "  Link:    {} | RTT {:.1}ms | Queue {:.1}ms | DirectUpgrade {:?}ms",
+            report.path_mode, report.rtt_ms, report.queuing_delay_ms, report.direct_upgrade_ms
         );
         println!(
             "  Video:   {} {} {} {}x{} | rx(dg={}, uni={}) decoded={} ({:.1} fps) none={} err={} pli={}",
