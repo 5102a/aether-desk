@@ -76,8 +76,12 @@ fn now_us() -> u64 {
 }
 
 #[cfg(feature = "host-platform")]
+// reason: epoch timestamp guard is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 const EPOCH_TIMESTAMP_THRESHOLD_US: u64 = 1_000_000_000_000;
 #[cfg(feature = "host-platform")]
+// reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 const KEYFRAME_REQUEST_MIN_INTERVAL_US: u64 = 150_000;
 
 #[cfg(feature = "host-platform")]
@@ -115,6 +119,8 @@ pub(crate) struct SenderBackpressureState {
     permit_wait_max_us: std::sync::atomic::AtomicU64,
     keyframe_resets: std::sync::atomic::AtomicU64,
     keyframe_requests: std::sync::atomic::AtomicU64,
+    // reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     last_keyframe_request_us: std::sync::atomic::AtomicU64,
 }
 
@@ -142,12 +148,16 @@ impl Default for SenderBackpressureState {
 
 #[cfg(feature = "host-platform")]
 impl SenderBackpressureState {
+    // reason: sender queue telemetry is driven by the desktop capture sender, while tests cover it on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     fn observe_queue_depth(&self, depth: usize) {
         use std::sync::atomic::Ordering as A;
         self.queue_depth.store(depth, A::Relaxed);
         self.peak_queue_depth.fetch_max(depth, A::Relaxed);
     }
 
+    // reason: sender queue telemetry is driven by the desktop capture sender, while tests cover it on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     fn observe_queue_wait_us(&self, wait_us: u64) {
         self.queue_wait_max_us
             .fetch_max(wait_us, std::sync::atomic::Ordering::Relaxed);
@@ -156,6 +166,8 @@ impl SenderBackpressureState {
         }
     }
 
+    // reason: sender statistics are driven by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     fn observe_sender_stats(&self, stats: VideoSenderStats) {
         use std::sync::atomic::Ordering as A;
         self.inflight_moq.store(stats.inflight_moq, A::Relaxed);
@@ -169,6 +181,8 @@ impl SenderBackpressureState {
             .fetch_max(stats.keyframe_resets, A::Relaxed);
     }
 
+    // reason: sender dispositions are recorded by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     fn record_disposition(&self, disposition: FrameDisposition) {
         use std::sync::atomic::Ordering as A;
         match disposition {
@@ -185,6 +199,8 @@ impl SenderBackpressureState {
         }
     }
 
+    // reason: throttled keyframe requests are issued by the desktop capture sender, while tests cover them on all hosts
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     fn request_keyframe_throttled(
         &self,
         capture_ctrl: Option<&PlatformCaptureControl>,
@@ -201,6 +217,8 @@ impl SenderBackpressureState {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    // reason: keyframe request cooldown is only used by the desktop capture sender and unit tests
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     fn claim_keyframe_request_slot(&self, now_us: u64) -> bool {
         use std::sync::atomic::Ordering as A;
         let last = self.last_keyframe_request_us.load(A::Relaxed);
@@ -246,6 +264,8 @@ impl SenderBackpressureState {
 }
 
 #[cfg(feature = "host-platform")]
+// reason: queue wait calculation is only used by the desktop capture sender and unit tests
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn frame_queue_wait_us(timestamp_us: u64, now_us: u64) -> Option<u64> {
     if timestamp_us < EPOCH_TIMESTAMP_THRESHOLD_US || now_us < timestamp_us {
         return None;
