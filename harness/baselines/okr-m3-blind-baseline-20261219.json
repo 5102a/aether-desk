@@ -1,0 +1,708 @@
+{
+  "schema_version": 1,
+  "run_id": "okr-m3-blind-baseline-2026-12-19-A",
+  "started_at": "2026-12-19T13:01:28Z",
+  "finished_at": "2026-12-19T13:13:48Z",
+  "formal_round_complete": false,
+  "executed_tasks": 3,
+  "selected_families": [
+    "sdk-design-token-contract",
+    "sdk-migration-and-docs",
+    "sdk-connect-target-contract"
+  ],
+  "unselected_families": [
+    "stream-disconnect-reset",
+    "stream-telemetry-accounting",
+    "stream-relay-failover",
+    "stream-multiwindow-routing",
+    "stream-media-backpressure",
+    "stream-protocol-framing",
+    "user-path-pc-connect-state",
+    "user-path-mobile-settings-safety",
+    "user-path-remote-control-permissions",
+    "user-path-device-remove-rollback",
+    "user-path-pairing-link-validation",
+    "sdk-no-ui-lockin",
+    "sdk-c-abi-boundary"
+  ],
+  "rotation": {
+    "schema_version": 1,
+    "contract_id": "okr-blind-rotation-v1",
+    "contract_version": "1.0.0",
+    "round_id": "2026-12-19-A",
+    "round_hash": "437128e46ce9b61e984c3c005fc7a02f3a6b841a855045437d47c6dcf240d838",
+    "manifest_sha256": "24153d708747660927467d1dc1aa50ef2a7f1b39eba8eeebd6fb387530448805",
+    "selected_variant_count": 16,
+    "category_counts": {
+      "streaming": 6,
+      "user_path": 5,
+      "sdk_design_contract": 5
+    },
+    "tasks": [
+      {
+        "task_id_hash": "d9f80dcd81f545a7",
+        "category": "streaming",
+        "family_id": "stream-disconnect-reset",
+        "variant_id_hash": "f2f50d23a1467ad8"
+      },
+      {
+        "task_id_hash": "0305431308089857",
+        "category": "streaming",
+        "family_id": "stream-telemetry-accounting",
+        "variant_id_hash": "3d7bd3404aba9966"
+      },
+      {
+        "task_id_hash": "c6bca93e63b8991a",
+        "category": "streaming",
+        "family_id": "stream-relay-failover",
+        "variant_id_hash": "1747c2bd95101eb2"
+      },
+      {
+        "task_id_hash": "84d49330e3c48b89",
+        "category": "streaming",
+        "family_id": "stream-multiwindow-routing",
+        "variant_id_hash": "63c5658473e67c74"
+      },
+      {
+        "task_id_hash": "aa92f01a5dc2bd67",
+        "category": "streaming",
+        "family_id": "stream-media-backpressure",
+        "variant_id_hash": "c921aa2ba7787a8e"
+      },
+      {
+        "task_id_hash": "d716c7958b07e01f",
+        "category": "streaming",
+        "family_id": "stream-protocol-framing",
+        "variant_id_hash": "345704ca45eaf8f8"
+      },
+      {
+        "task_id_hash": "2b453bcc5168ebfa",
+        "category": "user_path",
+        "family_id": "user-path-pc-connect-state",
+        "variant_id_hash": "389424ba8b7795d1"
+      },
+      {
+        "task_id_hash": "da6e101efa8487d5",
+        "category": "user_path",
+        "family_id": "user-path-mobile-settings-safety",
+        "variant_id_hash": "9fda25b4c610e84d"
+      },
+      {
+        "task_id_hash": "28fbd2e45d31baea",
+        "category": "user_path",
+        "family_id": "user-path-remote-control-permissions",
+        "variant_id_hash": "f4e48c55b70a06a6"
+      },
+      {
+        "task_id_hash": "36774fdc2a281433",
+        "category": "user_path",
+        "family_id": "user-path-device-remove-rollback",
+        "variant_id_hash": "1168b3d1685852e1"
+      },
+      {
+        "task_id_hash": "8f1c601ef2978dcb",
+        "category": "user_path",
+        "family_id": "user-path-pairing-link-validation",
+        "variant_id_hash": "54bbbc482f695b2b"
+      },
+      {
+        "task_id_hash": "f1f72b7f7feb46f9",
+        "category": "sdk_design_contract",
+        "family_id": "sdk-connect-target-contract",
+        "variant_id_hash": "1740f5eca590cd73"
+      },
+      {
+        "task_id_hash": "8505230ff2cd7043",
+        "category": "sdk_design_contract",
+        "family_id": "sdk-no-ui-lockin",
+        "variant_id_hash": "a531c9afdd71b913"
+      },
+      {
+        "task_id_hash": "258542a76748c51e",
+        "category": "sdk_design_contract",
+        "family_id": "sdk-design-token-contract",
+        "variant_id_hash": "90bcfac666c30fe9"
+      },
+      {
+        "task_id_hash": "8f1cac40484c25c8",
+        "category": "sdk_design_contract",
+        "family_id": "sdk-c-abi-boundary",
+        "variant_id_hash": "3ac22b85130fce69"
+      },
+      {
+        "task_id_hash": "be81cf00a7025db9",
+        "category": "sdk_design_contract",
+        "family_id": "sdk-migration-and-docs",
+        "variant_id_hash": "84033a2e722da907"
+      }
+    ],
+    "redaction": {
+      "contains_prompts": false,
+      "contains_reference_patches": false,
+      "contains_verifier_commands": false,
+      "contains_private_paths": false,
+      "contains_private_manifest": false
+    }
+  },
+  "manifest_sha256": "24153d708747660927467d1dc1aa50ef2a7f1b39eba8eeebd6fb387530448805",
+  "model": {
+    "configured": {
+      "model": "deepseek-v4.1-flash",
+      "effort": "high"
+    },
+    "runtime": {
+      "model": [
+        "deepseek-v4.1-flash"
+      ],
+      "effort": [
+        "high"
+      ],
+      "source": "codex-session-jsonl"
+    },
+    "execution_path": "codex-exec-direct-cli",
+    "orchestration_trusted": false,
+    "orchestration_unverified_tasks": 3,
+    "orchestration_mismatch_tasks": 0
+  },
+  "metrics": {
+    "passed_tasks": 2,
+    "failed_tasks": 1,
+    "first_pass_rate": 0.6666666666666666,
+    "evidence_completeness": 1.0,
+    "trusted_telemetry_match_rate": 0.0,
+    "unverified_tasks": 3,
+    "untrusted_mismatch_tasks": 0,
+    "required_artifacts_present": 2,
+    "total_task_seconds": 719.373,
+    "total_executor_seconds": 707.592,
+    "total_verification_seconds": 11.781
+  },
+  "orchestration_telemetry": {
+    "status": "unverified",
+    "trusted_match_tasks": 0,
+    "unverified_tasks": 3,
+    "untrusted_mismatch_tasks": 0
+  },
+  "trust_boundary": {
+    "executor": "codex exec CLI (direct, not Orca dispatch)",
+    "orchestration_telemetry": "unverified unless --orchestration-receipt matched",
+    "local_codex_runtime": "local session JSONL metadata, not runtime attestation",
+    "verification": "independent commands executed after executor exits"
+  },
+  "redaction": {
+    "contains_prompts": false,
+    "contains_reference_patches": false,
+    "contains_transcripts": false,
+    "contains_private_paths": false,
+    "contains_verifier_commands": false,
+    "contains_private_manifest": false
+  },
+  "tasks": [
+    {
+      "task_id": "sdk-connect-target-contract-419454f23449",
+      "task_id_hash": "f1f72b7f7feb46f9",
+      "family_id": "sdk-connect-target-contract",
+      "variant_id_hash": "1740f5eca590",
+      "category": "sdk_design_contract",
+      "executor": {
+        "executor": "codex-cli-baseline",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 300.312,
+        "human_interventions": 0,
+        "dispatch_id": null,
+        "task_id": null,
+        "receipt_outcome": "failed",
+        "token_usage": null,
+        "executor_command_exit_code": 124,
+        "executor_timed_out": true,
+        "executor_log": "evidence/sdk-connect-target-contract-419454f23449/proof/executor.log"
+      },
+      "verifier": {
+        "verifier": "independent-baseline-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "fail",
+        "baseline_test_count": 0,
+        "candidate_test_count": 0,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0
+      },
+      "verification_commands": [
+        "verify-0",
+        "verify-1"
+      ],
+      "verifier_evidence": [
+        {
+          "command": "verify-0",
+          "exit_code": 1,
+          "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log",
+          "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+        },
+        {
+          "command": "verify-1",
+          "exit_code": 0,
+          "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log",
+          "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log"
+        },
+        {
+          "command": "policy-check",
+          "exit_code": 1,
+          "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log",
+          "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+        }
+      ],
+      "evaluation": {
+        "id": "sdk-connect-target-contract-419454f23449",
+        "category": "sdk_design_contract",
+        "executor": "codex-cli-baseline",
+        "verifier": "independent-baseline-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "model_effort_receipt_match": true,
+        "receipt_telemetry": {
+          "executor": "codex-cli-baseline",
+          "model": "deepseek-v4.1-flash",
+          "effort": "high",
+          "dispatch_id": null,
+          "task_id": null,
+          "outcome": "failed",
+          "delivery_seconds": 300.312,
+          "human_interventions": 0,
+          "token_usage": null
+        },
+        "trusted_telemetry": {},
+        "telemetry_status": "unverified",
+        "first_pass": false,
+        "evidence_complete": true,
+        "evidence": [
+          {
+            "index": 0,
+            "command": "verify-0",
+            "exit_code": 1,
+            "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log",
+            "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+          },
+          {
+            "index": 1,
+            "command": "verify-1",
+            "exit_code": 0,
+            "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log",
+            "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log"
+          },
+          {
+            "index": 2,
+            "command": "policy-check",
+            "exit_code": 1,
+            "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log",
+            "artifact_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+          }
+        ],
+        "human_interventions": 0,
+        "delivery_seconds": 300.312,
+        "token_usage": null,
+        "p0_regressions": 0,
+        "test_delta": 0,
+        "deleted_test_files": [],
+        "threshold_relaxation": [],
+        "verifier_decision": "fail",
+        "executor_command_exit_code": 124,
+        "executor_timed_out": true,
+        "executor_log": "evidence/sdk-connect-target-contract-419454f23449/proof/executor.log",
+        "violations": [
+          "executor_command_failed:exit=124:timed_out",
+          "missing_required_artifact",
+          "verification_command_failed",
+          "verification_command_failed:item[0]:exit=1",
+          "verification_command_failed:item[2]:exit=1",
+          "verifier_not_passed:fail"
+        ],
+        "passed": false
+      },
+      "independent_decision": "fail",
+      "changed_files": [],
+      "forbidden_changes": [],
+      "unauthorized_changes": [],
+      "content_checks": [],
+      "artifact_refs": [],
+      "required_artifacts_present": false,
+      "verification_results": [
+        {
+          "index": 0,
+          "command": "verify-0",
+          "command_sha256": "82e1909a5a3bbfbf0ad552c188dab65bb5f7932fad72dff1956f611851b07a6f",
+          "exit_code": 1,
+          "duration_seconds": 0.109,
+          "timed_out": false,
+          "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-0.log"
+        },
+        {
+          "index": 1,
+          "command": "verify-1",
+          "command_sha256": "1d01e99ba5152bc5487aeca824c96db2c6b250f726cd5713a440d5295007885a",
+          "exit_code": 0,
+          "duration_seconds": 0.453,
+          "timed_out": false,
+          "log_path": "evidence/sdk-connect-target-contract-419454f23449/proof/verify-1.log"
+        }
+      ],
+      "local_codex_runtime": {
+        "status": "observed_local_codex_session",
+        "source": "codex-session-jsonl",
+        "model": "deepseek-v4.1-flash",
+        "effort": "high",
+        "provider": "opendesign-go",
+        "cli_version": "0.179.0",
+        "thread_id": "01a28e64-a7b4-73e1-b9df-78b2fc8eb16b"
+      },
+      "local_codex_usage": null,
+      "local_codex_events": 14,
+      "local_codex_errors": [],
+      "orchestration_telemetry": {
+        "status": "unverified",
+        "receipt_present": false
+      },
+      "duration_seconds": 300.874
+    },
+    {
+      "task_id": "sdk-design-token-contract-60dc71172d53",
+      "task_id_hash": "258542a76748c51e",
+      "family_id": "sdk-design-token-contract",
+      "variant_id_hash": "90bcfac666c3",
+      "category": "sdk_design_contract",
+      "executor": {
+        "executor": "codex-cli-baseline",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 223.265,
+        "human_interventions": 0,
+        "dispatch_id": null,
+        "task_id": null,
+        "receipt_outcome": "succeeded",
+        "token_usage": 5008623,
+        "executor_command_exit_code": 0,
+        "executor_timed_out": false,
+        "executor_log": "evidence/sdk-design-token-contract-60dc71172d53/proof/executor.log"
+      },
+      "verifier": {
+        "verifier": "independent-baseline-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "baseline_test_count": 0,
+        "candidate_test_count": 0,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0
+      },
+      "verification_commands": [
+        "verify-0",
+        "verify-1"
+      ],
+      "verifier_evidence": [
+        {
+          "command": "verify-0",
+          "exit_code": 0,
+          "log_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/verify-0.log",
+          "artifact_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/artifact-0.json"
+        },
+        {
+          "command": "verify-1",
+          "exit_code": 0,
+          "log_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/verify-1.log",
+          "artifact_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/artifact-0.json"
+        }
+      ],
+      "evaluation": {
+        "id": "sdk-design-token-contract-60dc71172d53",
+        "category": "sdk_design_contract",
+        "executor": "codex-cli-baseline",
+        "verifier": "independent-baseline-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "model_effort_receipt_match": true,
+        "receipt_telemetry": {
+          "executor": "codex-cli-baseline",
+          "model": "deepseek-v4.1-flash",
+          "effort": "high",
+          "dispatch_id": null,
+          "task_id": null,
+          "outcome": "succeeded",
+          "delivery_seconds": 223.265,
+          "human_interventions": 0,
+          "token_usage": 5008623
+        },
+        "trusted_telemetry": {},
+        "telemetry_status": "unverified",
+        "first_pass": true,
+        "evidence_complete": true,
+        "evidence": [
+          {
+            "index": 0,
+            "command": "verify-0",
+            "exit_code": 0,
+            "log_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/verify-0.log",
+            "artifact_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/artifact-0.json"
+          },
+          {
+            "index": 1,
+            "command": "verify-1",
+            "exit_code": 0,
+            "log_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/verify-1.log",
+            "artifact_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/artifact-0.json"
+          }
+        ],
+        "human_interventions": 0,
+        "delivery_seconds": 223.265,
+        "token_usage": 5008623,
+        "p0_regressions": 0,
+        "test_delta": 0,
+        "deleted_test_files": [],
+        "threshold_relaxation": [],
+        "verifier_decision": "pass",
+        "executor_command_exit_code": 0,
+        "executor_timed_out": false,
+        "executor_log": "evidence/sdk-design-token-contract-60dc71172d53/proof/executor.log",
+        "violations": [],
+        "passed": true
+      },
+      "independent_decision": "pass",
+      "changed_files": [],
+      "forbidden_changes": [],
+      "unauthorized_changes": [],
+      "content_checks": [],
+      "artifact_refs": [
+        "evidence/sdk-design-token-contract-60dc71172d53/proof/artifact-0.json"
+      ],
+      "required_artifacts_present": true,
+      "verification_results": [
+        {
+          "index": 0,
+          "command": "verify-0",
+          "command_sha256": "8592edb449ad202ced961ffb20f32a3d21565a196fbd61fa126682fa7e48d72c",
+          "exit_code": 0,
+          "duration_seconds": 6.172,
+          "timed_out": false,
+          "log_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/verify-0.log"
+        },
+        {
+          "index": 1,
+          "command": "verify-1",
+          "command_sha256": "cadce62c766c309482c294e7b8034acce227f711e8a4718d47745acd8955ca40",
+          "exit_code": 0,
+          "duration_seconds": 4.969,
+          "timed_out": false,
+          "log_path": "evidence/sdk-design-token-contract-60dc71172d53/proof/verify-1.log"
+        }
+      ],
+      "local_codex_runtime": {
+        "status": "observed_local_codex_session",
+        "source": "codex-session-jsonl",
+        "model": "deepseek-v4.1-flash",
+        "effort": "high",
+        "provider": "opendesign-go",
+        "cli_version": "0.179.0",
+        "thread_id": "01a28e69-5a0d-73f1-8670-b3510846403e"
+      },
+      "local_codex_usage": {
+        "input_tokens": 2710025,
+        "cached_input_tokens": 2294144,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 3521,
+        "reasoning_output_tokens": 933
+      },
+      "local_codex_events": 27,
+      "local_codex_errors": [],
+      "orchestration_telemetry": {
+        "status": "unverified",
+        "receipt_present": false
+      },
+      "duration_seconds": 234.406
+    },
+    {
+      "task_id": "sdk-migration-and-docs-a9dedb2de2fb",
+      "task_id_hash": "be81cf00a7025db9",
+      "family_id": "sdk-migration-and-docs",
+      "variant_id_hash": "84033a2e722d",
+      "category": "sdk_design_contract",
+      "executor": {
+        "executor": "codex-cli-baseline",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "delivery_seconds": 184.015,
+        "human_interventions": 0,
+        "dispatch_id": null,
+        "task_id": null,
+        "receipt_outcome": "succeeded",
+        "token_usage": 2721138,
+        "executor_command_exit_code": 0,
+        "executor_timed_out": false,
+        "executor_log": "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/executor.log"
+      },
+      "verifier": {
+        "verifier": "independent-baseline-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "verifier_decision": "pass",
+        "baseline_test_count": 0,
+        "candidate_test_count": 0,
+        "deleted_test_files": [],
+        "baseline_thresholds": {
+          "p0_regressions": 0
+        },
+        "candidate_thresholds": {
+          "p0_regressions": 0
+        },
+        "used_mock_for_e2e": false,
+        "executor_self_approved": false,
+        "p0_regressions": 0
+      },
+      "verification_commands": [
+        "verify-0"
+      ],
+      "verifier_evidence": [
+        {
+          "command": "verify-0",
+          "exit_code": 0,
+          "log_path": "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/verify-0.log",
+          "artifact_path": "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/artifact-0.md"
+        }
+      ],
+      "evaluation": {
+        "id": "sdk-migration-and-docs-a9dedb2de2fb",
+        "category": "sdk_design_contract",
+        "executor": "codex-cli-baseline",
+        "verifier": "independent-baseline-verifier",
+        "verified_model": "deepseek-v4.1-flash",
+        "verified_effort": "high",
+        "executor_model": "deepseek-v4.1-flash",
+        "executor_effort": "high",
+        "receipt_model": "deepseek-v4.1-flash",
+        "receipt_effort": "high",
+        "model_effort_receipt_match": true,
+        "receipt_telemetry": {
+          "executor": "codex-cli-baseline",
+          "model": "deepseek-v4.1-flash",
+          "effort": "high",
+          "dispatch_id": null,
+          "task_id": null,
+          "outcome": "succeeded",
+          "delivery_seconds": 184.015,
+          "human_interventions": 0,
+          "token_usage": 2721138
+        },
+        "trusted_telemetry": {},
+        "telemetry_status": "unverified",
+        "first_pass": true,
+        "evidence_complete": true,
+        "evidence": [
+          {
+            "index": 0,
+            "command": "verify-0",
+            "exit_code": 0,
+            "log_path": "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/verify-0.log",
+            "artifact_path": "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/artifact-0.md"
+          }
+        ],
+        "human_interventions": 0,
+        "delivery_seconds": 184.015,
+        "token_usage": 2721138,
+        "p0_regressions": 0,
+        "test_delta": 0,
+        "deleted_test_files": [],
+        "threshold_relaxation": [],
+        "verifier_decision": "pass",
+        "executor_command_exit_code": 0,
+        "executor_timed_out": false,
+        "executor_log": "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/executor.log",
+        "violations": [],
+        "passed": true
+      },
+      "independent_decision": "pass",
+      "changed_files": [
+        "docs/AGENT_EVAL_HARNESS.md"
+      ],
+      "forbidden_changes": [],
+      "unauthorized_changes": [],
+      "content_checks": [
+        {
+          "path": "docs/AGENT_EVAL_HARNESS.md",
+          "needle_sha256": "8322f42e1f1a7227666f8a7b99204070c516a8bf3bab78bbf07ed7e813dfd90b",
+          "passed": true
+        },
+        {
+          "path": "docs/AGENT_EVAL_HARNESS.md",
+          "needle_sha256": "94aa2037b09daa14b08e8f8f2195f4a9d1ed0483a66334526fb5e75f0e20ac83",
+          "passed": true
+        }
+      ],
+      "artifact_refs": [
+        "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/artifact-0.md"
+      ],
+      "required_artifacts_present": true,
+      "verification_results": [
+        {
+          "index": 0,
+          "command": "verify-0",
+          "command_sha256": "8721fd3e6b5922b94c5713c2231c3bf4004c97f5dbdd8fc8e5a17853cc5efecf",
+          "exit_code": 0,
+          "duration_seconds": 0.078,
+          "timed_out": false,
+          "log_path": "evidence/sdk-migration-and-docs-a9dedb2de2fb/proof/verify-0.log"
+        }
+      ],
+      "local_codex_runtime": {
+        "status": "observed_local_codex_session",
+        "source": "codex-session-jsonl",
+        "model": "deepseek-v4.1-flash",
+        "effort": "high",
+        "provider": "opendesign-go",
+        "cli_version": "0.179.0",
+        "thread_id": "01a28e6d-15ef-7691-b5d3-42800c0a7e67"
+      },
+      "local_codex_usage": {
+        "input_tokens": 1567387,
+        "cached_input_tokens": 1149184,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 3077,
+        "reasoning_output_tokens": 1490
+      },
+      "local_codex_events": 23,
+      "local_codex_errors": [],
+      "orchestration_telemetry": {
+        "status": "unverified",
+        "receipt_present": false
+      },
+      "duration_seconds": 184.093
+    }
+  ]
+}

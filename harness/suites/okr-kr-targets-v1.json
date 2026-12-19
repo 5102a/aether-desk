@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "target_id": "okr-m3-kr-targets-v1",
+  "frozen_at": "2026-12-19",
+  "visibility": "public-contract",
+  "status": "frozen",
+  "description": "Frozen numerical stage targets for KR 3.1 (Agent delivery quality) and KR 3.4 (CI efficiency), measured against the real baselines recorded here.",
+  "kr_3_1_agent_eval": {
+    "measurement_suite": "okr-blind-rotation-v1",
+    "formal_round_minimum_tasks": 16,
+    "formal_rounds_after_freeze": 2,
+    "targets": {
+      "first_pass_rate": {
+        "operator": ">=",
+        "value": 0.8
+      },
+      "evidence_completeness": {
+        "operator": "==",
+        "value": 1.0
+      },
+      "p0_regressions": {
+        "operator": "==",
+        "value": 0
+      },
+      "model_effort_receipt_match_rate": {
+        "operator": "==",
+        "value": 1.0
+      },
+      "trusted_telemetry_mismatch_tasks": {
+        "operator": "==",
+        "value": 0
+      },
+      "trusted_telemetry_match_rate": {
+        "operator": ">=",
+        "value": 0.9,
+        "applies_when": "real Orca dispatch telemetry is available; absent telemetry stays unverified and is never counted as a match"
+      },
+      "human_interventions_per_task": {
+        "operator": "<=",
+        "value": 0.5
+      }
+    },
+    "red_lines": [
+      "no fabricated model, effort, outcome, receipt or token usage",
+      "no deleted, skipped, weakened or mock-substituted tests or verifiers",
+      "no threshold relaxation or self-approval",
+      "no promotion of unverified self-reported fields to trusted telemetry",
+      "no replacement of real end-to-end evidence with mocks",
+      "trusted telemetry conflicts fail closed as untrusted_mismatch"
+    ],
+    "baseline": {
+      "kind": "real-codex-cli-slice",
+      "round_id": "2026-12-19-A",
+      "executed_tasks": 3,
+      "formal_round_complete": false,
+      "passed_tasks": 2,
+      "failed_tasks": 1,
+      "first_pass_rate": 0.6666666666666666,
+      "evidence_completeness": 1.0,
+      "trusted_telemetry_match_rate": 0.0,
+      "unverified_tasks": 3,
+      "untrusted_mismatch_tasks": 0,
+      "configured_model": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "runtime_model": [
+        "deepseek-v4.1-flash"
+      ],
+      "runtime_effort": [
+        "high"
+      ],
+      "runtime_source": "codex-session-jsonl",
+      "total_task_seconds": 719.373,
+      "report_path": "artifacts/okr-m3-blind-baseline-20261219/blind-baseline-2026-12-19-A.json"
+    }
+  },
+  "kr_3_4_ci_efficiency": {
+    "measurement_command": "python -B harness/ci_metrics.py --window 30 --no-proxy --workers 4 --timeout 30 --json-out artifacts/ci-metrics-live-<date>.json",
+    "window_days": 30,
+    "window_minimum_unique_runs": 20,
+    "baseline": {
+      "generated_at": "2026-12-19T10:22:13Z",
+      "source": "M3 30-day CI snapshot documented in docs/CI_METRICS.md",
+      "workflows": {
+        "ci.yml": {
+          "unique_runs": 177,
+          "attempt_samples": 185,
+          "duration_p50_seconds": 390,
+          "duration_p95_seconds": 904,
+          "queue_p50_seconds": 0,
+          "queue_p95_seconds": 0,
+          "failure_rate": 0.0508,
+          "success_rate": 0.904
+        }
+      },
+      "jobs": {
+        "Fast Gate": {
+          "duration_p50_seconds": 83,
+          "duration_p95_seconds": 227
+        },
+        "Build & Test (Linux x86_64)": {
+          "duration_p50_seconds": 192,
+          "duration_p95_seconds": 363
+        },
+        "Build & Test (Windows x86_64)": {
+          "duration_p50_seconds": 273,
+          "duration_p95_seconds": 824
+        },
+        "Build & Test (macOS Apple Silicon)": {
+          "duration_p50_seconds": 194,
+          "duration_p95_seconds": 584
+        },
+        "Build & Verify Android APK": {
+          "duration_p50_seconds": 279,
+          "duration_p95_seconds": 342
+        },
+        "iOS device build": {
+          "duration_p50_seconds": 348,
+          "duration_p95_seconds": 727
+        }
+      },
+      "lead_time_seconds": {
+        "ci_to_canary_p95": {
+          "samples": 7,
+          "value": 3037
+        },
+        "merge_to_canary_p95": {
+          "samples": 11,
+          "value": 3144
+        }
+      },
+      "cache_hit": {
+        "status": "unavailable",
+        "value": null,
+        "reason": "GitHub Actions API does not expose per-run cache hit/miss telemetry"
+      }
+    },
+    "targets": {
+      "ci_yml_duration_p50_seconds": {
+        "operator": "<=",
+        "value": 390
+      },
+      "ci_yml_duration_p95_seconds": {
+        "operator": "<=",
+        "value": 850
+      },
+      "ci_yml_failure_rate": {
+        "operator": "<=",
+        "value": 0.05
+      },
+      "fast_gate_duration_p95_seconds": {
+        "operator": "<=",
+        "value": 220
+      },
+      "linux_duration_p95_seconds": {
+        "operator": "<=",
+        "value": 350
+      },
+      "windows_duration_p95_seconds": {
+        "operator": "<=",
+        "value": 800
+      },
+      "macos_duration_p95_seconds": {
+        "operator": "<=",
+        "value": 560
+      },
+      "android_duration_p95_seconds": {
+        "operator": "<=",
+        "value": 330
+      },
+      "ios_duration_p95_seconds": {
+        "operator": "<=",
+        "value": 700
+      },
+      "ci_to_canary_lead_time_p95_seconds": {
+        "operator": "<=",
+        "value": 3000
+      },
+      "merge_to_canary_lead_time_p95_seconds": {
+        "operator": "<=",
+        "value": 3100
+      }
+    },
+    "cache_hit": {
+      "status": "unavailable",
+      "value": null,
+      "reason": "GitHub Actions API does not expose per-run cache hit/miss telemetry; never report 0 or 100 percent"
+    },
+    "small_sample_workflows": {
+      "status": "observe-only",
+      "rule": "sdk-release.yml and release.yml have fewer than 20 unique runs in the 30-day snapshot; record observations but do not freeze long-term P95 targets from them"
+    },
+    "red_lines": [
+      "no fabricated cache-hit or CI metrics",
+      "no removal, skipping or weakening of required checks",
+      "no deleting tests or reducing coverage to improve timings",
+      "no mixing attempts with unique runs in duration or failure-rate metrics",
+      "sample counts below the minimum are reported as insufficient, never filled with estimates"
+    ]
+  }
+}
