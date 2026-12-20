@@ -117,11 +117,13 @@
 
 | ID | 来源 | 合并提交 SHA | 期望路径 | 期望 SHA-256 前缀 | 当前状态 |
 | --- | --- | --- | --- | --- | --- |
-| `ad02-user-paths` | AD-02 | `9d420a0071d0032813cc974b627983ecbe20b533` | `docs/USER_PATHS.md` | `7e7fed6b66b0` | `merged_verified`（基线提交/HEAD blob/工作树/字段均匹配） |
-| `ad02-interaction-design-system` | AD-02 | `9d420a0071d0032813cc974b627983ecbe20b533` | `design/INTERACTION_DESIGN_SYSTEM.md` | `5a14607b42e0` | `merged_verified`（同上） |
-| `m2-contract-gates` | M2 | `6a11eea08a5a2d058eeaac4372905148575f502e` | `docs/CONTRACT_GATES.md` | `ed8e017d6b17` | `merged_verified`（同上） |
+| `ad02-user-paths` | AD-02 | `4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2` | `docs/USER_PATHS.md` | `91134a48be8c` | `merged_verified`（基线提交/HEAD blob/工作树/字段均匹配） |
+| `ad02-interaction-design-system` | AD-02 | `4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2` | `design/INTERACTION_DESIGN_SYSTEM.md` | `e874b3fa3d90` | `merged_verified`（同上） |
+| `m2-contract-gates` | M2 | `4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2` | `docs/CONTRACT_GATES.md` | `4e53574d0120` | `merged_verified`（同上） |
 
 这三项引用的完整哈希与必需字段以 `scripts/e2e/external-references.json` 为准。`counts_as_m4_acceptance: true` 仅表示引用完整性验收；基线后续若修改这些文档，需同步更新登记或修复漂移，否则校验 fail-closed。
+
+2026-12-20 re-pin：PR #81（`8732c43`）与 PR #84（`4b75991`）先后修改这三份文档后，本表与 `external-references.json` 已一次性 re-pin 到 `main` 合并提交 `4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2`（`git show <sha>:<path> | sha256sum` 的 LF git blob 口径），必需字段未变。
 
 ### 3.6 命令与退出码
 
