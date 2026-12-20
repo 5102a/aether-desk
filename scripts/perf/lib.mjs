@@ -86,6 +86,12 @@ export function parseArgs(argv) {
     viewer: null,
     host: null,
     target: null,
+    directAddr: null,
+    keyFile: null,
+    hostIsolation: "not-established",
+    adb: null,
+    secondEndpointSerial: null,
+    connectTimeoutSec: 30,
     relayUrl: null,
     relayTokenEnv: null,
     networkInterface: null,
@@ -109,6 +115,12 @@ export function parseArgs(argv) {
     ["--viewer", "viewer"],
     ["--host", "host"],
     ["--target", "target"],
+    ["--direct-addr", "directAddr"],
+    ["--key-file", "keyFile"],
+    ["--host-isolation", "hostIsolation"],
+    ["--adb", "adb"],
+    ["--second-endpoint-serial", "secondEndpointSerial"],
+    ["--connect-timeout-seconds", "connectTimeoutSec"],
     ["--relay-url", "relayUrl"],
     ["--relay-token-env", "relayTokenEnv"],
     ["--network-interface", "networkInterface"],
@@ -194,6 +206,16 @@ export function parseArgs(argv) {
   }
   if (args.relayTokenEnv !== null && !/^[A-Z_][A-Z0-9_]*$/i.test(args.relayTokenEnv)) {
     throw new Error("--relay-token-env must be a valid environment variable name");
+  }
+  if (args.hostIsolation !== null && !HOST_ISOLATION_VALUES.includes(args.hostIsolation)) {
+    throw new Error(`--host-isolation must be one of: ${HOST_ISOLATION_VALUES.join(", ")}`);
+  }
+  if (args.connectTimeoutSec !== null) {
+    const connectTimeout = Number(args.connectTimeoutSec);
+    if (!Number.isFinite(connectTimeout) || connectTimeout < 3 || connectTimeout > 600) {
+      throw new Error("--connect-timeout-seconds must be between 3 and 600");
+    }
+    args.connectTimeoutSec = connectTimeout;
   }
   return args;
 }

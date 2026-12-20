@@ -51,6 +51,11 @@ const VALUE_FLAGS = new Map([
   ["--soak-segment-seconds", "soakSegmentSeconds"],
   ["--second-endpoint-serial", "secondEndpointSerial"],
   ["--adb", "adb"],
+  ["--target", "target"],
+  ["--direct-addr", "directAddr"],
+  ["--key-file", "keyFile"],
+  ["--host-isolation", "hostIsolation"],
+  ["--connect-timeout-seconds", "connectTimeoutSec"],
   ["--relay-url", "relayUrl"],
   ["--relay-token-env", "relayTokenEnv"],
   ["--network-interface", "networkInterface"],
@@ -108,6 +113,11 @@ export function parseUnattendedArgs(argv = []) {
     soakSegmentSeconds: DEFAULT_SOAK_SEGMENT_SECONDS,
     secondEndpointSerial: null,
     adb: null,
+    target: null,
+    directAddr: null,
+    keyFile: null,
+    hostIsolation: "not-established",
+    connectTimeoutSec: 30,
     relayUrl: null,
     relayTokenEnv: null,
     networkInterface: null,
@@ -174,6 +184,9 @@ export function parseUnattendedArgs(argv = []) {
     "outputDir",
     "secondEndpointSerial",
     "adb",
+    "target",
+    "directAddr",
+    "keyFile",
     "relayUrl",
     "relayTokenEnv",
     "networkInterface",
@@ -187,6 +200,15 @@ export function parseUnattendedArgs(argv = []) {
   if (result.relayTokenEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(result.relayTokenEnv)) {
     throw new Error("--relay-token-env must be a valid environment variable name");
   }
+  const isolationValues = ["isolated", "shared", "not-established", "unavailable"];
+  if (!isolationValues.includes(result.hostIsolation)) {
+    throw new Error(`--host-isolation must be one of: ${isolationValues.join(", ")}`);
+  }
+  result.connectTimeoutSec = parseNonNegativeInt(
+    "--connect-timeout-seconds",
+    result.connectTimeoutSec,
+    { min: 3, max: 600 },
+  );
 
   if (!result.verifyBundle) {
     const requested = [];
@@ -231,6 +253,11 @@ export function unattendedUsage() {
     `  --soak-segment-seconds <s>     checkpointed soak segment size (default ${DEFAULT_SOAK_SEGMENT_SECONDS})`,
     "  --second-endpoint-serial <s>   explicit Pixel adb serial (default: auto-detect online Pixel)",
     "  --adb <path>                   explicit adb executable path",
+    "  --target <endpoint-id>         real remote endpoint id (or AETHER_PERF_TARGET) for every unit",
+    "  --direct-addr <ip:port>        direct address hint(s) forwarded to the viewer probe",
+    "  --key-file <path>              viewer identity key allowed by the remote host",
+    "  --host-isolation <value>       isolated|shared|not-established|unavailable (default: not-established)",
+    "  --connect-timeout-seconds <s>  viewer connect/handshake timeout (default: 30)",
     "  --relay-url <url>              defaults to AETHER_PROBE_URL",
     "  --relay-token-env <NAME>       defaults to AETHER_PROBE_TOKEN (value is never printed)",
     "  --network-interface <name>     required for weak-net profile",
@@ -487,6 +514,45 @@ export function probePixelEndpoint({
   return { status: blockers.length ? "blocked" : "ready", blockers, device, devices: scan };
 }
 
+export function checkSecondEndpointApp({
+  adb,
+  serial,
+  env = process.env,
+  runAdbFn = runAdb,
+  packageName = "com.aetherdesk",
+  timeoutMs = 8000,
+} = {}) {
+  if (!adb?.path || !serial) {
+    return {
+      status: "unavailable",
+      package: packageName,
+      installed: null,
+      reason: "second endpoint serial is unavailable",
+    };
+  }
+  const result = runAdbFn(adb.path, ["-s", serial, "shell", "pm", "list", "packages", packageName], {
+    timeoutMs,
+    env,
+  });
+  if (!result.ok) {
+    return {
+      status: "unavailable",
+      package: packageName,
+      installed: null,
+      reason: result.error || "adb pm list packages failed",
+    };
+  }
+  const installed = String(result.stdout || "")
+    .split(/\r?\n/)
+    .some((line) => line.trim() === `package:${packageName}`);
+  return {
+    status: installed ? "ok" : "missing",
+    package: packageName,
+    installed,
+    reason: installed ? null : `package ${packageName} is not installed on ${serial}`,
+  };
+}
+
 export function checkHostSampler({
   platform = process.platform,
   env = process.env,
@@ -711,6 +777,39 @@ export async function runUnattendedPreflight({
   });
   for (const blocker of deviceScan.blockers) blockers.push(blocker);
 
+  const secondEndpointApp = checkSecondEndpointApp({
+    adb,
+    serial: deviceScan.device?.serial ?? args.secondEndpointSerial ?? null,
+    env,
+    runAdbFn: deps.runAdbFn ?? runAdb,
+    packageName: deps.secondEndpointPackage ?? "com.aetherdesk",
+  });
+  if (secondEndpointApp.status !== "ok") {
+    addBlocker(
+      "second_endpoint_app_not_installed",
+      secondEndpointApp.reason || "AetherDesk is not installed on the second endpoint",
+    );
+  }
+
+  const requiresDualHost = plan.profiles.some(
+    (name) => profilesSpec[name]?.requires_dual_host === true,
+  );
+  const target = String(args.target ?? env.AETHER_PERF_TARGET ?? "").trim();
+  if (requiresDualHost && !target) {
+    addBlocker(
+      "target_endpoint_missing",
+      "pass --target <endpoint-id> (or AETHER_PERF_TARGET) naming the real remote endpoint",
+    );
+  }
+
+  const hostIsolation = String(args.hostIsolation ?? "not-established");
+  if (hostIsolation !== "isolated") {
+    addBlocker(
+      "host_isolation_not_declared",
+      `pass --host-isolation isolated when the runner is isolated (got '${hostIsolation}')`,
+    );
+  }
+
   const hostSamplerFn = deps.hostSamplerFn ?? ((options) => checkHostSampler(options));
   const sampler = hostSamplerFn({
     platform,
@@ -809,6 +908,13 @@ export async function runUnattendedPreflight({
     },
     checks: {
       device: { status: deviceScan.status, blockers: deviceScan.blockers },
+      second_endpoint_app: secondEndpointApp,
+      target: {
+        required: requiresDualHost,
+        present: Boolean(target),
+        source: args.target ? "argument" : target ? "environment" : null,
+      },
+      host_isolation: { declared: hostIsolation, required: "isolated" },
       host_sampler: sampler,
       relay: relayCheck,
       network_interfaces: {
@@ -1064,6 +1170,18 @@ export function createRunBenchmarkUnitRunner({
       String(args.seed),
     ];
     const profile = profilesSpec[unit.profile] ?? {};
+    const target = args.target || env.AETHER_PERF_TARGET || "";
+    if (target) argv.push("--target", target);
+    if (args.directAddr) argv.push("--direct-addr", args.directAddr);
+    if (args.keyFile) argv.push("--key-file", args.keyFile);
+    argv.push("--host-isolation", args.hostIsolation || "not-established");
+    if (args.connectTimeoutSec) {
+      argv.push("--connect-timeout-seconds", String(args.connectTimeoutSec));
+    }
+    if (args.adb) argv.push("--adb", args.adb);
+    if (args.secondEndpointSerial) {
+      argv.push("--second-endpoint-serial", args.secondEndpointSerial);
+    }
     let relayUrl = "";
     if (profile.requires_relay_probe) {
       relayUrl = args.relayUrl || env.AETHER_PROBE_URL || "";
@@ -1134,6 +1252,40 @@ export async function executePlan({
   onProgress = null,
 } = {}) {
   mkdirSync(outputDir, { recursive: true });
+
+  // A checkpointed "completed" unit is never trusted on resume: re-verify its
+  // recorded result before skipping it, otherwise fall back to a fresh run.
+  for (const unit of checkpoint.units) {
+    if (unit.state !== "completed") continue;
+    const verdict = verifyCompletedUnit({ outputDir, unit, schema });
+    if (verdict.ok) continue;
+    const previous = latestAttempt(unit);
+    unit.attempts.push({
+      attempt: unit.attempts.length + 1,
+      started_at: null,
+      ended_at: now().toISOString(),
+      exit_code: null,
+      signal: null,
+      timed_out: false,
+      error: `completed unit failed result verification: ${verdict.errors.join("; ")}`,
+      runner_error: null,
+      parse_error: null,
+      result_path: previous?.result_path ?? null,
+      result_sha256: null,
+      result_size_bytes: null,
+      result_status: previous?.result_status ?? null,
+      schema_valid: false,
+      schema_errors: [],
+      release_gate_eligible: false,
+      release_gate_reasons: verdict.errors,
+      state: "failed",
+      status: "result-unverified",
+    });
+    unit.state = "pending";
+    unit.current_attempt = null;
+    unit.interrupted = (unit.interrupted ?? 0) + 1;
+  }
+
   checkpoint.status = "running";
   checkpoint.halt = null;
   checkpoint.updated_at = now().toISOString();
@@ -1218,19 +1370,87 @@ function isMeasuredCompleted(unit) {
   );
 }
 
-function readVerifiedResult(outputDir, attempt) {
-  if (!attempt?.result_path) return null;
-  const root = path.resolve(outputDir);
-  const target = path.resolve(root, attempt.result_path);
-  if (!target.startsWith(`${root}${path.sep}`)) return null;
-  try {
-    const raw = readFileSync(target);
-    const sha = createHash("sha256").update(raw).digest("hex");
-    if (attempt.result_sha256 && sha !== attempt.result_sha256) return null;
-    return JSON.parse(raw.toString("utf8"));
-  } catch {
-    return null;
+/**
+ * Fail-closed verification of a completed unit: the recorded result file must
+ * exist inside the bundle, match its recorded sha256, parse as JSON, satisfy the
+ * result schema and independently pass evaluateReleaseGate(). A checkpoint that
+ * claims release_gate_eligible=true is never trusted on its own.
+ */
+export function verifyCompletedUnit({
+  outputDir,
+  unit,
+  schema = loadSchema(),
+  existsFn = existsSync,
+  readFileFn = readFileSync,
+} = {}) {
+  const errors = [];
+  const attempt = latestAttempt(unit);
+  if (unit?.state !== "completed") {
+    errors.push(`unit state is ${String(unit?.state)}, expected completed`);
   }
+  if (!attempt) {
+    return { ok: false, errors: [...errors, "unit has no recorded attempt"], result: null };
+  }
+
+  const root = path.resolve(outputDir);
+  const rel = attempt.result_path;
+  let raw = null;
+  if (typeof rel !== "string" || rel.trim() === "") {
+    errors.push("result_path is missing");
+  } else if (path.isAbsolute(rel) || rel.split("/").includes("..")) {
+    errors.push(`result_path escapes the bundle: ${rel}`);
+  } else {
+    const target = path.resolve(root, rel);
+    if (target === root || !target.startsWith(`${root}${path.sep}`)) {
+      errors.push(`result_path resolves outside the bundle: ${rel}`);
+    } else if (!existsFn(target)) {
+      errors.push(`result file is missing: ${rel}`);
+    } else {
+      try {
+        raw = readFileFn(target);
+      } catch (error) {
+        errors.push(`result file is unreadable: ${rel} (${String(error?.message ?? error)})`);
+      }
+    }
+  }
+
+  const sha = attempt.result_sha256;
+  if (typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)) {
+    errors.push("result_sha256 is missing or not a 64-hex digest");
+  } else if (raw) {
+    const digest = createHash("sha256").update(raw).digest("hex");
+    if (digest !== sha) errors.push("result_sha256 does not match the result file");
+  }
+
+  let result = null;
+  if (raw) {
+    try {
+      result = JSON.parse(raw.toString("utf8"));
+    } catch {
+      errors.push("result file is not valid JSON");
+    }
+  }
+
+  if (result) {
+    for (const error of validateAgainstSchema(result, schema)) errors.push(`schema: ${error}`);
+    const gate = evaluateReleaseGate(result);
+    if (!gate.eligible) {
+      for (const reason of gate.reasons) errors.push(`release gate: ${reason}`);
+      if (attempt.release_gate_eligible === true) {
+        errors.push(
+          "checkpoint claims release_gate_eligible=true but the recomputed gate rejects the result",
+        );
+      }
+    }
+    if (result.status !== "measured") {
+      errors.push(`result status is ${String(result.status)}, expected measured`);
+    }
+    if (attempt.exit_code !== 0) {
+      errors.push(`recorded exit_code is ${String(attempt.exit_code)}, expected 0`);
+    }
+  }
+
+  return { ok: errors.length === 0, errors, result };
 }
 
 function countStates(units) {
@@ -1246,12 +1466,22 @@ export function buildBundleSummary({
   preflight,
   checkpoint,
   outputDir,
+  schema = loadSchema(),
   now = () => new Date(),
 } = {}) {
   const units = checkpoint?.units ?? [];
   const preflightBlocked = !preflight || preflight.status !== "ready";
   const preflightBlockers = preflight?.blockers ?? [];
-  const allCompleted = units.length > 0 && units.every((unit) => unit.state === "completed");
+
+  const verifications = new Map();
+  for (const unit of units) {
+    if (unit.state === "completed") {
+      verifications.set(unit.id, verifyCompletedUnit({ outputDir, unit, schema }));
+    }
+  }
+  const unverifiedUnits = units.filter((unit) => verifications.get(unit.id)?.ok !== true);
+
+  const allCompleted = units.length > 0 && unverifiedUnits.length === 0;
   const blockedUnity = units.find((unit) => unit.state === "blocked") ?? null;
   const failedUnity =
     units.find((unit) => unit.state === "failed" || unit.state === "timeout") ?? null;
@@ -1269,14 +1499,23 @@ export function buildBundleSummary({
       });
     }
   }
+  for (const unit of unverifiedUnits) {
+    blockers.push({
+      code: "unit_result_unverified",
+      unit_id: unit.id,
+      detail: (verifications.get(unit.id)?.errors ?? ["result verification failed"]).join("; "),
+    });
+  }
 
   const perProfile = {};
   for (const profileName of plan?.profiles ?? []) {
     const profileUnits = units.filter((unit) => unit.profile === profileName);
     const attempts = profileUnits.map((unit) => latestAttempt(unit)).filter(Boolean);
-    const measuredUnits = profileUnits.filter(isMeasuredCompleted);
+    const measuredUnits = profileUnits.filter(
+      (unit) => verifications.get(unit.id)?.ok === true && isMeasuredCompleted(unit),
+    );
     const measuredResults = measuredUnits
-      .map((unit) => readVerifiedResult(outputDir, latestAttempt(unit)))
+      .map((unit) => verifications.get(unit.id)?.result ?? null)
       .filter(Boolean);
     const metricsQuantiles = {};
     for (const [key, extract] of METRIC_EXTRACTORS) {
@@ -1303,7 +1542,10 @@ export function buildBundleSummary({
       release_gate_eligible:
         profileUnits.length > 0 &&
         profileUnits.every(
-          (unit) => unit.state === "completed" && latestAttempt(unit)?.release_gate_eligible === true,
+          (unit) =>
+            unit.state === "completed" &&
+            verifications.get(unit.id)?.ok === true &&
+            latestAttempt(unit)?.release_gate_eligible === true,
         ),
       release_gate_reasons: releaseGateReasons,
     };
@@ -1314,7 +1556,9 @@ export function buildBundleSummary({
     const soakUnits = units
       .filter((unit) => unit.profile === "soak")
       .sort((left, right) => left.segment_index - right.segment_index);
-    const soakCompleted = soakUnits.filter(isMeasuredCompleted);
+    const soakCompleted = soakUnits.filter(
+      (unit) => verifications.get(unit.id)?.ok === true && isMeasuredCompleted(unit),
+    );
     const plannedSeconds = Number(plan?.soak_seconds ?? 0);
     const coveredSeconds = soakCompleted.reduce(
       (total, unit) => total + Number(unit.duration_sec ?? 0),
@@ -1341,15 +1585,15 @@ export function buildBundleSummary({
       remaining_seconds: Math.max(0, plannedSeconds - coveredSeconds),
       complete,
       segmented: soakUnits.length > 1,
-      single_continuous_session: soakUnits.length === 1,
+      single_continuous_session: soakUnits.length === 1 && complete,
       continuous_claim:
-        soakUnits.length === 1
-          ? "single-session soak when complete"
+        soakUnits.length === 1 && complete
+          ? "single uninterrupted process session covering the full soak duration"
           : "segmented checkpointed soak; not a single uninterrupted process session",
       inter_segment_gaps_ms: gapsMs,
       max_inter_segment_gap_ms: gapsMs.length > 0 ? Math.max(...gapsMs) : null,
       note:
-        soakUnits.length === 1
+        soakUnits.length === 1 && complete
           ? "One continuous run of the configured soak duration."
           : "Soak is split into checkpointed segments so a crash can resume; record any inter-segment gap.",
     };
@@ -1372,6 +1616,12 @@ export function buildBundleSummary({
     status = "failed";
     const attempt = latestAttempt(failedUnity);
     statusReason = `unit ${failedUnity.id} ${failedUnity.state}: ${attempt?.status || "failed"}`;
+  } else if (unverifiedUnits.length > 0) {
+    status = "failed";
+    const first = unverifiedUnits[0];
+    statusReason = `unit ${first.id} result failed verification: ${(
+      verifications.get(first.id)?.errors ?? []
+    ).join("; ")}`;
   } else if (!allCompleted) {
     const remaining = units.filter((unit) => unit.state !== "completed").length;
     status = "incomplete";
@@ -1391,6 +1641,9 @@ export function buildBundleSummary({
     );
   }
   if (soak && !soak.complete) releaseGateReasons.add("8h soak is incomplete");
+  for (const unit of unverifiedUnits) {
+    releaseGateReasons.add(`unit ${unit.id} result failed verification`);
+  }
   for (const unit of units) {
     const attempt = latestAttempt(unit);
     if (!attempt) continue;
@@ -1406,11 +1659,13 @@ export function buildBundleSummary({
   const releaseGateEligible =
     !preflightBlocked &&
     allCompleted &&
+    unverifiedUnits.length === 0 &&
     units.every((unit) => latestAttempt(unit)?.release_gate_eligible === true) &&
     (!soak || soak.complete);
 
   const unitSummaries = units.map((unit) => {
     const attempt = latestAttempt(unit);
+    const verdict = verifications.get(unit.id) ?? null;
     return {
       id: unit.id,
       profile: unit.profile,
@@ -1425,6 +1680,8 @@ export function buildBundleSummary({
       result_path: attempt?.result_path ?? null,
       result_sha256: attempt?.result_sha256 ?? null,
       schema_valid: attempt?.schema_valid ?? null,
+      result_verified: verdict ? verdict.ok : false,
+      result_verification_errors: verdict?.errors ?? [],
       release_gate_eligible: attempt?.release_gate_eligible ?? false,
       started_at: attempt?.started_at ?? null,
       ended_at: attempt?.ended_at ?? null,
@@ -1564,7 +1821,46 @@ export function verifyBundleManifest(outputDir) {
   for (const rel of walkBundleFiles(root)) {
     if (!listed.has(rel)) errors.push(`unlisted file: ${rel}`);
   }
+  errors.push(...verifyBundleUnits(root));
   return { valid: errors.length === 0, errors, manifest };
+}
+
+function verifyBundleUnits(root) {
+  const errors = [];
+  const checkpointPath = path.join(root, "checkpoint.json");
+  if (!existsSync(checkpointPath)) return errors;
+  let checkpoint = null;
+  try {
+    checkpoint = JSON.parse(readFileSync(checkpointPath, "utf8"));
+  } catch (error) {
+    return [`checkpoint.json unreadable: ${String(error?.message ?? error)}`];
+  }
+  const schema = loadSchema();
+  const failedUnitIds = [];
+  for (const unit of checkpoint?.units ?? []) {
+    if (unit?.state !== "completed") continue;
+    const verdict = verifyCompletedUnit({ outputDir: root, unit, schema });
+    if (verdict.ok) continue;
+    failedUnitIds.push(unit.id);
+    for (const error of verdict.errors) errors.push(`unit ${unit.id}: ${error}`);
+  }
+  const summaryPath = path.join(root, "summary.json");
+  if (failedUnitIds.length > 0 && existsSync(summaryPath)) {
+    try {
+      const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+      if (summary?.status === "completed") {
+        errors.push("summary claims status=completed while unit result verification failed");
+      }
+      if (summary?.release_gate_eligible === true) {
+        errors.push(
+          "summary claims release_gate_eligible=true while unit result verification failed",
+        );
+      }
+    } catch (error) {
+      errors.push(`summary.json unreadable: ${String(error?.message ?? error)}`);
+    }
+  }
+  return errors;
 }
 
 export function summaryExitCode(summary) {

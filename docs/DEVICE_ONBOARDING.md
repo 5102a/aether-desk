@@ -205,7 +205,7 @@ security find-identity -v -p codesigning
 ## 5. 就绪后的执行顺序（概述）
 
 1. 先跑只读 preflight（`run-unattended.mjs --preflight-only`），确认 exit 0 / `status: "ready"` 且证据包 manifest 可校验；缺前置时按 `blockers[]` 补齐，不跳过。
-2. 确认设备签名/安装与系统授权后，接入真实硬件 runner；在底层双端 executor 尚未实现前，`run-benchmark.mjs --hardware-runner` 对硬件 profile 仍会结构化 `blocked`（exit 2），无人值守编排会在首个单元按设计 halt 并保留断点，不会 fake-pass。
-3. 8h soak 按 `--soak-seconds 28800`（默认 16×1800s 分段）执行；中断后用同一 `--output-dir` 加 `--resume` 续跑，只重跑未完成/被中断单元，summary 如实报告段间 gap 与 `single_continuous_session: false`。
-4. 证据包用 `node scripts/perf/run-unattended.mjs --verify-bundle <dir> --json` 校验（exit 0 为完整、exit 1 为缺失/篡改/未列文件）。
+2. 确认设备签名/安装与系统授权后，接入真实硬件 runner；真实双端 executor 已实现（`scripts/perf/hardware-executor.mjs`），就绪时 `run-benchmark.mjs --hardware-runner --target <endpoint-id> --host-isolation isolated` 会真正执行 `aether-viewer probe <target>`（绝不 `--loopback`）并产出 `result.json`/probe/trace/日志，任一真实前置缺失仍结构化 `blocked`（exit 2），无人值守编排会在首个单元按设计 halt 并保留断点，不会 fake-pass。本轮未在任何真实双端硬件上执行。
+3. 8h soak 按 `--soak-seconds 28800`（默认 16×1800s 分段）执行；中断后用同一 `--output-dir` 加 `--resume` 续跑，只重跑未完成/被中断/结果复验失败的单元，summary 如实报告段间 gap；`single_continuous_session` 仅在单段配置且该段完成并通过结果复验时为 `true`。
+4. 证据包用 `node scripts/perf/run-unattended.mjs --verify-bundle <dir> --json` 校验（exit 0 为完整、exit 1 为缺失/篡改/未列文件，或任一 `completed` 单元的 `result.json` 复验失败）。
 5. 只有在真实设备、真实 Host 对端、真实网络与完整证据齐备后，才更新矩阵与运行时证据状态；本轮所有真机/E2E 条目继续保持 `blocked` / `unavailable`。
