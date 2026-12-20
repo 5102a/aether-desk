@@ -408,15 +408,12 @@ async fn run_host_loop(
                 continue;
             }
             _ = desktop_auth_tick.tick() => {
-                let snapshot = peer_acl
-                    .read()
-                    .map(|guard| guard.clone())
-                    .unwrap_or_default();
-                if let Some(rev) = desktop_sessions.enforce_authorization(
-                    &snapshot,
+                if let Some(rev) = enforce_desktop_authorization_tick(
+                    &peer_acl,
+                    &desktop_sessions,
+                    &assist_codes_for_sessions,
+                    &audit_logger,
                     aether_core::app_config::now_unix_secs(),
-                    Some(&assist_codes_for_sessions),
-                    Some(&audit_logger),
                 ) {
                     let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
                         "已终止桌面会话 {}：{}",
@@ -470,20 +467,23 @@ async fn run_host_loop(
 
         let incoming_peer = conn.remote_id().to_string();
         let incoming_peer_low = incoming_peer.to_ascii_lowercase();
-        let peer_perm = {
-            let snapshot = peer_acl
-                .read()
-                .map(|guard| guard.clone())
-                .unwrap_or_default();
-            snapshot.resolve_at(
-                &incoming_peer,
-                aether_core::app_config::now_unix_secs(),
-                Some(&assist_codes_for_sessions),
-            )
-        };
-        let peer_perm = match peer_perm {
-            Ok(perm) => perm,
-            Err(reason) => {
+
+        // Headless tunnel connections (port forward, exec, PTY, file transfer) always run
+        // concurrently without interrupting desktop sessions or blocking subsequent connections.
+        // Each tunnel stream is independently re-authorized against the live ACL at dispatch time.
+        if conn.is_tunnel() {
+            let peer_perm = {
+                let snapshot = peer_acl
+                    .read()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default();
+                snapshot.resolve_at(
+                    &incoming_peer,
+                    aether_core::app_config::now_unix_secs(),
+                    Some(&assist_codes_for_sessions),
+                )
+            };
+            if let Err(reason) = peer_perm {
                 let action = if reason.contains("expired") {
                     "peer_auth_expired"
                 } else {
@@ -497,11 +497,6 @@ async fn run_host_loop(
                 drop(conn);
                 continue;
             }
-        };
-
-        // Headless tunnel connections (port forward, exec, PTY, file transfer) always run
-        // concurrently without interrupting desktop sessions or blocking subsequent connections.
-        if conn.is_tunnel() {
             let ctx = tunnel_ctx.clone();
             tokio::spawn(async move {
                 serve_tunnel_connection(conn, ctx).await;
@@ -509,20 +504,39 @@ async fn run_host_loop(
             continue;
         }
 
-        if !peer_perm.desktop_view {
-            audit_logger.record(
-                &audit_peer_tag(&incoming_peer),
-                "desktop_view_denied",
-                "peer lacks desktop_view permission",
-                false,
-            );
-            let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
-                "已拒绝无画面权限设备 {} 的桌面会话请求",
-                aether_core::app_config::short_id(&incoming_peer)
-            )));
-            conn.close(403, b"desktop_view_denied");
-            continue;
-        }
+        // Desktop session (`ALPN_AETHER_V1`): re-resolve the ACL and install the desktop session
+        // under one ACL read-lock critical section, so a concurrent revocation/narrowing cannot
+        // slip between the accept-time permission check and session installation.
+        let authorized = match desktop_sessions.install_session_authorized(
+            &peer_acl,
+            aether_core::app_config::now_unix_secs(),
+            Some(&assist_codes_for_sessions),
+            &incoming_peer_low,
+            conn.clone(),
+        ) {
+            Ok(authorized) => authorized,
+            Err(reason) => {
+                let action = if reason.contains("desktop_view") {
+                    "desktop_view_denied"
+                } else if reason.contains("expired") {
+                    "peer_auth_expired"
+                } else {
+                    "peer_auth_denied"
+                };
+                audit_logger.record(&audit_peer_tag(&incoming_peer), action, reason, false);
+                let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+                    "已拦截未授权或过期授权设备：{} ({reason})",
+                    aether_core::app_config::short_id(&incoming_peer)
+                )));
+                conn.close(403, b"desktop_auth_denied");
+                continue;
+            }
+        };
+        let peer_perm = authorized.permissions;
+        let view_only_flag = authorized.view_only_flag;
+        let live_permissions = authorized.live_permissions;
+        let session_id = authorized.session_id;
+        let desk_stop_rx = authorized.stop_rx;
 
         // Desktop session (`ALPN_AETHER_V1`): replace any previous desktop session cleanly while
         // keeping the accept loop live for simultaneous tunnel sessions. The registry uses a
@@ -537,15 +551,6 @@ async fn run_host_loop(
         } else {
             None
         };
-        let view_only_flag = Arc::new(AtomicBool::new(!peer_perm.input_control));
-        let live_permissions = Arc::new(RwLock::new(peer_perm));
-        let (session_id, desk_stop_rx, _replaced) = desktop_sessions.install_session(
-            &incoming_peer_low,
-            conn.clone(),
-            Arc::clone(&view_only_flag),
-            Arc::clone(&live_permissions),
-            peer_perm,
-        );
 
         let host_cfg_c = host_cfg.clone();
         let host_caps_c = host_caps.clone();
@@ -568,22 +573,25 @@ async fn run_host_loop(
             allow_relay_media: cfg.allow_relay_media,
             allow_os_input_injection: allow_os_input_injection_for_config(&cfg),
         };
-        tokio::spawn(async move {
-            let _gate = gate_c.lock().await;
-            run_gui_desktop_host_session(
-                conn,
-                host_cfg_c,
-                host_caps_c,
-                policy,
-                desk_stop_rx,
-                relay_online,
-                direct_addrs_c,
-                proxy_c,
-            )
-            .await;
-            desktop_sessions_c.finish_session(session_id);
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        });
+        tokio::spawn(run_serialized_desktop_session(
+            gate_c,
+            move || async move {
+                run_gui_desktop_host_session(
+                    conn,
+                    host_cfg_c,
+                    host_caps_c,
+                    policy,
+                    desk_stop_rx,
+                    relay_online,
+                    direct_addrs_c,
+                    proxy_c,
+                )
+                .await;
+            },
+            move || {
+                desktop_sessions_c.finish_session(session_id);
+            },
+        ));
     }
 
     let _ = desktop_sessions.disconnect_active("host_stopped");
@@ -597,6 +605,43 @@ async fn run_host_loop(
     }
     let _ = proxy.send_event(RuntimeEvent::HostLog("Host 服务已停止".to_string()));
     Ok(())
+}
+
+/// Serialize desktop session lifecycles through the shared gate so an old session finishes cleanup
+/// (registry slot compare-and-clear + 150ms teardown) before the next session can start.
+async fn run_serialized_desktop_session<F, Fut>(
+    gate: Arc<tokio::sync::Mutex<()>>,
+    session: F,
+    cleanup: impl FnOnce(),
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let _gate = gate.lock().await;
+    session().await;
+    cleanup();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+/// One tick of the Host desktop-session authorization sweep. Used by `run_host_loop`'s 1s timer
+/// and by tests to verify expiry/revocation/narrowing enforcement without launching the runtime.
+fn enforce_desktop_authorization_tick(
+    peer_acl: &Arc<RwLock<PeerAcl>>,
+    desktop_sessions: &DesktopSessionRegistry,
+    assist_codes: &AssistCodeManager,
+    audit_logger: &AuditLogger,
+    now_unix: u64,
+) -> Option<aether_core::desktop_registry::DesktopRevocation> {
+    let snapshot = peer_acl
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    desktop_sessions.enforce_authorization(
+        &snapshot,
+        now_unix,
+        Some(assist_codes),
+        Some(audit_logger),
+    )
 }
 
 // reason: desktop session orchestration passes distinct atomic/channel handles
@@ -2187,11 +2232,11 @@ mod tests {
         let host_conn = host_res.unwrap();
         let _client_conn = client_res.unwrap();
 
-        let audit_path = std::env::temp_dir().join(format!(
-            "ad-host-handle-acl-test-{}.jsonl",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&audit_path);
+        let audit_dir =
+            std::env::temp_dir().join(format!("ad-host-handle-acl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&audit_dir);
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join("audit.jsonl");
         let (stop_tx, _stop_rx) = watch::channel(false);
         let handle = HostHandle {
             stop_tx,
@@ -2205,14 +2250,22 @@ mod tests {
             privacy: PrivacyCurtainController::new(),
             audit_logger: AuditLogger::new(audit_path.clone()),
         };
-        let live = Arc::new(RwLock::new(PeerPermissions::default()));
-        let (sid, mut stop_rx, _) = handle.desktop_sessions.install_session(
-            &client_id,
-            host_conn,
-            Arc::new(AtomicBool::new(false)),
-            Arc::clone(&live),
-            PeerPermissions::default(),
-        );
+        {
+            let mut acl = handle.peer_acl.write().unwrap();
+            acl.insert(&client_id, PeerPermissions::default(), None);
+        }
+        let authorized = handle
+            .desktop_sessions
+            .install_session_authorized(
+                &handle.peer_acl,
+                aether_core::app_config::now_unix_secs(),
+                Some(&handle.assist_codes),
+                &client_id,
+                host_conn,
+            )
+            .expect("authorized peer installs desktop session");
+        let sid = authorized.session_id;
+        let mut stop_rx = authorized.stop_rx;
         assert_eq!(handle.desktop_sessions.active_session_id(), Some(sid));
         assert!(handle.is_active_input_allowed());
 
@@ -2236,7 +2289,134 @@ mod tests {
 
         client_ep.close().await;
         host_ep.close().await;
-        let _ = std::fs::remove_file(&audit_path);
+        let _ = std::fs::remove_dir_all(&audit_dir);
+    }
+
+    #[tokio::test]
+    async fn host_loop_authorization_tick_terminates_expired_authorized_desktop_session() {
+        use aether_core::protocol::tunnel::PeerPermissions;
+        use aether_core::transport::session::TransportConfig;
+
+        let host_key = SecretKey::generate();
+        let client_key = SecretKey::generate();
+        let client_id = client_key.public().to_string();
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(client_id.clone());
+        let host_ep = AetherEndpoint::bind(host_cfg, Some(host_key))
+            .await
+            .unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(client_key))
+            .await
+            .unwrap();
+        let (host_res, client_res) = tokio::join!(
+            host_ep.accept_once(),
+            client_ep.connect(host_ep.endpoint_addr())
+        );
+        let host_conn = host_res.unwrap();
+        let client_conn = client_res.unwrap();
+
+        let audit_dir =
+            std::env::temp_dir().join(format!("ad-host-loop-tick-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&audit_dir);
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_path = audit_dir.join("audit.jsonl");
+        let peer_acl = Arc::new(RwLock::new(PeerAcl::default()));
+        {
+            let mut acl = peer_acl.write().unwrap();
+            acl.insert(&client_id, PeerPermissions::default(), Some(1_000));
+        }
+        let desktop_sessions = DesktopSessionRegistry::new();
+        let assist_codes = AssistCodeManager::default();
+        let audit_logger = AuditLogger::new(audit_path.clone());
+        let authorized = desktop_sessions
+            .install_session_authorized(&peer_acl, 999, Some(&assist_codes), &client_id, host_conn)
+            .expect("valid peer installs");
+        let mut stop_rx = authorized.stop_rx;
+
+        // Before expiry the same helper used by run_host_loop's 1s tick leaves the session active.
+        assert!(enforce_desktop_authorization_tick(
+            &peer_acl,
+            &desktop_sessions,
+            &assist_codes,
+            &audit_logger,
+            999,
+        )
+        .is_none());
+        assert!(desktop_sessions.active_session_id().is_some());
+
+        // At the expiry boundary the tick terminates the session, signals stop, and closes the
+        // connection so a stalled desktop task cannot keep running.
+        let rev = enforce_desktop_authorization_tick(
+            &peer_acl,
+            &desktop_sessions,
+            &assist_codes,
+            &audit_logger,
+            1_000,
+        )
+        .expect("expired session must be terminated by tick");
+        assert_eq!(rev.action, "desktop_access_expired");
+        assert!(desktop_sessions.active_session_id().is_none());
+        stop_rx.changed().await.unwrap();
+        assert_eq!(*stop_rx.borrow(), DesktopSessionState::Stopped);
+        tokio::time::timeout(Duration::from_secs(5), client_conn.closed())
+            .await
+            .expect("expired desktop connection must be closed by tick");
+        assert!(audit_logger
+            .read_recent(20)
+            .iter()
+            .any(|e| e.action == "desktop_access_expired" && !e.allowed));
+
+        client_ep.close().await;
+        host_ep.close().await;
+        let _ = std::fs::remove_dir_all(&audit_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_session_gate_serializes_session_and_cleanup_before_next_session() {
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+
+        let order1 = Arc::clone(&order);
+        let started1 = Arc::clone(&first_started);
+        let release1 = Arc::clone(&release_first);
+        let cleanup1 = Arc::clone(&order);
+        let task1 = tokio::spawn(run_serialized_desktop_session(
+            Arc::clone(&gate),
+            move || async move {
+                order1.lock().unwrap().push("start1");
+                started1.notify_one();
+                release1.notified().await;
+                order1.lock().unwrap().push("end1");
+            },
+            move || cleanup1.lock().unwrap().push("finish1"),
+        ));
+        first_started.notified().await;
+
+        let order2 = Arc::clone(&order);
+        let cleanup2 = Arc::clone(&order);
+        let task2 = tokio::spawn(run_serialized_desktop_session(
+            Arc::clone(&gate),
+            move || async move {
+                order2.lock().unwrap().push("start2");
+                order2.lock().unwrap().push("end2");
+            },
+            move || cleanup2.lock().unwrap().push("finish2"),
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["start1"],
+            "second session must wait for the first session and its cleanup"
+        );
+        release_first.notify_one();
+        task1.await.unwrap();
+        task2.await.unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["start1", "end1", "finish1", "start2", "end2", "finish2"]
+        );
     }
 
     #[test]

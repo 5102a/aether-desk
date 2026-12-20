@@ -64,7 +64,7 @@ use tracing::info;
 use tracing::{debug, warn};
 
 #[cfg(feature = "host-platform")]
-use crate::audit::AuditLogger;
+use crate::audit::{sanitize_audit_text, AuditLogger};
 #[cfg(feature = "host-platform")]
 use crate::session::HostSession;
 
@@ -897,6 +897,21 @@ mod host_runtime {
         /// When false, protocol input is received/acknowledged but no OS-level input injector is
         /// created. Used by automated probes/benchmarks to avoid synthesizing local desktop input.
         pub allow_os_input_injection: bool,
+    }
+
+    /// Record a desktop-session audit event with the canonical privacy-safe peer tag. Detail text
+    /// (including privacy status summaries) is always sanitized and length-bounded before writing.
+    #[cfg(feature = "host-platform")]
+    pub(super) fn record_desktop_session_audit(
+        logger: &AuditLogger,
+        peer_id: &str,
+        action: &str,
+        detail: impl Into<String>,
+        allowed: bool,
+    ) {
+        let peer_tag = crate::tunnel::audit_peer_tag(peer_id);
+        let detail = sanitize_audit_text(&detail.into(), 160);
+        logger.record(&peer_tag, action, detail, allowed);
     }
 
     impl HostSessionPolicy {
@@ -2019,14 +2034,14 @@ mod host_runtime {
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let peer_id_str = conn.remote_id().to_string();
-            let peer_short = crate::app_config::short_id(&peer_id_str);
             // Auto-activate Host privacy curtain on connect if configured.
             if let Some(auto_cfg) = policy.auto_privacy_config.clone() {
                 if auto_cfg.enabled {
                     let status = policy.privacy.apply(auto_cfg);
                     if let Some(logger) = &policy.audit_logger {
-                        logger.record(
-                            &peer_short,
+                        record_desktop_session_audit(
+                            logger,
+                            &peer_id_str,
                             "privacy_auto_enable",
                             format!("active={} mode={}", status.active, status.mode_summary),
                             status.error.is_none(),
@@ -2581,8 +2596,9 @@ mod host_runtime {
                             policy.privacy.apply(cfg)
                         };
                         if let Some(logger) = &policy.audit_logger {
-                            logger.record(
-                                &peer_short,
+                            record_desktop_session_audit(
+                                logger,
+                                &peer_id_str,
                                 "desktop_privacy_screen",
                                 format!("active={} mode={}", status.active, status.mode_summary),
                                 status.error.is_none(),
@@ -2598,8 +2614,9 @@ mod host_runtime {
                                 Ok(msg) => {
                                     info!(?action, %msg, "executed remote power action");
                                     if let Some(logger) = &policy.audit_logger {
-                                        logger.record(
-                                            &peer_short,
+                                        record_desktop_session_audit(
+                                            logger,
+                                            &peer_id_str,
                                             "desktop_power_action",
                                             format!("{action:?}: {msg}"),
                                             true,
@@ -2609,8 +2626,9 @@ mod host_runtime {
                                 Err(e) => {
                                     warn!(?action, error = %e, "remote power action failed");
                                     if let Some(logger) = &policy.audit_logger {
-                                        logger.record(
-                                            &peer_short,
+                                        record_desktop_session_audit(
+                                            logger,
+                                            &peer_id_str,
                                             "desktop_power_action",
                                             format!("{action:?} err: {e}"),
                                             false,
@@ -2619,8 +2637,9 @@ mod host_runtime {
                                 }
                             }
                         } else if let Some(logger) = &policy.audit_logger {
-                            logger.record(
-                                &peer_short,
+                            record_desktop_session_audit(
+                                logger,
+                                &peer_id_str,
                                 "desktop_power_action",
                                 format!("{action:?} denied"),
                                 false,
@@ -2838,6 +2857,7 @@ pub fn spawn_viewer_direct_upgrade(
 
 #[cfg(all(test, feature = "host-platform"))]
 mod tests {
+    use super::host_runtime::record_desktop_session_audit;
     use super::*;
     use aether_protocol::control::ClientCapabilities;
     use aether_protocol::media::{BitDepth, ChromaSubsampling, VideoCodec};
@@ -2926,6 +2946,66 @@ mod tests {
         state.request_keyframe_throttled(None, 1_000_000);
         assert_eq!(state.last_keyframe_request_us.load(Ordering::Relaxed), 0);
         assert!(state.claim_keyframe_request_slot(1_000_000));
+    }
+
+    #[test]
+    fn desktop_session_audit_uses_peer_tag_and_sanitizes_details() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-desktop-audit-test-{}-{}",
+            std::process::id(),
+            now_us()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = AuditLogger::new(dir.join("audit.jsonl"));
+        let peer_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let peer_short = crate::app_config::short_id(peer_id);
+        let long_secret = format!(
+            "mode=CustomColor bearer sk-secret-token-value\n{}\n{}",
+            "line-two",
+            "x".repeat(300)
+        );
+        record_desktop_session_audit(
+            &logger,
+            peer_id,
+            "desktop_privacy_screen",
+            long_secret,
+            true,
+        );
+        record_desktop_session_audit(
+            &logger,
+            peer_id,
+            "desktop_power_action",
+            "LockScreen: denied",
+            false,
+        );
+
+        let entries = logger.read_recent(10);
+        assert_eq!(entries.len(), 2);
+        let expected_tag = crate::tunnel::audit_peer_tag(peer_id);
+        assert!(expected_tag.starts_with("peer#"));
+        for entry in &entries {
+            assert_eq!(entry.peer_id, expected_tag);
+            assert!(!entry.peer_id.contains(&peer_id[..8]));
+            assert!(!entry.peer_id.contains(&peer_short));
+            assert!(!entry.detail.contains(&peer_short));
+            assert!(!entry.detail.contains(peer_id));
+            assert!(!entry.detail.contains('\n'));
+            assert!(entry.detail.chars().count() <= 160);
+        }
+        let privacy = entries
+            .iter()
+            .find(|e| e.action == "desktop_privacy_screen")
+            .unwrap();
+        assert!(privacy.allowed);
+        assert!(!privacy.detail.contains("sk-secret-token-value"));
+        assert!(privacy.detail.ends_with('…'));
+        let power = entries
+            .iter()
+            .find(|e| e.action == "desktop_power_action")
+            .unwrap();
+        assert!(!power.allowed);
+        assert_eq!(power.detail, "LockScreen: denied");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

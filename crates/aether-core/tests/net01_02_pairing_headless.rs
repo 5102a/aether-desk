@@ -76,6 +76,21 @@ impl TestHost {
         expires_at: Option<u64>,
         with_hub: bool,
     ) -> Self {
+        Self::start_with_options(
+            label,
+            Some((initial_permissions, expires_at)),
+            with_hub,
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_options(
+        label: &str,
+        initial_peer: Option<(PeerPermissions, Option<u64>)>,
+        with_hub: bool,
+        assist_codes: Option<AssistCodeManager>,
+    ) -> Self {
         let temp = TempDir::new(label);
         let host_key = SecretKey::generate();
         let host_id = host_key.public().to_string();
@@ -92,7 +107,9 @@ impl TestHost {
             .unwrap();
 
         let mut acl = PeerAcl::default();
-        acl.insert(&client_id, initial_permissions, expires_at);
+        if let Some((initial_permissions, expires_at)) = initial_peer {
+            acl.insert(&client_id, initial_permissions, expires_at);
+        }
         let acl = Arc::new(RwLock::new(acl));
         let audit_path = temp.path().join("audit.jsonl");
         let audit_logger = AuditLogger::new(audit_path);
@@ -105,6 +122,9 @@ impl TestHost {
         .with_audit_logger(audit_logger.clone())
         .with_allow_power_control(Arc::new(AtomicBool::new(true)))
         .with_peer_acl(Arc::clone(&acl));
+        if let Some(assist_codes) = assist_codes {
+            ctx = ctx.with_assist_codes(assist_codes);
+        }
         if with_hub {
             let mut hub_cfg = DeskAppConfig {
                 device_name: label.to_string(),
@@ -320,6 +340,122 @@ fn net01_assist_pair_redeem_writes_one_hour_ttl_and_revocation_is_enforced() {
             .unwrap_err(),
         "assist authorization has been revoked"
     );
+}
+
+#[tokio::test]
+async fn net01_assist_pair_handler_denies_unknown_peer_grants_existing_peer_one_hour_and_expires() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mgr = AssistCodeManager::default();
+        let code = mgr.generate(600, true).code;
+        // Unknown peer: present at transport allowlist but absent from ACL, so dispatch must deny
+        // before the handler and must not consume the assist code or implicitly bootstrap access.
+        let host =
+            TestHost::start_with_options("AssistHandlerHost", None, false, Some(mgr.clone())).await;
+        let (client, _probe) = connect_tunnel(&host).await;
+
+        let denied = client
+            .redeem_assist_code(code.clone(), "UnknownViewer".to_string())
+            .await;
+        assert!(
+            denied.is_err(),
+            "unknown peer must be denied before AssistPair handler"
+        );
+        host.assert_audited(
+            "stream_access_denied",
+            false,
+            Some("assist_pair: peer is not in the authorized peer list"),
+        );
+        assert!(host
+            .acl
+            .read()
+            .unwrap()
+            .resolve(&host.client_id, now_unix_secs())
+            .is_err());
+
+        // The same code remains usable once the host explicitly adds and authorizes the peer.
+        {
+            let mut acl = host.acl.write().unwrap();
+            acl.insert(&host.client_id, PeerPermissions::default(), None);
+        }
+        let accepted = client
+            .redeem_assist_code(code, "TrustedViewer".to_string())
+            .await
+            .expect("assist pair response");
+        assert!(
+            accepted.ok,
+            "authorized peer redeems assist code: {:?}",
+            accepted.error
+        );
+        assert_eq!(accepted.expires_in_secs, 3600);
+        assert_eq!(accepted.host_name, "AssistHandlerHost");
+
+        let now = now_unix_secs();
+        let granted = host
+            .acl
+            .read()
+            .unwrap()
+            .resolve_at(&host.client_id, now, Some(&mgr))
+            .unwrap();
+        assert!(granted.desktop_view);
+        assert!(
+            !granted.input_control,
+            "view-only assist code must narrow input_control"
+        );
+        assert!(host
+            .acl
+            .read()
+            .unwrap()
+            .resolve_at(&host.client_id, now + 3595, Some(&mgr))
+            .is_ok());
+        assert_eq!(
+            host.acl
+                .read()
+                .unwrap()
+                .resolve_at(&host.client_id, now + 3605, Some(&mgr))
+                .unwrap_err(),
+            "peer authorization has expired"
+        );
+        host.assert_audited("assist_pair", true, Some("view_only=true"));
+
+        // The code is single-use: a second redemption by the same peer is rejected and audited.
+        let reuse = client
+            .redeem_assist_code("not-the-code".to_string(), "TrustedViewer".to_string())
+            .await
+            .expect("assist pair handler returns structured error response");
+        assert!(!reuse.ok);
+        assert!(reuse.expires_in_secs == 0);
+        host.assert_audited("assist_pair", false, None);
+
+        // Revoking the assist code manager grant invalidates the peer authorization immediately.
+        mgr.revoke();
+        assert_eq!(
+            host.acl
+                .read()
+                .unwrap()
+                .resolve_at(&host.client_id, now, Some(&mgr))
+                .unwrap_err(),
+            "assist authorization has been revoked"
+        );
+        let after_revoke = client
+            .exec_capture(echo_request("assist_revoked"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                after_revoke,
+                aether_core::CoreError::PermissionDenied(_) | aether_core::CoreError::Tunnel(_)
+            ),
+            "revoked peer must be rejected at dispatch: {after_revoke:?}"
+        );
+        host.assert_audited(
+            "stream_access_denied",
+            false,
+            Some("exec: assist authorization has been revoked"),
+        );
+        host.stop().await;
+    })
+    .await
+    .expect("assist pair handler test timed out");
 }
 
 #[tokio::test]
@@ -649,9 +785,31 @@ async fn net01_per_permission_denials_are_enforced_and_audited() {
         });
         let visible = client.query_audit(20).await.unwrap();
         assert!(!visible.is_empty());
-        assert!(visible
+        let expected_peer_tag = aether_core::tunnel::audit_peer_tag(&host.client_id);
+        let peer_short = aether_core::app_config::short_id(&host.client_id);
+        assert!(expected_peer_tag.starts_with("peer#"));
+        for entry in &visible {
+            // Canonical single tag for this peer across dispatch and every handler; no raw or
+            // short endpoint id leaks into peer_id or detail.
+            assert!(
+                entry.peer_id == expected_peer_tag || entry.peer_id == "local",
+                "unexpected audit peer_id {}",
+                entry.peer_id
+            );
+            assert!(!entry.peer_id.contains(&host.client_id));
+            assert!(!entry.peer_id.contains(&peer_short));
+            assert!(!entry.detail.contains(&host.client_id));
+            assert!(!entry.detail.contains(&peer_short));
+            assert!(!entry.detail.contains("peer_short"));
+        }
+        let audit_denied = visible
             .iter()
-            .any(|e| e.action == "audit_query" && !e.allowed));
+            .find(|e| e.action == "audit_query" && !e.allowed)
+            .expect("audit_query denial must be audited");
+        assert!(audit_denied.detail.contains(&expected_peer_tag));
+        assert!(audit_denied
+            .detail
+            .contains("missing audit_read permission"));
 
         // power_control=false blocks even with global power control enabled (deny path only;
         // never execute a real power action).
@@ -1032,6 +1190,11 @@ async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconne
         tokio::time::timeout(Duration::from_secs(5), client_conn.closed())
             .await
             .expect("expired desktop connection must be closed");
+        let (close_code, close_reason) = client_conn
+            .application_close_reason()
+            .expect("expiry close must carry an application close reason");
+        assert_eq!(close_code, 403);
+        assert!(close_reason.contains("expired"));
         let entries = audit_logger.read_recent(50);
         assert!(entries.iter().any(|e| {
             e.action == "desktop_access_expired"
@@ -1043,7 +1206,7 @@ async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconne
         host_ep.close().await;
 
         // --- Same-peer reconnect: an old task finishing must not clear the new slot. ---
-        let (temp2, host_ep2, client_ep2, host_conn1, _client_conn1, client_id2) =
+        let (temp2, host_ep2, client_ep2, host_conn1, client_conn1, client_id2) =
             loopback_desktop_pair("desktop-reconnect").await;
         let (temp2b, host_ep3, client_ep3, host_conn2, _client_conn2, _other_client_id) =
             loopback_desktop_pair("desktop-reconnect-2").await;
@@ -1067,6 +1230,13 @@ async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconne
         assert_eq!(
             *stop1.borrow(),
             aether_core::transport::iroh_backend::DesktopSessionState::Replaced
+        );
+        tokio::time::timeout(Duration::from_secs(5), client_conn1.closed())
+            .await
+            .expect("replaced desktop connection must be closed");
+        assert_eq!(
+            client_conn1.application_close_reason(),
+            Some((409, "desktop_session_replaced".to_string()))
         );
         assert!(!registry2.finish_session(sid1));
         assert_eq!(registry2.active_session_id(), Some(sid2));

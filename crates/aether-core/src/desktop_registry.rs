@@ -35,6 +35,18 @@ pub struct DesktopRevocation {
     pub reason: String,
 }
 
+/// Result of atomically re-validating a peer against the live ACL and installing its desktop
+/// session. The permission snapshot, view-only flag, and live policy handle all come from the same
+/// ACL read lock, so an accept-time authorization cannot race an ACL update.
+pub struct AuthorizedDesktopSession {
+    pub session_id: u64,
+    pub stop_rx: watch::Receiver<DesktopSessionState>,
+    pub replaced_session_id: Option<u64>,
+    pub permissions: PeerPermissions,
+    pub view_only_flag: Arc<AtomicBool>,
+    pub live_permissions: Arc<RwLock<PeerPermissions>>,
+}
+
 #[derive(Default)]
 pub struct DesktopSessionRegistry {
     active: Mutex<Option<ActiveDesktopSession>>,
@@ -50,6 +62,58 @@ impl DesktopSessionRegistry {
         self.active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Resolve the peer against the live ACL while holding the ACL read lock, then install the
+    /// desktop session before releasing that lock. A concurrent ACL writer either blocks until the
+    /// session is installed (and then `enforce_authorization` sees and revokes it) or completes
+    /// first (so this call resolves the updated/revoked ACL and refuses to install).
+    pub fn install_session_authorized(
+        &self,
+        acl: &Arc<RwLock<PeerAcl>>,
+        now_unix: u64,
+        assist_codes: Option<&AssistCodeManager>,
+        peer_id: &str,
+        conn: AetherConnection,
+    ) -> Result<AuthorizedDesktopSession, &'static str> {
+        self.install_session_authorized_with_hook(acl, now_unix, assist_codes, peer_id, conn, || {})
+    }
+
+    fn install_session_authorized_with_hook<F: FnOnce()>(
+        &self,
+        acl: &Arc<RwLock<PeerAcl>>,
+        now_unix: u64,
+        assist_codes: Option<&AssistCodeManager>,
+        peer_id: &str,
+        conn: AetherConnection,
+        after_resolve: F,
+    ) -> Result<AuthorizedDesktopSession, &'static str> {
+        let acl_guard = acl
+            .read()
+            .map_err(|_| "peer authorization state unavailable")?;
+        let permissions = acl_guard.resolve_at(peer_id, now_unix, assist_codes)?;
+        if !permissions.desktop_view {
+            return Err("peer lacks desktop_view permission");
+        }
+        after_resolve();
+        let view_only_flag = Arc::new(AtomicBool::new(!permissions.input_control));
+        let live_permissions = Arc::new(RwLock::new(permissions));
+        let (session_id, stop_rx, replaced_session_id) = self.install_session(
+            peer_id,
+            conn,
+            Arc::clone(&view_only_flag),
+            Arc::clone(&live_permissions),
+            permissions,
+        );
+        drop(acl_guard);
+        Ok(AuthorizedDesktopSession {
+            session_id,
+            stop_rx,
+            replaced_session_id,
+            permissions,
+            view_only_flag,
+            live_permissions,
+        })
     }
 
     /// Install a new active desktop session, replacing and terminating any previous session.
@@ -304,6 +368,185 @@ pub fn first_narrowed_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::iroh_backend::AetherEndpoint;
+    use crate::transport::session::TransportConfig;
+    use crate::transport::SecretKey;
+    use std::time::Duration;
+
+    async fn loopback_pair() -> (
+        AetherEndpoint,
+        AetherEndpoint,
+        AetherConnection,
+        AetherConnection,
+        String,
+    ) {
+        let host_key = SecretKey::generate();
+        let client_key = SecretKey::generate();
+        let client_id = client_key.public().to_string();
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(client_id.clone());
+        let host_ep = AetherEndpoint::bind(host_cfg, Some(host_key))
+            .await
+            .unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(client_key))
+            .await
+            .unwrap();
+        let (host_res, client_res) = tokio::join!(
+            host_ep.accept_once(),
+            client_ep.connect(host_ep.endpoint_addr())
+        );
+        (
+            host_ep,
+            client_ep,
+            host_res.unwrap(),
+            client_res.unwrap(),
+            client_id,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_session_authorized_rechecks_acl_and_never_installs_revoked_peer() {
+        let (host_ep, client_ep, host_conn, _client_conn, client_id) = loopback_pair().await;
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        {
+            let mut guard = acl.write().unwrap();
+            guard.insert(&client_id, PeerPermissions::default(), Some(1_000));
+        }
+        let registry = DesktopSessionRegistry::new();
+
+        // Expired at the exact boundary must be refused before any session is installed.
+        let err = registry
+            .install_session_authorized(&acl, 1_000, None, &client_id, host_conn.clone())
+            .err()
+            .expect("expired peer must not install");
+        assert_eq!(err, "peer authorization has expired");
+        assert!(registry.active_session_id().is_none());
+
+        // Unknown peer is fail-closed.
+        let err = registry
+            .install_session_authorized(&acl, 999, None, "unknown-peer", host_conn.clone())
+            .err()
+            .expect("unknown peer must not install");
+        assert_eq!(err, "peer is not in the authorized peer list");
+        assert!(registry.active_session_id().is_none());
+
+        // desktop_view=false is refused too.
+        {
+            let mut guard = acl.write().unwrap();
+            guard.insert(
+                &client_id,
+                PeerPermissions {
+                    desktop_view: false,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        let err = registry
+            .install_session_authorized(&acl, 999, None, &client_id, host_conn.clone())
+            .err()
+            .expect("desktop_view=false must not install");
+        assert_eq!(err, "peer lacks desktop_view permission");
+        assert!(registry.active_session_id().is_none());
+
+        // A writer that acquires the ACL write lock first wins; the installer blocks on the read
+        // lock and then resolves the revoked ACL (never the stale pre-revocation snapshot).
+        {
+            let mut guard = acl.write().unwrap();
+            guard.insert(&client_id, PeerPermissions::default(), None);
+        }
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let acl_w = Arc::clone(&acl);
+        let client_w = client_id.clone();
+        let writer = std::thread::spawn(move || {
+            let mut guard = acl_w.write().unwrap();
+            guard.remove(&client_w);
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let acl_c = Arc::clone(&acl);
+        let registry_c = Arc::new(DesktopSessionRegistry::new());
+        let registry_ref = Arc::clone(&registry_c);
+        let client_c = client_id.clone();
+        let conn_c = host_conn.clone();
+        let installer = tokio::spawn(async move {
+            registry_ref.install_session_authorized(&acl_c, 999, None, &client_c, conn_c)
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!installer.is_finished());
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let result = installer.await.unwrap();
+        assert_eq!(
+            result.err(),
+            Some("peer is not in the authorized peer list")
+        );
+        assert!(registry_c.active_session_id().is_none());
+        client_ep.close().await;
+        host_ep.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_session_authorized_holds_acl_read_lock_until_installed_and_writer_revokes() {
+        let (host_ep, client_ep, host_conn, _client_conn, client_id) = loopback_pair().await;
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        {
+            let mut guard = acl.write().unwrap();
+            guard.insert(&client_id, PeerPermissions::default(), None);
+        }
+        let registry = Arc::new(DesktopSessionRegistry::new());
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let (hook_tx, hook_rx) = std::sync::mpsc::channel::<()>();
+
+        let acl_w = Arc::clone(&acl);
+        let registry_w = Arc::clone(&registry);
+        let writer_done_w = Arc::clone(&writer_done);
+        let client_w = client_id.clone();
+        let writer = std::thread::spawn(move || {
+            hook_rx.recv().unwrap();
+            {
+                let mut guard = acl_w.write().unwrap();
+                guard.remove(&client_w);
+            }
+            let snapshot = acl_w.read().unwrap().clone();
+            registry_w.enforce_authorization(&snapshot, 1_000, None, None);
+            writer_done_w.store(true, Ordering::SeqCst);
+        });
+
+        let acl_i = Arc::clone(&acl);
+        let registry_i = Arc::clone(&registry);
+        let client_i = client_id.clone();
+        let conn_i = host_conn.clone();
+        let hook_done = Arc::clone(&writer_done);
+        let installer = tokio::spawn(async move {
+            registry_i.install_session_authorized_with_hook(
+                &acl_i,
+                999,
+                None,
+                &client_i,
+                conn_i,
+                move || {
+                    hook_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(80));
+                    // The writer must still be blocked on our held ACL read lock.
+                    assert!(!hook_done.load(Ordering::SeqCst));
+                },
+            )
+        });
+        let installed = installer
+            .await
+            .unwrap()
+            .expect("authorized install succeeds");
+        assert_eq!(installed.session_id, 1);
+        writer.join().unwrap();
+        assert!(writer_done.load(Ordering::SeqCst));
+        // The writer's post-update enforce_authorization saw the newly installed session and closed it.
+        assert!(registry.active_session_id().is_none());
+        client_ep.close().await;
+        host_ep.close().await;
+    }
 
     #[test]
     fn narrowing_detection_reports_each_sensitive_permission() {
