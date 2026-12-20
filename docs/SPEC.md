@@ -7,7 +7,7 @@
   - **一期优先**：Windows 控制端（RTX 4090 Viewer） ↔ macOS Apple Silicon（M2 Pro）被控端（Host）
   - **二/三期扩展**：Windows 被控端、macOS 控制端、Linux 双端
   - **四期移动扩展**：Android（Kotlin + Jetpack Compose + MediaCodec）、iOS / iPadOS（Swift + SwiftUI + VideoToolbox/Metal），经 `UniFFI` 共享 Rust 核心引擎
-- **工具链基线**：Rust `>= 1.95`（`rust-toolchain.toml` 固定 1.95.0）
+- **工具链基线**：Rust `>= 1.95`（依赖 MSRV；`rust-toolchain.toml` 固定工具链 1.100.1）
 - **文档版本**：`v2.0`（2026-12-07，由 v1.0/A1 升级为 A2，修正硬件 4:4:4 矩阵、传输双轨拥塞控制与统一渲染栈；2026-12-19 核对 `crates/aether-protocol` 同步 §4 Wire v1/v2 与 ALPN 常量）
 
 ---

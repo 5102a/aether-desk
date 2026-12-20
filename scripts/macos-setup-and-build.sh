@@ -9,7 +9,8 @@ if ! command -v swiftc >/dev/null 2>&1; then
 fi
 
 if ! command -v cargo >/dev/null 2>&1; then
-  echo "Rust toolchain not found. Installing rustup (>= 1.95)..."
+  echo "Rust toolchain not found. Installing rustup (dependency MSRV 1.95; rust-toolchain.toml pins 1.100.1)..."
+  # rustup fetches the pinned 1.100.1 toolchain from the repository's rust-toolchain.toml on first cargo call.
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
   source "$HOME/.cargo/env"
 fi

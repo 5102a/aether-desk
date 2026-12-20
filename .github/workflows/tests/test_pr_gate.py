@@ -14,6 +14,13 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
 
+# dtolnay/rust-toolchain commit SHA -> toolchain version baked into that commit's action.yml
+# (`env: toolchain: <version>` in its "Parse toolchain version" step). Re-verify against
+# https://raw.githubusercontent.com/dtolnay/rust-toolchain/<sha>/action.yml when changing a pin.
+DTOLNAY_PINNED_TOOLCHAINS = {
+    "be52e43a62bf64eb2a436df752ae83cd2f34e88b": "1.100.1",
+}
+
 
 class NpmPublisherRegression(unittest.TestCase):
     def test_trusted_workflow(self):
@@ -119,7 +126,7 @@ class AndroidPackageRegression(unittest.TestCase):
 
 class WorkflowSupplyChainRegression(unittest.TestCase):
     def test_external_actions_are_sha_pinned(self):
-        workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+        workflows = sorted((ROOT / ".github/workflows").rglob("*.y*ml"))
         pinned = re.compile(
             r"^\s*(?:-\s+)?uses:\s+([^\s@]+)@([0-9a-f]{40})\s+#\s+(v?\d+\.\d+\.\d+)\s*$"
         )
@@ -141,7 +148,7 @@ class WorkflowSupplyChainRegression(unittest.TestCase):
             r"^\s*(?:-\s+)?uses:\s+dtolnay/rust-toolchain@([0-9a-f]{40})\s+#\s+(\S+)\s*$"
         )
         found = 0
-        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for workflow in sorted((ROOT / ".github/workflows").rglob("*.y*ml")):
             for lineno, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), 1):
                 if "dtolnay/rust-toolchain@" not in line:
                     continue
@@ -150,6 +157,8 @@ class WorkflowSupplyChainRegression(unittest.TestCase):
                 with self.subTest(file=workflow.name, line=lineno):
                     self.assertIsNotNone(match, line)
                     self.assertEqual(match.group(2), version)
+                    # The pinned commit must install this exact version, not just carry the comment.
+                    self.assertEqual(DTOLNAY_PINNED_TOOLCHAINS.get(match.group(1)), version)
         self.assertGreater(found, 0)
 
     def test_workflows_declare_top_level_permissions(self):
@@ -181,6 +190,23 @@ class WorkflowSupplyChainRegression(unittest.TestCase):
         self.assertIn("contents: read", npm)
         self.assertIn("id-token: write", npm)
         self.assertNotIn("attestations: write", npm)
+
+    def test_jobs_that_push_keep_checkout_credentials(self):
+        def job_blocks(text):
+            body = text.split("\njobs:\n", 1)[1]
+            parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", body)
+            return dict(zip(parts[1::2], parts[2::2]))
+
+        pushers = []
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, block in job_blocks(workflow.read_text(encoding="utf-8")).items():
+                if "git push" not in block:
+                    continue
+                pushers.append(f"{workflow.name}:{name}")
+                with self.subTest(workflow=workflow.name, job=name):
+                    self.assertIn("contents: write", block)
+                    self.assertNotIn("persist-credentials: false", block)
+        self.assertIn("auto-release.yml:prepare", pushers)
 
 
 class GateRegression(unittest.TestCase):

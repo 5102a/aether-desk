@@ -35,7 +35,7 @@ AetherDesk 用于远程操作桌面、打开终端和传输文件。底层 Rust 
 
 ## 本地构建与验证
 
-在仓库根目录运行命令。通过 [rustup](https://rustup.rs/) 安装 Rust 1.95 或更高版本（`rust-toolchain.toml` 固定 1.95.0）、`rustfmt` 和 `clippy`，另需 Python 3.11 或更高版本。Windows 需要 MSVC 和 Windows SDK，macOS 需要 Xcode Command Line Tools，Linux 依赖见 [CI](.github/workflows/ci.yml)。首次构建可能联网下载依赖。
+在仓库根目录运行命令。通过 [rustup](https://rustup.rs/) 安装 Rust 1.95 或更高版本（依赖 MSRV；`rust-toolchain.toml` 固定工具链 1.100.1）、`rustfmt` 和 `clippy`，另需 Python 3.11 或更高版本。Windows 需要 MSVC 和 Windows SDK，macOS 需要 Xcode Command Line Tools，Linux 依赖见 [CI](.github/workflows/ci.yml)。首次构建可能联网下载依赖。
 
 ```sh
 cargo test --locked -p aether-protocol --test compat_vectors

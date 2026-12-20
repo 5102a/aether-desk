@@ -55,9 +55,9 @@ jobs:
             echo "run_ios=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install pinned Rust toolchain 1.95.0
+      - name: Install pinned Rust toolchain 1.100.1
         if: steps.changes.outputs.run_ios == 'true'
-        uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           targets: aarch64-apple-ios
 
