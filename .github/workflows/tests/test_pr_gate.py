@@ -251,6 +251,30 @@ class WorkflowSupplyChainRegression(unittest.TestCase):
         self.assertRegex(runs[0], r"(?m)^name:\s+\S")
         self.assertNotRegex(runs[0], r"(?m)^\s+(?:if|continue-on-error):")
 
+    def test_fast_gate_runs_e2e_reference_gates(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = ci.split("\njobs:\n", 1)[1]
+        match = re.search(r"(?ms)^  fast-gate:\n(.*?)(?=^  \S|\Z)", job)
+        self.assertIsNotNone(match)
+        steps = re.split(r"(?m)^      - ", match.group(1))
+        checkout = [step for step in steps if "actions/checkout@" in step]
+        self.assertEqual(len(checkout), 1)
+        self.assertIn("fetch-depth: 0", checkout[0])
+        for command in (
+            "node scripts/e2e/check-external-refs.mjs --json",
+            "node --test scripts/e2e/e2e.test.mjs",
+        ):
+            with self.subTest(command=command):
+                runs = [
+                    step
+                    for step in steps
+                    if re.search(rf"(?m)^\s*run:\s*{re.escape(command)}\s*$", step)
+                ]
+                self.assertEqual(len(runs), 1, command)
+                self.assertRegex(runs[0], r"(?m)^name:\s+\S")
+                self.assertNotRegex(runs[0], r"(?m)^\s+(?:if|continue-on-error):")
+                self.assertNotIn("|| true", runs[0])
+
 
 class PerfWorkflowRegression(unittest.TestCase):
     def test_scheduled_perf_workflow_never_waits_on_unprovisioned_runner(self):

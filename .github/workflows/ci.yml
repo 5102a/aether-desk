@@ -95,6 +95,12 @@ jobs:
       - name: Verify UX docs and SDK version consistency
         run: node scripts/verify-ux-docs.mjs
 
+      - name: Verify merged external reference pins
+        run: node scripts/e2e/check-external-refs.mjs --json
+
+      - name: Run E2E harness tests
+        run: node --test scripts/e2e/e2e.test.mjs
+
       - name: Verify SDK, FFI, C ABI, and Design System contracts
         run: |
           set -euo pipefail
