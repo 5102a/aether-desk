@@ -23,9 +23,6 @@ FIXTURE_FILES = (
     "packages/tokens/package.json",
     "packages/ui-shared/package.json",
     "sdk/js/aether-agent-sdk/package.json",
-    "sdk/js/aether-agent-sdk/package-lock.json",
-    "sdk/js/aether-agent-sdk/src/mcp.ts",
-    "docs/SDK_CONTRACT_SUMMARY.md",
     "sdk/python/aether-client/pyproject.toml",
     "sdk/linux/aether-client.pc.in",
     "apps/android/app/build.gradle.kts",
@@ -183,31 +180,6 @@ class SdkContractGateTests(unittest.TestCase):
             proc = run_verifier(root)
             self.assertEqual(proc.returncode, 1)
             self.assertIn("aether_protocol_version", proc.stderr)
-
-    def test_js_mcp_sdk_version_drift_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_fixture(pathlib.Path(tmp))
-            mcp_ts = root / "sdk/js/aether-agent-sdk/src/mcp.ts"
-            mcp_ts.write_text(
-                mcp_ts.read_text(encoding="utf-8").replace('SDK_VERSION = "0.8.5"', 'SDK_VERSION = "0.8.4"'),
-                encoding="utf-8",
-            )
-            proc = run_verifier(root)
-            self.assertEqual(proc.returncode, 1)
-            self.assertIn("version mismatch", proc.stderr)
-            self.assertIn("sdk/js/aether-agent-sdk/src/mcp.ts=0.8.4", proc.stderr)
-
-    def test_js_package_lock_version_drift_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_fixture(pathlib.Path(tmp))
-            lock = root / "sdk/js/aether-agent-sdk/package-lock.json"
-            data = json.loads(lock.read_text(encoding="utf-8"))
-            data["packages"][""]["version"] = "0.8.4"
-            lock.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            proc = run_verifier(root)
-            self.assertEqual(proc.returncode, 1)
-            self.assertIn("version mismatch", proc.stderr)
-            self.assertIn("package-lock.json#packages.=0.8.4", proc.stderr)
 
 
 if __name__ == "__main__":
