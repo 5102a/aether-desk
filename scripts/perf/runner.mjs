@@ -1,8 +1,19 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { runAdb } from "../e2e/lib/collectors.mjs";
+import {
+  DEFAULT_HOST,
+  DEFAULT_VIEWER,
+  binaryInfo,
+  resolveBinary,
+  runCapture,
+  runHardwareProfile,
+  runViewerProbeAsync,
+  sanitizedEnv,
+} from "./hardware-executor.mjs";
 import { startResourceSampler } from "./resource-sampler.mjs";
 import { runSsimComparison } from "./ssim.mjs";
 import {
@@ -20,79 +31,6 @@ import {
   sanitizeArtifactPath,
   validateAgainstSchema,
 } from "./lib.mjs";
-
-const DEFAULT_VIEWER = {
-  win32: path.join(
-    process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"),
-    "Programs",
-    "AetherDesk",
-    "aether-viewer.exe",
-  ),
-  darwin: "/Applications/AetherDesk.app/Contents/MacOS/aether-viewer",
-  linux: "/usr/local/bin/aether-viewer",
-};
-
-const DEFAULT_HOST = {
-  win32: path.join(
-    process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"),
-    "Programs",
-    "AetherDesk",
-    "aether-host.exe",
-  ),
-  darwin: "/Applications/AetherDesk.app/Contents/MacOS/aether-host",
-  linux: "/usr/local/bin/aether-host",
-};
-
-function sanitizedEnv(extra = {}) {
-  return {
-    ...process.env,
-    ...extra,
-  };
-}
-
-function runCapture(exe, args, options = {}) {
-  const started = performance.now();
-  const proc = spawnSync(exe, args, {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: options.timeoutMs ?? 15_000,
-    env: sanitizedEnv(options.env ?? {}),
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  return {
-    status: proc.status,
-    stdout: proc.stdout ?? "",
-    stderr: proc.stderr ?? "",
-    error: proc.error ? String(proc.error.message ?? proc.error) : null,
-    elapsed_ms: performance.now() - started,
-  };
-}
-
-function resolveBinary(explicit, defaults, envName) {
-  const candidate = explicit || process.env[envName] || defaults[process.platform] || null;
-  return candidate && existsSync(candidate) ? path.resolve(candidate) : candidate;
-}
-
-function binaryInfo(binary, args = ["version", "--json"]) {
-  if (!binary || !existsSync(binary)) {
-    return { path: binary, exists: false, version: null, git_sha: null, raw: null };
-  }
-  const result = runCapture(binary, args, { timeoutMs: 10_000 });
-  let parsed = null;
-  try {
-    parsed = JSON.parse(result.stdout);
-  } catch {
-    parsed = null;
-  }
-  return {
-    path: binary,
-    exists: true,
-    version: parsed?.local?.app_version ?? null,
-    git_sha: parsed?.local?.git_sha ?? null,
-    raw: parsed,
-    exit_code: result.status,
-  };
-}
 
 function createBaseResult({ profileName, profile, args, provenance, environment }) {
   const duration = args.duration ?? profile.defaults.duration_sec;
@@ -266,61 +204,6 @@ export function buildSmokeObservations({
     protocol_pointer_events: Number(report?.input_probe?.pointer_events_sent ?? 0),
     hardware_injection_verified: Boolean(report?.input_probe?.hardware_injection_verified),
   };
-}
-
-function runViewerProbeAsync(exe, args, options = {}) {
-  let viewerPid = null;
-  const promise = new Promise((resolve) => {
-    const started = performance.now();
-    const child = spawn(exe, args, {
-      windowsHide: true,
-      env: sanitizedEnv(options.env ?? {}),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    viewerPid = child.pid ?? null;
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill();
-      } catch {
-        // The viewer may have already exited.
-      }
-    }, options.timeoutMs ?? 15_000);
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
-    });
-    child.once("error", (error) => {
-      clearTimeout(timer);
-      resolve({
-        status: null,
-        stdout,
-        stderr,
-        error: String(error?.message ?? error),
-        elapsed_ms: performance.now() - started,
-        timed_out: timedOut,
-        pid: viewerPid,
-      });
-    });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      resolve({
-        status: code,
-        stdout,
-        stderr,
-        error: null,
-        elapsed_ms: performance.now() - started,
-        timed_out: timedOut,
-        pid: viewerPid,
-      });
-    });
-  });
-  return { promise, get pid() { return viewerPid; } };
 }
 
 function waitForFile(file, timeoutMs) {
@@ -820,75 +703,6 @@ async function runSmoke({ profileName, profile, args, baseResult, artifactsDir }
   }
 }
 
-function blockedHardwareProfile(baseResult, profile, args, artifactsDir) {
-  const reasons = [];
-  if (profile.requires_dual_host) reasons.push("requires two configured real endpoints (host and viewer)");
-  if (profile.requires_hardware_runner && !args.hardwareRunner) {
-    reasons.push("requires self-hosted real-hardware runner");
-  }
-  const tokenEnvName = args.relayTokenEnv || "AETHER_PROBE_TOKEN";
-  if (profile.requires_relay_probe && !args.relayUrl) {
-    reasons.push("requires --relay-url and relay credentials via env");
-  }
-  if (profile.requires_relay_probe && !process.env[tokenEnvName]?.trim()) {
-    reasons.push(`requires relay token in env var ${tokenEnvName} (never pass secrets in argv)`);
-  }
-  if (profile.requires_impairment_controller && !args.networkInterface) {
-    reasons.push("requires a controlled network impairment interface");
-  }
-  if (profile.requires_input_injector) reasons.push("requires a hardware input injector and frame-ID capture");
-  if (!args.hardwareRunner) {
-    reasons.push("--hardware-runner was not provided");
-  } else {
-    reasons.push("dual-endpoint real-hardware executor is not yet provisioned in harness v1");
-  }
-  if (args.loopbackOnly) reasons.push("loopback-only results are not eligible for hardware benchmarks");
-  const resourceRequirements = [];
-  resourceRequirements.push({
-    resource: "dual_endpoint_real_hardware_runner",
-    responsible_party: "infrastructure / release engineering",
-    unblock_condition: "register a self-hosted runner labeled aether-perf-hardware with two isolated physical endpoints",
-  });
-  if (profile.requires_relay_probe) {
-    resourceRequirements.push({
-      resource: "isolated_token_authenticated_relay",
-      responsible_party: "release engineering / infrastructure",
-      unblock_condition: "provide AETHER_PROBE_URL and AETHER_PROBE_TOKEN for an isolated relay",
-    });
-  }
-  if (profile.requires_impairment_controller) {
-    resourceRequirements.push({
-      resource: "controlled_network_impairment_interface",
-      responsible_party: "lab infrastructure",
-      unblock_condition: "provide a dedicated netem/lab interface and fixed seed",
-    });
-  }
-  if (profile.requires_input_injector || profile.inputs.pointer) {
-    resourceRequirements.push({
-      resource: "hardware_input_injector_and_frame_id_photon_capture",
-      responsible_party: "device lab / QA",
-      unblock_condition: "attach hardware input injection and display timestamp/photon correlation",
-    });
-  }
-  resourceRequirements.push({
-    resource: "decoded_frame_export_and_reference_source",
-    responsible_party: "media/codec engineering",
-    unblock_condition: "export CPU-readable decoded frames and supply deterministic reference frames for SSIM",
-  });
-  baseResult.measurements = {
-    blocked_resources: resourceRequirements,
-    hardware_profile: profile.runner_mode,
-  };
-  baseResult.status = "blocked";
-  baseResult.status_reason = reasons.join("; ");
-  baseResult.checks.release_gate_reasons = reasons;
-  baseResult.artifacts.result_json = args.output ?? path.join(artifactsDir, "result.json");
-  baseResult.artifacts.log_file = null;
-  baseResult.artifacts.raw_probe_json = null;
-  baseResult.timestamp.utc = new Date().toISOString();
-  return { result: baseResult, exitCode: 2, artifactsDir };
-}
-
 export async function runBenchmark({ args, repoRoot, outputDir }) {
   const { profiles } = loadProfiles();
   const profileName = args.profile;
@@ -919,7 +733,15 @@ export async function runBenchmark({ args, repoRoot, outputDir }) {
   if (!args.output) {
     mkdirSync(artifactsDir, { recursive: true });
   }
-  return blockedHardwareProfile(baseResult, profile, args, artifactsDir);
+  return runHardwareProfile({
+    profileName,
+    profile,
+    args,
+    baseResult,
+    artifactsDir,
+    repoRoot,
+    deps: { runAdbFn: runAdb },
+  });
 }
 
 export function writeResult(result, artifactsDir, outputPath = null, repoRoot = REPO_ROOT) {
