@@ -16,6 +16,8 @@ pub mod daemon_ipc;
 pub mod desktop_session;
 pub mod mux;
 pub mod negotiation;
+pub mod operation_ledger;
+pub mod route_recovery;
 #[cfg(feature = "host-platform")]
 pub mod service_install;
 pub mod session;

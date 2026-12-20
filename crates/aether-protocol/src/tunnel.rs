@@ -79,6 +79,11 @@ pub enum TunnelStreamKind {
     ApprovalDecision = 0x1C,
     /// HITL v2 approval status and event notification stream (`ApprovalStatusEvent`).
     ApprovalStatus = 0x1D,
+    /// Idempotent operation submission: execute the action at most once per `operation_id`
+    /// on the Host and persist its terminal result in the Host operation ledger.
+    OperationSubmit = 0x1E,
+    /// Query the status or terminal result of a previously submitted idempotent operation.
+    OperationQuery = 0x1F,
 }
 
 impl TryFrom<u8> for TunnelStreamKind {
@@ -115,6 +120,8 @@ impl TryFrom<u8> for TunnelStreamKind {
             0x1B => Ok(Self::ApprovalRequest),
             0x1C => Ok(Self::ApprovalDecision),
             0x1D => Ok(Self::ApprovalStatus),
+            0x1E => Ok(Self::OperationSubmit),
+            0x1F => Ok(Self::OperationQuery),
             other => Err(ProtocolError::UnsupportedStreamKind(other)),
         }
     }
@@ -502,6 +509,79 @@ pub struct AssistPairResponse {
     pub error: Option<String>,
 }
 
+/// Maximum accepted `operation_id` length in bytes.
+pub const MAX_OPERATION_ID_LEN: usize = 128;
+
+/// Reject empty, oversized, or control/whitespace-laden idempotency keys before they reach any
+/// ledger or stream.
+pub fn is_valid_operation_id(operation_id: &str) -> bool {
+    !operation_id.is_empty()
+        && operation_id.len() <= MAX_OPERATION_ID_LEN
+        && operation_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Action executed by the Host once per `operation_id` through the operation ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OperationAction {
+    /// Non-interactive command execution with captured stdout/stderr and exit code.
+    Exec {
+        command: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+    },
+    /// Append `contents` to `path` (creating it when missing) exactly once per operation.
+    AppendFile { path: String, contents: String },
+}
+
+/// Client -> Host idempotent operation submission.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationSubmitRequest {
+    pub operation_id: String,
+    pub action: OperationAction,
+}
+
+/// Client -> Host idempotent operation status/result query.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationQueryRequest {
+    pub operation_id: String,
+}
+
+/// Lifecycle state of a Host-ledgered operation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OperationStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// Durable-in-memory result of one Host operation execution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationRecord {
+    pub operation_id: String,
+    pub status: OperationStatus,
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub error: Option<String>,
+    /// Number of times the Host actually executed the action for this operation (always 1 once
+    /// claimed; replayed submissions never increment it).
+    pub execution_count: u64,
+}
+
+/// Host -> Client response for both operation submission and operation query.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationResponse {
+    pub ok: bool,
+    /// True when `record` exists in the Host ledger for this operation id.
+    pub found: bool,
+    /// True when the response replayed an existing operation entry instead of executing anew.
+    pub replayed: bool,
+    pub record: Option<OperationRecord>,
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,7 +589,7 @@ mod tests {
 
     #[test]
     fn tunnel_stream_kinds_and_payloads_roundtrip() {
-        for tag in 0x01u8..=0x1Du8 {
+        for tag in 0x01u8..=0x1Fu8 {
             let kind = TunnelStreamKind::try_from(tag).expect("valid tag");
             assert_eq!(kind as u8, tag);
         }
@@ -531,5 +611,44 @@ mod tests {
         let encoded = encode_payload(&pty).expect("encode");
         let decoded: PtyClientMessage = decode_payload(&encoded).expect("decode");
         assert_eq!(decoded, pty);
+
+        let operation = OperationSubmitRequest {
+            operation_id: "op-roundtrip-1".into(),
+            action: OperationAction::Exec {
+                command: "echo".into(),
+                args: vec!["ok".into()],
+                cwd: None,
+            },
+        };
+        let encoded = encode_payload(&operation).expect("encode operation");
+        let decoded: OperationSubmitRequest = decode_payload(&encoded).expect("decode operation");
+        assert_eq!(decoded, operation);
+
+        let record = OperationRecord {
+            operation_id: "op-roundtrip-1".into(),
+            status: OperationStatus::Succeeded,
+            exit_code: Some(0),
+            stdout: b"ok\n".to_vec(),
+            stderr: Vec::new(),
+            error: None,
+            execution_count: 1,
+        };
+        let response = OperationResponse {
+            ok: true,
+            found: true,
+            replayed: false,
+            record: Some(record),
+            error: None,
+        };
+        let encoded = encode_payload(&response).expect("encode response");
+        let decoded: OperationResponse = decode_payload(&encoded).expect("decode response");
+        assert_eq!(decoded, response);
+
+        assert!(is_valid_operation_id("op-1:a_b.c"));
+        assert!(!is_valid_operation_id(""));
+        assert!(!is_valid_operation_id("has space"));
+        assert!(!is_valid_operation_id(
+            &"x".repeat(MAX_OPERATION_ID_LEN + 1)
+        ));
     }
 }

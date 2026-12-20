@@ -28,15 +28,17 @@ use aether_protocol::control::{
     DirectPunchOffer, PathMode, PrivacyScreenConfig, PrivacyScreenStatus, RemotePowerAction,
 };
 use aether_protocol::tunnel::{
-    AssistPairRequest, AssistPairResponse, AuditLogEntry, AuditQueryRequest, AuditQueryResponse,
-    BulkChannelOffer, BulkChannelPurpose, BulkChannelRequest, ExecEvent, ExecRequest, FileHashAlg,
-    FilePullHeader, FilePullRequest, FilePushRequest, FileRawPullHeader, FileRawPullRequest,
-    FileRawPushRequest, FileStreamFrame, FsEntry, FsListRequest, FsListResponse, FsMkdirRequest,
-    FsRemoveRequest, FsRenameRequest, PeerPermissions, PtyClientMessage, PtyOpenRequest,
-    PtyServerMessage, ReverseForwardAcceptHeader, ReverseForwardBindRequest,
-    ReverseForwardBindResponse, TcpForwardRequest, TunnelCapabilities, TunnelInfoResponse,
-    TunnelPingRequest, TunnelPingResponse, TunnelStatusResponse, TunnelStreamKind,
-    TunnelVersionResponse, FILE_TRANSFER_CHUNK_BYTES, MAX_TUNNEL_FRAME_BYTES,
+    is_valid_operation_id, AssistPairRequest, AssistPairResponse, AuditLogEntry, AuditQueryRequest,
+    AuditQueryResponse, BulkChannelOffer, BulkChannelPurpose, BulkChannelRequest, ExecEvent,
+    ExecRequest, FileHashAlg, FilePullHeader, FilePullRequest, FilePushRequest, FileRawPullHeader,
+    FileRawPullRequest, FileRawPushRequest, FileStreamFrame, FsEntry, FsListRequest,
+    FsListResponse, FsMkdirRequest, FsRemoveRequest, FsRenameRequest, OperationAction,
+    OperationQueryRequest, OperationRecord, OperationResponse, OperationStatus,
+    OperationSubmitRequest, PeerPermissions, PtyClientMessage, PtyOpenRequest, PtyServerMessage,
+    ReverseForwardAcceptHeader, ReverseForwardBindRequest, ReverseForwardBindResponse,
+    TcpForwardRequest, TunnelCapabilities, TunnelInfoResponse, TunnelPingRequest,
+    TunnelPingResponse, TunnelStatusResponse, TunnelStreamKind, TunnelVersionResponse,
+    FILE_TRANSFER_CHUNK_BYTES, MAX_TUNNEL_FRAME_BYTES,
 };
 use aether_transport::direct_p2p::DirectPunchPrepared;
 use aether_transport::iroh_backend::{
@@ -52,7 +54,7 @@ use bytes::Bytes;
 ))]
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, OnceCell};
 use tracing::{debug, info, warn};
@@ -62,6 +64,7 @@ use crate::bulk_tcp::{
     build_bulk_tcp_candidates, dial_bulk_tcp, generate_bulk_crypto, pipe_tcp_and_bulk_tcp,
     recv_file_from_bulk_tcp, split_aead_tcp, stream_file_to_bulk_tcp, BulkTcpHub,
 };
+use crate::operation_ledger::{ClaimOutcome, OperationLedger};
 use crate::CoreError;
 
 /// Raw zero-copy file streaming chunk size (512 KiB) pipelined over a dedicated disk I/O thread.
@@ -86,6 +89,7 @@ pub struct TunnelHostContext {
     pub peer_permissions: Arc<RwLock<HashMap<String, PeerPermissions>>>,
     pub assist_codes: AssistCodeManager,
     pub agent_hub: Option<Arc<crate::agent_hub::AgentHubService>>,
+    operation_ledger: OperationLedger,
     bulk_hub: Arc<OnceCell<Arc<BulkTcpHub>>>,
 }
 
@@ -105,6 +109,7 @@ impl TunnelHostContext {
             peer_permissions: Arc::new(RwLock::new(HashMap::new())),
             assist_codes: AssistCodeManager::default(),
             agent_hub: None,
+            operation_ledger: OperationLedger::new(),
             bulk_hub: Arc::new(OnceCell::new()),
         }
     }
@@ -122,6 +127,11 @@ impl TunnelHostContext {
     pub fn with_allow_power_control(mut self, allow: Arc<AtomicBool>) -> Self {
         self.allow_power_control = allow;
         self
+    }
+
+    /// Shared host-side idempotent operation ledger (observable for diagnostics/tests).
+    pub fn operation_ledger(&self) -> OperationLedger {
+        self.operation_ledger.clone()
     }
 
     pub fn with_peer_permissions(
@@ -315,6 +325,12 @@ async fn dispatch_host_stream(
         }
         TunnelStreamKind::AgentArtifactFetch => {
             handle_host_agent_artifact_fetch(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::OperationSubmit => {
+            handle_host_operation_submit(conn, send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::OperationQuery => {
+            handle_host_operation_query(conn, send, recv, &ctx).await
         }
     }
 }
@@ -1715,6 +1731,329 @@ async fn handle_host_exec(
         },
     };
     let _ = write_framed_message(&mut send, &exit_ev).await;
+    let _ = send.finish();
+    Ok(())
+}
+
+/// Maximum stdout/stderr bytes persisted in one operation ledger record.
+const MAX_OPERATION_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Upper bound for waiting on a claimed operation before replying to the submitter.
+const OPERATION_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound for a single `OperationAction::Exec` command.
+const OPERATION_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn operation_error_response(message: impl Into<String>) -> OperationResponse {
+    OperationResponse {
+        ok: false,
+        found: false,
+        replayed: false,
+        record: None,
+        error: Some(message.into()),
+    }
+}
+
+fn failed_operation_record(operation_id: &str, error: impl Into<String>) -> OperationRecord {
+    OperationRecord {
+        operation_id: operation_id.to_string(),
+        status: OperationStatus::Failed,
+        exit_code: Some(-1),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        error: Some(error.into()),
+        execution_count: 1,
+    }
+}
+
+fn operation_action_label(action: &OperationAction) -> String {
+    match action {
+        OperationAction::Exec { command, args, .. } => {
+            if args.is_empty() {
+                format!("exec:{command}")
+            } else {
+                format!("exec:{command} {}", args.join(" "))
+            }
+        }
+        OperationAction::AppendFile { path, .. } => format!("append_file:{path}"),
+    }
+}
+
+async fn read_pipe_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn execute_operation_action(operation_id: &str, action: &OperationAction) -> OperationRecord {
+    match action {
+        OperationAction::Exec { command, args, cwd } => {
+            let req = ExecRequest {
+                command: command.clone(),
+                args: args.clone(),
+                cwd: cwd.clone(),
+            };
+            run_operation_exec(operation_id, &req).await
+        }
+        OperationAction::AppendFile { path, contents } => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return failed_operation_record(operation_id, "追加文件路径不能为空");
+            }
+            let resolved = expand_tilde(trimmed);
+            let result = async {
+                let mut file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&resolved)
+                    .await?;
+                file.write_all(contents.as_bytes()).await?;
+                file.flush().await?;
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+            match result {
+                Ok(()) => OperationRecord {
+                    operation_id: operation_id.to_string(),
+                    status: OperationStatus::Succeeded,
+                    exit_code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    error: None,
+                    execution_count: 1,
+                },
+                Err(e) => failed_operation_record(
+                    operation_id,
+                    format!("追加文件失败 {}: {e}", resolved.display()),
+                ),
+            }
+        }
+    }
+}
+
+async fn run_operation_exec(operation_id: &str, req: &ExecRequest) -> OperationRecord {
+    if req.command.trim().is_empty() {
+        return failed_operation_record(operation_id, "命令不能为空");
+    }
+    let mut cmd = build_exec_command(req);
+    if let Some(cwd) = &req.cwd {
+        let trimmed = cwd.trim();
+        if !trimmed.is_empty() {
+            cmd.current_dir(expand_tilde(trimmed));
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return failed_operation_record(operation_id, format!("启动命令失败: {e}")),
+    };
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|pipe| tokio::spawn(read_pipe_capped(pipe, MAX_OPERATION_OUTPUT_BYTES)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(read_pipe_capped(pipe, MAX_OPERATION_OUTPUT_BYTES)));
+
+    let status = match tokio::time::timeout(OPERATION_EXEC_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(task) = stdout_task.as_ref() {
+                task.abort();
+            }
+            if let Some(task) = stderr_task.as_ref() {
+                task.abort();
+            }
+            return failed_operation_record(operation_id, format!("等待进程退出失败: {e}"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(task) = stdout_task.as_ref() {
+                task.abort();
+            }
+            if let Some(task) = stderr_task.as_ref() {
+                task.abort();
+            }
+            return failed_operation_record(operation_id, "命令执行超时");
+        }
+    };
+    let stdout = match stdout_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stderr = match stderr_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let exit_code = status.code().unwrap_or(-1);
+    let succeeded = status.success();
+    OperationRecord {
+        operation_id: operation_id.to_string(),
+        status: if succeeded {
+            OperationStatus::Succeeded
+        } else {
+            OperationStatus::Failed
+        },
+        exit_code: Some(exit_code),
+        stdout,
+        stderr,
+        error: if succeeded {
+            None
+        } else {
+            Some(format!("命令退出码 {exit_code}"))
+        },
+        execution_count: 1,
+    }
+}
+
+async fn handle_host_operation_submit(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+    peer_short: &str,
+) -> Result<(), CoreError> {
+    let req: OperationSubmitRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before OperationSubmitRequest".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let resp = submit_host_operation(ctx, &peer_full, peer_short, req).await;
+    write_framed_message(&mut send, &resp).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn submit_host_operation(
+    ctx: &TunnelHostContext,
+    peer_full: &str,
+    peer_short: &str,
+    req: OperationSubmitRequest,
+) -> OperationResponse {
+    if !is_valid_operation_id(&req.operation_id) {
+        return operation_error_response("无效的 operation_id");
+    }
+    let caps = ctx.current_capabilities();
+    let perms = ctx.peer_permissions_for(peer_full);
+    match &req.action {
+        OperationAction::Exec { command, .. } => {
+            if !caps.allow_remote_terminal {
+                ctx.record_structured_audit(
+                    peer_full,
+                    "operation_submit",
+                    format!("{} exec denied", req.operation_id),
+                    false,
+                );
+                return operation_error_response("被控端未开启「允许远程终端与命令执行」权限");
+            }
+            if command.trim().is_empty() {
+                return operation_error_response("命令不能为空");
+            }
+        }
+        OperationAction::AppendFile { path, .. } => {
+            if !caps.allow_file_transfer || !perms.file_transfer {
+                ctx.record_structured_audit(
+                    peer_full,
+                    "operation_submit",
+                    format!("{} append_file denied", req.operation_id),
+                    false,
+                );
+                return operation_error_response("被控端未开启「允许文件传输」权限");
+            }
+            if path.trim().is_empty() {
+                return operation_error_response("追加文件路径不能为空");
+            }
+        }
+    }
+
+    let ledger = ctx.operation_ledger();
+    let replayed = match ledger.claim(peer_full, &req.operation_id) {
+        ClaimOutcome::Full => return operation_error_response("操作账本已满，请稍后重试"),
+        ClaimOutcome::Existing { .. } => true,
+        ClaimOutcome::Execute => {
+            let action = req.action.clone();
+            let label = operation_action_label(&action);
+            ctx.record_structured_audit(
+                peer_full,
+                "operation_submit",
+                format!("{} {label}", req.operation_id),
+                true,
+            );
+            ctx.log_audit(format!(
+                "幂等操作 [{peer_short}] {}: {label}",
+                req.operation_id
+            ));
+            let ledger_task = ledger.clone();
+            let peer_task = peer_full.to_string();
+            let op_id = req.operation_id.clone();
+            tokio::spawn(async move {
+                let record = execute_operation_action(&op_id, &action).await;
+                ledger_task.complete(&peer_task, &op_id, record);
+            });
+            false
+        }
+    };
+
+    match ledger
+        .wait_terminal(peer_full, &req.operation_id, OPERATION_WAIT_TIMEOUT)
+        .await
+    {
+        Some(record) => OperationResponse {
+            ok: true,
+            found: true,
+            replayed,
+            record: Some(record),
+            error: None,
+        },
+        None => operation_error_response("等待操作结果超时或账本条目缺失"),
+    }
+}
+
+async fn handle_host_operation_query(
+    conn: AetherConnection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: &TunnelHostContext,
+) -> Result<(), CoreError> {
+    let req: OperationQueryRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| CoreError::Tunnel("EOF before OperationQueryRequest".into()))?;
+    let peer_full = conn.remote_id().to_string();
+    let resp = if !is_valid_operation_id(&req.operation_id) {
+        operation_error_response("无效的 operation_id")
+    } else {
+        match ctx.operation_ledger().query(&peer_full, &req.operation_id) {
+            Some(record) => OperationResponse {
+                ok: true,
+                found: true,
+                replayed: false,
+                record: Some(record),
+                error: None,
+            },
+            None => OperationResponse {
+                ok: true,
+                found: false,
+                replayed: false,
+                record: None,
+                error: None,
+            },
+        }
+    };
+    write_framed_message(&mut send, &resp).await?;
     let _ = send.finish();
     Ok(())
 }
@@ -3848,6 +4187,43 @@ impl TunnelClient {
         ))
     }
 
+    /// Query the Host operation ledger for an idempotent operation's current record.
+    pub async fn query_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<OperationResponse, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::OperationQuery)
+            .await?;
+        write_framed_message(
+            &mut send,
+            &OperationQueryRequest {
+                operation_id: operation_id.to_string(),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed OperationQuery stream".into()))
+    }
+
+    /// Submit an idempotent operation. The Host executes it at most once per `operation_id`;
+    /// duplicate submissions replay the existing record (`replayed = true`).
+    pub async fn submit_operation(
+        &self,
+        request: OperationSubmitRequest,
+    ) -> Result<OperationResponse, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::OperationSubmit)
+            .await?;
+        write_framed_message(&mut send, &request).await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed OperationSubmit stream".into()))
+    }
+
     /// Execute a command on the remote Host with real-time streaming callbacks for stdout/stderr.
     pub async fn exec_streaming(
         &self,
@@ -5438,11 +5814,11 @@ mod tests {
         let (host_ep, client_ep, client, _caps) =
             setup_tunnel_pair(TunnelCapabilities::default()).await;
 
-        // A legacy v1 peer does not recognise the HITL v2 stream kinds (0x1B..0x1D). Opening an
+        // A legacy v1 peer does not recognise newer stream kinds (0x1B..0x1F). Opening an
         // unrecognised tag exercises the same forward-compat branch: the Host must close only
         // that single substream and keep the shared ALPN_AETHER_TUNNEL_V1 session alive.
         let (mut probe_send, mut probe_recv) = client.inner.conn.open_raw_bi().await.unwrap();
-        probe_send.write_all(&[0x1E]).await.unwrap();
+        probe_send.write_all(&[0x20]).await.unwrap();
         let _ = probe_send.finish();
         let mut buf = [0u8; 1];
         let read = tokio::time::timeout(Duration::from_secs(3), probe_recv.read(&mut buf))

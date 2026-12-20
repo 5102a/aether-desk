@@ -1159,6 +1159,31 @@ impl AetherConnection {
         let _ = self.conn.closed().await;
     }
 
+    /// Non-blocking check whether the baseline connection has already closed.
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
+    /// Close and detach only the upgraded direct physical-NIC QUIC link, keeping the baseline
+    /// `iroh` connection alive. Returns `true` when a direct link was attached. Used by route
+    /// failover to exercise clean failback without tearing down the whole session.
+    pub fn detach_direct_link(&self, reason: &[u8]) -> bool {
+        let taken = if let Ok(mut g) = self.direct.write() {
+            g.take()
+        } else {
+            None
+        };
+        self.direct_notify.notify_waiters();
+        match taken {
+            Some(d) => {
+                d.conn.close(noq::VarInt::from_u32(0), reason);
+                d.endpoint.close(noq::VarInt::from_u32(0), reason);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// If the remote peer explicitly closed the QUIC connection at the application layer
     /// (e.g. Host "Force Disconnect" with code `0` or `CLOSE_CODE_UNAUTHORIZED`), returns
     /// `Some((error_code, reason_utf8))`. Transport timeouts and network drops return `None`.
