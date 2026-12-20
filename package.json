@@ -1,7 +1,7 @@
 {
   "name": "aetherdesk-monorepo",
   "private": true,
-  "version": "0.8.4",
+  "version": "0.8.5",
   "packageManager": "pnpm@11.22.0",
   "engines": {
     "node": ">=20.0.0",

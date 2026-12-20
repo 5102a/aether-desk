@@ -59,7 +59,7 @@
       "bytes": 1137
     },
     "packages/tokens/package.json": {
-      "sha256": "486f42c8ceeb49bbf0c93d1809a13641873196f91c63f205f4dd06b995b74373",
+      "sha256": "d94ab052fba453b5958f05429e9cd409651d99984bc696432fe2a61bf85d4455",
       "bytes": 448
     },
     "packages/tokens/src/index.ts": {
@@ -71,7 +71,7 @@
       "bytes": 8976
     },
     "packages/ui-shared/package.json": {
-      "sha256": "a07631983afe85c1885c20f1841cf0606ceaa8a063b8ff0b3759abe8e592b235",
+      "sha256": "60dab2e910e6acb2f65a6050f545fe172bc44f879fb1f024ffcfb3e2373c4bd9",
       "bytes": 589
     },
     "packages/ui-shared/src/index.ts": {

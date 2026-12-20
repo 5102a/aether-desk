@@ -768,6 +768,18 @@ internal interface UniffiCallbackInterfaceMobileAgentHostCallbackMethod0 : com.s
 internal interface UniffiCallbackInterfaceMobileAgentHostCallbackMethod1 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`agentId`: RustBuffer.ByValue,`jsonrpcBody`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceMobileAgentHostCallbackV2Method0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`running`: Byte,`endpointId`: RustBuffer.ByValue,`localAddrs`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceMobileAgentHostCallbackV2Method1 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`ctx`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceMobileAgentHostCallbackV2Method2 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`challenge`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceMobileAgentHostCallbackV2Method3 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`requestId`: RustBuffer.ByValue,`taskId`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceMobileAgentStreamCallbackMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`dataJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
@@ -917,6 +929,34 @@ internal open class UniffiVTableCallbackInterfaceMobileAgentHostCallback(
     }
 
 }
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "onStatus", "onAgentRpcV2", "onApprovalRequired", "onCancelRpc")
+internal open class UniffiVTableCallbackInterfaceMobileAgentHostCallbackV2(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `onStatus`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method0? = null,
+    @JvmField internal var `onAgentRpcV2`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method1? = null,
+    @JvmField internal var `onApprovalRequired`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method2? = null,
+    @JvmField internal var `onCancelRpc`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method3? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `onStatus`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method0? = null,
+        `onAgentRpcV2`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method1? = null,
+        `onApprovalRequired`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method2? = null,
+        `onCancelRpc`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method3? = null,
+    ): UniffiVTableCallbackInterfaceMobileAgentHostCallbackV2(`uniffiFree`,`uniffiClone`,`onStatus`,`onAgentRpcV2`,`onApprovalRequired`,`onCancelRpc`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceMobileAgentHostCallbackV2) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `onStatus` = other.`onStatus`
+        `onAgentRpcV2` = other.`onAgentRpcV2`
+        `onApprovalRequired` = other.`onApprovalRequired`
+        `onCancelRpc` = other.`onCancelRpc`
+    }
+
+}
 @Structure.FieldOrder("uniffiFree", "uniffiClone", "onEvent", "onEnd", "onError")
 internal open class UniffiVTableCallbackInterfaceMobileAgentStreamCallback(
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
@@ -985,6 +1025,12 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_func_virtual_shortcut_hid_sequence(
     ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_func_hitl_approval_ttl_ms(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_func_hitl_error_code_name(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_func_hitl_grant_ttl_ms(
+    ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_build_pair_uri(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_build_share_uri(
@@ -992,6 +1038,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_call_remote_agent_rpc(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_call_remote_agent_rpc_stream(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_call_remote_agent_rpc_v2(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_connect_tunnel(
     ): Int
@@ -1003,13 +1051,19 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_query_remote_agent_catalog(
     ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_query_remote_approval_status(
+    ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_send_power_action(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_send_remote_approval_decision(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_set_device_name(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_short_local_id(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_start_agent_hub_host(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_start_agent_hub_host_v2(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_start_host(
     ): Int
@@ -1032,6 +1086,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_call_agent_rpc(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_call_agent_rpc_stream(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_call_agent_rpc_v2(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_disconnect(
     ): Int
@@ -1063,9 +1119,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_query_agent_catalog(
     ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_query_approval_status(
+    ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_remove_forward(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_run_exec(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_send_approval_decision(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileviewersession_disconnect(
     ): Int
@@ -1095,9 +1155,19 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileviewersession_update_quality(
     ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_audit_log_path(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_audit_tail_anchor(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_cancel_approval_by_task(
+    ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_endpoint_id(
     ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_list_pending_approvals(
+    ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_local_addrs(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_query_approval_status(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_register_agent(
     ): Int
@@ -1105,7 +1175,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_stop(
     ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_submit_approval_decision(
+    ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_unregister_agent(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_verify_audit_chain(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_constructor_aethermobilecore_new(
     ): Int
@@ -1149,6 +1223,14 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallback_on_agent_rpc(
     ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallbackv2_on_status(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallbackv2_on_agent_rpc_v2(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallbackv2_on_approval_required(
+    ): Int
+    external fun uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallbackv2_on_cancel_rpc(
+    ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileagentstreamcallback_on_event(
     ): Int
     external fun uniffi_aether_mobile_ffi_checksum_method_mobileagentstreamcallback_on_end(
@@ -1173,6 +1255,7 @@ internal object UniffiLib {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "aether_mobile_ffi"))
         uniffiEnsureInitialized()
         uniffiCallbackInterfaceMobileAgentHostCallback.register(this)
+        uniffiCallbackInterfaceMobileAgentHostCallbackV2.register(this)
         uniffiCallbackInterfaceMobileAgentStreamCallback.register(this)
         uniffiCallbackInterfaceMobileHostCallback.register(this)
         uniffiCallbackInterfaceMobilePtyCallback.register(this)
@@ -1196,6 +1279,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_call_remote_agent_rpc_stream(`ptr`: Long,`hostId`: RustBuffer.ByValue,`directAddr`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`jsonrpcBody`: RustBuffer.ByValue,`callerAgent`: RustBuffer.ByValue,`callback`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_call_remote_agent_rpc_v2(`ptr`: Long,`hostId`: RustBuffer.ByValue,`directAddr`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`jsonrpcBody`: RustBuffer.ByValue,`callerAgent`: RustBuffer.ByValue,`traceId`: RustBuffer.ByValue,`requestId`: RustBuffer.ByValue,`hopCount`: Byte,`approvalTicket`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_connect_tunnel(`ptr`: Long,`hostId`: RustBuffer.ByValue,`directAddr`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_connect_viewer(`ptr`: Long,`hostId`: RustBuffer.ByValue,`directAddr`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`qualityPreset`: RustBuffer.ByValue,`targetFps`: Short,`viewOnly`: Byte,`callback`: Long,uniffi_out_err: Pointer, 
@@ -1206,7 +1291,11 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_query_remote_agent_catalog(`ptr`: Long,`hostId`: RustBuffer.ByValue,`directAddr`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`skillFilter`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_query_remote_approval_status(`ptr`: Long,`hostId`: RustBuffer.ByValue,`directAddr`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`challengeId`: RustBuffer.ByValue,`requestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_send_power_action(`ptr`: Long,`hostId`: RustBuffer.ByValue,`directAddr`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`action`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_send_remote_approval_decision(`ptr`: Long,`hostId`: RustBuffer.ByValue,`directAddr`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`decision`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_set_device_name(`ptr`: Long,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1214,13 +1303,15 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_start_agent_hub_host(`ptr`: Long,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`allowedPeerIds`: RustBuffer.ByValue,`agents`: RustBuffer.ByValue,`callback`: Long,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_start_agent_hub_host_v2(`ptr`: Long,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`allowedPeerIds`: RustBuffer.ByValue,`agents`: RustBuffer.ByValue,`auditLogPath`: RustBuffer.ByValue,`callback`: Long,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_aether_mobile_ffi_fn_method_aethermobilecore_start_host(`ptr`: Long,`screenWidth`: Int,`screenHeight`: Int,`relayUrl`: RustBuffer.ByValue,`relayToken`: RustBuffer.ByValue,`allowedPeerIds`: RustBuffer.ByValue,`callback`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_aether_mobile_ffi_fn_clone_mobilehostsession(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_aether_mobile_ffi_fn_free_mobilehostsession(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_aether_mobile_ffi_fn_method_mobilehostsession_direct_addrs(`ptr`: Long,uniffi_out_err: Pointer,
+    external fun uniffi_aether_mobile_ffi_fn_method_mobilehostsession_direct_addrs(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobilehostsession_disconnect_peer(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1244,6 +1335,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_call_agent_rpc_stream(`ptr`: Long,`agentId`: RustBuffer.ByValue,`jsonrpcBody`: RustBuffer.ByValue,`callerAgent`: RustBuffer.ByValue,`traceId`: RustBuffer.ByValue,`hopCount`: Byte,`callback`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_call_agent_rpc_v2(`ptr`: Long,`agentId`: RustBuffer.ByValue,`jsonrpcBody`: RustBuffer.ByValue,`callerAgent`: RustBuffer.ByValue,`traceId`: RustBuffer.ByValue,`requestId`: RustBuffer.ByValue,`hopCount`: Byte,`approvalTicket`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_disconnect(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_fs_list(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1274,9 +1367,13 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_query_agent_catalog(`ptr`: Long,`skillFilter`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_query_approval_status(`ptr`: Long,`challengeId`: RustBuffer.ByValue,`requestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_remove_forward(`ptr`: Long,`ruleId`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_run_exec(`ptr`: Long,`command`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_send_approval_decision(`ptr`: Long,`decision`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_clone_mobileviewersession(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1314,9 +1411,19 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_aether_mobile_ffi_fn_free_mobileagenthostsession(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_audit_log_path(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_audit_tail_anchor(`ptr`: Long,`traceId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_cancel_approval_by_task(`ptr`: Long,`taskId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_endpoint_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_list_pending_approvals(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_local_addrs(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_query_approval_status(`ptr`: Long,`challengeId`: RustBuffer.ByValue,`requestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_register_agent(`ptr`: Long,`spec`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
@@ -1324,8 +1431,12 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_stop(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_submit_approval_decision(`ptr`: Long,`decision`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_unregister_agent(`ptr`: Long,`agentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_verify_audit_chain(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aether_mobile_ffi_fn_init_callback_vtable_mobilehostcallback(`vtable`: UniffiVTableCallbackInterfaceMobileHostCallback,
     ): Unit
     external fun uniffi_aether_mobile_ffi_fn_init_callback_vtable_mobileptycallback(`vtable`: UniffiVTableCallbackInterfaceMobilePtyCallback,
@@ -1335,6 +1446,8 @@ internal object UniffiLib {
     external fun uniffi_aether_mobile_ffi_fn_init_callback_vtable_mobileviewercallback(`vtable`: UniffiVTableCallbackInterfaceMobileViewerCallback,
     ): Unit
     external fun uniffi_aether_mobile_ffi_fn_init_callback_vtable_mobileagenthostcallback(`vtable`: UniffiVTableCallbackInterfaceMobileAgentHostCallback,
+    ): Unit
+    external fun uniffi_aether_mobile_ffi_fn_init_callback_vtable_mobileagenthostcallbackv2(`vtable`: UniffiVTableCallbackInterfaceMobileAgentHostCallbackV2,
     ): Unit
     external fun uniffi_aether_mobile_ffi_fn_init_callback_vtable_mobileagentstreamcallback(`vtable`: UniffiVTableCallbackInterfaceMobileAgentStreamCallback,
     ): Unit
@@ -1356,6 +1469,12 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_aether_mobile_ffi_fn_func_virtual_shortcut_hid_sequence(`shortcutName`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_func_hitl_approval_ttl_ms(`riskTier`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_func_hitl_error_code_name(`code`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aether_mobile_ffi_fn_func_hitl_grant_ttl_ms(uniffi_out_err: Pointer, 
+    ): Long
     external fun ffi_aether_mobile_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun ffi_aether_mobile_ffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: Pointer, 
@@ -1502,6 +1621,15 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aether_mobile_ffi_checksum_func_virtual_shortcut_hid_sequence() and 0xFFFF) != 21824) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_func_hitl_approval_ttl_ms() and 0xFFFF) != 63286) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_func_hitl_error_code_name() and 0xFFFF) != 57039) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_func_hitl_grant_ttl_ms() and 0xFFFF) != 62473) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_build_pair_uri() and 0xFFFF) != 17707) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1512,6 +1640,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_call_remote_agent_rpc_stream() and 0xFFFF) != 41008) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_call_remote_agent_rpc_v2() and 0xFFFF) != 23977) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_connect_tunnel() and 0xFFFF) != 9430) {
@@ -1529,7 +1660,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_query_remote_agent_catalog() and 0xFFFF) != 10703) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_query_remote_approval_status() and 0xFFFF) != 23217) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_send_power_action() and 0xFFFF) != 4906) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_send_remote_approval_decision() and 0xFFFF) != 24207) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_set_device_name() and 0xFFFF) != 21298) {
@@ -1539,6 +1676,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_start_agent_hub_host() and 0xFFFF) != 43232) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_start_agent_hub_host_v2() and 0xFFFF) != 37833) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_aethermobilecore_start_host() and 0xFFFF) != 43074) {
@@ -1572,6 +1712,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_call_agent_rpc_stream() and 0xFFFF) != 42854) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_call_agent_rpc_v2() and 0xFFFF) != 51651) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_disconnect() and 0xFFFF) != 2386) {
@@ -1619,10 +1762,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_query_agent_catalog() and 0xFFFF) != 60196) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_query_approval_status() and 0xFFFF) != 58998) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_remove_forward() and 0xFFFF) != 10839) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_run_exec() and 0xFFFF) != 10476) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobiletunnelsession_send_approval_decision() and 0xFFFF) != 40654) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileviewersession_disconnect() and 0xFFFF) != 2612) {
@@ -1667,10 +1816,25 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileviewersession_update_quality() and 0xFFFF) != 4815) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_audit_log_path() and 0xFFFF) != 11128) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_audit_tail_anchor() and 0xFFFF) != 26657) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_cancel_approval_by_task() and 0xFFFF) != 14174) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_endpoint_id() and 0xFFFF) != 55017) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_list_pending_approvals() and 0xFFFF) != 56675) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_local_addrs() and 0xFFFF) != 24560) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_query_approval_status() and 0xFFFF) != 17674) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_register_agent() and 0xFFFF) != 31282) {
@@ -1682,7 +1846,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_stop() and 0xFFFF) != 4536) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_submit_approval_decision() and 0xFFFF) != 5290) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_unregister_agent() and 0xFFFF) != 48127) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostsession_verify_audit_chain() and 0xFFFF) != 11271) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_constructor_aethermobilecore_new() and 0xFFFF) != 52637) {
@@ -1746,6 +1916,18 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallback_on_agent_rpc() and 0xFFFF) != 52242) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallbackv2_on_status() and 0xFFFF) != 58196) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallbackv2_on_agent_rpc_v2() and 0xFFFF) != 41669) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallbackv2_on_approval_required() and 0xFFFF) != 50913) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagenthostcallbackv2_on_cancel_rpc() and 0xFFFF) != 44100) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aether_mobile_ffi_checksum_method_mobileagentstreamcallback_on_event() and 0xFFFF) != 8366) {
@@ -2094,6 +2276,29 @@ public object FfiConverterULong: FfiConverter<ULong, Long> {
 /**
  * @suppress
  */
+public object FfiConverterLong: FfiConverter<Long, Long> {
+    override fun lift(value: Long): Long {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Long {
+        return buf.getLong()
+    }
+
+    override fun lower(value: Long): Long {
+        return value
+    }
+
+    override fun allocationSize(value: Long) = 8UL
+
+    override fun write(value: Long, buf: ByteBuffer) {
+        buf.putLong(value)
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterFloat: FfiConverter<Float, Float> {
     override fun lift(value: Float): Float {
         return value
@@ -2326,6 +2531,11 @@ public interface AetherMobileCoreInterface {
     fun `callRemoteAgentRpcStream`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `agentId`: kotlin.String, `jsonrpcBody`: kotlin.String, `callerAgent`: kotlin.String?, `callback`: MobileAgentStreamCallback)
     
     /**
+     * Invoke a HITL v2 Agent RPC (`TunnelStreamKind::ApprovalRequest`, `0x1B`) on a remote peer.
+     */
+    fun `callRemoteAgentRpcV2`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `agentId`: kotlin.String, `jsonrpcBody`: kotlin.String, `callerAgent`: kotlin.String?, `traceId`: kotlin.String?, `requestId`: kotlin.String?, `hopCount`: kotlin.UByte, `approvalTicket`: MobileApprovalTicket?): MobileAgentRpcResponseV2
+    
+    /**
      * Connect a multiplexed headless Tunnel session (`ALPN_AETHER_TUNNEL_V1`) for multi-PTY remote
      * terminals, multi-port-forwarding, and remote file management.
      */
@@ -2351,10 +2561,20 @@ public interface AetherMobileCoreInterface {
     fun `queryRemoteAgentCatalog`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `skillFilter`: kotlin.String?): MobileAgentCatalog
     
     /**
+     * Query approval challenge status (and owner's approved ticket) over `0x1D ApprovalStatus`.
+     */
+    fun `queryRemoteApprovalStatus`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `challengeId`: kotlin.String, `requestId`: kotlin.String): MobileApprovalStatusEvent
+    
+    /**
      * Send a one-shot remote power command (`restart` / `shutdown` / `sleep` / `lock`) to an
      * online Host over lightweight `ALPN_AETHER_TUNNEL_V1` without opening the remote desktop.
      */
     fun `sendPowerAction`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `action`: kotlin.String): kotlin.String
+    
+    /**
+     * Submit a remote approval decision (`deny`/`cancel` only) over `0x1C ApprovalDecision`.
+     */
+    fun `sendRemoteApprovalDecision`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `decision`: MobileApprovalDecision): MobileApprovalStatusEvent
     
     fun `setDeviceName`(`name`: kotlin.String)
     
@@ -2364,6 +2584,13 @@ public interface AetherMobileCoreInterface {
      * Expose one or more local mobile/XR agents as an authorized AetherDesk A2A Hub peer over QUIC.
      */
     fun `startAgentHubHost`(`relayUrl`: kotlin.String, `relayToken`: kotlin.String, `allowedPeerIds`: List<kotlin.String>, `agents`: List<MobileLocalAgentSpec>, `callback`: MobileAgentHostCallback): MobileAgentHostSession
+    
+    /**
+     * Expose local mobile/XR agents as a HITL v2 A2A Hub peer with chained audit logging.
+     * When `audit_log_path` is `None`, defaults to `<data_dir>/audit/audit.jsonl`.
+     * Passing an empty string disables the sink so T2/T3 operations fail closed (`-32008`).
+     */
+    fun `startAgentHubHostV2`(`relayUrl`: kotlin.String, `relayToken`: kotlin.String, `allowedPeerIds`: List<kotlin.String>, `agents`: List<MobileLocalAgentSpec>, `auditLogPath`: kotlin.String?, `callback`: MobileAgentHostCallbackV2): MobileAgentHostSession
     
     /**
      * Start Mobile Host service so authorized Windows / macOS / Linux desktops can control this
@@ -2573,6 +2800,34 @@ open class AetherMobileCore: Disposable, AutoCloseable, AetherMobileCoreInterfac
 
     
     /**
+     * Invoke a HITL v2 Agent RPC (`TunnelStreamKind::ApprovalRequest`, `0x1B`) on a remote peer.
+     */
+    @Throws(MobileException::class)override fun `callRemoteAgentRpcV2`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `agentId`: kotlin.String, `jsonrpcBody`: kotlin.String, `callerAgent`: kotlin.String?, `traceId`: kotlin.String?, `requestId`: kotlin.String?, `hopCount`: kotlin.UByte, `approvalTicket`: MobileApprovalTicket?): MobileAgentRpcResponseV2 {
+            return FfiConverterTypeMobileAgentRpcResponseV2.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_aethermobilecore_call_remote_agent_rpc_v2(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`directAddr`),
+        FfiConverterString.lower(`relayUrl`),
+        FfiConverterString.lower(`relayToken`),
+        FfiConverterString.lower(`agentId`),
+        FfiConverterString.lower(`jsonrpcBody`),
+        FfiConverterOptionalString.lower(`callerAgent`),
+        FfiConverterOptionalString.lower(`traceId`),
+        FfiConverterOptionalString.lower(`requestId`),
+        FfiConverterUByte.lower(`hopCount`),
+        FfiConverterOptionalTypeMobileApprovalTicket.lower(`approvalTicket`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Connect a multiplexed headless Tunnel session (`ALPN_AETHER_TUNNEL_V1`) for multi-PTY remote
      * terminals, multi-port-forwarding, and remote file management.
      */
@@ -2677,6 +2932,29 @@ open class AetherMobileCore: Disposable, AutoCloseable, AetherMobileCoreInterfac
 
     
     /**
+     * Query approval challenge status (and owner's approved ticket) over `0x1D ApprovalStatus`.
+     */
+    @Throws(MobileException::class)override fun `queryRemoteApprovalStatus`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `challengeId`: kotlin.String, `requestId`: kotlin.String): MobileApprovalStatusEvent {
+            return FfiConverterTypeMobileApprovalStatusEvent.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_aethermobilecore_query_remote_approval_status(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`directAddr`),
+        FfiConverterString.lower(`relayUrl`),
+        FfiConverterString.lower(`relayToken`),
+        FfiConverterString.lower(`challengeId`),
+        FfiConverterString.lower(`requestId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Send a one-shot remote power command (`restart` / `shutdown` / `sleep` / `lock`) to an
      * online Host over lightweight `ALPN_AETHER_TUNNEL_V1` without opening the remote desktop.
      */
@@ -2692,6 +2970,28 @@ open class AetherMobileCore: Disposable, AutoCloseable, AetherMobileCoreInterfac
         FfiConverterString.lower(`relayUrl`),
         FfiConverterString.lower(`relayToken`),
         FfiConverterString.lower(`action`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Submit a remote approval decision (`deny`/`cancel` only) over `0x1C ApprovalDecision`.
+     */
+    @Throws(MobileException::class)override fun `sendRemoteApprovalDecision`(`hostId`: kotlin.String, `directAddr`: kotlin.String, `relayUrl`: kotlin.String, `relayToken`: kotlin.String, `decision`: MobileApprovalDecision): MobileApprovalStatusEvent {
+            return FfiConverterTypeMobileApprovalStatusEvent.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_aethermobilecore_send_remote_approval_decision(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`directAddr`),
+        FfiConverterString.lower(`relayUrl`),
+        FfiConverterString.lower(`relayToken`),
+        FfiConverterTypeMobileApprovalDecision.lower(`decision`),_status)
 }
     }
     )
@@ -2740,6 +3040,31 @@ open class AetherMobileCore: Disposable, AutoCloseable, AetherMobileCoreInterfac
         FfiConverterSequenceString.lower(`allowedPeerIds`),
         FfiConverterSequenceTypeMobileLocalAgentSpec.lower(`agents`),
         FfiConverterTypeMobileAgentHostCallback.lower(`callback`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Expose local mobile/XR agents as a HITL v2 A2A Hub peer with chained audit logging.
+     * When `audit_log_path` is `None`, defaults to `<data_dir>/audit/audit.jsonl`.
+     * Passing an empty string disables the sink so T2/T3 operations fail closed (`-32008`).
+     */
+    @Throws(MobileException::class)override fun `startAgentHubHostV2`(`relayUrl`: kotlin.String, `relayToken`: kotlin.String, `allowedPeerIds`: List<kotlin.String>, `agents`: List<MobileLocalAgentSpec>, `auditLogPath`: kotlin.String?, `callback`: MobileAgentHostCallbackV2): MobileAgentHostSession {
+            return FfiConverterTypeMobileAgentHostSession.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_aethermobilecore_start_agent_hub_host_v2(
+        it,
+        
+        FfiConverterString.lower(`relayUrl`),
+        FfiConverterString.lower(`relayToken`),
+        FfiConverterSequenceString.lower(`allowedPeerIds`),
+        FfiConverterSequenceTypeMobileLocalAgentSpec.lower(`agents`),
+        FfiConverterOptionalString.lower(`auditLogPath`),
+        FfiConverterTypeMobileAgentHostCallbackV2.lower(`callback`),_status)
 }
     }
     )
@@ -2906,9 +3231,35 @@ public object FfiConverterTypeAetherMobileCore: FfiConverter<AetherMobileCore, L
 
 public interface MobileAgentHostSessionInterface {
     
+    /**
+     * Path of the active chained JSONL audit log, or `None` when configured without an audit sink.
+     */
+    fun `auditLogPath`(): kotlin.String?
+    
+    /**
+     * Return the minimal cross-peer audit chain tail anchor (`trace_id` + chain tail hash only).
+     */
+    fun `auditTailAnchor`(`traceId`: kotlin.String): MobileAuditChainAnchor?
+    
+    /**
+     * Cancel any pending approval challenge or unconsumed ticket associated with `task_id`.
+     * Dispatches `on_cancel_rpc` on the `aether-mobile-rt` blocking pool when configured.
+     */
+    fun `cancelApprovalByTask`(`taskId`: kotlin.String): MobileApprovalStatusEvent?
+    
     fun `endpointId`(): kotlin.String
     
+    /**
+     * Snapshot pending HITL approval challenges in strict FIFO order.
+     */
+    fun `listPendingApprovals`(): List<MobileApprovalChallenge>
+    
     fun `localAddrs`(): List<kotlin.String>
+    
+    /**
+     * Query the current status (and issued one-time ticket once approved) of a local challenge.
+     */
+    fun `queryApprovalStatus`(`challengeId`: kotlin.String, `requestId`: kotlin.String): MobileApprovalStatusEvent
     
     fun `registerAgent`(`spec`: MobileLocalAgentSpec): kotlin.Boolean
     
@@ -2920,7 +3271,18 @@ public interface MobileAgentHostSessionInterface {
     
     fun `stop`()
     
+    /**
+     * Submit a trusted local human approval decision (`approve_once`, `deny`, or `cancel`).
+     * Enforces T1/T2/T3 TTL, FIFO ordering, physical confirmation for T2/T3, and fail-closed audit.
+     */
+    fun `submitApprovalDecision`(`decision`: MobileApprovalDecision): MobileApprovalStatusEvent
+    
     fun `unregisterAgent`(`agentId`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Verify integrity of the persisted SHA-256 audit hash chain across retained shards.
+     */
+    fun `verifyAuditChain`(): MobileAuditVerifyResult
     
     companion object
 }
@@ -3031,11 +3393,78 @@ open class MobileAgentHostSession: Disposable, AutoCloseable, MobileAgentHostSes
         }
     }
 
+    
+    /**
+     * Path of the active chained JSONL audit log, or `None` when configured without an audit sink.
+     */override fun `auditLogPath`(): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_audit_log_path(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Return the minimal cross-peer audit chain tail anchor (`trace_id` + chain tail hash only).
+     */override fun `auditTailAnchor`(`traceId`: kotlin.String): MobileAuditChainAnchor? {
+            return FfiConverterOptionalTypeMobileAuditChainAnchor.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_audit_tail_anchor(
+        it,
+        
+        FfiConverterString.lower(`traceId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Cancel any pending approval challenge or unconsumed ticket associated with `task_id`.
+     * Dispatches `on_cancel_rpc` on the `aether-mobile-rt` blocking pool when configured.
+     */override fun `cancelApprovalByTask`(`taskId`: kotlin.String): MobileApprovalStatusEvent? {
+            return FfiConverterOptionalTypeMobileApprovalStatusEvent.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_cancel_approval_by_task(
+        it,
+        
+        FfiConverterString.lower(`taskId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `endpointId`(): kotlin.String {
             return FfiConverterString.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_endpoint_id(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Snapshot pending HITL approval challenges in strict FIFO order.
+     */override fun `listPendingApprovals`(): List<MobileApprovalChallenge> {
+            return FfiConverterSequenceTypeMobileApprovalChallenge.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_list_pending_approvals(
         it,
         _status)
 }
@@ -3051,6 +3480,24 @@ open class MobileAgentHostSession: Disposable, AutoCloseable, MobileAgentHostSes
     UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_local_addrs(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Query the current status (and issued one-time ticket once approved) of a local challenge.
+     */override fun `queryApprovalStatus`(`challengeId`: kotlin.String, `requestId`: kotlin.String): MobileApprovalStatusEvent {
+            return FfiConverterTypeMobileApprovalStatusEvent.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_query_approval_status(
+        it,
+        
+        FfiConverterString.lower(`challengeId`),
+        FfiConverterString.lower(`requestId`),_status)
 }
     }
     )
@@ -3100,6 +3547,24 @@ open class MobileAgentHostSession: Disposable, AutoCloseable, MobileAgentHostSes
     
     
 
+    
+    /**
+     * Submit a trusted local human approval decision (`approve_once`, `deny`, or `cancel`).
+     * Enforces T1/T2/T3 TTL, FIFO ordering, physical confirmation for T2/T3, and fail-closed audit.
+     */override fun `submitApprovalDecision`(`decision`: MobileApprovalDecision): MobileApprovalStatusEvent {
+            return FfiConverterTypeMobileApprovalStatusEvent.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_submit_approval_decision(
+        it,
+        
+        FfiConverterTypeMobileApprovalDecision.lower(`decision`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `unregisterAgent`(`agentId`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithHandle {
@@ -3108,6 +3573,23 @@ open class MobileAgentHostSession: Disposable, AutoCloseable, MobileAgentHostSes
         it,
         
         FfiConverterString.lower(`agentId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Verify integrity of the persisted SHA-256 audit hash chain across retained shards.
+     */
+    @Throws(MobileException::class)override fun `verifyAuditChain`(): MobileAuditVerifyResult {
+            return FfiConverterTypeMobileAuditVerifyResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobileagenthostsession_verify_audit_chain(
+        it,
+        _status)
 }
     }
     )
@@ -3254,7 +3736,7 @@ public interface MobileHostSessionInterface {
      * Snapshot of the live transport's direct socket addresses, empty before bind or after stop.
      */
     fun `directAddrs`(): List<kotlin.String>
-
+    
     /**
      * Immediately kick/disconnect the currently connected PC controller while keeping Host listening.
      */
@@ -3398,9 +3880,9 @@ open class MobileHostSession: Disposable, AutoCloseable, MobileHostSessionInterf
     }
     )
     }
+    
 
-
-
+    
     /**
      * Immediately kick/disconnect the currently connected PC controller while keeping Host listening.
      */override fun `disconnectPeer`()
@@ -3626,6 +4108,8 @@ public interface MobileTunnelSessionInterface {
     
     fun `callAgentRpcStream`(`agentId`: kotlin.String, `jsonrpcBody`: kotlin.String, `callerAgent`: kotlin.String?, `traceId`: kotlin.String?, `hopCount`: kotlin.UByte, `callback`: MobileAgentStreamCallback)
     
+    fun `callAgentRpcV2`(`agentId`: kotlin.String, `jsonrpcBody`: kotlin.String, `callerAgent`: kotlin.String?, `traceId`: kotlin.String?, `requestId`: kotlin.String?, `hopCount`: kotlin.UByte, `approvalTicket`: MobileApprovalTicket?): MobileAgentRpcResponseV2
+    
     fun `disconnect`()
     
     fun `fsList`(`path`: kotlin.String): MobileFsListResult
@@ -3659,9 +4143,13 @@ public interface MobileTunnelSessionInterface {
     
     fun `queryAgentCatalog`(`skillFilter`: kotlin.String?): MobileAgentCatalog
     
+    fun `queryApprovalStatus`(`challengeId`: kotlin.String, `requestId`: kotlin.String): MobileApprovalStatusEvent
+    
     fun `removeForward`(`ruleId`: kotlin.ULong)
     
     fun `runExec`(`command`: kotlin.String, `cwd`: kotlin.String?): kotlin.String
+    
+    fun `sendApprovalDecision`(`decision`: MobileApprovalDecision): MobileApprovalStatusEvent
     
     companion object
 }
@@ -3850,6 +4338,27 @@ open class MobileTunnelSession: Disposable, AutoCloseable, MobileTunnelSessionIn
 }
     }
     
+    
+
+    
+    @Throws(MobileException::class)override fun `callAgentRpcV2`(`agentId`: kotlin.String, `jsonrpcBody`: kotlin.String, `callerAgent`: kotlin.String?, `traceId`: kotlin.String?, `requestId`: kotlin.String?, `hopCount`: kotlin.UByte, `approvalTicket`: MobileApprovalTicket?): MobileAgentRpcResponseV2 {
+            return FfiConverterTypeMobileAgentRpcResponseV2.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_call_agent_rpc_v2(
+        it,
+        
+        FfiConverterString.lower(`agentId`),
+        FfiConverterString.lower(`jsonrpcBody`),
+        FfiConverterOptionalString.lower(`callerAgent`),
+        FfiConverterOptionalString.lower(`traceId`),
+        FfiConverterOptionalString.lower(`requestId`),
+        FfiConverterUByte.lower(`hopCount`),
+        FfiConverterOptionalTypeMobileApprovalTicket.lower(`approvalTicket`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `disconnect`()
@@ -4079,6 +4588,22 @@ open class MobileTunnelSession: Disposable, AutoCloseable, MobileTunnelSessionIn
     }
     
 
+    
+    @Throws(MobileException::class)override fun `queryApprovalStatus`(`challengeId`: kotlin.String, `requestId`: kotlin.String): MobileApprovalStatusEvent {
+            return FfiConverterTypeMobileApprovalStatusEvent.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_query_approval_status(
+        it,
+        
+        FfiConverterString.lower(`challengeId`),
+        FfiConverterString.lower(`requestId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `removeForward`(`ruleId`: kotlin.ULong)
         = 
     callWithHandle {
@@ -4102,6 +4627,21 @@ open class MobileTunnelSession: Disposable, AutoCloseable, MobileTunnelSessionIn
         
         FfiConverterString.lower(`command`),
         FfiConverterOptionalString.lower(`cwd`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileException::class)override fun `sendApprovalDecision`(`decision`: MobileApprovalDecision): MobileApprovalStatusEvent {
+            return FfiConverterTypeMobileApprovalStatusEvent.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_method_mobiletunnelsession_send_approval_decision(
+        it,
+        
+        FfiConverterTypeMobileApprovalDecision.lower(`decision`),_status)
 }
     }
     )
@@ -4768,6 +5308,89 @@ public object FfiConverterTypeMobileAgentCatalog: FfiConverterRustBuffer<MobileA
 
 
 
+data class MobileAgentRpcContextV2 (
+    var `requestId`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `jsonrpcBody`: kotlin.String
+    , 
+    var `callerPeer`: kotlin.String
+    , 
+    var `callerAgent`: kotlin.String?
+    , 
+    var `callerKind`: kotlin.String
+    , 
+    var `traceId`: kotlin.String
+    , 
+    var `hopCount`: kotlin.UByte
+    , 
+    var `riskTier`: kotlin.String
+    , 
+    var `canonicalArgsSha256`: kotlin.String
+    , 
+    var `auditAnchorHash`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileAgentRpcContextV2: FfiConverterRustBuffer<MobileAgentRpcContextV2> {
+    override fun read(buf: ByteBuffer): MobileAgentRpcContextV2 {
+        return MobileAgentRpcContextV2(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileAgentRpcContextV2) = (
+            FfiConverterString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`jsonrpcBody`) +
+            FfiConverterString.allocationSize(value.`callerPeer`) +
+            FfiConverterOptionalString.allocationSize(value.`callerAgent`) +
+            FfiConverterString.allocationSize(value.`callerKind`) +
+            FfiConverterString.allocationSize(value.`traceId`) +
+            FfiConverterUByte.allocationSize(value.`hopCount`) +
+            FfiConverterString.allocationSize(value.`riskTier`) +
+            FfiConverterString.allocationSize(value.`canonicalArgsSha256`) +
+            FfiConverterOptionalString.allocationSize(value.`auditAnchorHash`)
+    )
+
+    override fun write(value: MobileAgentRpcContextV2, buf: ByteBuffer) {
+            FfiConverterString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`jsonrpcBody`, buf)
+            FfiConverterString.write(value.`callerPeer`, buf)
+            FfiConverterOptionalString.write(value.`callerAgent`, buf)
+            FfiConverterString.write(value.`callerKind`, buf)
+            FfiConverterString.write(value.`traceId`, buf)
+            FfiConverterUByte.write(value.`hopCount`, buf)
+            FfiConverterString.write(value.`riskTier`, buf)
+            FfiConverterString.write(value.`canonicalArgsSha256`, buf)
+            FfiConverterOptionalString.write(value.`auditAnchorHash`, buf)
+    }
+}
+
+
+
 data class MobileAgentRpcResponse (
     var `ok`: kotlin.Boolean
     , 
@@ -4805,6 +5428,522 @@ public object FfiConverterTypeMobileAgentRpcResponse: FfiConverterRustBuffer<Mob
     override fun write(value: MobileAgentRpcResponse, buf: ByteBuffer) {
             FfiConverterBoolean.write(value.`ok`, buf)
             FfiConverterString.write(value.`jsonrpcBody`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
+    }
+}
+
+
+
+data class MobileAgentRpcResponseV2 (
+    var `protocolVersion`: kotlin.UShort
+    , 
+    var `requestId`: kotlin.String
+    , 
+    var `traceId`: kotlin.String
+    , 
+    var `ok`: kotlin.Boolean
+    , 
+    var `jsonrpcBody`: kotlin.String
+    , 
+    var `errorCode`: kotlin.Long?
+    , 
+    var `error`: kotlin.String?
+    , 
+    var `challenge`: MobileApprovalChallenge?
+    , 
+    var `auditAnchorHash`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileAgentRpcResponseV2: FfiConverterRustBuffer<MobileAgentRpcResponseV2> {
+    override fun read(buf: ByteBuffer): MobileAgentRpcResponseV2 {
+        return MobileAgentRpcResponseV2(
+            FfiConverterUShort.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeMobileApprovalChallenge.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileAgentRpcResponseV2) = (
+            FfiConverterUShort.allocationSize(value.`protocolVersion`) +
+            FfiConverterString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`traceId`) +
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterString.allocationSize(value.`jsonrpcBody`) +
+            FfiConverterOptionalLong.allocationSize(value.`errorCode`) +
+            FfiConverterOptionalString.allocationSize(value.`error`) +
+            FfiConverterOptionalTypeMobileApprovalChallenge.allocationSize(value.`challenge`) +
+            FfiConverterOptionalString.allocationSize(value.`auditAnchorHash`)
+    )
+
+    override fun write(value: MobileAgentRpcResponseV2, buf: ByteBuffer) {
+            FfiConverterUShort.write(value.`protocolVersion`, buf)
+            FfiConverterString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`traceId`, buf)
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterString.write(value.`jsonrpcBody`, buf)
+            FfiConverterOptionalLong.write(value.`errorCode`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
+            FfiConverterOptionalTypeMobileApprovalChallenge.write(value.`challenge`, buf)
+            FfiConverterOptionalString.write(value.`auditAnchorHash`, buf)
+    }
+}
+
+
+
+data class MobileApprovalChallenge (
+    var `challengeId`: kotlin.String
+    , 
+    var `requestId`: kotlin.String
+    , 
+    var `taskId`: kotlin.String
+    , 
+    var `traceId`: kotlin.String
+    , 
+    var `deviceId`: kotlin.String
+    , 
+    var `callerPeer`: kotlin.String
+    , 
+    var `callerKind`: kotlin.String
+    , 
+    var `method`: kotlin.String
+    , 
+    var `riskTier`: kotlin.String
+    , 
+    var `canonicalArgsSha256`: kotlin.String
+    , 
+    var `argsPreview`: kotlin.String
+    , 
+    var `requiresPhysicalConfirm`: kotlin.Boolean
+    , 
+    var `issuedAtUnixMs`: kotlin.ULong
+    , 
+    var `expiresAtUnixMs`: kotlin.ULong
+    , 
+    var `state`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileApprovalChallenge: FfiConverterRustBuffer<MobileApprovalChallenge> {
+    override fun read(buf: ByteBuffer): MobileApprovalChallenge {
+        return MobileApprovalChallenge(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileApprovalChallenge) = (
+            FfiConverterString.allocationSize(value.`challengeId`) +
+            FfiConverterString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`taskId`) +
+            FfiConverterString.allocationSize(value.`traceId`) +
+            FfiConverterString.allocationSize(value.`deviceId`) +
+            FfiConverterString.allocationSize(value.`callerPeer`) +
+            FfiConverterString.allocationSize(value.`callerKind`) +
+            FfiConverterString.allocationSize(value.`method`) +
+            FfiConverterString.allocationSize(value.`riskTier`) +
+            FfiConverterString.allocationSize(value.`canonicalArgsSha256`) +
+            FfiConverterString.allocationSize(value.`argsPreview`) +
+            FfiConverterBoolean.allocationSize(value.`requiresPhysicalConfirm`) +
+            FfiConverterULong.allocationSize(value.`issuedAtUnixMs`) +
+            FfiConverterULong.allocationSize(value.`expiresAtUnixMs`) +
+            FfiConverterString.allocationSize(value.`state`)
+    )
+
+    override fun write(value: MobileApprovalChallenge, buf: ByteBuffer) {
+            FfiConverterString.write(value.`challengeId`, buf)
+            FfiConverterString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`taskId`, buf)
+            FfiConverterString.write(value.`traceId`, buf)
+            FfiConverterString.write(value.`deviceId`, buf)
+            FfiConverterString.write(value.`callerPeer`, buf)
+            FfiConverterString.write(value.`callerKind`, buf)
+            FfiConverterString.write(value.`method`, buf)
+            FfiConverterString.write(value.`riskTier`, buf)
+            FfiConverterString.write(value.`canonicalArgsSha256`, buf)
+            FfiConverterString.write(value.`argsPreview`, buf)
+            FfiConverterBoolean.write(value.`requiresPhysicalConfirm`, buf)
+            FfiConverterULong.write(value.`issuedAtUnixMs`, buf)
+            FfiConverterULong.write(value.`expiresAtUnixMs`, buf)
+            FfiConverterString.write(value.`state`, buf)
+    }
+}
+
+
+
+data class MobileApprovalDecision (
+    var `challengeId`: kotlin.String
+    , 
+    var `requestId`: kotlin.String
+    , 
+    var `mode`: kotlin.String
+    , 
+    var `channel`: kotlin.String
+    , 
+    var `approverId`: kotlin.String
+    , 
+    var `decidedAtUnixMs`: kotlin.ULong
+    , 
+    var `reason`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileApprovalDecision: FfiConverterRustBuffer<MobileApprovalDecision> {
+    override fun read(buf: ByteBuffer): MobileApprovalDecision {
+        return MobileApprovalDecision(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileApprovalDecision) = (
+            FfiConverterString.allocationSize(value.`challengeId`) +
+            FfiConverterString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`mode`) +
+            FfiConverterString.allocationSize(value.`channel`) +
+            FfiConverterString.allocationSize(value.`approverId`) +
+            FfiConverterULong.allocationSize(value.`decidedAtUnixMs`) +
+            FfiConverterOptionalString.allocationSize(value.`reason`)
+    )
+
+    override fun write(value: MobileApprovalDecision, buf: ByteBuffer) {
+            FfiConverterString.write(value.`challengeId`, buf)
+            FfiConverterString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`mode`, buf)
+            FfiConverterString.write(value.`channel`, buf)
+            FfiConverterString.write(value.`approverId`, buf)
+            FfiConverterULong.write(value.`decidedAtUnixMs`, buf)
+            FfiConverterOptionalString.write(value.`reason`, buf)
+    }
+}
+
+
+
+data class MobileApprovalStatusEvent (
+    var `challengeId`: kotlin.String
+    , 
+    var `requestId`: kotlin.String
+    , 
+    var `taskId`: kotlin.String
+    , 
+    var `traceId`: kotlin.String
+    , 
+    var `state`: kotlin.String
+    , 
+    var `ticket`: MobileApprovalTicket?
+    , 
+    var `errorCode`: kotlin.Long?
+    , 
+    var `message`: kotlin.String?
+    , 
+    var `updatedAtUnixMs`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileApprovalStatusEvent: FfiConverterRustBuffer<MobileApprovalStatusEvent> {
+    override fun read(buf: ByteBuffer): MobileApprovalStatusEvent {
+        return MobileApprovalStatusEvent(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalTypeMobileApprovalTicket.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileApprovalStatusEvent) = (
+            FfiConverterString.allocationSize(value.`challengeId`) +
+            FfiConverterString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`taskId`) +
+            FfiConverterString.allocationSize(value.`traceId`) +
+            FfiConverterString.allocationSize(value.`state`) +
+            FfiConverterOptionalTypeMobileApprovalTicket.allocationSize(value.`ticket`) +
+            FfiConverterOptionalLong.allocationSize(value.`errorCode`) +
+            FfiConverterOptionalString.allocationSize(value.`message`) +
+            FfiConverterULong.allocationSize(value.`updatedAtUnixMs`)
+    )
+
+    override fun write(value: MobileApprovalStatusEvent, buf: ByteBuffer) {
+            FfiConverterString.write(value.`challengeId`, buf)
+            FfiConverterString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`taskId`, buf)
+            FfiConverterString.write(value.`traceId`, buf)
+            FfiConverterString.write(value.`state`, buf)
+            FfiConverterOptionalTypeMobileApprovalTicket.write(value.`ticket`, buf)
+            FfiConverterOptionalLong.write(value.`errorCode`, buf)
+            FfiConverterOptionalString.write(value.`message`, buf)
+            FfiConverterULong.write(value.`updatedAtUnixMs`, buf)
+    }
+}
+
+
+
+data class MobileApprovalTicket (
+    var `ticketId`: kotlin.String
+    , 
+    var `challengeId`: kotlin.String
+    , 
+    var `requestId`: kotlin.String
+    , 
+    var `taskId`: kotlin.String
+    , 
+    var `callerPeer`: kotlin.String
+    , 
+    var `method`: kotlin.String
+    , 
+    var `riskTier`: kotlin.String
+    , 
+    var `canonicalArgsSha256`: kotlin.String
+    , 
+    var `channel`: kotlin.String
+    , 
+    var `mode`: kotlin.String
+    , 
+    var `issuedAtUnixMs`: kotlin.ULong
+    , 
+    var `expiresAtUnixMs`: kotlin.ULong
+    , 
+    var `nonce`: kotlin.String
+    , 
+    var `signatureHex`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileApprovalTicket: FfiConverterRustBuffer<MobileApprovalTicket> {
+    override fun read(buf: ByteBuffer): MobileApprovalTicket {
+        return MobileApprovalTicket(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileApprovalTicket) = (
+            FfiConverterString.allocationSize(value.`ticketId`) +
+            FfiConverterString.allocationSize(value.`challengeId`) +
+            FfiConverterString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`taskId`) +
+            FfiConverterString.allocationSize(value.`callerPeer`) +
+            FfiConverterString.allocationSize(value.`method`) +
+            FfiConverterString.allocationSize(value.`riskTier`) +
+            FfiConverterString.allocationSize(value.`canonicalArgsSha256`) +
+            FfiConverterString.allocationSize(value.`channel`) +
+            FfiConverterString.allocationSize(value.`mode`) +
+            FfiConverterULong.allocationSize(value.`issuedAtUnixMs`) +
+            FfiConverterULong.allocationSize(value.`expiresAtUnixMs`) +
+            FfiConverterString.allocationSize(value.`nonce`) +
+            FfiConverterString.allocationSize(value.`signatureHex`)
+    )
+
+    override fun write(value: MobileApprovalTicket, buf: ByteBuffer) {
+            FfiConverterString.write(value.`ticketId`, buf)
+            FfiConverterString.write(value.`challengeId`, buf)
+            FfiConverterString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`taskId`, buf)
+            FfiConverterString.write(value.`callerPeer`, buf)
+            FfiConverterString.write(value.`method`, buf)
+            FfiConverterString.write(value.`riskTier`, buf)
+            FfiConverterString.write(value.`canonicalArgsSha256`, buf)
+            FfiConverterString.write(value.`channel`, buf)
+            FfiConverterString.write(value.`mode`, buf)
+            FfiConverterULong.write(value.`issuedAtUnixMs`, buf)
+            FfiConverterULong.write(value.`expiresAtUnixMs`, buf)
+            FfiConverterString.write(value.`nonce`, buf)
+            FfiConverterString.write(value.`signatureHex`, buf)
+    }
+}
+
+
+
+data class MobileAuditChainAnchor (
+    var `traceId`: kotlin.String
+    , 
+    var `shardName`: kotlin.String
+    , 
+    var `tailSeq`: kotlin.ULong
+    , 
+    var `tailHash`: kotlin.String
+    , 
+    var `updatedAtUnixMs`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileAuditChainAnchor: FfiConverterRustBuffer<MobileAuditChainAnchor> {
+    override fun read(buf: ByteBuffer): MobileAuditChainAnchor {
+        return MobileAuditChainAnchor(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileAuditChainAnchor) = (
+            FfiConverterString.allocationSize(value.`traceId`) +
+            FfiConverterString.allocationSize(value.`shardName`) +
+            FfiConverterULong.allocationSize(value.`tailSeq`) +
+            FfiConverterString.allocationSize(value.`tailHash`) +
+            FfiConverterULong.allocationSize(value.`updatedAtUnixMs`)
+    )
+
+    override fun write(value: MobileAuditChainAnchor, buf: ByteBuffer) {
+            FfiConverterString.write(value.`traceId`, buf)
+            FfiConverterString.write(value.`shardName`, buf)
+            FfiConverterULong.write(value.`tailSeq`, buf)
+            FfiConverterString.write(value.`tailHash`, buf)
+            FfiConverterULong.write(value.`updatedAtUnixMs`, buf)
+    }
+}
+
+
+
+data class MobileAuditVerifyResult (
+    var `valid`: kotlin.Boolean
+    , 
+    var `checkedEntries`: kotlin.ULong
+    , 
+    var `tailSeq`: kotlin.ULong
+    , 
+    var `tailHash`: kotlin.String
+    , 
+    var `error`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileAuditVerifyResult: FfiConverterRustBuffer<MobileAuditVerifyResult> {
+    override fun read(buf: ByteBuffer): MobileAuditVerifyResult {
+        return MobileAuditVerifyResult(
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileAuditVerifyResult) = (
+            FfiConverterBoolean.allocationSize(value.`valid`) +
+            FfiConverterULong.allocationSize(value.`checkedEntries`) +
+            FfiConverterULong.allocationSize(value.`tailSeq`) +
+            FfiConverterString.allocationSize(value.`tailHash`) +
+            FfiConverterOptionalString.allocationSize(value.`error`)
+    )
+
+    override fun write(value: MobileAuditVerifyResult, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`valid`, buf)
+            FfiConverterULong.write(value.`checkedEntries`, buf)
+            FfiConverterULong.write(value.`tailSeq`, buf)
+            FfiConverterString.write(value.`tailHash`, buf)
             FfiConverterOptionalString.write(value.`error`, buf)
     }
 }
@@ -5785,6 +6924,124 @@ public object FfiConverterTypeMobileAgentHostCallback: FfiConverterCallbackInter
 
 
 
+/**
+ * HITL v2 host callback interface.
+ *
+ * Threading contract: ALL callbacks (`on_status`, `on_agent_rpc_v2`, `on_approval_required`,
+ * `on_cancel_rpc`) are dispatched by Rust via `tokio::task::spawn_blocking` on the
+ * `aether-mobile-rt` blocking worker pool — **never** on the Android main/UI thread.
+ * Implementations must NOT block indefinitely or touch Android UI/Compose state directly.
+ */
+public interface MobileAgentHostCallbackV2 {
+    
+    fun `onStatus`(`running`: kotlin.Boolean, `endpointId`: kotlin.String, `localAddrs`: List<kotlin.String>, `message`: kotlin.String)
+    
+    fun `onAgentRpcV2`(`ctx`: MobileAgentRpcContextV2): kotlin.String
+    
+    fun `onApprovalRequired`(`challenge`: MobileApprovalChallenge)
+    
+    fun `onCancelRpc`(`requestId`: kotlin.String, `taskId`: kotlin.String, `reason`: kotlin.String)
+    
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceMobileAgentHostCallbackV2 {
+    internal object `onStatus`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method0 {
+        override fun callback(`uniffiHandle`: Long,`running`: Byte,`endpointId`: RustBuffer.ByValue,`localAddrs`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeMobileAgentHostCallbackV2.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onStatus`(
+                    FfiConverterBoolean.lift(`running`),
+                    FfiConverterString.lift(`endpointId`),
+                    FfiConverterSequenceString.lift(`localAddrs`),
+                    FfiConverterString.lift(`message`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onAgentRpcV2`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method1 {
+        override fun callback(`uniffiHandle`: Long,`ctx`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeMobileAgentHostCallbackV2.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onAgentRpcV2`(
+                    FfiConverterTypeMobileAgentRpcContextV2.lift(`ctx`),
+                )
+            }
+            val writeReturn = { value: kotlin.String -> uniffiOutReturn.setValue(FfiConverterString.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onApprovalRequired`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method2 {
+        override fun callback(`uniffiHandle`: Long,`challenge`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeMobileAgentHostCallbackV2.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onApprovalRequired`(
+                    FfiConverterTypeMobileApprovalChallenge.lift(`challenge`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onCancelRpc`: UniffiCallbackInterfaceMobileAgentHostCallbackV2Method3 {
+        override fun callback(`uniffiHandle`: Long,`requestId`: RustBuffer.ByValue,`taskId`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeMobileAgentHostCallbackV2.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onCancelRpc`(
+                    FfiConverterString.lift(`requestId`),
+                    FfiConverterString.lift(`taskId`),
+                    FfiConverterString.lift(`reason`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeMobileAgentHostCallbackV2.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeMobileAgentHostCallbackV2.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceMobileAgentHostCallbackV2.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `onStatus`,
+        `onAgentRpcV2`,
+        `onApprovalRequired`,
+        `onCancelRpc`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_aether_mobile_ffi_fn_init_callback_vtable_mobileagenthostcallbackv2(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeMobileAgentHostCallbackV2: FfiConverterCallbackInterface<MobileAgentHostCallbackV2>()
+
+
+
+
+
 public interface MobileAgentStreamCallback {
     
     fun `onEvent`(`dataJson`: kotlin.String)
@@ -6343,6 +7600,70 @@ public object FfiConverterTypeMobileViewerCallback: FfiConverterCallbackInterfac
 /**
  * @suppress
  */
+public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalLong: FfiConverterRustBuffer<kotlin.Long?> {
+    override fun read(buf: ByteBuffer): kotlin.Long? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterLong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Long?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterLong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Long?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterLong.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
     override fun read(buf: ByteBuffer): kotlin.String? {
         if (buf.get().toInt() == 0) {
@@ -6365,6 +7686,134 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         } else {
             buf.put(1)
             FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeMobileApprovalChallenge: FfiConverterRustBuffer<MobileApprovalChallenge?> {
+    override fun read(buf: ByteBuffer): MobileApprovalChallenge? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeMobileApprovalChallenge.read(buf)
+    }
+
+    override fun allocationSize(value: MobileApprovalChallenge?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeMobileApprovalChallenge.allocationSize(value)
+        }
+    }
+
+    override fun write(value: MobileApprovalChallenge?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeMobileApprovalChallenge.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeMobileApprovalStatusEvent: FfiConverterRustBuffer<MobileApprovalStatusEvent?> {
+    override fun read(buf: ByteBuffer): MobileApprovalStatusEvent? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeMobileApprovalStatusEvent.read(buf)
+    }
+
+    override fun allocationSize(value: MobileApprovalStatusEvent?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeMobileApprovalStatusEvent.allocationSize(value)
+        }
+    }
+
+    override fun write(value: MobileApprovalStatusEvent?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeMobileApprovalStatusEvent.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeMobileApprovalTicket: FfiConverterRustBuffer<MobileApprovalTicket?> {
+    override fun read(buf: ByteBuffer): MobileApprovalTicket? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeMobileApprovalTicket.read(buf)
+    }
+
+    override fun allocationSize(value: MobileApprovalTicket?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeMobileApprovalTicket.allocationSize(value)
+        }
+    }
+
+    override fun write(value: MobileApprovalTicket?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeMobileApprovalTicket.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeMobileAuditChainAnchor: FfiConverterRustBuffer<MobileAuditChainAnchor?> {
+    override fun read(buf: ByteBuffer): MobileAuditChainAnchor? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeMobileAuditChainAnchor.read(buf)
+    }
+
+    override fun allocationSize(value: MobileAuditChainAnchor?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeMobileAuditChainAnchor.allocationSize(value)
+        }
+    }
+
+    override fun write(value: MobileAuditChainAnchor?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeMobileAuditChainAnchor.write(value, buf)
         }
     }
 }
@@ -6513,6 +7962,34 @@ public object FfiConverterSequenceTypeMobileAgentCard: FfiConverterRustBuffer<Li
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeMobileAgentCard.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMobileApprovalChallenge: FfiConverterRustBuffer<List<MobileApprovalChallenge>> {
+    override fun read(buf: ByteBuffer): List<MobileApprovalChallenge> {
+        val len = buf.getInt()
+        return List<MobileApprovalChallenge>(len) {
+            FfiConverterTypeMobileApprovalChallenge.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MobileApprovalChallenge>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMobileApprovalChallenge.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MobileApprovalChallenge>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMobileApprovalChallenge.write(it, buf)
         }
     }
 }
@@ -6754,6 +8231,47 @@ public object FfiConverterSequenceTypeMobileLocalAgentSpec: FfiConverterRustBuff
     
         
         FfiConverterString.lower(`shortcutName`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Return the frozen approval challenge TTL in milliseconds (`T1`/`T2` => `120000`, `T3` => `60000`).
+         */ fun `hitlApprovalTtlMs`(`riskTier`: kotlin.String): kotlin.ULong? {
+            return FfiConverterOptionalULong.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_func_hitl_approval_ttl_ms(
+    
+        
+        FfiConverterString.lower(`riskTier`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Return the canonical HITL JSON-RPC 2.0 error name for codes `-32005..-32011`.
+         */ fun `hitlErrorCodeName`(`code`: kotlin.Long): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_func_hitl_error_code_name(
+    
+        
+        FfiConverterLong.lower(`code`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Return the frozen one-time approval grant ticket lifetime in milliseconds (`15000`).
+         */ fun `hitlGrantTtlMs`(): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_aether_mobile_ffi_fn_func_hitl_grant_ttl_ms(
+    
+        _status)
 }
     )
     }

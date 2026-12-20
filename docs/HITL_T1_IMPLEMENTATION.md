@@ -125,6 +125,8 @@
 | `cargo clippy --locked -p aether-core --all-targets -- -D warnings` | `0` | 零警告零错误，15.42s |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | `0` | 零警告零错误，42.82s |
 
+> **T+2 后续进展**：FFI v2 回调/审批/审计暴露、Android SDK `0.8.5` 升级及 T1 复核遗留 3 项非阻塞 minor（远端 `0x1C` `Deny`/`Cancel` 显式白名单、`open()` 失败直测、`max_shards` 淘汰顺序）已在分支 `feat/hitl-t2-ffi-sdk` 合入，详见 [HITL_T2_FFI_SDK.md](HITL_T2_FFI_SDK.md)。
+
 ## 7. 未验证项
 
 - **v2 FFI 方法（T+2）**：`MobileAgentHostCallback::on_agent_rpc_v2`、UniFFI `call_agent_rpc_v2` 及 `agent_hub_ffi.rs` `audit_logger` 注入均属 T+2，未实现且未验证（移动 Host 当前对 T2/T3 保持 fail-closed）。

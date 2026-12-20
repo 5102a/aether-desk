@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
   "versions": {
-    "canonical": "0.8.4",
+    "canonical": "0.8.5",
     "sources": {
-      "Cargo.toml": "0.8.4",
-      "apps/android/aether-client-sdk/build.gradle.kts": "0.8.4",
-      "apps/android/app/build.gradle.kts": "0.8.4",
-      "package.json": "0.8.4",
-      "packages/contracts/package.json": "0.8.4",
-      "packages/core/package.json": "0.8.4",
-      "packages/tokens/package.json": "0.8.4",
-      "packages/ui-shared/package.json": "0.8.4",
-      "sdk/js/aether-agent-sdk/package.json": "0.8.4",
-      "sdk/linux/aether-client.pc.in": "0.8.4",
-      "sdk/python/aether-client/pyproject.toml": "0.8.4"
+      "Cargo.toml": "0.8.5",
+      "apps/android/aether-client-sdk/build.gradle.kts": "0.8.5",
+      "apps/android/app/build.gradle.kts": "0.8.5",
+      "package.json": "0.8.5",
+      "packages/contracts/package.json": "0.8.5",
+      "packages/core/package.json": "0.8.5",
+      "packages/tokens/package.json": "0.8.5",
+      "packages/ui-shared/package.json": "0.8.5",
+      "sdk/js/aether-agent-sdk/package.json": "0.8.5",
+      "sdk/linux/aether-client.pc.in": "0.8.5",
+      "sdk/python/aether-client/pyproject.toml": "0.8.5"
     },
     "android_maven": {
       "group": "com.aetherdesk",
       "artifact": "aether-client-sdk",
-      "version": "0.8.4",
+      "version": "0.8.5",
       "jvmTarget": "11",
       "compileSdk": 35,
       "minSdk": 26,
@@ -166,7 +166,11 @@
             "suspend fun discoverRemoteAgents(arity=2)",
             "suspend fun callRemoteAgentRpc(arity=4)",
             "suspend fun streamRemoteAgentRpc(arity=7)",
-            "fun startLocalAgentHost(arity=6)"
+            "fun startLocalAgentHost(arity=6)",
+            "suspend fun callRemoteAgentRpcV2(arity=8)",
+            "suspend fun sendRemoteApprovalDecision(arity=2)",
+            "suspend fun queryRemoteApprovalStatus(arity=3)",
+            "fun startLocalAgentHostV2(arity=6)"
           ]
         }
       ],
@@ -206,6 +210,44 @@
           "members": [
             "val isConnected: Boolean",
             "val aspectRatio: Float"
+          ]
+        }
+      ],
+      "apps/android/aether-client-sdk/src/main/java/com/aetherdesk/sdk/AetherHitlModels.kt": [
+        {
+          "kind": "object",
+          "name": "AetherHitlConstants",
+          "members": [
+            "val AGENT_RPC_V2_VERSION: UShort",
+            "val APPROVAL_TTL_T1_T2_MS: Long",
+            "val APPROVAL_TTL_T3_MS: Long",
+            "val APPROVAL_GRANT_TTL_MS: Long",
+            "val MAX_PENDING_APPROVALS_PER_DEVICE: Int",
+            "val AUDIT_PREVIEW_MAX_CHARS: Int",
+            "val CALLBACK_THREAD_NAME: String"
+          ]
+        },
+        {
+          "kind": "enum class",
+          "name": "AetherHitlErrorCode",
+          "members": [
+            "enum APPROVAL_REQUIRED",
+            "enum APPROVAL_DENIED",
+            "enum APPROVAL_EXPIRED",
+            "enum AUDIT_SINK_UNAVAILABLE",
+            "enum REQUEST_CANCELED_OR_TIMED_OUT",
+            "enum UPSTREAM_OR_CALLBACK_ERROR",
+            "enum APPROVAL_BYPASS_REJECTED"
+          ]
+        },
+        {
+          "kind": "interface",
+          "name": "AetherAgentHostCallbackV2",
+          "members": [
+            "fun onStatus(arity=4)",
+            "fun onAgentRpcV2(arity=1)",
+            "fun onApprovalRequired(arity=1)",
+            "fun onCancelRpc(arity=3)"
           ]
         }
       ],
@@ -336,9 +378,100 @@
         "agents: Vec<MobileAgentCard>",
         "error: Option<String>"
       ],
+      "MobileAgentRpcContextV2": [
+        "request_id: String",
+        "agent_id: String",
+        "jsonrpc_body: String",
+        "caller_peer: String",
+        "caller_agent: Option<String>",
+        "caller_kind: String",
+        "trace_id: String",
+        "hop_count: u8",
+        "risk_tier: String",
+        "canonical_args_sha256: String",
+        "audit_anchor_hash: Option<String>"
+      ],
       "MobileAgentRpcResponse": [
         "ok: bool",
         "jsonrpc_body: String",
+        "error: Option<String>"
+      ],
+      "MobileAgentRpcResponseV2": [
+        "protocol_version: u16",
+        "request_id: String",
+        "trace_id: String",
+        "ok: bool",
+        "jsonrpc_body: String",
+        "error_code: Option<i64>",
+        "error: Option<String>",
+        "challenge: Option<MobileApprovalChallenge>",
+        "audit_anchor_hash: Option<String>"
+      ],
+      "MobileApprovalChallenge": [
+        "challenge_id: String",
+        "request_id: String",
+        "task_id: String",
+        "trace_id: String",
+        "device_id: String",
+        "caller_peer: String",
+        "caller_kind: String",
+        "method: String",
+        "risk_tier: String",
+        "canonical_args_sha256: String",
+        "args_preview: String",
+        "requires_physical_confirm: bool",
+        "issued_at_unix_ms: u64",
+        "expires_at_unix_ms: u64",
+        "state: String"
+      ],
+      "MobileApprovalDecision": [
+        "challenge_id: String",
+        "request_id: String",
+        "mode: String",
+        "channel: String",
+        "approver_id: String",
+        "decided_at_unix_ms: u64",
+        "reason: Option<String>"
+      ],
+      "MobileApprovalStatusEvent": [
+        "challenge_id: String",
+        "request_id: String",
+        "task_id: String",
+        "trace_id: String",
+        "state: String",
+        "ticket: Option<MobileApprovalTicket>",
+        "error_code: Option<i64>",
+        "message: Option<String>",
+        "updated_at_unix_ms: u64"
+      ],
+      "MobileApprovalTicket": [
+        "ticket_id: String",
+        "challenge_id: String",
+        "request_id: String",
+        "task_id: String",
+        "caller_peer: String",
+        "method: String",
+        "risk_tier: String",
+        "canonical_args_sha256: String",
+        "channel: String",
+        "mode: String",
+        "issued_at_unix_ms: u64",
+        "expires_at_unix_ms: u64",
+        "nonce: String",
+        "signature_hex: String"
+      ],
+      "MobileAuditChainAnchor": [
+        "trace_id: String",
+        "shard_name: String",
+        "tail_seq: u64",
+        "tail_hash: String",
+        "updated_at_unix_ms: u64"
+      ],
+      "MobileAuditVerifyResult": [
+        "valid: bool",
+        "checked_entries: u64",
+        "tail_seq: u64",
+        "tail_hash: String",
         "error: Option<String>"
       ],
       "MobileClientProfile": [
@@ -471,6 +604,12 @@
         "fn on_status(&self, running: bool, endpoint_id: String, local_addrs: Vec<String>, message: String)",
         "fn on_agent_rpc(&self, agent_id: String, jsonrpc_body: String) -> String"
       ],
+      "MobileAgentHostCallbackV2": [
+        "fn on_status(&self, running: bool, endpoint_id: String, local_addrs: Vec<String>, message: String)",
+        "fn on_agent_rpc_v2(&self, ctx: MobileAgentRpcContextV2) -> String",
+        "fn on_approval_required(&self, challenge: MobileApprovalChallenge)",
+        "fn on_cancel_rpc(&self, request_id: String, task_id: String, reason: String)"
+      ],
       "MobileAgentStreamCallback": [
         "fn on_event(&self, data_json: String)",
         "fn on_end(&self)",
@@ -505,6 +644,9 @@
     },
     "functions": [
       "generate_qr_matrix",
+      "hitl_approval_ttl_ms",
+      "hitl_error_code_name",
+      "hitl_grant_ttl_ms",
       "map_touch_to_remote_point",
       "mobile_recommended_profile",
       "parse_pair_uri",
@@ -530,7 +672,11 @@
         "query_remote_agent_catalog",
         "call_remote_agent_rpc",
         "call_remote_agent_rpc_stream",
-        "start_agent_hub_host"
+        "start_agent_hub_host",
+        "call_remote_agent_rpc_v2",
+        "send_remote_approval_decision",
+        "query_remote_approval_status",
+        "start_agent_hub_host_v2"
       ],
       "MobileAgentHostSession": [
         "endpoint_id",
@@ -538,6 +684,13 @@
         "set_allowed_peers",
         "register_agent",
         "unregister_agent",
+        "submit_approval_decision",
+        "query_approval_status",
+        "list_pending_approvals",
+        "cancel_approval_by_task",
+        "audit_log_path",
+        "audit_tail_anchor",
+        "verify_audit_chain",
         "stop"
       ],
       "MobileHostSession": [
@@ -569,6 +722,9 @@
         "query_agent_catalog",
         "call_agent_rpc",
         "call_agent_rpc_stream",
+        "call_agent_rpc_v2",
+        "send_approval_decision",
+        "query_approval_status",
         "disconnect"
       ],
       "MobileViewerSession": [

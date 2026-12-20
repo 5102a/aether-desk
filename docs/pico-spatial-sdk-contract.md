@@ -17,11 +17,11 @@
 
 ## 2. SDK 制品与兼容性基线
 
-- **当前版本基线**：`0.8.4`（与根 `package.json`、`Cargo.toml` `[workspace.package]`、`apps/android/aether-client-sdk/build.gradle.kts` 及 `sdk-v0.8.4` / `v0.8.4` 发布标签一致；基线提交 `1b5734e`，标签指向 `8393dbb`）。
-- **MavenLocal 坐标**：`com.aetherdesk:aether-client-sdk:0.8.4`
+- **当前版本基线**：`0.8.5`（与根 `package.json`、`Cargo.toml` `[workspace.package]`、`apps/android/aether-client-sdk/build.gradle.kts` 及 `sdk/python`、`sdk/linux`、`sdk/js` 一致；已修复历史文档 `0.5.1` 漂移。历史已发布标签 `sdk-v0.8.4` / `v0.8.4` 与 `sdk/android/maven/.../0.8.4/` 保持原样不覆盖，**不得把旧 `0.8.4` AAR 冒充 `0.8.5` HITL T+2 AAR**）。
+- **Maven 坐标**：`com.aetherdesk:aether-client-sdk:0.8.5`
 - **发布流程**：
-  - 本地开发联调：通过 `.\scripts\android-build-sdk.ps1` 构建 Release AAR 并默认执行 `:aether-client-sdk:publishToMavenLocal`（当前未发布至 Maven Central / 公开私有仓库，详见 [CONTRACT_GATES.md](CONTRACT_GATES.md) 分发限制说明）。
-  - 官方 SDK 发布：推送 `sdk-v<MAJOR.MINOR.PATCH>`（如 `sdk-v0.8.4`）触发 `.github/workflows/sdk-release.yml`，校验 `Cargo.toml`、`apps/android/aether-client-sdk/build.gradle.kts`、`sdk/python/aether-client/pyproject.toml`、`sdk/linux/aether-client.pc.in` 与 `sdk/js/aether-agent-sdk/package.json` 版本一致后，产出 `AetherClientSDK-<tag>-android-arm64.aar`、SHA-256 校验清单与构建溯源（attestation）。
+  - 本地开发联调：通过 `.\scripts\android-build-sdk.ps1` 构建 Release AAR 并可选执行 `:aether-client-sdk:publishToMavenLocal`（当前未发布至 Maven Central / 公开私有仓库，详见 [CONTRACT_GATES.md](CONTRACT_GATES.md) 分发限制说明）。
+  - 官方 SDK 发布：推送 `sdk-v<MAJOR.MINOR.PATCH>`（如 `sdk-v0.8.5`）触发 `.github/workflows/sdk-release.yml`，校验 `Cargo.toml`、`apps/android/aether-client-sdk/build.gradle.kts`、`sdk/python/aether-client/pyproject.toml`、`sdk/linux/aether-client.pc.in` 与 `sdk/js/aether-agent-sdk/package.json` 版本一致后，产出 `AetherClientSDK-<tag>-android-arm64.aar`、SHA-256 校验清单与构建溯源（attestation）。
 - **构建与发布命令**（在 `aether-desk` 仓库根目录执行）：
   ```powershell
   # 若仅修改 Kotlin 封装层（复用已有 arm64-v8a .so）
@@ -47,7 +47,7 @@
 
 ```kotlin
 dependencies {
-    implementation("com.aetherdesk:aether-client-sdk:0.8.4")
+    implementation("com.aetherdesk:aether-client-sdk:0.8.5")
 }
 ```
 
@@ -109,18 +109,18 @@ val slot = client.connectSlot(
 
 ---
 
-## 4. HITL v2 规划摘要（T+1 待实现 — 当前源码尚未落地）
+## 4. HITL v2 状态（T+1 与 T+2 FFI/Android SDK 已实现）
 
-> **状态声明**：以下内容仅反映 **T+0 已冻结契约**（完整条款见 [HITL_CONTRACT_T0.md](HITL_CONTRACT_T0.md)），**并非当前 `0.8.4` 源码已实现能力**。当前 `crates/aether-mobile-ffi/src/agent_hub_ffi.rs` 中 `auto_approve` 仍为硬编码 `true`、`audit_logger` 仍传入 `None`、`MobileAgentHostCallback` 仅提供 `on_agent_rpc` v1，且仓内尚无 `approval.rs`。
+> **状态声明**：完整冻结契约见 [HITL_CONTRACT_T0.md](HITL_CONTRACT_T0.md)，Rust 核心实现见 [HITL_T1_IMPLEMENTATION.md](HITL_T1_IMPLEMENTATION.md)，`0.8.5` FFI 与 Android SDK 暴露详情及未验证项见 [HITL_T2_FFI_SDK.md](HITL_T2_FFI_SDK.md)。
 
-- **T+1 待实现项（规划）**：
-  - `MobileAgentHostCallback::on_agent_rpc_v2`（承载审批上下文、风险等级与 `canonical_args_sha256`）— **T+1 待实现**；
-  - `agent_hub_ffi.rs` 改为默认 `auto_approve = false` 并接入 `audit_logger`（T2/T3 严格 fail-closed）— **T+1 待实现**；
-  - Rust 侧 `approval.rs`（T0–T3 状态机、TTL、`MAX_PENDING_APPROVALS = 8`/设备、同任务 1 条 pending、FIFO、T2/T3 物理确认、`approve_once`）— **T+1 待实现**；
-  - `TunnelStreamKind` 暂定保留位（`crates/aether-protocol/src/tunnel.rs` 当前仅实现至 `0x1A`）：`0x1B ApprovalRequest`、`0x1C ApprovalDecision`、`0x1D ApprovalStatus/Event` — **T+1 待实现**。
+- **已实现（T+1 + T+2）**：
+  - `MobileAgentHostCallbackV2`：`on_agent_rpc_v2`、`on_approval_required`、`on_cancel_rpc` 回调（由 Tokio `aether-mobile-rt` 线程池 `spawn_blocking` 分发，非 Android 主线程；回调内禁止阻塞或直接操作 UI/Compose），保留既有 v1 `MobileAgentHostCallback` 兼容；
+  - `agent_hub_ffi.rs` 默认 `auto_approve = false` 并默认注入 `AuditLogger`（`start_agent_hub_host_v2` 支持自定义 `audit_log_path`，T2/T3 写入失败 fail-closed 返回 `-32008`）；
+  - 审批决策与查询 API：本机 `submit_approval_decision` / `query_approval_status` / `list_pending_approvals` / `cancel_approval_by_task` / `audit_tail_anchor` / `verify_audit_chain`，以及远端 `call_remote_agent_rpc_v2` / `send_remote_approval_decision` / `query_remote_approval_status`（`0x1B/0x1C/0x1D`）；
+  - Android SDK 门面 `AetherAgentHubClient` 与纯 Kotlin 模型 `AetherHitlModels.kt`（零 `androidx.compose.*` 依赖）。
 - **冻结错误码（canonical，首席裁决）**：`-32005 ApprovalRequired`、`-32006 ApprovalDenied`、`-32007 ApprovalExpired`、`-32008 AuditSinkUnavailable`、`-32009 RequestCanceledOrTimedOut`、`-32010 UpstreamOrCallbackError`、`-32011 ApprovalBypassRejected`。
 - **上游交付前的 Spatial 策略**：对 `unverified-peer` 仅放行 T0 只读安全子集，其余分级一律 `HARD_DENY`。
-- **真机验收限制**：PICO 真机尚未就绪，模拟器结果**不能替代真机验收**。
+- **真机验收限制**：PICO 真机尚未就绪，单元测试与模拟构建结果**不能替代真机验收**。
 
 ---
 

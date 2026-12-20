@@ -688,14 +688,14 @@ async fn handle_host_approval_decision(
             HitlErrorCode::ApprovalBypassRejected,
             "peer lacks Agent Hub permission for approval decision",
         )
-    } else if decision.mode == ApprovalMode::ApproveOnce
+    } else if !matches!(decision.mode, ApprovalMode::Deny | ApprovalMode::Cancel)
         || decision.channel == ConfirmationChannel::PhysicalConfirm
     {
         ctx.record_structured_audit(
             &peer_full,
             "approval_decision",
             format!(
-                "challenge={} denied (remote peers cannot approve or forge physical confirmation)",
+                "challenge={} denied (remote peers may only deny or cancel without physical confirmation)",
                 decision.challenge_id
             ),
             false,
@@ -704,7 +704,7 @@ async fn handle_host_approval_decision(
             &decision.challenge_id,
             &decision.request_id,
             HitlErrorCode::ApprovalBypassRejected,
-            "remote peer cannot approve or forge physical confirmation",
+            "remote peer may only deny or cancel without physical confirmation",
         )
     } else if let Some(hub) = &ctx.agent_hub {
         ctx.log_audit(format!(
@@ -5686,6 +5686,32 @@ mod tests {
                 Some(HitlErrorCode::ApprovalBypassRejected.code())
             );
             assert!(denied.ticket.is_none());
+        }
+        // T1 minor: explicit remote 0x1C Deny/Cancel allowlist rejects ApproveOnce/Timeout/Expire
+        // even when submitted by the challenge owner.
+        for mode in [
+            ApprovalMode::ApproveOnce,
+            ApprovalMode::Timeout,
+            ApprovalMode::Expire,
+        ] {
+            let disallowed = owner
+                .send_approval_decision(ApprovalDecisionPayload {
+                    challenge_id: challenge.challenge_id.clone(),
+                    request_id: challenge.request_id.clone(),
+                    mode,
+                    channel: ConfirmationChannel::VoiceHintOnly,
+                    approver_id: owner_id.clone(),
+                    decided_at_unix_ms: 1,
+                    reason: None,
+                })
+                .await
+                .expect("0x1C disallowed mode response");
+            assert_eq!(
+                disallowed.error_code,
+                Some(HitlErrorCode::ApprovalBypassRejected.code()),
+                "remote 0x1C mode {mode:?} must be rejected by explicit allowlist"
+            );
+            assert!(disallowed.ticket.is_none());
         }
         assert_eq!(host_hub.approval_gate().pending_count(), 1);
 

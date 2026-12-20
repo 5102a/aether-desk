@@ -63,8 +63,12 @@ use tracing::{info, warn};
 mod agent_hub_ffi;
 mod client_endpoint;
 pub use agent_hub_ffi::{
-    MobileAgentCard, MobileAgentCatalog, MobileAgentHostCallback, MobileAgentHostSession,
-    MobileAgentRpcResponse, MobileAgentStreamCallback, MobileLocalAgentSpec,
+    hitl_approval_ttl_ms, hitl_error_code_name, hitl_grant_ttl_ms, MobileAgentCard,
+    MobileAgentCatalog, MobileAgentHostCallback, MobileAgentHostCallbackV2, MobileAgentHostSession,
+    MobileAgentRpcContextV2, MobileAgentRpcResponse, MobileAgentRpcResponseV2,
+    MobileAgentStreamCallback, MobileApprovalChallenge, MobileApprovalDecision,
+    MobileApprovalStatusEvent, MobileApprovalTicket, MobileAuditChainAnchor,
+    MobileAuditVerifyResult, MobileLocalAgentSpec,
 };
 use client_endpoint::{EndpointPool, Lease, Role};
 
@@ -866,6 +870,7 @@ impl AetherMobileCore {
         let transport = build_transport_config(&relay_url, &relay_token);
         let pool = Arc::clone(&self.pool);
         let rt = Arc::clone(&self.rt);
+        let local_peer_id = self.local_endpoint_id();
 
         self.rt.block_on(async move {
             let endpoint = pool.acquire(&transport, Role::Client, None).await?;
@@ -921,6 +926,7 @@ impl AetherMobileCore {
 
             Ok(Arc::new(MobileTunnelSession {
                 rt,
+                local_peer_id,
                 endpoint: Mutex::new(Some(endpoint)),
                 client,
                 info,
@@ -1104,6 +1110,127 @@ impl AetherMobileCore {
             self.secret_key.clone(),
             device_name,
             self.data_dir.join("agent-artifacts"),
+            Some(self.data_dir.join("audit").join("audit.jsonl")),
+            relay_url,
+            relay_token,
+            allowed_peer_ids,
+            agents,
+            callback,
+        )
+    }
+
+    /// Invoke a HITL v2 Agent RPC (`TunnelStreamKind::ApprovalRequest`, `0x1B`) on a remote peer.
+    // reason: UniFFI exported method signature takes flat primitive arguments across the FFI boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_remote_agent_rpc_v2(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+        agent_id: String,
+        jsonrpc_body: String,
+        caller_agent: Option<String>,
+        trace_id: Option<String>,
+        request_id: Option<String>,
+        hop_count: u8,
+        approval_ticket: Option<MobileApprovalTicket>,
+    ) -> Result<MobileAgentRpcResponseV2, MobileError> {
+        agent_hub_ffi::core_call_remote_agent_rpc_v2(
+            &self.rt,
+            &self.pool,
+            &self.local_endpoint_id(),
+            host_id,
+            direct_addr,
+            relay_url,
+            relay_token,
+            agent_id,
+            jsonrpc_body,
+            caller_agent,
+            trace_id,
+            request_id,
+            hop_count,
+            approval_ticket,
+        )
+    }
+
+    /// Submit a remote approval decision (`deny`/`cancel` only) over `0x1C ApprovalDecision`.
+    // reason: UniFFI exported method signature takes flat primitive arguments across the FFI boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_remote_approval_decision(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+        decision: MobileApprovalDecision,
+    ) -> Result<MobileApprovalStatusEvent, MobileError> {
+        agent_hub_ffi::core_send_remote_approval_decision(
+            &self.rt,
+            &self.pool,
+            host_id,
+            direct_addr,
+            relay_url,
+            relay_token,
+            decision,
+        )
+    }
+
+    /// Query approval challenge status (and owner's approved ticket) over `0x1D ApprovalStatus`.
+    // reason: UniFFI exported method signature takes flat primitive arguments across the FFI boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_remote_approval_status(
+        &self,
+        host_id: String,
+        direct_addr: String,
+        relay_url: String,
+        relay_token: String,
+        challenge_id: String,
+        request_id: String,
+    ) -> Result<MobileApprovalStatusEvent, MobileError> {
+        agent_hub_ffi::core_query_remote_approval_status(
+            &self.rt,
+            &self.pool,
+            host_id,
+            direct_addr,
+            relay_url,
+            relay_token,
+            challenge_id,
+            request_id,
+        )
+    }
+
+    /// Expose local mobile/XR agents as a HITL v2 A2A Hub peer with chained audit logging.
+    /// When `audit_log_path` is `None`, defaults to `<data_dir>/audit/audit.jsonl`.
+    /// Passing an empty string disables the sink so T2/T3 operations fail closed (`-32008`).
+    // reason: UniFFI exported method signature takes flat primitive arguments across the FFI boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_agent_hub_host_v2(
+        &self,
+        relay_url: String,
+        relay_token: String,
+        allowed_peer_ids: Vec<String>,
+        agents: Vec<MobileLocalAgentSpec>,
+        audit_log_path: Option<String>,
+        callback: Box<dyn MobileAgentHostCallbackV2>,
+    ) -> Result<Arc<MobileAgentHostSession>, MobileError> {
+        let device_name = self
+            .device_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        let resolved_audit_path = match audit_log_path {
+            None => Some(self.data_dir.join("audit").join("audit.jsonl")),
+            Some(p) if p.trim().is_empty() => None,
+            Some(p) => Some(PathBuf::from(p.trim())),
+        };
+        agent_hub_ffi::start_agent_hub_host_v2_impl(
+            Arc::clone(&self.rt),
+            Arc::clone(&self.pool),
+            self.secret_key.clone(),
+            device_name,
+            self.data_dir.join("agent-artifacts"),
+            resolved_audit_path,
             relay_url,
             relay_token,
             allowed_peer_ids,
@@ -2818,6 +2945,7 @@ impl MobileForwardEntry {
 #[derive(uniffi::Object)]
 pub struct MobileTunnelSession {
     rt: Arc<Runtime>,
+    local_peer_id: String,
     endpoint: Mutex<Option<Lease>>,
     client: TunnelClient,
     info: MobileTunnelInfo,
@@ -3253,6 +3381,57 @@ impl MobileTunnelSession {
                 cb,
             )
             .await
+        })
+    }
+
+    // reason: UniFFI exported method signature takes flat primitive arguments across the FFI boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_agent_rpc_v2(
+        &self,
+        agent_id: String,
+        jsonrpc_body: String,
+        caller_agent: Option<String>,
+        trace_id: Option<String>,
+        request_id: Option<String>,
+        hop_count: u8,
+        approval_ticket: Option<MobileApprovalTicket>,
+    ) -> Result<MobileAgentRpcResponseV2, MobileError> {
+        let client = self.client.clone();
+        let local_peer = self.local_peer_id.clone();
+        self.rt.block_on(async move {
+            agent_hub_ffi::tunnel_call_agent_rpc_v2(
+                &client,
+                &local_peer,
+                agent_id,
+                jsonrpc_body,
+                caller_agent,
+                trace_id,
+                request_id,
+                hop_count,
+                approval_ticket,
+            )
+            .await
+        })
+    }
+
+    pub fn send_approval_decision(
+        &self,
+        decision: MobileApprovalDecision,
+    ) -> Result<MobileApprovalStatusEvent, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            agent_hub_ffi::tunnel_send_approval_decision(&client, decision).await
+        })
+    }
+
+    pub fn query_approval_status(
+        &self,
+        challenge_id: String,
+        request_id: String,
+    ) -> Result<MobileApprovalStatusEvent, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            agent_hub_ffi::tunnel_query_approval_status(&client, challenge_id, request_id).await
         })
     }
 

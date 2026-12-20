@@ -12,11 +12,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use aether_core::agent_hub::AgentHubService;
+use aether_core::agent_hub::{AgentHubService, ApprovalObserver};
 use aether_core::app_config::{DeskAppConfig, LocalAgentAdapter, LocalAgentConfig};
+use aether_core::audit::AuditLogger;
 use aether_core::protocol::agent::{
     AgentCardWire, AgentCatalogRequest, AgentCatalogResponse, AgentRpcRequest, AgentRpcResponse,
     AgentStreamFrame,
+};
+use aether_core::protocol::approval::{
+    AgentRpcRequestV2, AgentRpcResponseV2, ApprovalChallenge, ApprovalDecisionPayload,
+    ApprovalMode, ApprovalState, ApprovalStatusEvent, ApprovalStatusQuery, ApprovalTicket,
+    AuditChainAnchor, CallerKind, ConfirmationChannel, HitlErrorCode, RiskTier,
+    AGENT_RPC_V2_VERSION, APPROVAL_GRANT_TTL_MS,
 };
 use aether_core::protocol::tunnel::TunnelCapabilities;
 use aether_core::transport::iroh_backend::AetherEndpoint;
@@ -105,6 +112,409 @@ pub trait MobileAgentHostCallback: Send + Sync {
 }
 
 // ============================================================================
+// HITL v2 UniFFI Data Records, Callbacks & Helpers
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileApprovalChallenge {
+    pub challenge_id: String,
+    pub request_id: String,
+    pub task_id: String,
+    pub trace_id: String,
+    pub device_id: String,
+    pub caller_peer: String,
+    pub caller_kind: String,
+    pub method: String,
+    pub risk_tier: String,
+    pub canonical_args_sha256: String,
+    pub args_preview: String,
+    pub requires_physical_confirm: bool,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileApprovalTicket {
+    pub ticket_id: String,
+    pub challenge_id: String,
+    pub request_id: String,
+    pub task_id: String,
+    pub caller_peer: String,
+    pub method: String,
+    pub risk_tier: String,
+    pub canonical_args_sha256: String,
+    pub channel: String,
+    pub mode: String,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub nonce: String,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileApprovalDecision {
+    pub challenge_id: String,
+    pub request_id: String,
+    pub mode: String,
+    pub channel: String,
+    pub approver_id: String,
+    pub decided_at_unix_ms: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileApprovalStatusEvent {
+    pub challenge_id: String,
+    pub request_id: String,
+    pub task_id: String,
+    pub trace_id: String,
+    pub state: String,
+    pub ticket: Option<MobileApprovalTicket>,
+    pub error_code: Option<i64>,
+    pub message: Option<String>,
+    pub updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileAgentRpcContextV2 {
+    pub request_id: String,
+    pub agent_id: String,
+    pub jsonrpc_body: String,
+    pub caller_peer: String,
+    pub caller_agent: Option<String>,
+    pub caller_kind: String,
+    pub trace_id: String,
+    pub hop_count: u8,
+    pub risk_tier: String,
+    pub canonical_args_sha256: String,
+    pub audit_anchor_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileAgentRpcResponseV2 {
+    pub protocol_version: u16,
+    pub request_id: String,
+    pub trace_id: String,
+    pub ok: bool,
+    pub jsonrpc_body: String,
+    pub error_code: Option<i64>,
+    pub error: Option<String>,
+    pub challenge: Option<MobileApprovalChallenge>,
+    pub audit_anchor_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileAuditChainAnchor {
+    pub trace_id: String,
+    pub shard_name: String,
+    pub tail_seq: u64,
+    pub tail_hash: String,
+    pub updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileAuditVerifyResult {
+    pub valid: bool,
+    pub checked_entries: u64,
+    pub tail_seq: u64,
+    pub tail_hash: String,
+    pub error: Option<String>,
+}
+
+/// HITL v2 host callback interface.
+///
+/// Threading contract: ALL callbacks (`on_status`, `on_agent_rpc_v2`, `on_approval_required`,
+/// `on_cancel_rpc`) are dispatched by Rust via `tokio::task::spawn_blocking` on the
+/// `aether-mobile-rt` blocking worker pool — **never** on the Android main/UI thread.
+/// Implementations must NOT block indefinitely or touch Android UI/Compose state directly.
+#[uniffi::export(callback_interface)]
+pub trait MobileAgentHostCallbackV2: Send + Sync {
+    fn on_status(
+        &self,
+        running: bool,
+        endpoint_id: String,
+        local_addrs: Vec<String>,
+        message: String,
+    );
+    fn on_agent_rpc_v2(&self, ctx: MobileAgentRpcContextV2) -> String;
+    fn on_approval_required(&self, challenge: MobileApprovalChallenge);
+    fn on_cancel_rpc(&self, request_id: String, task_id: String, reason: String);
+}
+
+/// Return the canonical HITL JSON-RPC 2.0 error name for codes `-32005..-32011`.
+#[uniffi::export]
+pub fn hitl_error_code_name(code: i64) -> Option<String> {
+    HitlErrorCode::from_code(code).map(|c| c.as_str().to_string())
+}
+
+/// Return the frozen approval challenge TTL in milliseconds (`T1`/`T2` => `120000`, `T3` => `60000`).
+#[uniffi::export]
+pub fn hitl_approval_ttl_ms(risk_tier: String) -> Option<u64> {
+    parse_risk_tier(&risk_tier).ok()?.approval_ttl_ms()
+}
+
+/// Return the frozen one-time approval grant ticket lifetime in milliseconds (`15000`).
+#[uniffi::export]
+pub fn hitl_grant_ttl_ms() -> u64 {
+    APPROVAL_GRANT_TTL_MS
+}
+
+fn caller_kind_str(kind: CallerKind) -> &'static str {
+    match kind {
+        CallerKind::LocalUser => "local_user",
+        CallerKind::LocalSubagent => "local_subagent",
+        CallerKind::RemotePeer => "remote_peer",
+        CallerKind::UnverifiedPeer => "unverified_peer",
+    }
+}
+
+fn approval_mode_str(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::ApproveOnce => "approve_once",
+        ApprovalMode::Deny => "deny",
+        ApprovalMode::Cancel => "cancel",
+        ApprovalMode::Timeout => "timeout",
+        ApprovalMode::Expire => "expire",
+    }
+}
+
+fn confirmation_channel_str(channel: ConfirmationChannel) -> &'static str {
+    match channel {
+        ConfirmationChannel::PhysicalConfirm => "physical_confirm",
+        ConfirmationChannel::VoiceHintOnly => "voice_hint_only",
+    }
+}
+
+fn approval_state_str(state: ApprovalState) -> &'static str {
+    match state {
+        ApprovalState::Pending => "pending",
+        ApprovalState::Approved => "approved",
+        ApprovalState::Denied => "denied",
+        ApprovalState::Expired => "expired",
+        ApprovalState::Canceled => "canceled",
+        ApprovalState::Consumed => "consumed",
+    }
+}
+
+fn parse_risk_tier(raw: &str) -> Result<RiskTier, MobileError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "T0" | "T0_READ_ONLY" => Ok(RiskTier::T0ReadOnly),
+        "T1" | "T1_UI_WRITE" => Ok(RiskTier::T1UiWrite),
+        "T2" | "T2_REMOTE_CONTROL" => Ok(RiskTier::T2RemoteControl),
+        "T3" | "T3_DESTRUCTIVE" => Ok(RiskTier::T3Destructive),
+        other => Err(MobileError::Message {
+            msg: format!("无效的 HITL 风险分级：{other}"),
+        }),
+    }
+}
+
+fn parse_approval_mode(raw: &str) -> Result<ApprovalMode, MobileError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "approve_once" | "approve" => Ok(ApprovalMode::ApproveOnce),
+        "deny" => Ok(ApprovalMode::Deny),
+        "cancel" => Ok(ApprovalMode::Cancel),
+        "timeout" => Ok(ApprovalMode::Timeout),
+        "expire" => Ok(ApprovalMode::Expire),
+        other => Err(MobileError::Message {
+            msg: format!("无效的审批决策模式：{other}"),
+        }),
+    }
+}
+
+fn parse_confirmation_channel(raw: &str) -> Result<ConfirmationChannel, MobileError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "physical_confirm" | "physical" => Ok(ConfirmationChannel::PhysicalConfirm),
+        "voice_hint_only" | "voice" => Ok(ConfirmationChannel::VoiceHintOnly),
+        other => Err(MobileError::Message {
+            msg: format!("无效的确认渠道：{other}"),
+        }),
+    }
+}
+
+fn to_mobile_challenge(ch: ApprovalChallenge) -> MobileApprovalChallenge {
+    MobileApprovalChallenge {
+        challenge_id: ch.challenge_id,
+        request_id: ch.request_id,
+        task_id: ch.task_id,
+        trace_id: ch.trace_id,
+        device_id: ch.device_id,
+        caller_peer: ch.caller_peer,
+        caller_kind: caller_kind_str(ch.caller_kind).to_string(),
+        method: ch.method,
+        risk_tier: ch.risk_tier.as_str().to_string(),
+        canonical_args_sha256: ch.canonical_args_sha256,
+        args_preview: ch.args_preview,
+        requires_physical_confirm: ch.requires_physical_confirm,
+        issued_at_unix_ms: ch.issued_at_unix_ms,
+        expires_at_unix_ms: ch.expires_at_unix_ms,
+        state: approval_state_str(ch.state).to_string(),
+    }
+}
+
+fn to_mobile_ticket(t: ApprovalTicket) -> MobileApprovalTicket {
+    MobileApprovalTicket {
+        ticket_id: t.ticket_id,
+        challenge_id: t.challenge_id,
+        request_id: t.request_id,
+        task_id: t.task_id,
+        caller_peer: t.caller_peer,
+        method: t.method,
+        risk_tier: t.risk_tier.as_str().to_string(),
+        canonical_args_sha256: t.canonical_args_sha256,
+        channel: confirmation_channel_str(t.channel).to_string(),
+        mode: approval_mode_str(t.mode).to_string(),
+        issued_at_unix_ms: t.issued_at_unix_ms,
+        expires_at_unix_ms: t.expires_at_unix_ms,
+        nonce: t.nonce,
+        signature_hex: t.signature_hex,
+    }
+}
+
+fn from_mobile_ticket(t: MobileApprovalTicket) -> Result<ApprovalTicket, MobileError> {
+    Ok(ApprovalTicket {
+        ticket_id: t.ticket_id,
+        challenge_id: t.challenge_id,
+        request_id: t.request_id,
+        task_id: t.task_id,
+        caller_peer: t.caller_peer,
+        method: t.method,
+        risk_tier: parse_risk_tier(&t.risk_tier)?,
+        canonical_args_sha256: t.canonical_args_sha256,
+        channel: parse_confirmation_channel(&t.channel)?,
+        mode: parse_approval_mode(&t.mode)?,
+        issued_at_unix_ms: t.issued_at_unix_ms,
+        expires_at_unix_ms: t.expires_at_unix_ms,
+        nonce: t.nonce,
+        signature_hex: t.signature_hex,
+    })
+}
+
+fn from_mobile_decision(d: MobileApprovalDecision) -> Result<ApprovalDecisionPayload, MobileError> {
+    Ok(ApprovalDecisionPayload {
+        challenge_id: d.challenge_id,
+        request_id: d.request_id,
+        mode: parse_approval_mode(&d.mode)?,
+        channel: parse_confirmation_channel(&d.channel)?,
+        approver_id: d.approver_id,
+        decided_at_unix_ms: d.decided_at_unix_ms,
+        reason: d.reason,
+    })
+}
+
+fn to_mobile_status_event(ev: ApprovalStatusEvent) -> MobileApprovalStatusEvent {
+    MobileApprovalStatusEvent {
+        challenge_id: ev.challenge_id,
+        request_id: ev.request_id,
+        task_id: ev.task_id,
+        trace_id: ev.trace_id,
+        state: approval_state_str(ev.state).to_string(),
+        ticket: ev.ticket.map(to_mobile_ticket),
+        error_code: ev.error_code,
+        message: ev.message,
+        updated_at_unix_ms: ev.updated_at_unix_ms,
+    }
+}
+
+fn to_mobile_rpc_response_v2(resp: AgentRpcResponseV2) -> MobileAgentRpcResponseV2 {
+    MobileAgentRpcResponseV2 {
+        protocol_version: resp.protocol_version,
+        request_id: resp.request_id,
+        trace_id: resp.trace_id,
+        ok: resp.ok,
+        jsonrpc_body: resp.jsonrpc_body,
+        error_code: resp.error_code,
+        error: resp.error,
+        challenge: resp.challenge.map(to_mobile_challenge),
+        audit_anchor_hash: resp.audit_anchor_hash,
+    }
+}
+
+fn to_mobile_audit_anchor(anchor: AuditChainAnchor) -> MobileAuditChainAnchor {
+    MobileAuditChainAnchor {
+        trace_id: anchor.trace_id,
+        shard_name: anchor.shard_name,
+        tail_seq: anchor.tail_seq,
+        tail_hash: anchor.tail_hash,
+        updated_at_unix_ms: anchor.updated_at_unix_ms,
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn status_error_event(
+    challenge_id: String,
+    request_id: String,
+    code: HitlErrorCode,
+    message: String,
+) -> MobileApprovalStatusEvent {
+    MobileApprovalStatusEvent {
+        challenge_id,
+        request_id,
+        task_id: String::new(),
+        trace_id: String::new(),
+        state: "denied".to_string(),
+        ticket: None,
+        error_code: Some(code.code()),
+        message: Some(message),
+        updated_at_unix_ms: now_unix_ms(),
+    }
+}
+
+#[derive(Clone)]
+enum HostCallbackAdapter {
+    V1(Arc<dyn MobileAgentHostCallback>),
+    V2(Arc<dyn MobileAgentHostCallbackV2>),
+}
+
+impl HostCallbackAdapter {
+    fn on_status_blocking(
+        &self,
+        rt: &Runtime,
+        running: bool,
+        endpoint_id: String,
+        local_addrs: Vec<String>,
+        message: String,
+    ) {
+        let this = self.clone();
+        rt.spawn_blocking(move || match this {
+            HostCallbackAdapter::V1(cb) => cb.on_status(running, endpoint_id, local_addrs, message),
+            HostCallbackAdapter::V2(cb) => cb.on_status(running, endpoint_id, local_addrs, message),
+        });
+    }
+}
+
+struct FfiApprovalObserver {
+    rt: Arc<Runtime>,
+    callback: Arc<dyn MobileAgentHostCallbackV2>,
+}
+
+impl ApprovalObserver for FfiApprovalObserver {
+    fn on_approval_required(&self, challenge: &ApprovalChallenge) {
+        let cb = Arc::clone(&self.callback);
+        let mobile_ch = to_mobile_challenge(challenge.clone());
+        self.rt.spawn_blocking(move || {
+            cb.on_approval_required(mobile_ch);
+        });
+    }
+
+    fn on_cancel_rpc(&self, request_id: &str, task_id: &str, reason: &str) {
+        let cb = Arc::clone(&self.callback);
+        let req_id = request_id.to_string();
+        let tid = task_id.to_string();
+        let msg = reason.to_string();
+        self.rt.spawn_blocking(move || {
+            cb.on_cancel_rpc(req_id, tid, msg);
+        });
+    }
+}
+
+// ============================================================================
 // Wire Conversion Helpers
 // ============================================================================
 
@@ -142,16 +552,6 @@ pub(crate) fn to_mobile_agent_rpc_response(resp: AgentRpcResponse) -> MobileAgen
         jsonrpc_body: resp.jsonrpc_body,
         error: resp.error,
     }
-}
-
-fn dispatch_status_blocking(
-    cb: Arc<dyn MobileAgentHostCallback>,
-    running: bool,
-    endpoint_id: String,
-    local_addrs: Vec<String>,
-    message: String,
-) {
-    tokio::task::spawn_blocking(move || cb.on_status(running, endpoint_id, local_addrs, message));
 }
 
 // ============================================================================
@@ -440,6 +840,245 @@ pub(crate) fn core_call_remote_agent_rpc_stream(
     })
 }
 
+// reason: Internal UniFFI helper forwards flat HITL v2 parameters alongside Tokio runtime and pool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn tunnel_call_agent_rpc_v2(
+    client: &TunnelClient,
+    local_peer_id: &str,
+    agent_id: String,
+    jsonrpc_body: String,
+    caller_agent: Option<String>,
+    trace_id: Option<String>,
+    request_id: Option<String>,
+    hop_count: u8,
+    approval_ticket: Option<MobileApprovalTicket>,
+) -> Result<MobileAgentRpcResponseV2, MobileError> {
+    let ticket = match approval_ticket {
+        Some(t) => Some(from_mobile_ticket(t)?),
+        None => None,
+    };
+    let req_id = request_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("req-{}", &generate_ephemeral_token()[..16]));
+    let tr_id = trace_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("trace-{}", &generate_ephemeral_token()[..16]));
+    let resp = tokio::time::timeout(
+        Duration::from_secs(180),
+        client.call_agent_rpc_v2(AgentRpcRequestV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id: req_id,
+            agent_id,
+            jsonrpc_body,
+            caller_peer: local_peer_id.to_string(),
+            caller_agent,
+            caller_kind: CallerKind::RemotePeer,
+            trace_id: tr_id,
+            hop_count,
+            approval_ticket: ticket,
+            peer_supports_v2: true,
+        }),
+    )
+    .await
+    .map_err(|_| MobileError::Message {
+        msg: "远端 Agent RPC v2 调用超时".to_string(),
+    })?
+    .map_err(|e| MobileError::Message {
+        msg: format!("远端 Agent RPC v2 调用失败：{e}"),
+    })?;
+    Ok(to_mobile_rpc_response_v2(resp))
+}
+
+pub(crate) async fn tunnel_send_approval_decision(
+    client: &TunnelClient,
+    decision: MobileApprovalDecision,
+) -> Result<MobileApprovalStatusEvent, MobileError> {
+    let payload = from_mobile_decision(decision)?;
+    let ev = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.send_approval_decision(payload),
+    )
+    .await
+    .map_err(|_| MobileError::Message {
+        msg: "提交审批决策超时".to_string(),
+    })?
+    .map_err(|e| MobileError::Message {
+        msg: format!("提交审批决策失败：{e}"),
+    })?;
+    Ok(to_mobile_status_event(ev))
+}
+
+pub(crate) async fn tunnel_query_approval_status(
+    client: &TunnelClient,
+    challenge_id: String,
+    request_id: String,
+) -> Result<MobileApprovalStatusEvent, MobileError> {
+    let ev = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.query_approval_status(ApprovalStatusQuery {
+            challenge_id,
+            request_id,
+        }),
+    )
+    .await
+    .map_err(|_| MobileError::Message {
+        msg: "查询审批状态超时".to_string(),
+    })?
+    .map_err(|e| MobileError::Message {
+        msg: format!("查询审批状态失败：{e}"),
+    })?;
+    Ok(to_mobile_status_event(ev))
+}
+
+// reason: Internal UniFFI helper forwards flat HITL v2 parameters alongside Tokio runtime and pool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn core_call_remote_agent_rpc_v2(
+    rt: &Runtime,
+    pool: &Arc<EndpointPool>,
+    local_peer_id: &str,
+    host_id: String,
+    direct_addr: String,
+    relay_url: String,
+    relay_token: String,
+    agent_id: String,
+    jsonrpc_body: String,
+    caller_agent: Option<String>,
+    trace_id: Option<String>,
+    request_id: Option<String>,
+    hop_count: u8,
+    approval_ticket: Option<MobileApprovalTicket>,
+) -> Result<MobileAgentRpcResponseV2, MobileError> {
+    let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
+    let transport = build_transport_config(&relay_url, &relay_token);
+    let local_peer = local_peer_id.to_string();
+    rt.block_on(async move {
+        let endpoint = pool.acquire(&transport, Role::Client, None).await?;
+        let conn = match tokio::time::timeout(
+            Duration::from_secs(15),
+            endpoint.connect_tunnel(target_addr),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                endpoint.release().await;
+                return Err(MobileError::Message {
+                    msg: format!("连接 A2A 节点失败：{e}"),
+                });
+            }
+            Err(_) => {
+                endpoint.release().await;
+                return Err(MobileError::Message {
+                    msg: "连接 A2A 节点超时".to_string(),
+                });
+            }
+        };
+        let client = TunnelClient::new(conn);
+        let result = tunnel_call_agent_rpc_v2(
+            &client,
+            &local_peer,
+            agent_id,
+            jsonrpc_body,
+            caller_agent,
+            trace_id,
+            request_id,
+            hop_count,
+            approval_ticket,
+        )
+        .await;
+        client.close();
+        endpoint.release().await;
+        result
+    })
+}
+
+// reason: Internal UniFFI helper forwards flat FFI parameters alongside Tokio runtime and pool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn core_send_remote_approval_decision(
+    rt: &Runtime,
+    pool: &Arc<EndpointPool>,
+    host_id: String,
+    direct_addr: String,
+    relay_url: String,
+    relay_token: String,
+    decision: MobileApprovalDecision,
+) -> Result<MobileApprovalStatusEvent, MobileError> {
+    let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
+    let transport = build_transport_config(&relay_url, &relay_token);
+    rt.block_on(async move {
+        let endpoint = pool.acquire(&transport, Role::Client, None).await?;
+        let conn = match tokio::time::timeout(
+            Duration::from_secs(15),
+            endpoint.connect_tunnel(target_addr),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                endpoint.release().await;
+                return Err(MobileError::Message {
+                    msg: format!("连接 A2A 节点失败：{e}"),
+                });
+            }
+            Err(_) => {
+                endpoint.release().await;
+                return Err(MobileError::Message {
+                    msg: "连接 A2A 节点超时".to_string(),
+                });
+            }
+        };
+        let client = TunnelClient::new(conn);
+        let result = tunnel_send_approval_decision(&client, decision).await;
+        client.close();
+        endpoint.release().await;
+        result
+    })
+}
+
+// reason: Internal UniFFI helper forwards flat FFI parameters alongside Tokio runtime and pool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn core_query_remote_approval_status(
+    rt: &Runtime,
+    pool: &Arc<EndpointPool>,
+    host_id: String,
+    direct_addr: String,
+    relay_url: String,
+    relay_token: String,
+    challenge_id: String,
+    request_id: String,
+) -> Result<MobileApprovalStatusEvent, MobileError> {
+    let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
+    let transport = build_transport_config(&relay_url, &relay_token);
+    rt.block_on(async move {
+        let endpoint = pool.acquire(&transport, Role::Client, None).await?;
+        let conn = match tokio::time::timeout(
+            Duration::from_secs(15),
+            endpoint.connect_tunnel(target_addr),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                endpoint.release().await;
+                return Err(MobileError::Message {
+                    msg: format!("连接 A2A 节点失败：{e}"),
+                });
+            }
+            Err(_) => {
+                endpoint.release().await;
+                return Err(MobileError::Message {
+                    msg: "连接 A2A 节点超时".to_string(),
+                });
+            }
+        };
+        let client = TunnelClient::new(conn);
+        let result = tunnel_query_approval_status(&client, challenge_id, request_id).await;
+        client.close();
+        endpoint.release().await;
+        result
+    })
+}
+
 // ============================================================================
 // Inbound A2A Peer Host Session (`MobileAgentHostSession`)
 // ============================================================================
@@ -490,6 +1129,92 @@ impl MobileAgentHostSession {
 
     pub fn unregister_agent(&self, agent_id: String) -> bool {
         self.hub.unregister_local_agent(&agent_id)
+    }
+
+    /// Submit a trusted local human approval decision (`approve_once`, `deny`, or `cancel`).
+    /// Enforces T1/T2/T3 TTL, FIFO ordering, physical confirmation for T2/T3, and fail-closed audit.
+    pub fn submit_approval_decision(
+        &self,
+        decision: MobileApprovalDecision,
+    ) -> MobileApprovalStatusEvent {
+        let cid = decision.challenge_id.clone();
+        let req_id = decision.request_id.clone();
+        match from_mobile_decision(decision) {
+            Ok(payload) => to_mobile_status_event(self.hub.on_approval_decision(payload)),
+            Err(e) => status_error_event(
+                cid,
+                req_id,
+                HitlErrorCode::ApprovalBypassRejected,
+                e.to_string(),
+            ),
+        }
+    }
+
+    /// Query the current status (and issued one-time ticket once approved) of a local challenge.
+    pub fn query_approval_status(
+        &self,
+        challenge_id: String,
+        request_id: String,
+    ) -> MobileApprovalStatusEvent {
+        to_mobile_status_event(self.hub.on_approval_status(ApprovalStatusQuery {
+            challenge_id,
+            request_id,
+        }))
+    }
+
+    /// Snapshot pending HITL approval challenges in strict FIFO order.
+    pub fn list_pending_approvals(&self) -> Vec<MobileApprovalChallenge> {
+        self.hub
+            .approval_gate()
+            .pending_fifo()
+            .into_iter()
+            .map(to_mobile_challenge)
+            .collect()
+    }
+
+    /// Cancel any pending approval challenge or unconsumed ticket associated with `task_id`.
+    /// Dispatches `on_cancel_rpc` on the `aether-mobile-rt` blocking pool when configured.
+    pub fn cancel_approval_by_task(&self, task_id: String) -> Option<MobileApprovalStatusEvent> {
+        self.hub
+            .cancel_approval_by_task(&task_id)
+            .map(to_mobile_status_event)
+    }
+
+    /// Path of the active chained JSONL audit log, or `None` when configured without an audit sink.
+    pub fn audit_log_path(&self) -> Option<String> {
+        self.hub
+            .audit_logger()
+            .map(|l| l.path().to_string_lossy().to_string())
+    }
+
+    /// Return the minimal cross-peer audit chain tail anchor (`trace_id` + chain tail hash only).
+    pub fn audit_tail_anchor(&self, trace_id: String) -> Option<MobileAuditChainAnchor> {
+        self.hub
+            .audit_logger()
+            .and_then(|l| l.tail_anchor(&trace_id))
+            .map(to_mobile_audit_anchor)
+    }
+
+    /// Verify integrity of the persisted SHA-256 audit hash chain across retained shards.
+    pub fn verify_audit_chain(&self) -> Result<MobileAuditVerifyResult, MobileError> {
+        let Some(logger) = self.hub.audit_logger() else {
+            return Err(MobileError::Message {
+                msg: format!(
+                    "{}: audit sink not configured",
+                    HitlErrorCode::AuditSinkUnavailable.code()
+                ),
+            });
+        };
+        let res = logger.verify_chain().map_err(|e| MobileError::Message {
+            msg: format!("{}: {e}", HitlErrorCode::AuditSinkUnavailable.code()),
+        })?;
+        Ok(MobileAuditVerifyResult {
+            valid: res.valid,
+            checked_entries: res.checked_entries as u64,
+            tail_seq: res.tail_seq,
+            tail_hash: res.tail_hash,
+            error: res.error,
+        })
     }
 
     pub fn stop(&self) {
@@ -603,18 +1328,78 @@ pub(crate) fn start_agent_hub_host_impl(
     secret_key: SecretKey,
     device_name: String,
     artifacts_dir: PathBuf,
+    audit_log_path: Option<PathBuf>,
     relay_url: String,
     relay_token: String,
     allowed_peer_ids: Vec<String>,
     agents: Vec<MobileLocalAgentSpec>,
     callback: Box<dyn MobileAgentHostCallback>,
 ) -> Result<Arc<MobileAgentHostSession>, MobileError> {
+    start_agent_hub_host_internal(
+        rt,
+        pool,
+        secret_key,
+        device_name,
+        artifacts_dir,
+        audit_log_path,
+        relay_url,
+        relay_token,
+        allowed_peer_ids,
+        agents,
+        HostCallbackAdapter::V1(Arc::from(callback)),
+    )
+}
+
+// reason: Internal UniFFI HITL v2 host starter threads runtime, endpoint pool, identity, audit path, and callback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_agent_hub_host_v2_impl(
+    rt: Arc<Runtime>,
+    pool: Arc<EndpointPool>,
+    secret_key: SecretKey,
+    device_name: String,
+    artifacts_dir: PathBuf,
+    audit_log_path: Option<PathBuf>,
+    relay_url: String,
+    relay_token: String,
+    allowed_peer_ids: Vec<String>,
+    agents: Vec<MobileLocalAgentSpec>,
+    callback: Box<dyn MobileAgentHostCallbackV2>,
+) -> Result<Arc<MobileAgentHostSession>, MobileError> {
+    start_agent_hub_host_internal(
+        rt,
+        pool,
+        secret_key,
+        device_name,
+        artifacts_dir,
+        audit_log_path,
+        relay_url,
+        relay_token,
+        allowed_peer_ids,
+        agents,
+        HostCallbackAdapter::V2(Arc::from(callback)),
+    )
+}
+
+// reason: Shared host starter avoids duplicating QUIC accept loop and loopback HTTP bridge across v1/v2.
+#[allow(clippy::too_many_arguments)]
+fn start_agent_hub_host_internal(
+    rt: Arc<Runtime>,
+    pool: Arc<EndpointPool>,
+    secret_key: SecretKey,
+    device_name: String,
+    artifacts_dir: PathBuf,
+    audit_log_path: Option<PathBuf>,
+    relay_url: String,
+    relay_token: String,
+    allowed_peer_ids: Vec<String>,
+    agents: Vec<MobileLocalAgentSpec>,
+    cb: HostCallbackAdapter,
+) -> Result<Arc<MobileAgentHostSession>, MobileError> {
     let mut transport = build_transport_config(&relay_url, &relay_token);
     transport.allowed_peer_ids = allowed_peer_ids.clone();
 
     let endpoint_id = secret_key.public().to_string();
     let bridge_token = generate_ephemeral_token();
-    let cb: Arc<dyn MobileAgentHostCallback> = Arc::from(callback);
 
     // Bind the private loopback HTTP bridge synchronously so we know the exact ephemeral port.
     let (listener, bound_addr) = rt.block_on(async {
@@ -643,13 +1428,20 @@ pub(crate) fn start_agent_hub_host_impl(
         .map(|a| to_local_agent_config(a, &bridge_base_url, &bridge_token))
         .collect();
 
+    let audit_logger = audit_log_path.map(AuditLogger::new);
     let hub = AgentHubService::new(
         endpoint_id.clone(),
         &desk_cfg,
         Some(secret_key),
         artifacts_dir,
-        None,
+        audit_logger,
     );
+    if let HostCallbackAdapter::V2(ref cb_v2) = cb {
+        hub.set_approval_observer(Some(Arc::new(FfiApprovalObserver {
+            rt: Arc::clone(&rt),
+            callback: Arc::clone(cb_v2),
+        })));
+    }
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>> = Arc::new(Mutex::new(None));
@@ -659,7 +1451,7 @@ pub(crate) fn start_agent_hub_host_impl(
 
     // Spawn the bounded loopback HTTP-to-Kotlin callback bridge.
     let mut http_stop = stop_rx.clone();
-    let cb_http = Arc::clone(&cb);
+    let cb_http = cb.clone();
     let token_http = bridge_token.clone();
     let sem_http = Arc::clone(&bridge_sem);
     rt.spawn(async move {
@@ -671,7 +1463,7 @@ pub(crate) fn start_agent_hub_host_impl(
             };
             let Ok((stream, _)) = accepted else { break };
             let _ = stream.set_nodelay(true);
-            let cb_conn = Arc::clone(&cb_http);
+            let cb_conn = cb_http.clone();
             let tok_conn = token_http.clone();
             let sem_conn = Arc::clone(&sem_http);
             tokio::spawn(async move {
@@ -690,14 +1482,15 @@ pub(crate) fn start_agent_hub_host_impl(
     let desired_slot = Arc::clone(&desired_allowed_peers);
     let addrs_slot = Arc::clone(&local_addrs);
     let hub_loop = Arc::clone(&hub);
-    let cb_loop = Arc::clone(&cb);
+    let cb_loop = cb;
+    let rt_loop = Arc::clone(&rt);
     let ep_id_loop = endpoint_id.clone();
     let dev_loop = device_name;
     let stop_tx_loop = stop_tx.clone();
     let mut quic_stop = stop_rx;
     rt.spawn(async move {
-        dispatch_status_blocking(
-            Arc::clone(&cb_loop),
+        cb_loop.on_status_blocking(
+            &rt_loop,
             true,
             ep_id_loop.clone(),
             Vec::new(),
@@ -711,8 +1504,8 @@ pub(crate) fn start_agent_hub_host_impl(
             Err(e) => {
                 // Stop loopback bridge listener immediately so it never leaks on startup failure.
                 let _ = stop_tx_loop.send(true);
-                dispatch_status_blocking(
-                    Arc::clone(&cb_loop),
+                cb_loop.on_status_blocking(
+                    &rt_loop,
                     false,
                     ep_id_loop,
                     Vec::new(),
@@ -737,8 +1530,8 @@ pub(crate) fn start_agent_hub_host_impl(
                     *g = None;
                 }
                 endpoint.release().await;
-                dispatch_status_blocking(
-                    Arc::clone(&cb_loop),
+                cb_loop.on_status_blocking(
+                    &rt_loop,
                     false,
                     ep_id_loop,
                     Vec::new(),
@@ -756,8 +1549,8 @@ pub(crate) fn start_agent_hub_host_impl(
         if let Ok(mut g) = addrs_slot.lock() {
             *g = addrs.clone();
         }
-        dispatch_status_blocking(
-            Arc::clone(&cb_loop),
+        cb_loop.on_status_blocking(
+            &rt_loop,
             true,
             ep_id_loop.clone(),
             addrs,
@@ -819,8 +1612,8 @@ pub(crate) fn start_agent_hub_host_impl(
         })
         .await;
         endpoint.release().await;
-        dispatch_status_blocking(
-            cb_loop,
+        cb_loop.on_status_blocking(
+            &rt_loop,
             false,
             ep_id_loop,
             Vec::new(),
@@ -844,7 +1637,7 @@ pub(crate) fn start_agent_hub_host_impl(
 async fn handle_loopback_a2a_bridge(
     mut stream: TcpStream,
     expected_token: &str,
-    callback: Arc<dyn MobileAgentHostCallback>,
+    callback: HostCallbackAdapter,
     concurrency: Arc<Semaphore>,
 ) -> anyhow::Result<()> {
     let mut buf = Vec::with_capacity(2048);
@@ -972,14 +1765,60 @@ async fn handle_loopback_a2a_bridge(
 
     let agent_id = segs[1].to_string();
     let rpc_body = String::from_utf8_lossy(&body).to_string();
-    let reply = tokio::task::spawn_blocking(move || callback.on_agent_rpc(agent_id, rpc_body))
-        .await
-        .unwrap_or_else(|e| {
-            let escaped = json_escape_str(&format!("agent callback panicked: {e}"));
-            format!(
-                r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32010,"message":{escaped}}}}}"#
-            )
-        });
+    let reply = match callback {
+        HostCallbackAdapter::V1(cb) => {
+            tokio::task::spawn_blocking(move || cb.on_agent_rpc(agent_id, rpc_body)).await
+        }
+        HostCallbackAdapter::V2(cb) => {
+            let ctx = MobileAgentRpcContextV2 {
+                request_id: headers
+                    .get("x-aether-request-id")
+                    .cloned()
+                    .unwrap_or_default(),
+                agent_id,
+                jsonrpc_body: rpc_body,
+                caller_peer: headers
+                    .get("x-aether-caller-peer")
+                    .cloned()
+                    .unwrap_or_default(),
+                caller_agent: headers
+                    .get("x-aether-caller-agent")
+                    .filter(|s| !s.is_empty())
+                    .cloned(),
+                caller_kind: headers
+                    .get("x-aether-caller-kind")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "remote_peer".to_string()),
+                trace_id: headers
+                    .get("x-aether-trace-id")
+                    .cloned()
+                    .unwrap_or_default(),
+                hop_count: headers
+                    .get("x-aether-hop-count")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(0),
+                risk_tier: headers
+                    .get("x-aether-risk-tier")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "T0".to_string()),
+                canonical_args_sha256: headers
+                    .get("x-aether-canonical-args-sha256")
+                    .cloned()
+                    .unwrap_or_default(),
+                audit_anchor_hash: headers
+                    .get("x-aether-audit-anchor")
+                    .filter(|s| !s.is_empty())
+                    .cloned(),
+            };
+            tokio::task::spawn_blocking(move || cb.on_agent_rpc_v2(ctx)).await
+        }
+    }
+    .unwrap_or_else(|e| {
+        let escaped = json_escape_str(&format!("agent callback panicked: {e}"));
+        format!(r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32010,"message":{escaped}}}}}"#)
+    });
     write_http(&mut stream, "200 OK", reply.as_bytes()).await?;
     Ok(())
 }
@@ -1188,10 +2027,10 @@ mod tests {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let addr = listener.local_addr().unwrap();
             let sem = Arc::new(Semaphore::new(2));
-            let cb: Arc<dyn MobileAgentHostCallback> = Arc::new(EchoHostCallback {
+            let cb = HostCallbackAdapter::V1(Arc::new(EchoHostCallback {
                 ready_tx: Mutex::new(None),
                 rpc_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            });
+            }));
 
             let server = tokio::spawn(async move {
                 for _ in 0..3 {
@@ -1199,7 +2038,7 @@ mod tests {
                     let _ = handle_loopback_a2a_bridge(
                         stream,
                         "secret-token",
-                        Arc::clone(&cb),
+                        cb.clone(),
                         Arc::clone(&sem),
                     )
                     .await;
@@ -1240,5 +2079,593 @@ mod tests {
 
             server.await.unwrap();
         });
+    }
+
+    struct V2TestHostCallback {
+        ready_tx: Mutex<Option<std::sync::mpsc::Sender<Vec<String>>>>,
+        rpc_calls: Arc<std::sync::atomic::AtomicUsize>,
+        rpc_threads: Arc<Mutex<Vec<String>>>,
+        rpc_contexts: Arc<Mutex<Vec<MobileAgentRpcContextV2>>>,
+        challenges: Arc<Mutex<Vec<MobileApprovalChallenge>>>,
+        challenge_threads: Arc<Mutex<Vec<String>>>,
+        cancels: Arc<Mutex<Vec<(String, String, String)>>>,
+        cancel_threads: Arc<Mutex<Vec<String>>>,
+        status_threads: Arc<Mutex<Vec<String>>>,
+        challenge_tx: Mutex<Option<std::sync::mpsc::Sender<MobileApprovalChallenge>>>,
+        cancel_tx: Mutex<Option<std::sync::mpsc::Sender<(String, String, String)>>>,
+    }
+
+    impl MobileAgentHostCallbackV2 for V2TestHostCallback {
+        fn on_status(
+            &self,
+            running: bool,
+            _endpoint_id: String,
+            local_addrs: Vec<String>,
+            _message: String,
+        ) {
+            if let Ok(mut g) = self.status_threads.lock() {
+                g.push(
+                    std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string(),
+                );
+            }
+            if running && !local_addrs.is_empty() {
+                if let Some(tx) = self.ready_tx.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = tx.send(local_addrs);
+                }
+            }
+        }
+
+        fn on_agent_rpc_v2(&self, ctx: MobileAgentRpcContextV2) -> String {
+            self.rpc_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut g) = self.rpc_threads.lock() {
+                g.push(
+                    std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string(),
+                );
+            }
+            if let Ok(mut g) = self.rpc_contexts.lock() {
+                g.push(ctx.clone());
+            }
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"1","result":{{"id":"task_v2","contextId":"ctx_v2","status":{{"state":"completed","message":{{"role":"agent","parts":[{{"kind":"text","text":"v2:{}:tier={}"}}]}},"timestamp":"0"}}}}}}"#,
+                ctx.agent_id, ctx.risk_tier
+            )
+        }
+
+        fn on_approval_required(&self, challenge: MobileApprovalChallenge) {
+            if let Ok(mut g) = self.challenge_threads.lock() {
+                g.push(
+                    std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string(),
+                );
+            }
+            if let Ok(mut g) = self.challenges.lock() {
+                g.push(challenge.clone());
+            }
+            if let Some(tx) = self.challenge_tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(challenge);
+            }
+        }
+
+        fn on_cancel_rpc(&self, request_id: String, task_id: String, reason: String) {
+            if let Ok(mut g) = self.cancel_threads.lock() {
+                g.push(
+                    std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string(),
+                );
+            }
+            if let Ok(mut g) = self.cancels.lock() {
+                g.push((request_id.clone(), task_id.clone(), reason.clone()));
+            }
+            if let Some(tx) = self.cancel_tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send((request_id, task_id, reason));
+            }
+        }
+    }
+
+    struct V2TestHarness {
+        cb: Box<V2TestHostCallback>,
+        ready_rx: std::sync::mpsc::Receiver<Vec<String>>,
+        ch_rx: std::sync::mpsc::Receiver<MobileApprovalChallenge>,
+        cancel_rx: std::sync::mpsc::Receiver<(String, String, String)>,
+        rpc_calls: Arc<std::sync::atomic::AtomicUsize>,
+        rpc_threads: Arc<Mutex<Vec<String>>>,
+        challenge_threads: Arc<Mutex<Vec<String>>>,
+        cancel_threads: Arc<Mutex<Vec<String>>>,
+        status_threads: Arc<Mutex<Vec<String>>>,
+        rpc_contexts: Arc<Mutex<Vec<MobileAgentRpcContextV2>>>,
+    }
+
+    fn make_v2_cb() -> V2TestHarness {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (ch_tx, ch_rx) = std::sync::mpsc::channel();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        let rpc_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rpc_threads = Arc::new(Mutex::new(Vec::new()));
+        let challenge_threads = Arc::new(Mutex::new(Vec::new()));
+        let cancel_threads = Arc::new(Mutex::new(Vec::new()));
+        let status_threads = Arc::new(Mutex::new(Vec::new()));
+        let rpc_contexts = Arc::new(Mutex::new(Vec::new()));
+        let cb = Box::new(V2TestHostCallback {
+            ready_tx: Mutex::new(Some(ready_tx)),
+            rpc_calls: Arc::clone(&rpc_calls),
+            rpc_threads: Arc::clone(&rpc_threads),
+            rpc_contexts: Arc::clone(&rpc_contexts),
+            challenges: Arc::new(Mutex::new(Vec::new())),
+            challenge_threads: Arc::clone(&challenge_threads),
+            cancels: Arc::new(Mutex::new(Vec::new())),
+            cancel_threads: Arc::clone(&cancel_threads),
+            status_threads: Arc::clone(&status_threads),
+            challenge_tx: Mutex::new(Some(ch_tx)),
+            cancel_tx: Mutex::new(Some(cancel_tx)),
+        });
+        V2TestHarness {
+            cb,
+            ready_rx,
+            ch_rx,
+            cancel_rx,
+            rpc_calls,
+            rpc_threads,
+            challenge_threads,
+            cancel_threads,
+            status_threads,
+            rpc_contexts,
+        }
+    }
+
+    #[test]
+    fn hitl_error_code_and_ttl_helpers_match_frozen_contract() {
+        assert_eq!(
+            hitl_error_code_name(-32005).as_deref(),
+            Some("APPROVAL_REQUIRED")
+        );
+        assert_eq!(
+            hitl_error_code_name(-32006).as_deref(),
+            Some("APPROVAL_DENIED")
+        );
+        assert_eq!(
+            hitl_error_code_name(-32007).as_deref(),
+            Some("APPROVAL_EXPIRED")
+        );
+        assert_eq!(
+            hitl_error_code_name(-32008).as_deref(),
+            Some("AUDIT_SINK_UNAVAILABLE")
+        );
+        assert_eq!(
+            hitl_error_code_name(-32009).as_deref(),
+            Some("REQUEST_CANCELED_OR_TIMED_OUT")
+        );
+        assert_eq!(
+            hitl_error_code_name(-32010).as_deref(),
+            Some("UPSTREAM_OR_CALLBACK_ERROR")
+        );
+        assert_eq!(
+            hitl_error_code_name(-32011).as_deref(),
+            Some("APPROVAL_BYPASS_REJECTED")
+        );
+        assert_eq!(hitl_error_code_name(-32001), None);
+        assert_eq!(hitl_approval_ttl_ms("T0".into()), None);
+        assert_eq!(hitl_approval_ttl_ms("T1".into()), Some(120_000));
+        assert_eq!(hitl_approval_ttl_ms("T2".into()), Some(120_000));
+        assert_eq!(hitl_approval_ttl_ms("T3".into()), Some(60_000));
+        assert_eq!(hitl_grant_ttl_ms(), 15_000);
+    }
+
+    #[test]
+    fn hitl_v2_ffi_roundtrip_negatives_and_background_thread_contract() {
+        let base = std::env::temp_dir().join(format!(
+            "aether-mobile-hitl-v2-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_core =
+            AetherMobileCore::new(base.join("host").to_string_lossy().into(), "Pico-V2".into())
+                .expect("host core");
+        let owner_core =
+            AetherMobileCore::new(base.join("owner").to_string_lossy().into(), "Owner".into())
+                .expect("owner core");
+        let other_core =
+            AetherMobileCore::new(base.join("other").to_string_lossy().into(), "Other".into())
+                .expect("other core");
+
+        let V2TestHarness {
+            cb,
+            ready_rx,
+            ch_rx,
+            cancel_rx,
+            rpc_calls,
+            rpc_threads,
+            challenge_threads,
+            cancel_threads,
+            status_threads,
+            rpc_contexts,
+        } = make_v2_cb();
+        let host_session = host_core
+            .start_agent_hub_host_v2(
+                String::new(),
+                String::new(),
+                vec![
+                    owner_core.local_endpoint_id(),
+                    other_core.local_endpoint_id(),
+                ],
+                vec![MobileLocalAgentSpec {
+                    id: "spatial-assistant".into(),
+                    name: "Spatial Assistant".into(),
+                    description: "HITL v2 test agent".into(),
+                    skills: vec!["spatial".into()],
+                    model: "pi-core".into(),
+                    expose_to_peers: true,
+                }],
+                None,
+                cb,
+            )
+            .expect("start v2 host");
+        let addrs = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("host ready");
+        let direct_addr = addrs
+            .iter()
+            .find(|a| a.starts_with("127.0.0.1:") || !a.contains('['))
+            .cloned()
+            .unwrap_or_else(|| addrs[0].clone());
+
+        let t2_body = r#"{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"open cinema"}]}}}"#;
+
+        // 1. Unapproved T2 RPC returns -32005 + input-required + challenge; fires on_approval_required.
+        let r_unapproved = owner_core
+            .call_remote_agent_rpc_v2(
+                host_core.local_endpoint_id(),
+                direct_addr.clone(),
+                String::new(),
+                String::new(),
+                "spatial-assistant".into(),
+                t2_body.into(),
+                Some("codex".into()),
+                Some("trace-v2-1".into()),
+                Some("req-v2-1".into()),
+                1,
+                None,
+            )
+            .expect("v2 unapproved call");
+        assert!(!r_unapproved.ok);
+        assert_eq!(r_unapproved.error_code, Some(-32005));
+        assert!(r_unapproved.jsonrpc_body.contains("input-required"));
+        let challenge = r_unapproved.challenge.expect("challenge returned");
+        assert_eq!(challenge.risk_tier, "T2");
+        assert!(challenge.requires_physical_confirm);
+        let observed_ch = ch_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_approval_required fired");
+        assert_eq!(observed_ch.challenge_id, challenge.challenge_id);
+        assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(host_session.list_pending_approvals().len(), 1);
+
+        // 2. Voice confirmation cannot approve T2 (-32011).
+        let voice_attempt = host_session.submit_approval_decision(MobileApprovalDecision {
+            challenge_id: challenge.challenge_id.clone(),
+            request_id: challenge.request_id.clone(),
+            mode: "approve_once".into(),
+            channel: "voice_hint_only".into(),
+            approver_id: "host-user".into(),
+            decided_at_unix_ms: now_unix_ms(),
+            reason: None,
+        });
+        assert_eq!(voice_attempt.error_code, Some(-32011));
+        assert!(voice_attempt.ticket.is_none());
+
+        // 3. Cross-peer 0x1C decision (deny/cancel/approve_once/timeout) & 0x1D query rejected (-32011).
+        for mode in ["deny", "cancel", "approve_once", "timeout"] {
+            let ev = other_core
+                .send_remote_approval_decision(
+                    host_core.local_endpoint_id(),
+                    direct_addr.clone(),
+                    String::new(),
+                    String::new(),
+                    MobileApprovalDecision {
+                        challenge_id: challenge.challenge_id.clone(),
+                        request_id: challenge.request_id.clone(),
+                        mode: mode.into(),
+                        channel: "voice_hint_only".into(),
+                        approver_id: other_core.local_endpoint_id(),
+                        decided_at_unix_ms: now_unix_ms(),
+                        reason: None,
+                    },
+                )
+                .expect("0x1C response");
+            assert_eq!(ev.error_code, Some(-32011), "cross-peer mode {mode}");
+            assert!(ev.ticket.is_none());
+        }
+        let other_status = other_core
+            .query_remote_approval_status(
+                host_core.local_endpoint_id(),
+                direct_addr.clone(),
+                String::new(),
+                String::new(),
+                challenge.challenge_id.clone(),
+                challenge.request_id.clone(),
+            )
+            .expect("0x1D non-owner response");
+        assert_eq!(other_status.error_code, Some(-32011));
+        assert!(other_status.ticket.is_none());
+
+        // 4. Local host physical approval issues single-use ticket (approve_once, 15s TTL).
+        let approved = host_session.submit_approval_decision(MobileApprovalDecision {
+            challenge_id: challenge.challenge_id.clone(),
+            request_id: challenge.request_id.clone(),
+            mode: "approve_once".into(),
+            channel: "physical_confirm".into(),
+            approver_id: "host-user".into(),
+            decided_at_unix_ms: now_unix_ms(),
+            reason: None,
+        });
+        assert_eq!(approved.state, "approved");
+        let ticket = approved.ticket.expect("signed one-time ticket");
+        assert_eq!(ticket.mode, "approve_once");
+        assert_eq!(ticket.channel, "physical_confirm");
+        assert_eq!(
+            ticket
+                .expires_at_unix_ms
+                .saturating_sub(ticket.issued_at_unix_ms),
+            15_000
+        );
+
+        // 5. Forged ticket rejected (-32011).
+        let mut forged = ticket.clone();
+        forged.signature_hex = "0".repeat(64);
+        let r_forged = owner_core
+            .call_remote_agent_rpc_v2(
+                host_core.local_endpoint_id(),
+                direct_addr.clone(),
+                String::new(),
+                String::new(),
+                "spatial-assistant".into(),
+                t2_body.into(),
+                Some("codex".into()),
+                Some("trace-v2-1".into()),
+                Some("req-v2-1".into()),
+                1,
+                Some(forged),
+            )
+            .expect("forged ticket response");
+        assert_eq!(r_forged.error_code, Some(-32011));
+        assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 6. Cross-peer use of owner's valid ticket rejected (-32011).
+        let r_cross = other_core
+            .call_remote_agent_rpc_v2(
+                host_core.local_endpoint_id(),
+                direct_addr.clone(),
+                String::new(),
+                String::new(),
+                "spatial-assistant".into(),
+                t2_body.into(),
+                Some("codex".into()),
+                Some("trace-v2-1".into()),
+                Some("req-v2-1".into()),
+                1,
+                Some(ticket.clone()),
+            )
+            .expect("cross-peer ticket response");
+        assert_eq!(r_cross.error_code, Some(-32011));
+        assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 7. Owner executes T2 RPC with valid ticket -> invokes on_agent_rpc_v2 with full metadata.
+        let r_ok = owner_core
+            .call_remote_agent_rpc_v2(
+                host_core.local_endpoint_id(),
+                direct_addr.clone(),
+                String::new(),
+                String::new(),
+                "spatial-assistant".into(),
+                t2_body.into(),
+                Some("codex".into()),
+                Some("trace-v2-1".into()),
+                Some("req-v2-1".into()),
+                1,
+                Some(ticket.clone()),
+            )
+            .expect("approved v2 RPC");
+        assert!(r_ok.ok, "approved call must succeed: {r_ok:?}");
+        assert!(r_ok.jsonrpc_body.contains("v2:spatial-assistant:tier=T2"));
+        assert!(r_ok.audit_anchor_hash.is_some());
+        assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let ctx = rpc_contexts.lock().unwrap()[0].clone();
+        assert_eq!(ctx.request_id, "req-v2-1");
+        assert_eq!(ctx.trace_id, "trace-v2-1");
+        assert_eq!(ctx.risk_tier, "T2");
+        assert_eq!(ctx.caller_peer, owner_core.local_endpoint_id());
+        assert_eq!(ctx.caller_agent.as_deref(), Some("codex"));
+        assert_eq!(ctx.canonical_args_sha256.len(), 64);
+
+        // 8. Replaying the consumed single-use ticket rejected (-32011).
+        let r_replay = owner_core
+            .call_remote_agent_rpc_v2(
+                host_core.local_endpoint_id(),
+                direct_addr.clone(),
+                String::new(),
+                String::new(),
+                "spatial-assistant".into(),
+                t2_body.into(),
+                Some("codex".into()),
+                Some("trace-v2-1".into()),
+                Some("req-v2-1".into()),
+                1,
+                Some(ticket),
+            )
+            .expect("replayed ticket response");
+        assert_eq!(r_replay.error_code, Some(-32011));
+        assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 9. Cancel semantics: pending challenge canceled by owner via 0x1C fires on_cancel_rpc.
+        let r_pending_cancel = owner_core
+            .call_remote_agent_rpc_v2(
+                host_core.local_endpoint_id(),
+                direct_addr.clone(),
+                String::new(),
+                String::new(),
+                "spatial-assistant".into(),
+                t2_body.into(),
+                Some("codex".into()),
+                Some("trace-v2-cancel".into()),
+                Some("req-v2-cancel".into()),
+                1,
+                None,
+            )
+            .expect("challenge for cancel");
+        let ch_cancel = r_pending_cancel.challenge.expect("challenge to cancel");
+        let canceled = owner_core
+            .send_remote_approval_decision(
+                host_core.local_endpoint_id(),
+                direct_addr,
+                String::new(),
+                String::new(),
+                MobileApprovalDecision {
+                    challenge_id: ch_cancel.challenge_id,
+                    request_id: ch_cancel.request_id,
+                    mode: "cancel".into(),
+                    channel: "voice_hint_only".into(),
+                    approver_id: owner_core.local_endpoint_id(),
+                    decided_at_unix_ms: now_unix_ms(),
+                    reason: Some("user dismissed".into()),
+                },
+            )
+            .expect("owner cancel");
+        assert_eq!(canceled.state, "canceled");
+        assert_eq!(canceled.error_code, Some(-32009));
+        let (c_req, c_task, _c_reason) = cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_cancel_rpc fired");
+        assert_eq!(c_req, "req-v2-cancel");
+        assert_eq!(c_task, ch_cancel.task_id);
+
+        // 10. Expired challenge returns -32007.
+        let missing = host_session.query_approval_status("nonexistent".into(), "req-x".into());
+        assert_eq!(missing.error_code, Some(-32007));
+
+        // 11. Audit log exists, hash chain verifies cleanly, and tail anchor matches.
+        assert!(host_session.audit_log_path().is_some());
+        let verified = host_session
+            .verify_audit_chain()
+            .expect("verify audit chain");
+        assert!(verified.valid, "audit chain must be valid: {verified:?}");
+        assert!(verified.checked_entries >= 4);
+        assert_eq!(
+            host_session
+                .audit_tail_anchor("trace-v2-1".into())
+                .expect("tail anchor")
+                .tail_hash,
+            verified.tail_hash
+        );
+
+        // 12. Verify ALL callbacks ran on background `aether-mobile-rt` threads, not main thread.
+        for (label, list) in [
+            ("on_status", status_threads),
+            ("on_agent_rpc_v2", rpc_threads),
+            ("on_approval_required", challenge_threads),
+            ("on_cancel_rpc", cancel_threads),
+        ] {
+            let names = list.lock().unwrap().clone();
+            assert!(!names.is_empty(), "{label} should have been invoked");
+            for name in &names {
+                assert_eq!(
+                    name, "aether-mobile-rt",
+                    "{label} must run on aether-mobile-rt worker pool, got {name}"
+                );
+            }
+        }
+
+        host_session.stop();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hitl_v2_ffi_audit_unavailable_fails_closed_32008() {
+        let base = std::env::temp_dir().join(format!(
+            "aether-mobile-hitl-audit-fail-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bad_audit_dir = base.join("audit-is-a-directory");
+        std::fs::create_dir_all(&bad_audit_dir).expect("create blocking audit dir");
+
+        let host_core = AetherMobileCore::new(
+            base.join("host").to_string_lossy().into(),
+            "Pico-Fail".into(),
+        )
+        .expect("host core");
+        let client_core = AetherMobileCore::new(
+            base.join("client").to_string_lossy().into(),
+            "Client".into(),
+        )
+        .expect("client core");
+        let V2TestHarness {
+            cb,
+            ready_rx,
+            ch_rx,
+            rpc_calls,
+            ..
+        } = make_v2_cb();
+        let host_session = host_core
+            .start_agent_hub_host_v2(
+                String::new(),
+                String::new(),
+                vec![client_core.local_endpoint_id()],
+                vec![MobileLocalAgentSpec {
+                    id: "spatial-assistant".into(),
+                    name: "Spatial Assistant".into(),
+                    description: "Fail-closed audit test".into(),
+                    skills: vec!["spatial".into()],
+                    model: "pi-core".into(),
+                    expose_to_peers: true,
+                }],
+                Some(bad_audit_dir.to_string_lossy().into()),
+                cb,
+            )
+            .expect("start v2 host with unwritable audit path");
+        let addrs = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("host ready");
+        let direct_addr = addrs
+            .iter()
+            .find(|a| a.starts_with("127.0.0.1:") || !a.contains('['))
+            .cloned()
+            .unwrap_or_else(|| addrs[0].clone());
+
+        let t2_body = r#"{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"delete files"}]}}}"#;
+        let resp = client_core
+            .call_remote_agent_rpc_v2(
+                host_core.local_endpoint_id(),
+                direct_addr,
+                String::new(),
+                String::new(),
+                "spatial-assistant".into(),
+                t2_body.into(),
+                Some("codex".into()),
+                Some("trace-audit-fail".into()),
+                Some("req-audit-fail".into()),
+                1,
+                None,
+            )
+            .expect("fail-closed response");
+        assert!(!resp.ok);
+        assert_eq!(resp.error_code, Some(-32008));
+        assert!(resp.challenge.is_none());
+        assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(ch_rx.try_recv().is_err(), "no approval challenge on -32008");
+
+        host_session.stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

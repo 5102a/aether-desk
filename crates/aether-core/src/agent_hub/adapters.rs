@@ -52,9 +52,14 @@ pub struct AgentExecOverrides {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct A2aHttpProxyContext {
     pub caller_peer: String,
+    pub caller_agent: String,
+    pub caller_kind: String,
     pub trace_id: String,
     pub hop_count: u8,
     pub request_id: String,
+    pub risk_tier: String,
+    pub canonical_args_sha256: String,
+    pub audit_anchor_hash: String,
 }
 
 impl AgentExecOverrides {
@@ -590,12 +595,30 @@ pub async fn proxy_http_a2a_with_context(
     if !ctx.caller_peer.trim().is_empty() {
         req = req.header("X-Aether-Caller-Peer", ctx.caller_peer.trim());
     }
+    if !ctx.caller_agent.trim().is_empty() {
+        req = req.header("X-Aether-Caller-Agent", ctx.caller_agent.trim());
+    }
+    if !ctx.caller_kind.trim().is_empty() {
+        req = req.header("X-Aether-Caller-Kind", ctx.caller_kind.trim());
+    }
     if !ctx.trace_id.trim().is_empty() {
         req = req.header("X-Aether-Trace-Id", ctx.trace_id.trim());
     }
     req = req.header("X-Aether-Hop-Count", ctx.hop_count.to_string());
     if !ctx.request_id.trim().is_empty() {
         req = req.header("X-Aether-Request-Id", ctx.request_id.trim());
+    }
+    if !ctx.risk_tier.trim().is_empty() {
+        req = req.header("X-Aether-Risk-Tier", ctx.risk_tier.trim());
+    }
+    if !ctx.canonical_args_sha256.trim().is_empty() {
+        req = req.header(
+            "X-Aether-Canonical-Args-Sha256",
+            ctx.canonical_args_sha256.trim(),
+        );
+    }
+    if !ctx.audit_anchor_hash.trim().is_empty() {
+        req = req.header("X-Aether-Audit-Anchor", ctx.audit_anchor_hash.trim());
     }
 
     let mut resp = req

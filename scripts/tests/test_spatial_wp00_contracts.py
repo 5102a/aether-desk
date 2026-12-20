@@ -268,7 +268,7 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn("OS 级自动化", self.doc)
         self.assertIn("AAP", self.doc)
 
-    def test_hitl_t1_implemented_while_ffi_v2_remains_pending(self) -> None:
+    def test_hitl_t2_ffi_v2_implemented_while_preserving_v1(self) -> None:
         reservations = self.snapshot["planned_reservations"]
         self.assertEqual(reservations["status"], "planned_not_implemented")
         self.assertEqual(set(reservations["tunnel_stream_kinds"]), {"0x1B", "0x1C", "0x1D"})
@@ -285,7 +285,11 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn("pub struct ApprovalGate", approval)
         ffi = read_text(AGENT_HUB_FFI)
         self.assertIn("fn on_agent_rpc(", ffi)
-        self.assertNotIn("fn on_agent_rpc_v2", ffi)
+        self.assertIn("fn on_agent_rpc_v2(", ffi)
+        self.assertIn("fn on_approval_required(", ffi)
+        self.assertIn("fn on_cancel_rpc(", ffi)
+        self.assertIn("aether-mobile-rt", ffi)
+        self.assertIn("AuditLogger::new", ffi)
         self.assertIn("auto_approve: false", ffi)
         self.assertNotIn("auto_approve: true", ffi)
         self.assertIn("audit_logger", read_text(AGENT_HUB_MOD))
@@ -295,6 +299,7 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn("canonical_args_sha256", audit)
         self.assertIn("spawn_blocking", ffi)
         self.assertIn("-32010", ffi)
+        self.assertIn("-32008", ffi)
         hitl = read_text(HITL_T0)
         for phrase in (
             "120s",
