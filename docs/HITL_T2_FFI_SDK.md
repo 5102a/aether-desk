@@ -53,7 +53,7 @@
 - **AAR 内容核验**：包含 `jni/arm64-v8a/libaether_mobile_ffi.so (21675128B)`，**零** `androidx.compose.*` 条目。
 - **Gradle 单测**（`:aether-client-sdk:testDebugUnitTest`，退出码 `0`）：**22 / 22 通过**（`AetherHitlContractTest` 2、`AetherStreamStateTest` 17、`AndroidKeyToHidMapperTest` 3；Kotlin 接口未变，FIX1 增量重编时 Gradle 任务 `UP-TO-DATE`）。
 - **契约门禁**（退出码 `0`）：
-  - `python -I -B scripts/verify_sdk_contracts.py --check`（`version=0.8.5 tunnel_tags=29 c_abi=21 ffi_funcs=12`；按 `meta_gate.py` 治理隔离要求，`scripts/verify_sdk_contracts.py` 保持与 `origin/main` 一致，针对 `package-lock.json` / `src/mcp.ts` / `docs/SDK_CONTRACT_SUMMARY.md` 的额外断言待后续独立 `chore(harness):` PR 合入，当前由 `scripts/verify-ux-docs.mjs` 强制校验）
+  - `python -I -B scripts/verify_sdk_contracts.py --check`（`version=0.8.5 tunnel_tags=29 c_abi=21 ffi_funcs=12`；按 `meta_gate.py` 治理隔离要求，`scripts/verify_sdk_contracts.py` 保持与 `origin/main` 一致，针对 `package-lock.json` / `src/mcp.ts` / `docs/SDK_CONTRACT_SUMMARY.md` 的额外断言已由后续独立 `chore(harness):` PR 通过将 `scripts/verify-ux-docs.mjs` 接入 Fast Gate 作为 CI 门禁持续强制校验）
   - `python -I -B scripts/verify_design_system_contracts.py --check`（`schema=2.0.0 edition=final-aetherdesk-v2 files=16`）
   - `python -I -B -m unittest discover -s scripts/tests -p "test_*contracts.py" -v`（**29 / 29 通过**）
   - `python -I -B scripts/verify.py --static-only`（0 violations）
