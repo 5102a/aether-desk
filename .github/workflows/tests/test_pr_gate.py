@@ -14,6 +14,12 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
 
+# Job blocks must not opt out of checkout credentials when they push. Match
+# unquoted, single-quoted and double-quoted YAML spellings with flexible spacing.
+PERSIST_CREDENTIALS_FALSE_RE = re.compile(
+    r"""(?mi)^[ \t]*persist-credentials[ \t]*:[ \t]*(?:"false"|'false'|false)[ \t]*(?:#[^\n]*)?$"""
+)
+
 # dtolnay/rust-toolchain commit SHA -> toolchain version baked into that commit's action.yml
 # (`env: toolchain: <version>` in its "Parse toolchain version" step). Re-verify against
 # https://raw.githubusercontent.com/dtolnay/rust-toolchain/<sha>/action.yml when changing a pin.
@@ -162,7 +168,7 @@ class WorkflowSupplyChainRegression(unittest.TestCase):
         self.assertGreater(found, 0)
 
     def test_workflows_declare_top_level_permissions(self):
-        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for workflow in sorted((ROOT / ".github/workflows").rglob("*.y*ml")):
             text = workflow.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow.name):
                 self.assertRegex(text, r"(?m)^permissions:\n(?:  [a-z-]+: (?:read|write|none)\n)+")
@@ -198,15 +204,52 @@ class WorkflowSupplyChainRegression(unittest.TestCase):
             return dict(zip(parts[1::2], parts[2::2]))
 
         pushers = []
-        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for workflow in sorted((ROOT / ".github/workflows").rglob("*.y*ml")):
             for name, block in job_blocks(workflow.read_text(encoding="utf-8")).items():
                 if "git push" not in block:
                     continue
                 pushers.append(f"{workflow.name}:{name}")
                 with self.subTest(workflow=workflow.name, job=name):
                     self.assertIn("contents: write", block)
-                    self.assertNotIn("persist-credentials: false", block)
+                    self.assertIsNone(
+                        PERSIST_CREDENTIALS_FALSE_RE.search(block),
+                        f"{workflow.name}:{name} disables checkout persist-credentials",
+                    )
         self.assertIn("auto-release.yml:prepare", pushers)
+
+    def test_persist_credentials_false_variants_are_detected(self):
+        for block in (
+            "with:\n  persist-credentials: false\n",
+            'with:\n  persist-credentials: "false"\n',
+            "with:\n  persist-credentials: 'false'\n",
+            "with:\n  persist-credentials:  false  \n",
+            "with:\n  persist-credentials : false # comment\n",
+            "with:\n  persist-credentials: False\n",
+        ):
+            with self.subTest(block=block):
+                self.assertIsNotNone(PERSIST_CREDENTIALS_FALSE_RE.search(block))
+        for block in (
+            "with:\n  persist-credentials: true\n",
+            "with:\n  fetch-depth: 0\n",
+            "with:\n  persist-credentials-extra: false\n",
+        ):
+            with self.subTest(block=block):
+                self.assertIsNone(PERSIST_CREDENTIALS_FALSE_RE.search(block))
+
+    def test_fast_gate_runs_sdk_version_consistency_verifier(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = ci.split("\njobs:\n", 1)[1]
+        match = re.search(r"(?ms)^  fast-gate:\n(.*?)(?=^  \S|\Z)", job)
+        self.assertIsNotNone(match)
+        steps = re.split(r"(?m)^      - ", match.group(1))
+        runs = [
+            step
+            for step in steps
+            if re.search(r"(?m)^\s*run:\s*node scripts/verify-ux-docs\.mjs\s*$", step)
+        ]
+        self.assertEqual(len(runs), 1)
+        self.assertRegex(runs[0], r"(?m)^name:\s+\S")
+        self.assertNotRegex(runs[0], r"(?m)^\s+(?:if|continue-on-error):")
 
 
 class GateRegression(unittest.TestCase):

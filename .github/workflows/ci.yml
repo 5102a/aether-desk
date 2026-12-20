@@ -87,6 +87,14 @@ jobs:
       - name: Exercise gate regression fixtures
         run: python3 -I .github/workflows/tests/test_pr_gate.py
 
+      - name: Set up Node.js 22 for UX docs verification
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Verify UX docs and SDK version consistency
+        run: node scripts/verify-ux-docs.mjs
+
       - name: Verify SDK, FFI, C ABI, and Design System contracts
         run: |
           set -euo pipefail
