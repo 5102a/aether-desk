@@ -69,27 +69,39 @@ fn parse_args() -> anyhow::Result<CliArgs> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage:\n\
-                     Desktop Viewer:\n\
-                       aether-viewer [--key-file PATH] [--print-id] \
-                       [--connect HOST_ENDPOINT_ID] [--direct-addr IP:PORT]... \
-                       [--relay-url HTTPS_URL]... [--relay-token TOKEN] [--loopback] \
-                       [--gui | --expect-frames N]\n\n\
-                     Headless Tunnel Subcommands (auto-loads cli.key or device.key + AetherDesk relay/saved_hosts):\n\
-                       aether-viewer version [TARGET] [--json]\n\
-                       aether-viewer update  [--check] [--manifest-url URL] [--json]\n\
-                       aether-viewer remote-update <TARGET> [--from-source] [--repo PATH] [--manifest-url URL]\n\
-                       aether-viewer init-cli-key [--json]\n\
-                       aether-viewer info    <TARGET> [--json]\n\
-                       aether-viewer probe   <TARGET> [--duration SECS] [--expect-direct] [--expect-cursor] [--test-clipboard TEXT] [--test-display-switch] [--test-audio] [--test-reconnect] [--json]\n\
-                       aether-viewer exec    <TARGET> [--cwd DIR] [--json] -- <COMMAND...>\n\
-                       aether-viewer shell   <TARGET> [--cwd DIR] [--shell PATH]\n\
-                       aether-viewer forward <TARGET> [-L [BIND:]LPORT:RHOST:RPORT]... [-R RPORT[:LHOST]:LPORT]...\n\
-                       aether-viewer push    <TARGET> <LOCAL_FILE> <REMOTE_PATH> [--no-overwrite]\n\
-                       aether-viewer pull    <TARGET> <REMOTE_PATH> <LOCAL_FILE>\n\n\
-                     P2P A2A Agent Hub & MCP Bridge:\n\
-                       aether-viewer agent   status|list|discover|register|unregister|peer-discovery|send|tasks|cancel\n\
-                       aether-viewer mcp-hub"
+                     "Usage:\n\
+                      Desktop Viewer:\n\
+                        aether-viewer [--key-file PATH] [--print-id] \
+                        [--connect HOST_ENDPOINT_ID] [--direct-addr IP:PORT]... \
+                        [--relay-url HTTPS_URL]... [--relay-token TOKEN] [--loopback] \
+                        [--gui | --expect-frames N]\n\n\
+                      Headless Tunnel Subcommands (auto-loads cli.key or device.key + AetherDesk relay/saved_hosts):\n\
+                        aether-viewer version [TARGET] [--json]\n\
+                        aether-viewer update  [--check] [--manifest-url URL] [--json]\n\
+                        aether-viewer remote-update <TARGET> [--from-source] [--repo PATH] [--manifest-url URL]\n\
+                        aether-viewer init-cli-key [--json]\n\
+                        aether-viewer info    <TARGET> [--json]\n\
+                        aether-viewer probe   <TARGET> [--duration SECS] [--expect-direct] [--expect-cursor] [--test-clipboard TEXT] [--test-display-switch] [--display DISPLAY_ID] [--test-audio] [--test-reconnect] [--json]\n\
+                        aether-viewer exec    <TARGET> [--cwd DIR] [--json] -- <COMMAND...>\n\
+                        aether-viewer shell   <TARGET> [--cwd DIR] [--shell PATH]\n\
+                        aether-viewer forward <TARGET> [-L [BIND:]LPORT:RHOST:RPORT]... [-R RPORT[:LHOST]:LPORT]...\n\
+                        aether-viewer push    <TARGET> <LOCAL_FILE> <REMOTE_PATH> [--no-overwrite] [--background] [--request-key KEY] [--json]\n\
+                        aether-viewer pull    <TARGET> <REMOTE_PATH> <LOCAL_FILE> [--background] [--request-key KEY] [--json]\n\
+                        aether-viewer mux-daemon | mux-stop [--json] | mux-tasks|transfers [--json]\n\
+                        aether-viewer mux-task <TASK_ID> [--json] | mux-cancel <TASK_ID> [--json]\n\n\
+                      Management (local config / service / power / pairing):\n\
+                        aether-viewer daemon  status|start|stop|restart|shutdown [--json]\n\
+                        aether-viewer service status|install|uninstall [--json]\n\
+                        aether-viewer peer    add|remove|list ...\n\
+                        aether-viewer host    add|remove|list ...\n\
+                        aether-viewer config  show|set ...\n\
+                        aether-viewer privacy <TARGET> on|off ...\n\
+                        aether-viewer power   <TARGET> lock|sleep|restart|shutdown\n\
+                        aether-viewer wol     <SAVED_HOST_LABEL_OR_MAC>\n\
+                        aether-viewer pair-uri|pair-import ...\n\n\
+                      P2P A2A Agent Hub & MCP Bridge:\n\
+                        aether-viewer agent   status|list|discover|register|unregister|peer-discovery|send|tasks|get|authorize|cancel\n\
+                        aether-viewer mcp-hub"
                 );
                 std::process::exit(0);
             }

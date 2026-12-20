@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use aether_core::mux::{
-    mux_endpoint_path, send_mux_request, serve_mux_daemon, MuxEvent, MuxRequest,
+    mux_endpoint_path, read_persisted_mux_tasks, send_mux_request, serve_mux_daemon_with_lock,
+    MuxDaemonLock, MuxEvent, MuxRequest, MuxTaskRecord,
 };
 use aether_core::protocol::tunnel::{ExecEvent, ExecRequest, PtyOpenRequest, PtyServerMessage};
 use aether_core::transport::identity::{load_or_generate_secret_key, parse_endpoint_id};
@@ -136,11 +137,17 @@ pub enum TunnelSubcommand {
         local_path: PathBuf,
         remote_path: String,
         overwrite: bool,
+        background: bool,
+        request_key: Option<String>,
+        json: bool,
     },
     Pull {
         common: TunnelCommonOpts,
         remote_path: String,
         local_path: PathBuf,
+        background: bool,
+        request_key: Option<String>,
+        json: bool,
     },
     MuxDaemon {
         common: TunnelCommonOpts,
@@ -149,6 +156,21 @@ pub enum TunnelSubcommand {
     },
     MuxStop {
         common: TunnelCommonOpts,
+        json: bool,
+    },
+    MuxTasks {
+        common: TunnelCommonOpts,
+        json: bool,
+    },
+    MuxTask {
+        common: TunnelCommonOpts,
+        task_id: String,
+        json: bool,
+    },
+    MuxCancel {
+        common: TunnelCommonOpts,
+        task_id: String,
+        json: bool,
     },
 }
 
@@ -170,6 +192,12 @@ pub fn is_tunnel_subcommand(arg: &str) -> bool {
             | "pull"
             | "mux-daemon"
             | "mux-stop"
+            | "mux-tasks"
+            | "transfers"
+            | "mux-task"
+            | "transfer"
+            | "mux-cancel"
+            | "transfer-cancel"
     )
 }
 
@@ -197,6 +225,9 @@ pub fn parse_tunnel_subcommand(args: &[String]) -> anyhow::Result<TunnelSubcomma
         "pull" => parse_pull(rest),
         "mux-daemon" => parse_mux_daemon(rest),
         "mux-stop" => parse_mux_stop(rest),
+        "mux-tasks" | "transfers" => parse_mux_tasks(rest),
+        "mux-task" | "transfer" => parse_mux_task(rest),
+        "mux-cancel" | "transfer-cancel" => parse_mux_cancel(rest),
         other => bail!("unknown tunnel subcommand: {other}"),
     }
 }
@@ -316,6 +347,7 @@ fn parse_probe(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
     let mut test_pointer = false;
     let mut test_clipboard: Option<String> = None;
     let mut test_display_switch = false;
+    let mut display_target_id: Option<u32> = None;
     let mut test_audio = false;
     let mut test_reconnect = false;
 
@@ -334,13 +366,19 @@ fn parse_probe(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
                 test_clipboard = Some(next_slice(&mut it, "--test-clipboard")?);
             }
             "--test-display-switch" => test_display_switch = true,
+            "--display" => {
+                let raw = next_slice(&mut it, "--display")?;
+                display_target_id = Some(raw.parse().context("invalid --display display id")?);
+                test_display_switch = true;
+            }
             "--test-audio" => test_audio = true,
             "--test-reconnect" => test_reconnect = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: aether-viewer probe <TARGET> [--duration SECS] [--expect-direct] \
                      [--expect-cursor] [--test-pointer] [--test-clipboard TEXT] \
-                     [--test-display-switch] [--test-audio] [--test-reconnect] [--json]"
+                     [--test-display-switch] [--display DISPLAY_ID] [--test-audio] \
+                     [--test-reconnect] [--json]"
                 );
                 std::process::exit(0);
             }
@@ -368,6 +406,7 @@ fn parse_probe(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
         test_pointer,
         test_clipboard,
         test_display_switch,
+        display_target_id,
         test_audio,
         test_reconnect,
     }))
@@ -621,15 +660,22 @@ fn parse_forward(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
 fn parse_push(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
     let mut common = TunnelCommonOpts::default();
     let mut overwrite = true;
+    let mut background = false;
+    let mut request_key: Option<String> = None;
+    let mut json = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--no-overwrite" => overwrite = false,
+            "--background" | "--detach" | "-b" => background = true,
+            "--request-key" => request_key = Some(next_slice(&mut it, "--request-key")?),
+            "--json" => json = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: aether-viewer push <TARGET_ID_OR_LABEL> <LOCAL_FILE> <REMOTE_PATH> \
-                     [--no-overwrite] [--key-file PATH] [--direct-addr IP:PORT] \
+                     [--no-overwrite] [--background] [--request-key KEY] [--json] \
+                     [--key-file PATH] [--direct-addr IP:PORT] \
                      [--relay-url URL] [--relay-token TOKEN] [--loopback]"
                 );
                 std::process::exit(0);
@@ -656,18 +702,28 @@ fn parse_push(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
         local_path: PathBuf::from(&positionals[0]),
         remote_path: positionals[1].clone(),
         overwrite,
+        background,
+        request_key,
+        json,
     })
 }
 
 fn parse_pull(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
     let mut common = TunnelCommonOpts::default();
+    let mut background = false;
+    let mut request_key: Option<String> = None;
+    let mut json = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--background" | "--detach" | "-b" => background = true,
+            "--request-key" => request_key = Some(next_slice(&mut it, "--request-key")?),
+            "--json" => json = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: aether-viewer pull <TARGET_ID_OR_LABEL> <REMOTE_PATH> <LOCAL_FILE> \
+                     [--background] [--request-key KEY] [--json] \
                      [--key-file PATH] [--direct-addr IP:PORT] \
                      [--relay-url URL] [--relay-token TOKEN] [--loopback]"
                 );
@@ -694,6 +750,9 @@ fn parse_pull(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
         common,
         remote_path: positionals[0].clone(),
         local_path: PathBuf::from(&positionals[1]),
+        background,
+        request_key,
+        json,
     })
 }
 
@@ -737,9 +796,11 @@ fn parse_mux_daemon(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
 
 fn parse_mux_stop(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
     let mut common = TunnelCommonOpts::default();
+    let mut json = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--json" => json = true,
             flag if flag.starts_with('-') => {
                 if !parse_common_flag(flag, &mut it, &mut common)? {
                     bail!("unknown option for `mux-stop`: {flag}");
@@ -755,7 +816,128 @@ fn parse_mux_stop(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
         }
     }
     ensure_target(&common)?;
-    Ok(TunnelSubcommand::MuxStop { common })
+    Ok(TunnelSubcommand::MuxStop { common, json })
+}
+
+fn parse_mux_tasks(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
+    let mut common = TunnelCommonOpts::default();
+    let mut json = false;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            flag if flag.starts_with('-') => {
+                if !parse_common_flag(flag, &mut it, &mut common)? {
+                    bail!("unknown option for `mux-tasks`: {flag}");
+                }
+            }
+            pos => {
+                if common.target.is_empty() {
+                    common.target = pos.to_string();
+                } else {
+                    bail!("unexpected positional argument: {pos}");
+                }
+            }
+        }
+    }
+    ensure_target(&common)?;
+    Ok(TunnelSubcommand::MuxTasks { common, json })
+}
+
+fn parse_mux_task(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
+    let mut common = TunnelCommonOpts::default();
+    let mut json = false;
+    let mut task_id: Option<String> = None;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--task-id" => task_id = Some(next_slice(&mut it, "--task-id")?),
+            flag if flag.starts_with('-') => {
+                if !parse_common_flag(flag, &mut it, &mut common)? {
+                    bail!("unknown option for `mux-task`: {flag}");
+                }
+            }
+            pos => {
+                if task_id.is_none() {
+                    task_id = Some(pos.to_string());
+                } else if common.target.is_empty() {
+                    common.target = pos.to_string();
+                } else {
+                    bail!("unexpected positional argument: {pos}");
+                }
+            }
+        }
+    }
+    let task_id =
+        task_id.context("usage: aether-viewer mux-task <TASK_ID> [--target TARGET] [--json]")?;
+    ensure_target(&common)?;
+    Ok(TunnelSubcommand::MuxTask {
+        common,
+        task_id,
+        json,
+    })
+}
+
+fn parse_mux_cancel(rest: &[String]) -> anyhow::Result<TunnelSubcommand> {
+    let mut common = TunnelCommonOpts::default();
+    let mut json = false;
+    let mut task_id: Option<String> = None;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--task-id" => task_id = Some(next_slice(&mut it, "--task-id")?),
+            flag if flag.starts_with('-') => {
+                if !parse_common_flag(flag, &mut it, &mut common)? {
+                    bail!("unknown option for `mux-cancel`: {flag}");
+                }
+            }
+            pos => {
+                if task_id.is_none() {
+                    task_id = Some(pos.to_string());
+                } else if common.target.is_empty() {
+                    common.target = pos.to_string();
+                } else {
+                    bail!("unexpected positional argument: {pos}");
+                }
+            }
+        }
+    }
+    let task_id = task_id.context("usage: aether-viewer mux-cancel <TASK_ID> [--target TARGET]")?;
+    ensure_target(&common)?;
+    Ok(TunnelSubcommand::MuxCancel {
+        common,
+        task_id,
+        json,
+    })
+}
+
+fn print_mux_task(task: &MuxTaskRecord, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(task)?);
+        return Ok(());
+    }
+    println!(
+        "{}  [{}]  {}  {} -> {}  {}/{}  attempts={}  service={} pid={}",
+        task.task_id,
+        task.state.as_str(),
+        task.kind.as_str(),
+        task.local_path,
+        task.remote_path,
+        task.done_bytes,
+        task.total_bytes,
+        task.attempts,
+        task.service_id,
+        task.service_pid
+    );
+    if let Some(error) = &task.error {
+        println!("  error: {error}");
+    }
+    if let Some(digest) = &task.digest_hex {
+        println!("  digest: {digest}");
+    }
+    Ok(())
 }
 
 fn mux_socket_for_opts(common: &TunnelCommonOpts) -> PathBuf {
@@ -1476,24 +1658,235 @@ pub async fn run_tunnel_subcommand(cmd: TunnelSubcommand) -> anyhow::Result<i32>
             socket_path,
             idle_secs,
         } => {
+            // Acquire single-instance ownership before dialing the remote host so a duplicate
+            // launch can never evict the live daemon's identity or start a second service.
+            let Some(lock) = MuxDaemonLock::try_acquire(&socket_path)? else {
+                println!("Local mux daemon already running for {}", common.target);
+                return Ok(0);
+            };
             let (ep, client) = connect_tunnel_client(&common).await?;
-            let res =
-                serve_mux_daemon(&socket_path, client.clone(), Duration::from_secs(idle_secs))
-                    .await;
+            let res = serve_mux_daemon_with_lock(
+                &socket_path,
+                client.clone(),
+                Duration::from_secs(idle_secs),
+                lock,
+            )
+            .await;
             client.close();
             ep.close().await;
             res?;
             Ok(0)
         }
-        TunnelSubcommand::MuxStop { common } => {
+        TunnelSubcommand::MuxStop { common, json } => {
             let sock = mux_socket_for_opts(&common);
-            let stopped = send_mux_request(&sock, &MuxRequest::Shutdown, |_| {}).await?;
+            let mut service_id: Option<String> = None;
+            let mut affected: Vec<MuxTaskRecord> = Vec::new();
+            let stopped = send_mux_request(&sock, &MuxRequest::Shutdown, |ev| {
+                if let MuxEvent::Stopped {
+                    service_id: sid,
+                    affected_tasks,
+                } = ev
+                {
+                    service_id = Some(sid);
+                    affected = affected_tasks;
+                }
+            })
+            .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "target": common.target,
+                        "stopped": stopped,
+                        "service_id": service_id,
+                        "affected_tasks": affected,
+                    }))?
+                );
+                return Ok(0);
+            }
             if stopped {
-                println!("Stopped local mux daemon for {}", common.target);
+                println!(
+                    "Stopped local mux daemon for {} (service={})",
+                    common.target,
+                    service_id.as_deref().unwrap_or("unknown")
+                );
+                if affected.is_empty() {
+                    println!("Affected tasks: none");
+                } else {
+                    println!("Affected tasks ({}):", affected.len());
+                    for task in &affected {
+                        print_mux_task(task, false)?;
+                    }
+                }
             } else {
                 println!("No active local mux daemon for {}", common.target);
             }
             Ok(0)
+        }
+        TunnelSubcommand::MuxTasks { common, json } => {
+            let sock = mux_socket_for_opts(&common);
+            let mut live_service: Option<String> = None;
+            let mut live_tasks: Option<Vec<MuxTaskRecord>> = None;
+            let handled = send_mux_request(&sock, &MuxRequest::Tasks, |ev| {
+                if let MuxEvent::Tasks { service_id, tasks } = ev {
+                    live_service = Some(service_id);
+                    live_tasks = Some(tasks);
+                }
+            })
+            .await?;
+            let (service_id, tasks, service_running) = if handled {
+                (
+                    live_service.unwrap_or_default(),
+                    live_tasks.unwrap_or_default(),
+                    true,
+                )
+            } else {
+                match read_persisted_mux_tasks(&sock) {
+                    Some((sid, tasks)) => (sid, tasks, false),
+                    None => (String::new(), Vec::new(), false),
+                }
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "target": common.target,
+                        "socket": sock.to_string_lossy(),
+                        "service_running": service_running,
+                        "service_id": service_id,
+                        "tasks": tasks,
+                    }))?
+                );
+                return Ok(0);
+            }
+            println!(
+                "Mux service for {}: {} (service_id={})",
+                common.target,
+                if service_running {
+                    "RUNNING"
+                } else {
+                    "STOPPED (journal)"
+                },
+                if service_id.is_empty() {
+                    "none"
+                } else {
+                    service_id.as_str()
+                }
+            );
+            if tasks.is_empty() {
+                println!("No transfer tasks recorded.");
+            }
+            for task in &tasks {
+                print_mux_task(task, false)?;
+            }
+            Ok(0)
+        }
+        TunnelSubcommand::MuxTask {
+            common,
+            task_id,
+            json,
+        } => {
+            let sock = mux_socket_for_opts(&common);
+            let mut live_task: Option<Option<MuxTaskRecord>> = None;
+            let handled = send_mux_request(
+                &sock,
+                &MuxRequest::Task {
+                    task_id: task_id.clone(),
+                },
+                |ev| {
+                    if let MuxEvent::Task { task } = ev {
+                        live_task = Some(task);
+                    }
+                },
+            )
+            .await?;
+            let task = if handled {
+                live_task.flatten()
+            } else {
+                read_persisted_mux_tasks(&sock)
+                    .and_then(|(_, tasks)| tasks.into_iter().find(|t| t.task_id == task_id))
+            };
+            let Some(task) = task else {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "task_id": task_id,
+                            "found": false,
+                        }))?
+                    );
+                } else {
+                    eprintln!("Task '{task_id}' not found");
+                }
+                return Ok(1);
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "service_running": handled,
+                        "task": task,
+                    }))?
+                );
+            } else {
+                print_mux_task(&task, false)?;
+            }
+            Ok(0)
+        }
+        TunnelSubcommand::MuxCancel {
+            common,
+            task_id,
+            json,
+        } => {
+            let sock = mux_socket_for_opts(&common);
+            let mut outcome = None;
+            let handled = send_mux_request(
+                &sock,
+                &MuxRequest::CancelTask {
+                    task_id: task_id.clone(),
+                },
+                |ev| {
+                    if let MuxEvent::TaskCanceled {
+                        task_id: tid,
+                        canceled,
+                        message,
+                        task,
+                    } = ev
+                    {
+                        outcome = Some((tid, canceled, message, task));
+                    }
+                },
+            )
+            .await?;
+            if !handled {
+                bail!(
+                    "local mux service is not running for {}; nothing to cancel",
+                    common.target
+                );
+            }
+            let Some((tid, canceled, message, task)) = outcome else {
+                bail!("local mux service returned no cancellation result");
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "task_id": tid,
+                        "canceled": canceled,
+                        "message": message,
+                        "task": task,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Task {tid}: {} ({message})",
+                    if canceled { "canceled" } else { "not canceled" }
+                );
+                if let Some(task) = &task {
+                    print_mux_task(task, false)?;
+                }
+            }
+            Ok(if canceled { 0 } else { 1 })
         }
         TunnelSubcommand::Info { common, json } => {
             let mut mux_result: Option<anyhow::Result<()>> = None;
@@ -1756,8 +2149,57 @@ pub async fn run_tunnel_subcommand(cmd: TunnelSubcommand) -> anyhow::Result<i32>
             local_path,
             remote_path,
             overwrite,
+            background,
+            request_key,
+            json,
         } => {
             let abs_local = resolve_abs_path(&local_path);
+            if background {
+                if common.no_mux {
+                    bail!("--background requires the local mux service (remove --no-mux)");
+                }
+                let mut accepted: Option<MuxTaskRecord> = None;
+                let handled = try_mux_request(
+                    &common,
+                    &MuxRequest::PushDetached {
+                        local_path: abs_local.to_string_lossy().to_string(),
+                        remote_path: remote_path.clone(),
+                        overwrite,
+                        request_key: request_key.clone(),
+                    },
+                    |ev| {
+                        if let MuxEvent::TaskAccepted { task } = ev {
+                            accepted = Some(task);
+                        }
+                    },
+                )
+                .await?;
+                if !handled {
+                    bail!("local mux service could not accept the background push");
+                }
+                let task = accepted.context("mux service returned no task acceptance record")?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "service_id": task.service_id,
+                            "task": task,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Task {} [{}] service={} attempts={} -> {}\nQuery with: aether-viewer mux-task {} --target {}",
+                        task.task_id,
+                        task.state.as_str(),
+                        task.service_id,
+                        task.attempts,
+                        task.remote_path,
+                        task.task_id,
+                        common.target
+                    );
+                }
+                return Ok(0);
+            }
             let mut mux_done: Option<anyhow::Result<String>> = None;
             let handled = try_mux_request(
                 &common,
@@ -1824,8 +2266,56 @@ pub async fn run_tunnel_subcommand(cmd: TunnelSubcommand) -> anyhow::Result<i32>
             common,
             remote_path,
             local_path,
+            background,
+            request_key,
+            json,
         } => {
             let abs_local = resolve_abs_path(&local_path);
+            if background {
+                if common.no_mux {
+                    bail!("--background requires the local mux service (remove --no-mux)");
+                }
+                let mut accepted: Option<MuxTaskRecord> = None;
+                let handled = try_mux_request(
+                    &common,
+                    &MuxRequest::PullDetached {
+                        remote_path: remote_path.clone(),
+                        local_path: abs_local.to_string_lossy().to_string(),
+                        request_key: request_key.clone(),
+                    },
+                    |ev| {
+                        if let MuxEvent::TaskAccepted { task } = ev {
+                            accepted = Some(task);
+                        }
+                    },
+                )
+                .await?;
+                if !handled {
+                    bail!("local mux service could not accept the background pull");
+                }
+                let task = accepted.context("mux service returned no task acceptance record")?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "service_id": task.service_id,
+                            "task": task,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Task {} [{}] service={} attempts={} -> {}\nQuery with: aether-viewer mux-task {} --target {}",
+                        task.task_id,
+                        task.state.as_str(),
+                        task.service_id,
+                        task.attempts,
+                        task.local_path,
+                        task.task_id,
+                        common.target
+                    );
+                }
+                return Ok(0);
+            }
             let mut mux_done: Option<anyhow::Result<String>> = None;
             let handled = try_mux_request(
                 &common,
@@ -2141,5 +2631,32 @@ mod tests {
         let r2 = parse_reverse_forward_spec("9000:127.0.0.1:9001").unwrap();
         assert_eq!(r2.remote_port, 9000);
         assert_eq!(r2.local_target, "127.0.0.1:9001".parse().unwrap());
+    }
+
+    #[test]
+    fn probe_display_target_sets_switch_and_rejects_invalid_id() {
+        let args = vec![
+            "probe".to_string(),
+            "loopback-host".to_string(),
+            "--display".to_string(),
+            "7".to_string(),
+            "--json".to_string(),
+        ];
+        let parsed = parse_tunnel_subcommand(&args).unwrap();
+        match parsed {
+            TunnelSubcommand::Probe(opts) => {
+                assert!(opts.test_display_switch);
+                assert_eq!(opts.display_target_id, Some(7));
+                assert!(opts.json);
+            }
+            other => panic!("expected probe subcommand, got {other:?}"),
+        }
+        let invalid = vec![
+            "probe".to_string(),
+            "loopback-host".to_string(),
+            "--display".to_string(),
+            "not-a-number".to_string(),
+        ];
+        assert!(parse_tunnel_subcommand(&invalid).is_err());
     }
 }

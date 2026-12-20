@@ -1,0 +1,455 @@
+//! SDK-03 CLI background transfer coverage over an isolated loopback QUIC host.
+//!
+//! Spawns the real `aether-viewer` binary so process exit, separate CLI queries, idempotent
+//! re-submission, persisted journal after stop, and single daemon process count are all proven
+//! through the public CLI surface. Uses only loopback transport and a unique temp directory.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aether_core::mux::{mux_lock_path, mux_tasks_path};
+use aether_core::protocol::tunnel::TunnelCapabilities;
+use aether_core::transport::iroh_backend::AetherEndpoint;
+use aether_core::transport::session::TransportConfig;
+use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
+use serde_json::Value;
+
+fn run_cli(exe: &Path, sub: &str, sub_args: &[String], common: &[String]) -> Output {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut args = vec![sub.to_string()];
+    args.extend(sub_args.iter().cloned());
+    args.extend(common.iter().cloned());
+    // Capture through files rather than pipes: a detached helper spawned by the CLI must not
+    // keep the test's stdout/stderr pipe handles open until the helper exits.
+    let id = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let base = std::env::temp_dir().join(format!("aether-sdkcli-io-{}-{id}", std::process::id()));
+    let out_path = base.with_extension("out");
+    let err_path = base.with_extension("err");
+    let out_file = File::create(&out_path).expect("create cli stdout capture");
+    let err_file = File::create(&err_path).expect("create cli stderr capture");
+    let status = Command::new(exe)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file))
+        .status()
+        .unwrap_or_else(|e| panic!("failed to spawn {} {:?}: {e}", exe.display(), args));
+    let stdout = std::fs::read(&out_path).unwrap_or_default();
+    let stderr = std::fs::read(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+fn parse_json(out: &Output, label: &str) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{label}: invalid JSON output ({e}); stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn count_mux_daemons(socket_path: &Path) -> usize {
+    let basename = socket_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    assert!(!basename.is_empty(), "socket basename");
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "@(Get-CimInstance Win32_Process | Where-Object {{ $_.Name -like 'aether-viewer*' -and $_.CommandLine -like '*mux-daemon*' -and $_.CommandLine -like '*{basename}*' }}).Count"
+        );
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .expect("spawn powershell process inventory");
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        text.parse::<usize>().unwrap_or(0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let script = format!(
+            "ps -eo args | grep -F 'mux-daemon' | grep -F '{basename}' | grep -v grep | wc -l"
+        );
+        let out = Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("spawn ps process inventory");
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0)
+    }
+}
+
+fn wait_for_state(
+    exe: &Path,
+    common: &[String],
+    task_id: &str,
+    want: &str,
+    timeout: Duration,
+) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let out = run_cli(
+            exe,
+            "mux-task",
+            &[task_id.to_string(), "--json".to_string()],
+            common,
+        );
+        assert!(
+            out.status.success(),
+            "mux-task failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val = parse_json(&out, "mux-task");
+        let last_state = val["task"]["state"].as_str().unwrap_or("").to_string();
+        if last_state == want {
+            return val;
+        }
+        if matches!(last_state.as_str(), "failed" | "canceled" | "interrupted") {
+            panic!("task reached terminal failure state {last_state}: {val}");
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for task state {want}, last={last_state}: {val}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct MuxStopGuard {
+    exe: PathBuf,
+    common: Vec<String>,
+}
+
+impl Drop for MuxStopGuard {
+    fn drop(&mut self) {
+        let _ = run_cli(&self.exe, "mux-stop", &[], &self.common);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk03_background_push_exits_cross_entry_query_dedupes_and_survives_stop() {
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_aether-viewer"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("aether-sdkcli-it-{}-{nonce}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let key_file = tmp.join("client.key");
+    let id_out = Command::new(&exe)
+        .arg("--key-file")
+        .arg(&key_file)
+        .arg("--print-id")
+        .output()
+        .expect("print-id");
+    assert!(
+        id_out.status.success(),
+        "print-id failed: {}",
+        String::from_utf8_lossy(&id_out.stderr)
+    );
+    let client_id = String::from_utf8_lossy(&id_out.stdout).trim().to_string();
+    assert!(!client_id.is_empty(), "client endpoint id");
+
+    // Bind an isolated loopback host that accepts the CLI client identity.
+    let mut host_cfg = TransportConfig::loopback();
+    host_cfg.allowed_peer_ids = vec![client_id.clone()];
+    let host_ep = AetherEndpoint::bind(host_cfg, None)
+        .await
+        .expect("bind loopback host");
+    let host_id = host_ep.endpoint_id().to_string();
+    let host_sock = host_ep
+        .endpoint_addr()
+        .ip_addrs()
+        .next()
+        .expect("host loopback socket addr")
+        .to_string();
+
+    let host_ctx = TunnelHostContext::new(
+        "SDK03-Loopback-Host",
+        Arc::new(RwLock::new(TunnelCapabilities::default())),
+        None,
+    );
+    let host_ep_accept = host_ep.clone();
+    let host_task = tokio::spawn(async move {
+        while let Ok(conn) = host_ep_accept.accept_authorized().await {
+            let ctx = host_ctx.clone();
+            tokio::spawn(async move {
+                serve_tunnel_connection(conn, ctx).await;
+            });
+        }
+    });
+
+    let src = tmp.join("upload.bin");
+    let remote_dir = tmp.join("host-received");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let remote = remote_dir.join("upload.bin");
+    let bytes: Vec<u8> = (0..(3 * 1024 * 1024))
+        .map(|i| ((i * 29) % 251) as u8)
+        .collect();
+    std::fs::write(&src, &bytes).unwrap();
+
+    let common = vec![
+        "--target".to_string(),
+        host_id.clone(),
+        "--key-file".to_string(),
+        key_file.to_string_lossy().to_string(),
+        "--direct-addr".to_string(),
+        host_sock.clone(),
+        "--loopback".to_string(),
+        "--no-auto-config".to_string(),
+        "--timeout".to_string(),
+        "15".to_string(),
+    ];
+    let mut guard = MuxStopGuard {
+        exe: exe.clone(),
+        common: common.clone(),
+    };
+
+    // 1. CLI starts a background transfer and returns immediately after acceptance.
+    let started = Instant::now();
+    let push_out = run_cli(
+        &exe,
+        "push",
+        &[
+            "--background".to_string(),
+            "--request-key".to_string(),
+            "sdk03-proof".to_string(),
+            "--json".to_string(),
+            src.to_string_lossy().to_string(),
+            remote.to_string_lossy().to_string(),
+        ],
+        &common,
+    );
+    let start_elapsed = started.elapsed();
+    assert!(
+        push_out.status.success(),
+        "background push failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push_out.stdout),
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+    let accepted = parse_json(&push_out, "background push");
+    let service_id = accepted["service_id"]
+        .as_str()
+        .expect("service_id")
+        .to_string();
+    let task_id = accepted["task"]["task_id"]
+        .as_str()
+        .expect("task_id")
+        .to_string();
+    assert_eq!(accepted["task"]["kind"].as_str(), Some("push"));
+    assert_eq!(accepted["task"]["attempts"].as_u64(), Some(1));
+    assert!(accepted["task"]["service_pid"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        start_elapsed < Duration::from_secs(15),
+        "background push should return quickly, took {start_elapsed:?}"
+    );
+
+    // 2. A second CLI process queries the same service/task; wait for completion and verify
+    //    the target file bytes and digest.
+    let tasks_out = run_cli(&exe, "mux-tasks", &["--json".to_string()], &common);
+    assert!(
+        tasks_out.status.success(),
+        "mux-tasks failed: {}",
+        String::from_utf8_lossy(&tasks_out.stderr)
+    );
+    let tasks_val = parse_json(&tasks_out, "mux-tasks");
+    assert_eq!(tasks_val["service_running"].as_bool(), Some(true));
+    assert_eq!(tasks_val["service_id"].as_str(), Some(service_id.as_str()));
+    assert_eq!(tasks_val["tasks"].as_array().map(Vec::len), Some(1));
+    let socket_path = PathBuf::from(tasks_val["socket"].as_str().expect("socket path"));
+
+    let completed = wait_for_state(
+        &exe,
+        &common,
+        &task_id,
+        "completed",
+        Duration::from_secs(20),
+    );
+    assert_eq!(completed["service_running"].as_bool(), Some(true));
+    assert_eq!(
+        completed["task"]["task_id"].as_str(),
+        Some(task_id.as_str())
+    );
+    assert_eq!(completed["task"]["attempts"].as_u64(), Some(1));
+    assert_eq!(
+        completed["task"]["service_id"].as_str(),
+        Some(service_id.as_str())
+    );
+    let digest = completed["task"]["digest_hex"]
+        .as_str()
+        .expect("digest_hex");
+    assert_eq!(digest.len(), 64, "blake3 hex digest expected: {digest}");
+    assert_eq!(std::fs::read(&remote).expect("host target file"), bytes);
+    assert_eq!(
+        count_mux_daemons(&socket_path),
+        1,
+        "one mux daemon expected"
+    );
+
+    // 3. Re-submitting the same request key is idempotent: same service/task, attempts stay 1,
+    //    no second daemon or duplicate transfer is created.
+    let dup_out = run_cli(
+        &exe,
+        "push",
+        &[
+            "--background".to_string(),
+            "--request-key".to_string(),
+            "sdk03-proof".to_string(),
+            "--json".to_string(),
+            src.to_string_lossy().to_string(),
+            remote.to_string_lossy().to_string(),
+        ],
+        &common,
+    );
+    assert!(
+        dup_out.status.success(),
+        "duplicate background push failed: {}",
+        String::from_utf8_lossy(&dup_out.stderr)
+    );
+    let dup_val = parse_json(&dup_out, "duplicate push");
+    assert_eq!(dup_val["service_id"].as_str(), Some(service_id.as_str()));
+    assert_eq!(dup_val["task"]["task_id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(dup_val["task"]["attempts"].as_u64(), Some(1));
+    assert_eq!(count_mux_daemons(&socket_path), 1, "still one mux daemon");
+
+    // A direct duplicate daemon launch must exit without replacing the live service.
+    let daemon_out = run_cli(
+        &exe,
+        "mux-daemon",
+        &["--idle-secs".to_string(), "1".to_string()],
+        &common,
+    );
+    assert!(
+        daemon_out.status.success(),
+        "duplicate mux-daemon should exit cleanly: {}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&daemon_out.stdout).contains("already running"),
+        "expected already-running notice, got: {}",
+        String::from_utf8_lossy(&daemon_out.stdout)
+    );
+    assert_eq!(
+        count_mux_daemons(&socket_path),
+        1,
+        "duplicate daemon did not start"
+    );
+
+    let tasks_after_dup = run_cli(&exe, "mux-tasks", &["--json".to_string()], &common);
+    let tasks_after_dup_val = parse_json(&tasks_after_dup, "mux-tasks after duplicate");
+    assert_eq!(
+        tasks_after_dup_val["tasks"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        tasks_after_dup_val["service_id"].as_str(),
+        Some(service_id.as_str())
+    );
+    assert_eq!(
+        std::fs::read(&remote).expect("host target after duplicate"),
+        bytes
+    );
+
+    // 4. Explicit stop reports the service identity and affected tasks; the completed task is
+    //    not affected and the daemon process exits.
+    let stop_out = run_cli(&exe, "mux-stop", &["--json".to_string()], &common);
+    assert!(
+        stop_out.status.success(),
+        "mux-stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_out.stdout),
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stop_val = parse_json(&stop_out, "mux-stop");
+    assert_eq!(stop_val["stopped"].as_bool(), Some(true));
+    assert_eq!(stop_val["service_id"].as_str(), Some(service_id.as_str()));
+    assert_eq!(
+        stop_val["affected_tasks"].as_array().map(Vec::len),
+        Some(0),
+        "completed transfer must not be reported as affected"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && count_mux_daemons(&socket_path) != 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        count_mux_daemons(&socket_path),
+        0,
+        "daemon process exited after stop"
+    );
+    guard.common.clear(); // prevent redundant stop in Drop from racing assertions
+
+    // 5. After full exit, CLI queries still read the persisted task journal and target file.
+    let post_tasks = run_cli(&exe, "mux-tasks", &["--json".to_string()], &common);
+    assert!(
+        post_tasks.status.success(),
+        "mux-tasks after stop failed: {}",
+        String::from_utf8_lossy(&post_tasks.stderr)
+    );
+    let post_tasks_val = parse_json(&post_tasks, "mux-tasks after stop");
+    assert_eq!(post_tasks_val["service_running"].as_bool(), Some(false));
+    assert_eq!(
+        post_tasks_val["service_id"].as_str(),
+        Some(service_id.as_str())
+    );
+    assert_eq!(post_tasks_val["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        post_tasks_val["tasks"][0]["state"].as_str(),
+        Some("completed")
+    );
+    assert_eq!(
+        post_tasks_val["tasks"][0]["task_id"].as_str(),
+        Some(task_id.as_str())
+    );
+
+    let post_task = run_cli(
+        &exe,
+        "mux-task",
+        &[task_id.clone(), "--json".to_string()],
+        &common,
+    );
+    assert!(
+        post_task.status.success(),
+        "mux-task after stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&post_task.stdout),
+        String::from_utf8_lossy(&post_task.stderr)
+    );
+    let post_task_val = parse_json(&post_task, "mux-task after stop");
+    assert_eq!(post_task_val["service_running"].as_bool(), Some(false));
+    assert_eq!(
+        post_task_val["task"]["task_id"].as_str(),
+        Some(task_id.as_str())
+    );
+    assert_eq!(post_task_val["task"]["state"].as_str(), Some("completed"));
+    assert_eq!(
+        post_task_val["task"]["service_id"].as_str(),
+        Some(service_id.as_str())
+    );
+    assert_eq!(
+        std::fs::read(&remote).expect("host target after stop"),
+        bytes
+    );
+
+    // Cleanup daemon journal/lock/socket and loopback host.
+    host_task.abort();
+    host_ep.close().await;
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_file(mux_tasks_path(&socket_path));
+    let _ = std::fs::remove_file(mux_lock_path(&socket_path));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

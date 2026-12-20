@@ -198,26 +198,78 @@ async fn run_daemon_cmd(rest: &[String]) -> anyhow::Result<i32> {
             }
             bail!("spawned aether-host daemon but IPC did not answer within 5s");
         }
-        "stop" => {
-            let resp = send_daemon_request(&ipc_path, DaemonRequest::StopHost).await?;
-            println!("{resp:?}");
-            Ok(0)
-        }
-        "restart" => {
-            let resp = send_daemon_request(&ipc_path, DaemonRequest::RestartHost).await?;
-            println!("{resp:?}");
-            Ok(0)
-        }
-        "shutdown" => {
-            let resp = send_daemon_request(
-                &ipc_path,
-                DaemonRequest::Shutdown {
+        "stop" | "restart" | "shutdown" => {
+            let req = match action {
+                "stop" => DaemonRequest::StopHost,
+                "restart" => DaemonRequest::RestartHost,
+                _ => DaemonRequest::Shutdown {
                     reason: "CLI shutdown".into(),
                 },
-            )
-            .await?;
-            println!("{resp:?}");
-            Ok(0)
+            };
+            let resp = send_daemon_request(&ipc_path, req).await?;
+            match resp {
+                Some(DaemonResponse::Ok(msg)) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "action": action,
+                                "ok": true,
+                                "result": msg,
+                            }))?
+                        );
+                    } else {
+                        println!("daemon {action}: {msg}");
+                    }
+                    Ok(0)
+                }
+                Some(DaemonResponse::Error(err)) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "action": action,
+                                "ok": false,
+                                "error": err,
+                            }))?
+                        );
+                    } else {
+                        eprintln!("daemon {action} failed: {err}");
+                    }
+                    Ok(1)
+                }
+                Some(other) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "action": action,
+                                "ok": false,
+                                "error": format!("unexpected daemon reply: {other:?}"),
+                            }))?
+                        );
+                    } else {
+                        eprintln!("daemon {action} failed: unexpected reply: {other:?}");
+                    }
+                    Ok(1)
+                }
+                None => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "action": action,
+                                "ok": false,
+                                "running": false,
+                                "error": "no running AetherDesk core daemon",
+                            }))?
+                        );
+                    } else {
+                        eprintln!("daemon {action} failed: no running AetherDesk core daemon");
+                    }
+                    Ok(1)
+                }
+            }
         }
         "logs" => match send_daemon_request(&ipc_path, DaemonRequest::GetLogs).await? {
             Some(DaemonResponse::Logs(lines)) => {
