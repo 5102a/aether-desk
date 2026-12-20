@@ -1,16 +1,27 @@
 //! UX-03 contract tests: legacy `app-config.json` preservation across load/save upgrades.
 //!
+//! Preservation is structural, not lexical: unknown values round-trip structurally equal and
+//! reserialization is idempotent (numbers follow `serde_json::Value` semantics and extra keys
+//! serialize in `BTreeMap` lexicographic order).
+//!
 //! Fixtures are synthetic and use RFC 5737 documentation IPs plus placeholder URLs/tokens.
 
+use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aether_core::app_config::{now_unix_secs, DeskAppConfig, CURRENT_CONFIG_SCHEMA_VERSION};
+use aether_core::app_config::{
+    now_unix_secs, DeskAppConfig, ExtraConfigFields, PeerEntry, PerHostViewerOverrides,
+    SavedForwardTemplate, SavedHost, CURRENT_CONFIG_SCHEMA_VERSION,
+};
 use aether_core::protocol::control::PrivacyScreenFit;
 use aether_core::protocol::input::ModifierMapMode;
 use aether_core::protocol::media::QualityPreset;
 use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
+use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -30,6 +41,92 @@ fn write_fixture(dir: &Path, name: &str, body: &str) -> PathBuf {
     fs::write(&path, body).expect("write fixture config");
     fs::write(dir.join(name), body).expect("keep fixture copy");
     path
+}
+
+/// Parses JSON while rejecting duplicate object keys at every nesting level.
+struct UniqueJson(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueJsonVisitor;
+
+        impl<'de> Visitor<'de> for UniqueJsonVisitor {
+            type Value = UniqueJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value with unique object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(
+                    serde_json::Number::from_f64(value)
+                        .map(serde_json::Value::Number)
+                        .unwrap_or(serde_json::Value::Null),
+                ))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::String(value.to_string())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::String(value)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::Null))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<UniqueJson>()? {
+                    values.push(value.0);
+                }
+                Ok(UniqueJson(serde_json::Value::Array(values)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut object = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(A::Error::custom(format!(
+                            "duplicate JSON object key `{key}`"
+                        )));
+                    }
+                    object.insert(key, map.next_value::<UniqueJson>()?.0);
+                }
+                Ok(UniqueJson(serde_json::Value::Object(object)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueJsonVisitor)
+    }
 }
 
 const PRIMARY_TOKEN: &str = "placeholder-primary-relay-token";
@@ -215,7 +312,7 @@ fn legacy_v1_fixture() -> String {
   "legacy_top_level_section": {{
     "preserved": true,
     "threshold": 42,
-    "note": "kept-verbatim"
+    "note": "kept-structurally"
   }}
 }}"#
     )
@@ -550,13 +647,13 @@ fn legacy_v1_config_upgrade_preserves_custom_relay_quality_shortcuts_forwards_an
         Some(&serde_json::json!(7))
     );
 
-    // Unknown top-level section preserved as-is.
+    // Unknown top-level section is kept structurally equal, not lexically verbatim.
     assert_eq!(
         loaded.extra_fields.get("legacy_top_level_section"),
         Some(&serde_json::json!({
             "preserved": true,
             "threshold": 42,
-            "note": "kept-verbatim"
+            "note": "kept-structurally"
         }))
     );
 
@@ -627,7 +724,7 @@ fn legacy_v1_config_upgrade_preserves_custom_relay_quality_shortcuts_forwards_an
         serde_json::json!({
             "preserved": true,
             "threshold": 42,
-            "note": "kept-verbatim"
+            "note": "kept-structurally"
         })
     );
     assert_eq!(
@@ -669,7 +766,8 @@ fn legacy_v1_config_upgrade_preserves_custom_relay_quality_shortcuts_forwards_an
     assert_config_fields_equal(&loaded, &reloaded);
     assert_behavior_stable(&loaded, &reloaded);
 
-    // Saving a second time is idempotent for app-config.json (including unknown fields).
+    // Saving a second time is idempotent for the reserialized app-config.json bytes (structural
+    // preservation: serde_json::Value numbers and BTreeMap key order, not lexical formatting).
     reloaded.save_to(&cfg_path).expect("save reloaded config");
     let saved_raw_second = fs::read_to_string(&cfg_path).expect("read second save");
     assert_eq!(saved_raw, saved_raw_second);
@@ -707,7 +805,7 @@ fn legacy_v1_config_upgrade_preserves_custom_relay_quality_shortcuts_forwards_an
             .count()
     );
     println!(
-        "UX03_EVIDENCE unknown_fields=preserved(top_level:{},permissions:{},peer:{},forward:{},host:{},override:{},screensaver:{},agent_hub:{}) app_config_json_bytes_identical_on_resave=true",
+        "UX03_EVIDENCE unknown_fields=structurally_preserved(top_level:{},permissions:{},peer:{},forward:{},host:{},override:{},screensaver:{},agent_hub:{}) app_config_json_resave_idempotent=true",
         reloaded.extra_fields.len(),
         reloaded.allowed_peers[0].permissions_extra_fields.len(),
         reloaded.allowed_peers[0].extra_fields.len(),
@@ -1024,6 +1122,329 @@ fn legacy_plaintext_token_without_device_key_is_not_persisted_but_urls_and_peers
     assert!(now_unix_secs() > 1_700_000_000);
     println!(
         "UX03_EVIDENCE no_device_key=tokens_dropped_from_json:true urls_preserved:2 forwards_preserved:1 permissions_preserved:true"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_permissions_and_duplicate_keys_fail_closed() {
+    let dir = unique_temp_dir("invalid-shapes");
+    let cfg_path = dir.join("app-config.json");
+
+    let peer_config = |permissions_json: &str| {
+        format!(
+            r#"{{
+  "device_name": "Legacy-Invalid",
+  "relay_url": "{PRIMARY_RELAY}",
+  "allowed_peers": [
+    {{
+      "id": "peer0000000000000000000000000000000000000000000000000000000000004",
+      "label": "Invalid-Peer",
+      "permissions": {permissions_json}
+    }}
+  ]
+}}"#
+        )
+    };
+
+    let malformed_permissions = [
+        ("null", "null"),
+        ("string", r#""not-an-object""#),
+        ("array", "[]"),
+        ("wrong_field_type", r#"{"input_control":"yes"}"#),
+        (
+            "duplicate_known_key",
+            r#"{"desktop_view":true,"input_control":false,"input_control":true}"#,
+        ),
+        (
+            "duplicate_unknown_key",
+            r#"{"desktop_view":true,"future_scope":"a","future_scope":"b"}"#,
+        ),
+    ];
+    assert_eq!(malformed_permissions.len(), 6);
+    for (label, permissions_json) in malformed_permissions {
+        let raw = peer_config(permissions_json);
+        let err = serde_json::from_str::<DeskAppConfig>(&raw)
+            .expect_err(&format!("{label} must fail closed"))
+            .to_string();
+        assert!(
+            err.contains("permissions")
+                || err.contains("invalid type")
+                || err.contains("duplicate field"),
+            "{label} unexpected error: {err}"
+        );
+        fs::write(&cfg_path, &raw).expect("write malformed fixture");
+        let loaded = DeskAppConfig::load_or_default(&cfg_path);
+        assert!(
+            loaded.allowed_peers.is_empty(),
+            "{label} must not grant a default-permission peer"
+        );
+        assert_ne!(loaded.device_name, "Legacy-Invalid");
+    }
+
+    let duplicate_top_level = format!(
+        r#"{{"device_name":"Legacy-Invalid","relay_url":"{PRIMARY_RELAY}","device_name":"Other"}}"#
+    );
+    let duplicate_top_err = serde_json::from_str::<DeskAppConfig>(&duplicate_top_level)
+        .expect_err("duplicate top-level key must fail closed")
+        .to_string();
+    assert!(
+        duplicate_top_err.contains("duplicate field"),
+        "unexpected duplicate top-level error: {duplicate_top_err}"
+    );
+
+    let duplicate_permissions_member = r#"{
+  "device_name": "Legacy-Invalid",
+  "allowed_peers": [
+    {
+      "id": "peer0000000000000000000000000000000000000000000000000000000000004",
+      "label": "Duplicate-Permissions",
+      "permissions": {},
+      "permissions": {}
+    }
+  ]
+}"#;
+    let duplicate_member_err = serde_json::from_str::<DeskAppConfig>(duplicate_permissions_member)
+        .expect_err("duplicate peer permissions member must fail closed")
+        .to_string();
+    assert!(
+        duplicate_member_err.contains("duplicate field"),
+        "unexpected duplicate peer permissions error: {duplicate_member_err}"
+    );
+
+    // Missing `permissions` still uses documented defaults and round-trips stably.
+    let missing_permissions = format!(
+        r#"{{
+  "device_name": "Legacy-Missing-Permissions",
+  "relay_url": "{PRIMARY_RELAY}",
+  "allowed_peers": [
+    {{
+      "id": "peer0000000000000000000000000000000000000000000000000000000000004",
+      "label": "Missing-Permissions"
+    }}
+  ]
+}}"#
+    );
+    let parsed: DeskAppConfig =
+        serde_json::from_str(&missing_permissions).expect("missing permissions remains accepted");
+    assert_eq!(
+        parsed.allowed_peers[0].permissions,
+        PeerPermissions::default()
+    );
+    let reserialized =
+        serde_json::to_string(&parsed).expect("serialize missing-permissions config");
+    let reparsed: DeskAppConfig =
+        serde_json::from_str(&reserialized).expect("reparse missing-permissions config");
+    assert_eq!(
+        reparsed.allowed_peers[0].permissions,
+        PeerPermissions::default()
+    );
+    assert_eq!(reparsed.allowed_peers[0].id, parsed.allowed_peers[0].id);
+
+    println!(
+        "UX03_EVIDENCE invalid_config_fail_closed=permissions_null:err,permissions_type:err,permissions_duplicate_known:err,permissions_duplicate_unknown:err,duplicate_top_level:err,duplicate_peer_permissions_member:err missing_permissions_default_roundtrip=true"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extra_fields_known_key_collisions_are_skipped_on_serialize() {
+    let dir = unique_temp_dir("extra-collisions");
+    let cfg_path = dir.join("app-config.json");
+
+    let mut peer_extra = ExtraConfigFields::new();
+    peer_extra.insert("id".to_string(), serde_json::json!("collision-peer"));
+    peer_extra.insert("label".to_string(), serde_json::json!("Collision-Peer"));
+    peer_extra.insert(
+        "permissions".to_string(),
+        serde_json::json!({"input_control": false}),
+    );
+    peer_extra.insert("future_peer".to_string(), serde_json::json!("kept"));
+    let mut permissions_extra = ExtraConfigFields::new();
+    permissions_extra.insert("desktop_view".to_string(), serde_json::json!(false));
+    permissions_extra.insert("future_scope".to_string(), serde_json::json!("kept"));
+
+    let mut config = DeskAppConfig {
+        device_name: "Legacy-Collision".to_string(),
+        relay_url: PRIMARY_RELAY.to_string(),
+        allow_relay_fallback: true,
+        ..Default::default()
+    };
+    config.extra_fields.insert(
+        "relay_url".to_string(),
+        serde_json::json!("https://collision.example/"),
+    );
+    config.extra_fields.insert(
+        "relay_token".to_string(),
+        serde_json::json!("placeholder-collision-token"),
+    );
+    config.extra_fields.insert(
+        "device_name".to_string(),
+        serde_json::json!("Collision-Name"),
+    );
+    config
+        .extra_fields
+        .insert("future_top".to_string(), serde_json::json!({"kept": true}));
+    config.allowed_peers.push(PeerEntry {
+        id: "peer0000000000000000000000000000000000000000000000000000000000005".to_string(),
+        label: "Primary-Peer".to_string(),
+        permissions: PeerPermissions::default(),
+        expires_at_unix: None,
+        bound_nic_mac: None,
+        granted_at_unix: None,
+        extra_fields: peer_extra,
+        permissions_extra_fields: permissions_extra,
+    });
+
+    let mut override_extra = ExtraConfigFields::new();
+    override_extra.insert("target_fps".to_string(), serde_json::json!(15));
+    override_extra.insert("future_override".to_string(), serde_json::json!("kept"));
+    let mut host_extra = ExtraConfigFields::new();
+    host_extra.insert("id".to_string(), serde_json::json!("collision-host"));
+    host_extra.insert(
+        "direct_addr".to_string(),
+        serde_json::json!("198.51.100.99:1"),
+    );
+    host_extra.insert("future_host".to_string(), serde_json::json!("kept"));
+    config.saved_hosts.push(SavedHost {
+        id: "host0000000000000000000000000000000000000000000000000000000000001".to_string(),
+        label: "Host".to_string(),
+        direct_addr: "192.0.2.10:443".to_string(),
+        mac_address: String::new(),
+        last_connected_at: Some(1_700_000_000),
+        last_os: "Windows".to_string(),
+        viewer_overrides: PerHostViewerOverrides {
+            target_fps: Some(60),
+            extra_fields: override_extra,
+            ..Default::default()
+        },
+        agent_discovery_enabled: true,
+        extra_fields: host_extra,
+    });
+
+    let mut forward_extra = ExtraConfigFields::new();
+    forward_extra.insert("local_port".to_string(), serde_json::json!(9999));
+    forward_extra.insert("future_forward".to_string(), serde_json::json!("kept"));
+    config.saved_forwards.push(SavedForwardTemplate {
+        id: "fwd-1".to_string(),
+        label: "Forward".to_string(),
+        target_host_id: "host0000000000000000000000000000000000000000000000000000000000001"
+            .to_string(),
+        target_host_label: "Host".to_string(),
+        is_reverse: false,
+        local_bind: "127.0.0.1".to_string(),
+        local_port: 3000,
+        remote_host: "127.0.0.1".to_string(),
+        remote_port: 8080,
+        auto_start: true,
+        extra_fields: forward_extra,
+    });
+
+    config.privacy_screensaver.mode = "text".to_string();
+    config
+        .privacy_screensaver
+        .extra_fields
+        .insert("mode".to_string(), serde_json::json!("color"));
+    config
+        .privacy_screensaver
+        .extra_fields
+        .insert("future_screen".to_string(), serde_json::json!(true));
+    config
+        .agent_hub
+        .extra_fields
+        .insert("enabled".to_string(), serde_json::json!(false));
+    config
+        .agent_hub
+        .extra_fields
+        .insert("future_hub".to_string(), serde_json::json!("kept"));
+
+    let raw = serde_json::to_string(&config).expect("serialize with known-key collisions");
+    serde_json::from_str::<UniqueJson>(&raw)
+        .expect("serialized JSON must not contain duplicate object keys");
+    assert_eq!(raw.matches("\"relay_url\"").count(), 1);
+    assert!(!raw.contains("collision.example"));
+    assert!(!raw.contains("placeholder-collision-token"));
+    assert!(!raw.contains("\"relay_token\""));
+
+    let decoded: DeskAppConfig =
+        serde_json::from_str(&raw).expect("collision-safe config self-deserializes");
+    assert_eq!(decoded.relay_url, config.relay_url);
+    assert_eq!(decoded.device_name, config.device_name);
+    assert!(!decoded.extra_fields.contains_key("relay_url"));
+    assert!(!decoded.extra_fields.contains_key("relay_token"));
+    assert_eq!(
+        decoded.extra_fields.get("future_top"),
+        Some(&serde_json::json!({"kept": true}))
+    );
+    let peer = &decoded.allowed_peers[0];
+    assert_eq!(peer.id, config.allowed_peers[0].id);
+    assert_eq!(peer.permissions, PeerPermissions::default());
+    assert!(!peer.permissions_extra_fields.contains_key("desktop_view"));
+    assert_eq!(
+        peer.permissions_extra_fields.get("future_scope"),
+        Some(&serde_json::json!("kept"))
+    );
+    assert_eq!(
+        peer.extra_fields.get("future_peer"),
+        Some(&serde_json::json!("kept"))
+    );
+    let host = &decoded.saved_hosts[0];
+    assert_eq!(host.id, config.saved_hosts[0].id);
+    assert_eq!(host.direct_addr, config.saved_hosts[0].direct_addr);
+    assert_eq!(host.viewer_overrides.target_fps, Some(60));
+    assert!(!host
+        .viewer_overrides
+        .extra_fields
+        .contains_key("target_fps"));
+    assert_eq!(
+        host.viewer_overrides.extra_fields.get("future_override"),
+        Some(&serde_json::json!("kept"))
+    );
+    assert_eq!(
+        host.extra_fields.get("future_host"),
+        Some(&serde_json::json!("kept"))
+    );
+    assert_eq!(decoded.saved_forwards[0].local_port, 3000);
+    assert_eq!(
+        decoded.saved_forwards[0].extra_fields.get("future_forward"),
+        Some(&serde_json::json!("kept"))
+    );
+    assert_eq!(decoded.privacy_screensaver.mode, "text");
+    assert!(!decoded
+        .privacy_screensaver
+        .extra_fields
+        .contains_key("mode"));
+    assert_eq!(
+        decoded
+            .privacy_screensaver
+            .extra_fields
+            .get("future_screen"),
+        Some(&serde_json::json!(true))
+    );
+    assert!(decoded.agent_hub.enabled);
+    assert!(!decoded.agent_hub.extra_fields.contains_key("enabled"));
+    assert_eq!(
+        decoded.agent_hub.extra_fields.get("future_hub"),
+        Some(&serde_json::json!("kept"))
+    );
+
+    decoded
+        .save_to(&cfg_path)
+        .expect("save collision-safe config through production path");
+    let reloaded = DeskAppConfig::load_or_default(&cfg_path);
+    assert_eq!(reloaded.relay_url, config.relay_url);
+    assert_eq!(reloaded.device_name, config.device_name);
+    assert_eq!(reloaded.allowed_peers, decoded.allowed_peers);
+    assert_eq!(reloaded.saved_hosts, decoded.saved_hosts);
+    assert_eq!(reloaded.saved_forwards, decoded.saved_forwards);
+    assert_eq!(reloaded.privacy_screensaver, decoded.privacy_screensaver);
+    assert_eq!(reloaded.agent_hub, decoded.agent_hub);
+    assert_eq!(reloaded.extra_fields, decoded.extra_fields);
+
+    println!(
+        "UX03_EVIDENCE extra_known_key_collisions=skipped_on_serialize(top_level:relay_url+relay_token+device_name,peer:id+label+permissions,permissions:desktop_view,override:target_fps,host:id+direct_addr,forward:local_port,screensaver:mode,agent_hub:enabled) no_duplicate_keys=true save_reload_self_read=true"
     );
 
     let _ = fs::remove_dir_all(&dir);
