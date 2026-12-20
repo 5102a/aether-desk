@@ -2,6 +2,7 @@
 //! used identically by `AetherDesk` (Desktop GUI), `aether-host` (Headless Core Daemon),
 //! and `aether-viewer` (Full CLI).
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{HostConfig, ViewerConfig};
 use crate::CoreError;
+
+/// Unknown JSON fields preserved verbatim across load/save cycles so legacy fields and
+/// fields written by newer schema versions are never silently dropped.
+pub type ExtraConfigFields = BTreeMap<String, serde_json::Value>;
 
 const SEALED_RELAY_CREDS_VERSION: u32 = 1;
 const SEALED_RELAY_CREDS_AAD: &[u8] = b"aetherdesk-relay-creds-v1";
@@ -81,22 +86,125 @@ pub fn parse_grant_ttl(raw: &str) -> Result<Option<u64>, CoreError> {
     Ok(Some(secs))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeerEntry {
     pub id: String,
     pub label: String,
-    #[serde(default)]
+    /// Missing values default to `PeerPermissions::default()`.
     pub permissions: PeerPermissions,
     /// Optional Unix timestamp (seconds) when this peer authorization expires.
     /// `None` means permanent (unlimited) authorization until explicitly revoked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<u64>,
     /// Optional bound physical NIC MAC address (`AA:BB:CC:DD:EE:FF`) recorded for this peer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_nic_mac: Option<String>,
     /// Unix timestamp (seconds) when this authorization was granted or renewed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_at_unix: Option<u64>,
+    /// Unknown fields on the peer entry itself, preserved verbatim across load/save.
+    pub extra_fields: ExtraConfigFields,
+    /// Unknown fields inside `permissions`, preserved verbatim across load/save.
+    pub permissions_extra_fields: ExtraConfigFields,
+}
+
+impl Serialize for PeerEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut permissions = match serde_json::to_value(self.permissions) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => {
+                return Err(serde::ser::Error::custom(
+                    "serialize peer permissions failed",
+                ))
+            }
+        };
+        for (key, value) in &self.permissions_extra_fields {
+            permissions
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("label", &self.label)?;
+        map.serialize_entry("permissions", &serde_json::Value::Object(permissions))?;
+        if let Some(expires_at_unix) = self.expires_at_unix {
+            map.serialize_entry("expires_at_unix", &expires_at_unix)?;
+        }
+        if let Some(bound_nic_mac) = &self.bound_nic_mac {
+            map.serialize_entry("bound_nic_mac", bound_nic_mac)?;
+        }
+        if let Some(granted_at_unix) = self.granted_at_unix {
+            map.serialize_entry("granted_at_unix", &granted_at_unix)?;
+        }
+        for (key, value) in &self.extra_fields {
+            if !matches!(
+                key.as_str(),
+                "id" | "label"
+                    | "permissions"
+                    | "expires_at_unix"
+                    | "bound_nic_mac"
+                    | "granted_at_unix"
+            ) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        struct PeerEntryWire {
+            id: String,
+            label: String,
+            #[serde(default)]
+            permissions: Option<serde_json::Value>,
+            #[serde(default)]
+            expires_at_unix: Option<u64>,
+            #[serde(default)]
+            bound_nic_mac: Option<String>,
+            #[serde(default)]
+            granted_at_unix: Option<u64>,
+            #[serde(flatten)]
+            extra_fields: ExtraConfigFields,
+        }
+        let wire = PeerEntryWire::deserialize(deserializer)?;
+        let (permissions, permissions_extra_fields) = match wire.permissions {
+            None => (PeerPermissions::default(), ExtraConfigFields::new()),
+            Some(value) => {
+                let permissions: PeerPermissions =
+                    serde_json::from_value(value.clone()).map_err(D::Error::custom)?;
+                let known_permissions = serde_json::to_value(PeerPermissions::default())
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                let serde_json::Value::Object(map) = value else {
+                    return Err(D::Error::custom("peer permissions must be a JSON object"));
+                };
+                let mut extras: ExtraConfigFields = map.into_iter().collect();
+                for key in known_permissions.keys() {
+                    extras.remove(key);
+                }
+                (permissions, extras)
+            }
+        };
+        Ok(Self {
+            id: wire.id,
+            label: wire.label,
+            permissions,
+            expires_at_unix: wire.expires_at_unix,
+            bound_nic_mac: wire.bound_nic_mac,
+            granted_at_unix: wire.granted_at_unix,
+            extra_fields: wire.extra_fields,
+            permissions_extra_fields,
+        })
+    }
 }
 
 impl PeerEntry {
@@ -143,7 +251,7 @@ impl PeerEntry {
 ///   (never mutating the Host's own defaults for other controllers).
 /// - On subsequent connections by this Viewer to the same Host, any `Some(...)` override takes
 ///   precedence over the Host's default; `None` fields continue inheriting Host defaults.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PerHostViewerOverrides {
     pub quality_preset: Option<QualityPreset>,
@@ -153,6 +261,9 @@ pub struct PerHostViewerOverrides {
     pub enable_clipboard_sync: Option<bool>,
     pub privacy_screen: Option<bool>,
     pub view_only: Option<bool>,
+    /// Unknown fields preserved verbatim across load/save.
+    #[serde(flatten)]
+    pub extra_fields: ExtraConfigFields,
 }
 
 impl PerHostViewerOverrides {
@@ -167,7 +278,7 @@ impl PerHostViewerOverrides {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SavedHost {
     pub id: String,
     pub label: String,
@@ -188,6 +299,9 @@ pub struct SavedHost {
     /// Whether this saved peer participates in P2P A2A Agent Hub discovery & cross-device dispatch.
     #[serde(default = "default_true")]
     pub agent_discovery_enabled: bool,
+    /// Unknown fields preserved verbatim across load/save.
+    #[serde(flatten)]
+    pub extra_fields: ExtraConfigFields,
 }
 
 /// Supported local AI Agent adapter backends registered in the built-in AetherDesk Agent Hub.
@@ -370,7 +484,7 @@ impl LocalAgentConfig {
 }
 
 /// Persistent A2A Agent Hub settings stored inside `DeskAppConfig` (preserved across upgrades).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AgentHubConfig {
     /// Master switch for running the built-in local A2A HTTP/SSE Hub service.
@@ -387,6 +501,9 @@ pub struct AgentHubConfig {
     pub task_timeout_secs: u64,
     /// Registered local AI Agents (defaults to Codex, Claude Code, and Antigravity presets).
     pub agents: Vec<LocalAgentConfig>,
+    /// Unknown fields preserved verbatim across load/save.
+    #[serde(flatten)]
+    pub extra_fields: ExtraConfigFields,
 }
 
 impl Default for AgentHubConfig {
@@ -403,11 +520,12 @@ impl Default for AgentHubConfig {
                 LocalAgentConfig::preset_claude(),
                 LocalAgentConfig::preset_agy(),
             ],
+            extra_fields: ExtraConfigFields::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SavedForwardTemplate {
     pub id: String,
@@ -420,6 +538,9 @@ pub struct SavedForwardTemplate {
     pub remote_host: String,
     pub remote_port: u16,
     pub auto_start: bool,
+    /// Unknown fields preserved verbatim across load/save.
+    #[serde(flatten)]
+    pub extra_fields: ExtraConfigFields,
 }
 
 impl Default for SavedForwardTemplate {
@@ -435,12 +556,13 @@ impl Default for SavedForwardTemplate {
             remote_host: "127.0.0.1".to_string(),
             remote_port: 8080,
             auto_start: false,
+            extra_fields: ExtraConfigFields::new(),
         }
     }
 }
 
 /// Persistent Host-side privacy curtain & custom screensaver configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PrivacyScreensaverSettings {
     /// Automatically activate privacy curtain when an authorized Viewer connects.
@@ -456,6 +578,9 @@ pub struct PrivacyScreensaverSettings {
     /// Local path to custom PNG/JPEG wallpaper image when `mode == "image"`.
     pub image_path: String,
     pub image_fit: PrivacyScreenFit,
+    /// Unknown fields preserved verbatim across load/save.
+    #[serde(flatten)]
+    pub extra_fields: ExtraConfigFields,
 }
 
 impl Default for PrivacyScreensaverSettings {
@@ -470,6 +595,7 @@ impl Default for PrivacyScreensaverSettings {
             fg_rgb: [226, 232, 240],
             image_path: String::new(),
             image_fit: PrivacyScreenFit::Cover,
+            extra_fields: ExtraConfigFields::new(),
         }
     }
 }
@@ -610,6 +736,9 @@ pub struct DeskAppConfig {
     /// Built-in P2P A2A Agent Hub configuration (registered local CLI/HTTP agents & gateway).
     #[serde(default)]
     pub agent_hub: AgentHubConfig,
+    /// Unknown top-level fields from legacy or newer schema versions, preserved verbatim on save.
+    #[serde(flatten)]
+    pub extra_fields: ExtraConfigFields,
 }
 
 fn default_schema_version() -> u32 {
@@ -672,6 +801,7 @@ impl Default for DeskAppConfig {
             remote_hud_style: default_remote_hud_style(),
             socks5_bind_port: 1080,
             agent_hub: AgentHubConfig::default(),
+            extra_fields: ExtraConfigFields::new(),
         }
     }
 }
@@ -969,6 +1099,8 @@ impl DeskAppConfig {
             expires_at_unix,
             bound_nic_mac: normalized_nic,
             granted_at_unix: Some(now),
+            extra_fields: ExtraConfigFields::new(),
+            permissions_extra_fields: ExtraConfigFields::new(),
         });
         true
     }
@@ -1050,6 +1182,7 @@ impl DeskAppConfig {
             last_os: String::new(),
             viewer_overrides: PerHostViewerOverrides::default(),
             agent_discovery_enabled: true,
+            extra_fields: ExtraConfigFields::new(),
         });
     }
 
@@ -1117,6 +1250,7 @@ impl DeskAppConfig {
             last_os: os.unwrap_or_default().trim().to_string(),
             viewer_overrides: PerHostViewerOverrides::default(),
             agent_discovery_enabled: true,
+            extra_fields: ExtraConfigFields::new(),
         });
     }
 

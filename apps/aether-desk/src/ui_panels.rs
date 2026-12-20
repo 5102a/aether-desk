@@ -4643,6 +4643,7 @@ impl AetherDeskApp {
                         remote_host: "127.0.0.1".to_string(),
                         remote_port: default_port,
                         auto_start: false,
+                        extra_fields: Default::default(),
                     });
                     actions.save_config = true;
                     self.selected_forward_id = Some(new_id);
