@@ -8,6 +8,8 @@
 
 与 AD-02、M2 的接口边界：路径分层（L0–L3）与 PC/移动/Spatial 交互约束来自 AD-02 的 `docs/USER_PATHS.md` 与 `design/INTERACTION_DESIGN_SYSTEM.md`，契约门禁/SDK/Design System 约束来自 M2 的 `docs/CONTRACT_GATES.md`。三份文档均已合并进 `main`；`scripts/e2e/external-references.json` 使用已合并提交 SHA、期望路径、SHA-256 与必需字段登记，由 `check-external-refs.mjs` 校验合并提交为 HEAD 祖先、提交/HEAD blob/工作树内容与必需字段一致。缺失、漂移、非祖先提交或非法清单仍 fail-closed。本文不重复复制其正文。
 
+> **历史基线说明**：下文 M4 采集证据（2026-12-19）记录的是当时实际构建并校验的 **`0.8.4` 制品**（如 `sdk/android/maven/.../0.8.4/`、APK/AAR 字节数与 SHA-256）；当前仓库源码版本已在 HITL-T2 升至 **`0.8.5`**（详见 [HITL_T2_FFI_SDK.md](HITL_T2_FFI_SDK.md)）。历史证据数字保持原样不篡改。
+
 ## 1. 交付物
 
 | 路径 | 作用 |
@@ -225,7 +227,7 @@ PC 运行时补充证据（2026-12-19）：在 `okr-e2e-runtime` 执行 `vitest 
 - blockers：`no_pico_device`、`spatial_workbench_host_missing`、`pico_slot_surface_runner_not_configured`。
 - 低内存续跑中未启动 AVD `Pico` 模拟器，因此没有模拟器安装/启动冒烟结果；PICO OS 6 真机、hdc/调试授权与 Spatial Workbench runner 仍为外部阻塞。
 
-既有接口文档差异：`docs/pico-spatial-sdk-contract.md` 仍写 SDK `0.5.1`，而当前源码/构建配置对应 `0.8.4`；后续真机 runner 应以实际 AAR 版本与 SDK 源码 API（`AetherMultiWindowClient`、`AetherStreamSlot`、`rerouteSlotSurface` 等）核对，并在文档修订时消除版本漂移。
+既有接口文档差异（历史记录）：M4 当时 `docs/pico-spatial-sdk-contract.md` 曾写 SDK `0.5.1`（已在 HITL-T2 同步至 `0.8.5`）；后续真机 runner 应以实际 AAR 版本与 SDK 源码 API（`AetherMultiWindowClient`、`AetherStreamSlot`、`rerouteSlotSurface` 等）核对。
 
 ### 5.6 确定性测试
 

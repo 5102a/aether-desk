@@ -2,7 +2,7 @@ import readline from "node:readline";
 import { AetherAgentHubClient } from "./client.js";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
-export const SDK_VERSION = "0.8.4";
+export const SDK_VERSION = "0.8.5";
 
 export function mcpToolDefinitions() {
   return [

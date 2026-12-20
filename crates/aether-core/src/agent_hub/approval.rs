@@ -2,6 +2,7 @@
 //! bounded FIFO challenge queue, expiration/cancellation, and AuditSink integration.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -529,6 +530,7 @@ pub struct ApprovalGate {
     state: Mutex<GateState>,
     op_lock: Mutex<()>,
     max_pending: usize,
+    audit_write_failures: AtomicU64,
 }
 
 impl ApprovalGate {
@@ -561,6 +563,7 @@ impl ApprovalGate {
             state: Mutex::new(GateState::default()),
             op_lock: Mutex::new(()),
             max_pending: MAX_PENDING_APPROVALS_PER_DEVICE,
+            audit_write_failures: AtomicU64::new(0),
         })
     }
 
@@ -627,6 +630,31 @@ impl ApprovalGate {
 
     pub fn pending_count(&self) -> usize {
         self.state.lock().map(|g| g.pending_fifo.len()).unwrap_or(0)
+    }
+
+    /// Count of lifecycle/rejection audit writes that failed (e.g. during cancel, expire,
+    /// queue-full, or non-owner rejection). Never silently discarded.
+    pub fn audit_write_failures(&self) -> u64 {
+        self.audit_write_failures.load(Ordering::SeqCst)
+    }
+
+    fn record_lifecycle_audit(&self, input: AuditRecordV2Input) -> Option<(HitlErrorCode, String)> {
+        let action = input.action.clone();
+        let tier = input.risk_tier;
+        match self.audit_sink.record(input) {
+            Ok(_) => None,
+            Err((code, msg)) => {
+                self.audit_write_failures.fetch_add(1, Ordering::SeqCst);
+                tracing::error!(
+                    action = %action,
+                    tier = tier.as_str(),
+                    error_code = code.code(),
+                    error = %msg,
+                    "HITL lifecycle audit write failed"
+                );
+                Some((code, msg))
+            }
+        }
     }
 
     pub fn issued_ticket_count(&self) -> usize {
@@ -730,7 +758,7 @@ impl ApprovalGate {
 
     fn audit_expired_events(&self, expired: Vec<(ApprovalChallenge, CallerKind, &'static str)>) {
         for (ch, caller_kind, decision) in expired {
-            let _ = self.audit_sink.record(AuditRecordV2Input {
+            let _ = self.record_lifecycle_audit(AuditRecordV2Input {
                 trace_id: ch.trace_id,
                 request_id: ch.request_id,
                 task_id: Some(ch.task_id),
@@ -993,7 +1021,7 @@ impl ApprovalGate {
             st.pending_fifo.len() >= self.max_pending
         };
         if queue_full {
-            let _ = self.audit_sink.record(AuditRecordV2Input {
+            let _ = self.record_lifecycle_audit(AuditRecordV2Input {
                 trace_id: req.trace_id.to_string(),
                 request_id: req.request_id.to_string(),
                 task_id: Some(req.task_id.to_string()),
@@ -1120,7 +1148,7 @@ impl ApprovalGate {
         }
         drop(snapshot_st);
         if let Some(ch) = owner_mismatch_snapshot {
-            let _ = self.audit_sink.record(AuditRecordV2Input {
+            let _ = self.record_lifecycle_audit(AuditRecordV2Input {
                 trace_id: ch.trace_id,
                 request_id: ch.request_id,
                 task_id: Some(ch.task_id),
@@ -1791,8 +1819,12 @@ impl ApprovalGate {
         if canceled.is_empty() {
             return None;
         }
+        // Fail-safe cancellation: always disarm pending challenges and unconsumed tickets so a
+        // full/broken audit sink can never keep a live approval grant alive. Any T2/T3 audit
+        // failure is counted, logged, and surfaced as -32008 on the returned status event.
+        let mut t2_t3_audit_err: Option<(HitlErrorCode, String)> = None;
         for (ch, caller_kind) in &canceled {
-            let _ = self.audit_sink.record(AuditRecordV2Input {
+            let err = self.record_lifecycle_audit(AuditRecordV2Input {
                 trace_id: ch.trace_id.clone(),
                 request_id: ch.request_id.clone(),
                 task_id: Some(ch.task_id.clone()),
@@ -1807,8 +1839,23 @@ impl ApprovalGate {
                 allowed: false,
                 error_code: Some(HitlErrorCode::RequestCanceledOrTimedOut.code()),
             });
+            if err.is_some() && ch.risk_tier.audit_fail_closed() && t2_t3_audit_err.is_none() {
+                t2_t3_audit_err = err;
+            }
         }
         let (ch, _) = canceled.into_iter().next()?;
+        let (error_code, message) = match t2_t3_audit_err {
+            Some((code, msg)) => (
+                Some(code.code()),
+                Some(format!(
+                    "approval canceled due to task cancellation (audit sink unavailable: {msg})"
+                )),
+            ),
+            None => (
+                Some(HitlErrorCode::RequestCanceledOrTimedOut.code()),
+                Some("approval canceled due to task cancellation".to_string()),
+            ),
+        };
 
         Some(ApprovalStatusEvent {
             challenge_id: ch.challenge_id,
@@ -1817,8 +1864,8 @@ impl ApprovalGate {
             trace_id: ch.trace_id,
             state: ApprovalState::Canceled,
             ticket: None,
-            error_code: Some(HitlErrorCode::RequestCanceledOrTimedOut.code()),
-            message: Some("approval canceled due to task cancellation".to_string()),
+            error_code,
+            message,
             updated_at_unix_ms: now_ms,
         })
     }
@@ -1917,7 +1964,7 @@ impl ApprovalGate {
                 "approval challenge not found or expired",
             )),
             Lookup::NonOwner(ch) => {
-                let _ = self.audit_sink.record(AuditRecordV2Input {
+                let _ = self.record_lifecycle_audit(AuditRecordV2Input {
                     trace_id: ch.trace_id,
                     request_id: ch.request_id,
                     task_id: Some(ch.task_id),
@@ -2971,5 +3018,89 @@ mod tests {
                 .any(|e| e.action == "approval_queue_full" && !e.allowed),
             "expected approval_queue_full audit entry"
         );
+    }
+
+    #[test]
+    fn cancel_and_expire_disarm_state_and_surface_audit_failures() {
+        use std::sync::atomic::AtomicBool;
+        struct ToggleFailSink {
+            fail: Arc<AtomicBool>,
+            inner: Arc<AuditLogger>,
+        }
+        impl AuditSink for ToggleFailSink {
+            fn write_entry(&self, input: AuditRecordV2Input) -> Result<AuditLogEntryV2, String> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err("disk full".to_string());
+                }
+                self.inner.write_entry(input)
+            }
+            fn tail_anchor(&self, trace_id: &str) -> Option<AuditChainAnchor> {
+                self.inner.tail_anchor(trace_id)
+            }
+            fn verify_chain(&self) -> Result<ChainVerifyResult, String> {
+                self.inner.verify_chain()
+            }
+        }
+
+        let dir = TempDir::new("lifecycle-audit-fail");
+        let logger = Arc::new(AuditLogger::new(dir.path().join("audit.jsonl")));
+        let fail = Arc::new(AtomicBool::new(false));
+        let sink = ResilientAuditSink::new(Arc::new(ToggleFailSink {
+            fail: Arc::clone(&fail),
+            inner: logger,
+        }));
+        let now = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let now_c = Arc::clone(&now);
+        let gate = ApprovalGate::new("dev-lifecycle", sink)
+            .with_clock(Arc::new(move || now_c.load(Ordering::SeqCst)));
+
+        let params = serde_json::json!({"cmd": "ls"});
+        // Seed two T2 pending challenges while sink is healthy.
+        let ch_cancel = gate
+            .authorize_or_challenge(gate_request("req-c", "task-c", "message/send", &params))
+            .expect_err("challenge c")
+            .challenge
+            .expect("challenge c payload");
+        let _ch_expire = gate
+            .authorize_or_challenge(gate_request("req-e", "task-e", "message/send", &params))
+            .expect_err("challenge e")
+            .challenge
+            .expect("challenge e payload");
+        assert_eq!(gate.pending_count(), 2);
+        assert_eq!(gate.audit_write_failures(), 0);
+
+        // Flip sink into failure mode: cancel must still disarm the challenge and report -32008.
+        fail.store(true, Ordering::SeqCst);
+        let cancel_ev = gate
+            .cancel_by_task("task-c")
+            .expect("cancel event returned");
+        assert_eq!(cancel_ev.state, ApprovalState::Canceled);
+        assert_eq!(
+            cancel_ev.error_code,
+            Some(HitlErrorCode::AuditSinkUnavailable.code())
+        );
+        assert!(
+            cancel_ev
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("audit sink unavailable"),
+            "expected observable audit warning in cancel message"
+        );
+        assert_eq!(gate.audit_write_failures(), 1);
+        assert_eq!(
+            gate.pending_count(),
+            1,
+            "canceled challenge must be disarmed"
+        );
+        assert!(!ch_cancel.challenge_id.is_empty());
+
+        // Advance past T2 TTL (120s): sweep_expired must still remove the expired challenge
+        // and increment audit_write_failures instead of silently swallowing the error.
+        now.fetch_add(120_001, Ordering::SeqCst);
+        let swept = gate.sweep_expired();
+        assert_eq!(swept, 1);
+        assert_eq!(gate.pending_count(), 0);
+        assert_eq!(gate.audit_write_failures(), 2);
     }
 }

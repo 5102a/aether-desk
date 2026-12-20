@@ -179,6 +179,42 @@ def extract_versions(root: pathlib.Path, errors: list[str]) -> dict[str, Any]:
         load_json_version(f"packages/{pkg}/package.json")
     load_json_version("sdk/js/aether-agent-sdk/package.json")
 
+    js_lock_path = root / "sdk/js/aether-agent-sdk/package-lock.json"
+    if js_lock_path.is_file():
+        lock_data = json.loads(read_text(js_lock_path))
+        top_ver = lock_data.get("version")
+        pkg_ver = lock_data.get("packages", {}).get("", {}).get("version")
+        if isinstance(top_ver, str) and top_ver:
+            versions["sdk/js/aether-agent-sdk/package-lock.json"] = top_ver
+        else:
+            errors.append("missing version field in sdk/js/aether-agent-sdk/package-lock.json")
+        if isinstance(pkg_ver, str) and pkg_ver:
+            versions["sdk/js/aether-agent-sdk/package-lock.json#packages."] = pkg_ver
+        else:
+            errors.append("missing packages[''].version in sdk/js/aether-agent-sdk/package-lock.json")
+    else:
+        errors.append("missing sdk/js/aether-agent-sdk/package-lock.json")
+
+    js_mcp_path = root / "sdk/js/aether-agent-sdk/src/mcp.ts"
+    if js_mcp_path.is_file():
+        m = re.search(r'export\s+const\s+SDK_VERSION\s*=\s*"([^"]+)"', read_text(js_mcp_path))
+        if m:
+            versions["sdk/js/aether-agent-sdk/src/mcp.ts"] = m.group(1)
+        else:
+            errors.append("missing SDK_VERSION in sdk/js/aether-agent-sdk/src/mcp.ts")
+    else:
+        errors.append("missing sdk/js/aether-agent-sdk/src/mcp.ts")
+
+    sdk_summary_path = root / "docs/SDK_CONTRACT_SUMMARY.md"
+    if sdk_summary_path.is_file():
+        m = re.search(r"^# .*?（(\d+\.\d+\.\d+)）", read_text(sdk_summary_path), re.MULTILINE)
+        if m:
+            versions["docs/SDK_CONTRACT_SUMMARY.md"] = m.group(1)
+        else:
+            errors.append("missing current version heading in docs/SDK_CONTRACT_SUMMARY.md")
+    else:
+        errors.append("missing docs/SDK_CONTRACT_SUMMARY.md")
+
     cargo_path = root / "Cargo.toml"
     if cargo_path.is_file():
         cargo = tomllib.loads(read_text(cargo_path))

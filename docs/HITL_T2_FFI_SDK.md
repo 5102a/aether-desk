@@ -42,21 +42,22 @@
 
 | 制品 | 路径 | 字节大小 | SHA-256 |
 | --- | --- | ---: | --- |
-| 原生动态库 | `apps/android/aether-client-sdk/src/main/jniLibs/arm64-v8a/libaether_mobile_ffi.so` | `21671072` | `3fc15c13e49649c9a8c90376def159374e5aee90d861fbd825664b1e099933fd` |
-| Release AAR | `apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar` | `9404490` | `186b8986becf787cf88a2486f9e9154f7c8d6ea6d5455a78143348d0b0039168` |
+| 原生动态库 | `apps/android/aether-client-sdk/src/main/jniLibs/arm64-v8a/libaether_mobile_ffi.so` | `21675128` | `56582327a1ce6e2d27dd4078954e59838e4d4ee2118bf9a632ab2b4193adb0a1` |
+| Release AAR | `apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar` | `9404837` | `484c21b37fa0f753043a3686c87340fa2889666676fc11db14973a15aacce38c` |
 
 - **16 KB 页对齐核验**（`llvm-readelf -lW` 全部 4 个 `LOAD` 段均为 `0x4000`）：
   - `LOAD 0x000000 ... R   0x4000`
-  - `LOAD 0x5a9540 ... R E 0x4000`
-  - `LOAD 0x14074f0 ... RW  0x4000`
-  - `LOAD 0x14a2b40 ... RW  0x4000`
-- **AAR 内容核验**：包含 `jni/arm64-v8a/libaether_mobile_ffi.so (21671072B)`，**零** `androidx.compose.*` 条目。
-- **Gradle 单测**（`:aether-client-sdk:testDebugUnitTest`，退出码 `0`）：**22 / 22 通过**（`AetherHitlContractTest` 2、`AetherStreamStateTest` 17、`AndroidKeyToHidMapperTest` 3）。
+  - `LOAD 0x5a9840 ... R E 0x4000`
+  - `LOAD 0x1408300 ... RW  0x4000`
+  - `LOAD 0x14a3b00 ... RW  0x4000`
+- **AAR 内容核验**：包含 `jni/arm64-v8a/libaether_mobile_ffi.so (21675128B)`，**零** `androidx.compose.*` 条目。
+- **Gradle 单测**（`:aether-client-sdk:testDebugUnitTest`，退出码 `0`）：**22 / 22 通过**（`AetherHitlContractTest` 2、`AetherStreamStateTest` 17、`AndroidKeyToHidMapperTest` 3；Kotlin 接口未变，FIX1 增量重编时 Gradle 任务 `UP-TO-DATE`）。
 - **契约门禁**（退出码 `0`）：
-  - `python -I -B scripts/verify_sdk_contracts.py --check`（`version=0.8.5 tunnel_tags=29 c_abi=21 ffi_funcs=12`）
+  - `python -I -B scripts/verify_sdk_contracts.py --check`（`version=0.8.5 tunnel_tags=29 c_abi=21 ffi_funcs=12`；已覆盖 JS `package-lock.json`、`src/mcp.ts` `SDK_VERSION` 及 `docs/SDK_CONTRACT_SUMMARY.md`）
   - `python -I -B scripts/verify_design_system_contracts.py --check`（`schema=2.0.0 edition=final-aetherdesk-v2 files=16`）
-  - `python -I -B -m unittest discover -s scripts/tests -p "test_*contracts.py" -v`（29 / 29 通过）
+  - `python -I -B -m unittest discover -s scripts/tests -p "test_*contracts.py" -v`（**31 / 31 通过**，含 JS `mcp.ts` 与 `package-lock.json` 版本漂移负例）
   - `python -I -B scripts/verify.py --static-only`（0 violations）
+  - `node scripts/verify-ux-docs.mjs`（退出码 `0`；精确区分当前 `0.8.5` 与受 `external-references.json` 冻结的 AD-02 `0.8.4` 历史基线）
 - **可复现构建命令**：`.\scripts\android-build-sdk.ps1 -PublishLocal:$false`（仅产出到 worktree `build/outputs/aar/`，不覆盖 `sdk/android/maven/.../0.8.4/`）。
 
 ### Rust Workspace 全量校验（退出码均 `0`）
@@ -65,7 +66,7 @@
 | --- | ---: | --- |
 | `cargo fmt --all -- --check` | `0` | 全部格式检查通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | 全 13 个 workspace 成员零警告零错误 |
-| `cargo test --workspace` | `0` | **232 通过 / 0 失败 / 6 忽略**（较 T1 的 228 新增 +4：`audit_open_failure_rolls_back_and_max_shards_evicts_oldest_first` + `hitl_error_code_and_ttl_helpers_match_frozen_contract` + `hitl_v2_ffi_roundtrip_negatives_and_background_thread_contract` + `hitl_v2_ffi_audit_unavailable_fails_closed_32008`；doc-tests 全 0 通过） |
+| `cargo test --workspace` | `0` | **233 通过 / 0 失败 / 6 忽略**（较 T1 的 228 新增 +5：含 FIX1 新增 `cancel_and_expire_disarm_state_and_surface_audit_failures`；doc-tests 全 0 通过） |
 | `aether-core` 专项 | `0` | `audit::tests` 9/9 + `tunnel::tests::hitl_tunnel_ownership_0x1c_0x1d_and_v1_0x18_0x19_error_propagation` 1/1 |
 | `aether-mobile-ffi` 专项 | `0` | 17/17 通过（含 v1 `mobile_agent_host_and_client_roundtrip_over_quic` 与全部 v2 正/负例及 `aether-mobile-rt` 线程名断言） |
 
@@ -74,4 +75,7 @@
 - **PICO / Android 真机未验证**：本机仅完成 Rust 单测、QUIC loopback、arm64-v8a `libaether_mobile_ffi.so` 交叉编译、Gradle 单测与 Release AAR 打包；未在 PICO OS 6 / Android 真机上验证真实 UniFFI JVM 回调线程、眼手物理确认防误触、安装与运行时行为。
 - **远端发布未执行**：按任务边界，本轮仅本地 commit，未 push、未建 PR、未发布至 MavenLocal/Maven Central/GitHub Release，仓库内既有 `sdk/android/maven/com/aetherdesk/aether-client-sdk/0.8.4/` 保持原样未覆盖。
 - **`apps/desktop-tauri` 与 TS 前端审批 UI**：`apps/desktop-tauri` 位于 Cargo workspace 之外未修改/未验证；桌面与前端 HITL 审批弹窗 UI 不在本轮 T+2 FFI/SDK 范围内。
-- **旧文档陈旧说明**：`docs/E2E_MATRIX.md`、`docs/SDK_CONTRACT_SUMMARY.md`、`docs/USER_PATHS.md` 中仍保留对历史 `0.5.1` 漂移的引用记录与 `0.8.4` 基线说明（`scripts/verify-ux-docs.mjs` 与 `scripts/e2e/e2e.test.mjs` 仍锚定旧 `0.8.4` 制品校验），不在本轮改动，待后续发版时一并清理。
+- **取消/过期审计 fail-safe 边界（FIX1 Minor 3）**：`ApprovalGate::cancel_by_task` 与 `sweep_expired` 涉及状态解除武装（disarm）安全不变量——即便审计盘满或不可用，也**必须**立即清除内存中的 pending 挑战与未消费票据（绝不能因审计失败而保留活跃授权）。两处及其他生命周期审计现已统一经 `record_lifecycle_audit` 计入 `audit_write_failures()` 并输出 `tracing::error!`；T2/T3 取消时返回的 `ApprovalStatusEvent.error_code` 置为 `-32008 AuditSinkUnavailable`（不再静默吞掉错误，见 `cancel_and_expire_disarm_state_and_surface_audit_failures`）。
+- **generated UniFFI Kotlin 行尾空白（FIX1 Minor 4）**：`git diff --check 7b575e1..HEAD` 报告的 `aether_mobile_ffi.kt` 行尾空白（参数表末尾 `, `）为 `uniffi-bindgen 0.33`（未安装 `ktlint`）的固有生成输出。为保证与 Android `libaether_mobile_ffi.so` 绑定的机器可复现一致性，未手改生成文件。
+- **既有 `e2e.test.mjs` Windows CRLF 失败（非本分支引入）**：`node --test scripts/e2e/e2e.test.mjs` 实测 25/26 通过，唯一失败项 `repository Maven artifacts for Android SDK 0.8.4 are self-contained and checksum-verified` 系 `sdk/android/maven/.../0.8.4/aether-client-sdk-0.8.4.module`（提交 `d08e1fd`，本分支未修改）在 Windows `core.autocrlf=true` 下检出为 CRLF（raw SHA-256 `971a5fa8...`），而 `SHA256SUMS.txt` 记录 LF 摘要 `dee70132...`（已校验转回 LF 后完全一致）。
+- **冻结基线文档说明（FIX1 Major 2）**：`docs/USER_PATHS.md` 与 `design/INTERACTION_DESIGN_SYSTEM.md` 受 `scripts/e2e/external-references.json` 按合并提交 `9d420a00` 的 SHA-256 冻结（记录当时 `0.8.4` 审计基线），因此不在本分支篡改其内容；`scripts/verify-ux-docs.mjs` 已精确区分当前版本 `0.8.5`（含 JS `package.json`/`package-lock.json`/`src/mcp.ts` `SDK_VERSION` 及 `docs/SDK_CONTRACT_SUMMARY.md`）与冻结历史基线 `0.8.4`。`docs/E2E_MATRIX.md` 的历史 M4 `0.8.4` 制品摘要同样保持原样并加注基线说明。
