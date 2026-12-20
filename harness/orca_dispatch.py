@@ -50,6 +50,28 @@ MAX_CONSECUTIVE_POLL_ERRORS = 3
 HUMAN_WAIT_POLLS_BEFORE_FENCE = 3
 
 
+def _git_branch_exists(
+    git: str,
+    repo_root: pathlib.Path | str,
+    branch: str,
+    env: dict[str, str],
+) -> bool:
+    """Return whether ``refs/heads/<branch>`` still exists; fail closed on error."""
+
+    try:
+        proc = subprocess.run(
+            [git, "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            env=env,
+            **agent_eval._hidden_subprocess_options(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return proc.returncode == 0
+
+
 class OrcaDispatchError(agent_eval.SuiteError):
     """Raised when the Orca CLI cannot provide auditable dispatch evidence."""
 
@@ -255,6 +277,7 @@ class OrcaClient:
         except OrcaDispatchError as exc:
             issues.append(str(exc))
         if branch:
+            short_branch = branch[len("refs/heads/"):] if branch.startswith("refs/heads/") else branch
             git = shutil.which("git.exe") or shutil.which("git")
             if not git:
                 issues.append("git executable not found; temporary branch was not deleted")
@@ -262,10 +285,14 @@ class OrcaClient:
                 env = agent_eval._trusted_env({**os.environ})
                 deleted = False
                 last_error = ""
-                for attempt in range(4):
+                for attempt in range(8):
+                    # Orca's worktree rm may delete the temporary branch itself.
+                    if not _git_branch_exists(git, repo_root, short_branch, env):
+                        deleted = True
+                        break
                     try:
                         proc = subprocess.run(
-                            [git, "-C", str(repo_root), "branch", "-D", branch],
+                            [git, "-C", str(repo_root), "branch", "-D", short_branch],
                             stdin=subprocess.DEVNULL,
                             capture_output=True,
                             text=True,
@@ -276,13 +303,13 @@ class OrcaClient:
                             **agent_eval._hidden_subprocess_options(),
                         )
                     except (OSError, subprocess.TimeoutExpired) as exc:
-                        issues.append(f"git branch -D failed: {exc}")
+                        last_error = f"git branch -D failed: {exc}"
                         break
                     if proc.returncode == 0:
                         deleted = True
                         break
                     last_error = " ".join((proc.stderr or proc.stdout or "").split())[:160]
-                    if attempt < 3:
+                    if attempt < 7:
                         # Orca may still be releasing the temporary worktree registration.
                         try:
                             subprocess.run(
@@ -295,7 +322,7 @@ class OrcaClient:
                             )
                         except (OSError, subprocess.TimeoutExpired):
                             pass
-                        time.sleep(1.0 + attempt)
+                        time.sleep(1.0)
                 if not deleted:
                     detail = f": {last_error}" if last_error else ""
                     issues.append(

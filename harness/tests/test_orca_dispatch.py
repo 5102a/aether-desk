@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
 import sys
 import unittest
 from typing import Any
@@ -158,6 +159,82 @@ class OrcaClientWaitTests(unittest.TestCase):
         )
         self.assertIn("worktree_exists", message)
         self.assertIn("exited 1", message)
+
+    def _completed(self, argv: list[str], returncode: int, stderr: str = "") -> Any:
+        argv = list(argv)
+        return subprocess.CompletedProcess(argv, returncode, "", stderr)
+
+    def test_remove_worktree_accepts_branch_already_removed_by_orca(self) -> None:
+        client = _client()
+        git_calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **kwargs: Any) -> Any:
+            command = list(argv)
+            if "show-ref" in command:
+                git_calls.append(command)
+                return self._completed(command, 1)
+            git_calls.append(command)
+            return self._completed(command, 0)
+
+        with mock.patch.object(client, "_run", return_value={}), mock.patch.object(
+            orca_dispatch.shutil, "which", return_value="git"
+        ), mock.patch.object(orca_dispatch.subprocess, "run", side_effect=fake_run):
+            issues = client.remove_worktree(
+                worktree_path="C:/tmp/wt",
+                branch="blind/example",
+                repo_root=pathlib.Path("C:/tmp/repo"),
+            )
+        self.assertEqual(issues, [])
+        self.assertFalse(any("branch" in call for call in git_calls))
+
+    def test_remove_worktree_strips_refs_heads_prefix_and_deletes_branch(self) -> None:
+        client = _client()
+        branch_delete_calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **kwargs: Any) -> Any:
+            command = list(argv)
+            if "show-ref" in command:
+                return self._completed(command, 0)
+            branch_delete_calls.append(command)
+            return self._completed(command, 0)
+
+        with mock.patch.object(client, "_run", return_value={}), mock.patch.object(
+            orca_dispatch.shutil, "which", return_value="git"
+        ), mock.patch.object(orca_dispatch.subprocess, "run", side_effect=fake_run):
+            issues = client.remove_worktree(
+                worktree_path="C:/tmp/wt",
+                branch="refs/heads/blind/example",
+                repo_root=pathlib.Path("C:/tmp/repo"),
+            )
+        self.assertEqual(issues, [])
+        self.assertEqual(len(branch_delete_calls), 1)
+        self.assertIn("blind/example", branch_delete_calls[0])
+        self.assertNotIn("refs/heads/blind/example", branch_delete_calls[0])
+
+    def test_remove_worktree_reports_persistent_branch_delete_failure(self) -> None:
+        client = _client()
+
+        def fake_run(argv: list[str], **kwargs: Any) -> Any:
+            command = list(argv)
+            if "show-ref" in command:
+                return self._completed(command, 0)
+            if "branch" in command:
+                return self._completed(command, 1, "error: cannot delete branch")
+            return self._completed(command, 0)
+
+        with mock.patch.object(client, "_run", return_value={}), mock.patch.object(
+            orca_dispatch.shutil, "which", return_value="git"
+        ), mock.patch.object(
+            orca_dispatch.subprocess, "run", side_effect=fake_run
+        ), mock.patch.object(orca_dispatch.time, "sleep"):
+            issues = client.remove_worktree(
+                worktree_path="C:/tmp/wt",
+                branch="blind/example",
+                repo_root=pathlib.Path("C:/tmp/repo"),
+            )
+        self.assertEqual(len(issues), 1)
+        self.assertIn("did not delete the temporary branch", issues[0])
+        self.assertIn("cannot delete branch", issues[0])
 
 
 if __name__ == "__main__":
