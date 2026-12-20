@@ -16,7 +16,7 @@ Usage:
   aether-hub send <PEER:AGENT | AGENT> <PROMPT> [--file PATH]... [--stream] [--json]
   aether-hub tasks [--json]
   aether-hub get <TARGET> <TASK_ID> [--json]
-  aether-hub authorize <TARGET> <TASK_ID> <VIEWER_PEER_ID> [--can-cancel] [--json]
+  aether-hub authorize <TARGET> <TASK_ID> <VIEWER_PEER_ID> [--can-cancel] [--revoke] [--json]
   aether-hub cancel <TARGET> <TASK_ID> [--json]
   aether-hub mcp-hub                          Start MCP stdio server for Codex/Claude/Cursor/Agy
 `);
@@ -131,7 +131,7 @@ async function main(): Promise<void> {
       return;
     }
     case "get": {
-      const [target, taskId] = rest;
+      const [target, taskId] = rest.filter((tok) => tok !== "--json");
       if (!target || !taskId) {
         throw new Error("usage: aether-hub get <PEER:AGENT | AGENT> <TASK_ID> [--json]");
       }
@@ -162,9 +162,12 @@ async function main(): Promise<void> {
     case "authorise": {
       const positional: string[] = [];
       let canCancel = false;
+      let revoked = false;
       for (const tok of rest) {
         if (tok === "--can-cancel") {
           canCancel = true;
+        } else if (tok === "--revoke") {
+          revoked = true;
         } else if (tok === "--json") {
           // handled via asJson
         } else {
@@ -174,10 +177,14 @@ async function main(): Promise<void> {
       const [target, taskId, viewerPeerId] = positional;
       if (!target || !taskId || !viewerPeerId) {
         throw new Error(
-          "usage: aether-hub authorize <PEER:AGENT | AGENT> <TASK_ID> <VIEWER_PEER_ID> [--can-cancel] [--json]",
+          "usage: aether-hub authorize <PEER:AGENT | AGENT> <TASK_ID> <VIEWER_PEER_ID> [--can-cancel] [--revoke] [--json]",
         );
       }
-      const resp = await client.authorizeTask(target, taskId, viewerPeerId, { canCancel });
+      const effectiveCanCancel = revoked ? false : canCancel;
+      const resp = await client.authorizeTask(target, taskId, viewerPeerId, {
+        canCancel: effectiveCanCancel,
+        revoked,
+      });
       if (printRpcFailure(resp, asJson)) {
         process.exitCode = 1;
         return;
@@ -187,7 +194,7 @@ async function main(): Promise<void> {
         return;
       }
       console.log(
-        `Authorized ${viewerPeerId} on task ${taskId} (canCancel=${canCancel})`,
+        `${revoked ? "Revoked" : "Authorized"} ${viewerPeerId} on task ${taskId} (canCancel=${effectiveCanCancel}, revoked=${revoked})`,
       );
       return;
     }
