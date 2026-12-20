@@ -173,16 +173,19 @@ def verify_consumer(
                 errors.append(f"{label}.sdkPin: missing artifact {maven_dir_rel}/{file_name}")
                 continue
             raw = path.read_bytes()
-            if isinstance(expected_bytes, int) and len(raw) != expected_bytes:
-                errors.append(
-                    f"{label}.sdkPin: {file_name} size is {len(raw)} bytes, expected {expected_bytes}"
-                )
             try:
-                authoritative = sha256_bytes(normalize_variant(raw, hash_mode))
-                sums_digest = sha256_bytes(normalize_variant(raw, sums_basis))
+                authoritative_bytes = normalize_variant(raw, hash_mode)
+                sums_bytes = normalize_variant(raw, sums_basis)
             except ValueError as exc:
                 errors.append(f"{label}.sdkPin.{file_name}: {exc}")
                 continue
+            if isinstance(expected_bytes, int) and len(authoritative_bytes) != expected_bytes:
+                errors.append(
+                    f"{label}.sdkPin: {file_name} {hash_mode} size is "
+                    f"{len(authoritative_bytes)} bytes, expected {expected_bytes}"
+                )
+            authoritative = sha256_bytes(authoritative_bytes)
+            sums_digest = sha256_bytes(sums_bytes)
             if authoritative != expected_sha.lower():
                 errors.append(
                     f"{label}.sdkPin: {file_name} {hash_mode} SHA-256 is {authoritative}, expected {expected_sha}"

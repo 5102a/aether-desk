@@ -76,14 +76,14 @@
           },
           {
             "file": "aether-client-sdk-0.8.4.pom",
-            "bytes": 1786,
+            "bytes": 1739,
             "sha256": "636f44cf0f1c6fe67c6948f28b3e2393d198fba44bf195867c8f8d1ea3d658f3",
             "hashMode": "lf",
             "sha256sumsBasis": "crlf"
           },
           {
             "file": "aether-client-sdk-0.8.4.module",
-            "bytes": 4747,
+            "bytes": 4590,
             "sha256": "dee70132c1565ae9fd1fa8647a15424311b3b1b3b1e684dc392a6efd2102fc5e",
             "hashMode": "lf",
             "sha256sumsBasis": "lf"
