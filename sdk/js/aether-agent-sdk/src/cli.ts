@@ -15,9 +15,23 @@ Usage:
   aether-hub discover [--json]
   aether-hub send <PEER:AGENT | AGENT> <PROMPT> [--file PATH]... [--stream] [--json]
   aether-hub tasks [--json]
-  aether-hub cancel <TARGET> <TASK_ID>
+  aether-hub get <TARGET> <TASK_ID> [--json]
+  aether-hub authorize <TARGET> <TASK_ID> <VIEWER_PEER_ID> [--can-cancel] [--json]
+  aether-hub cancel <TARGET> <TASK_ID> [--json]
   aether-hub mcp-hub                          Start MCP stdio server for Codex/Claude/Cursor/Agy
 `);
+}
+
+function printRpcFailure(resp: { error?: { code: number; message: string } }, asJson: boolean): boolean {
+  if (!resp.error) {
+    return false;
+  }
+  if (asJson) {
+    console.log(JSON.stringify(resp, null, 2));
+  } else {
+    console.error(`A2A error (${resp.error.code}): ${resp.error.message}`);
+  }
+  return true;
 }
 
 async function main(): Promise<void> {
@@ -116,13 +130,82 @@ async function main(): Promise<void> {
       }
       return;
     }
-    case "cancel": {
+    case "get": {
       const [target, taskId] = rest;
       if (!target || !taskId) {
-        throw new Error("usage: aether-hub cancel <PEER:AGENT | AGENT> <TASK_ID>");
+        throw new Error("usage: aether-hub get <PEER:AGENT | AGENT> <TASK_ID> [--json]");
+      }
+      const resp = await client.getTask(target, taskId);
+      if (printRpcFailure(resp, asJson)) {
+        process.exitCode = 1;
+        return;
+      }
+      if (asJson) {
+        console.log(JSON.stringify(resp, null, 2));
+        return;
+      }
+      const task = resp.result;
+      console.log(`Task ${task?.id ?? taskId} [${task?.status?.state ?? "unknown"}]`);
+      for (const auth of task?.authorizations ?? []) {
+        console.log(`  viewer ${auth.peerId} canCancel=${auth.canCancel} revoked=${auth.revoked}`);
+      }
+      for (const art of task?.artifacts ?? []) {
+        console.log(`  artifact ${art.artifactId} name=${art.name ?? ""}`);
+      }
+      const text = extractDisplayText(resp);
+      if (text) {
+        console.log(text);
+      }
+      return;
+    }
+    case "authorize":
+    case "authorise": {
+      const positional: string[] = [];
+      let canCancel = false;
+      for (const tok of rest) {
+        if (tok === "--can-cancel") {
+          canCancel = true;
+        } else if (tok === "--json") {
+          // handled via asJson
+        } else {
+          positional.push(tok);
+        }
+      }
+      const [target, taskId, viewerPeerId] = positional;
+      if (!target || !taskId || !viewerPeerId) {
+        throw new Error(
+          "usage: aether-hub authorize <PEER:AGENT | AGENT> <TASK_ID> <VIEWER_PEER_ID> [--can-cancel] [--json]",
+        );
+      }
+      const resp = await client.authorizeTask(target, taskId, viewerPeerId, { canCancel });
+      if (printRpcFailure(resp, asJson)) {
+        process.exitCode = 1;
+        return;
+      }
+      if (asJson) {
+        console.log(JSON.stringify(resp, null, 2));
+        return;
+      }
+      console.log(
+        `Authorized ${viewerPeerId} on task ${taskId} (canCancel=${canCancel})`,
+      );
+      return;
+    }
+    case "cancel": {
+      const [target, taskId] = rest.filter((tok) => tok !== "--json");
+      if (!target || !taskId) {
+        throw new Error("usage: aether-hub cancel <PEER:AGENT | AGENT> <TASK_ID> [--json]");
       }
       const resp = await client.cancelTask(target, taskId);
-      console.log(JSON.stringify(resp, null, 2));
+      if (printRpcFailure(resp, asJson)) {
+        process.exitCode = 1;
+        return;
+      }
+      if (asJson) {
+        console.log(JSON.stringify(resp, null, 2));
+        return;
+      }
+      console.log(`Task ${resp.result?.id ?? taskId} [${resp.result?.status?.state ?? "unknown"}]`);
       return;
     }
     case "send":
@@ -130,6 +213,7 @@ async function main(): Promise<void> {
       const files: string[] = [];
       const positional: string[] = [];
       let stream = false;
+      let taskId: string | undefined;
       for (let i = 0; i < rest.length; i += 1) {
         const tok = rest[i];
         if (tok === "--file" || tok === "-f") {
@@ -140,6 +224,12 @@ async function main(): Promise<void> {
           files.push(val);
         } else if (tok === "--stream" || tok === "-s") {
           stream = true;
+        } else if (tok === "--task-id") {
+          const val = rest[++i];
+          if (!val) {
+            throw new Error("missing value for --task-id");
+          }
+          taskId = val;
         } else if (tok === "--json") {
           // handled via asJson
         } else {
@@ -147,7 +237,7 @@ async function main(): Promise<void> {
         }
       }
       if (positional.length < 2) {
-        throw new Error("usage: aether-hub send <PEER:AGENT | AGENT> <PROMPT> [--file PATH]... [--stream] [--json]");
+        throw new Error("usage: aether-hub send <PEER:AGENT | AGENT> <PROMPT> [--file PATH]... [--stream] [--task-id TASK_ID] [--json]");
       }
       const target = positional[0];
       const prompt = positional.slice(1).join(" ");
@@ -157,7 +247,7 @@ async function main(): Promise<void> {
         let endedWithNewline = true;
         let lastFinalText = "";
         let lastState = "";
-        for await (const ev of client.streamTask(target, prompt, { files })) {
+        for await (const ev of client.streamTask(target, prompt, { files, taskId })) {
           if (asJson) {
             console.log(ev.raw);
             continue;
@@ -189,9 +279,13 @@ async function main(): Promise<void> {
         return;
       }
 
-      const resp = await client.sendTask(target, prompt, { files });
+      const resp = await client.sendTask(target, prompt, { files, taskId });
       if (asJson) {
         console.log(JSON.stringify(resp, null, 2));
+        return;
+      }
+      if (printRpcFailure(resp, false)) {
+        process.exitCode = 1;
         return;
       }
       const tid = resp.result?.id;
