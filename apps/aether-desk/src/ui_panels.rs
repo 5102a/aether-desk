@@ -7163,7 +7163,7 @@ impl AetherDeskApp {
             ui.horizontal(|ui| {
                 ui.checkbox(
                     &mut self.share_qr_include_token,
-                    "附带中继访问凭证（推荐，扫码即连）",
+                    "附带中继访问凭证（仅发给完全信任的设备）",
                 );
             });
             if self.assist_codes.current().is_some() {

@@ -605,7 +605,7 @@ impl AetherDeskApp {
             show_add_device_drawer: false,
             show_add_peer_drawer: false,
             show_share_qr_modal: false,
-            share_qr_include_token: true,
+            share_qr_include_token: false,
             share_qr_include_code: false,
             add_device_auto_connect: false,
             cached_qr: None,
