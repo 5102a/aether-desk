@@ -117,11 +117,13 @@
 
 | ID | 来源 | 合并提交 SHA | 期望路径 | 期望 SHA-256 前缀 | 当前状态 |
 | --- | --- | --- | --- | --- | --- |
-| `ad02-user-paths` | AD-02 | `9d420a0071d0032813cc974b627983ecbe20b533` | `docs/USER_PATHS.md` | `7e7fed6b66b0` | `merged_verified`（基线提交/HEAD blob/工作树/字段均匹配） |
-| `ad02-interaction-design-system` | AD-02 | `9d420a0071d0032813cc974b627983ecbe20b533` | `design/INTERACTION_DESIGN_SYSTEM.md` | `5a14607b42e0` | `merged_verified`（同上） |
-| `m2-contract-gates` | M2 | `6a11eea08a5a2d058eeaac4372905148575f502e` | `docs/CONTRACT_GATES.md` | `ed8e017d6b17` | `merged_verified`（同上） |
+| `ad02-user-paths` | AD-02 | `4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2` | `docs/USER_PATHS.md` | `91134a48be8c` | `merged_verified`（基线提交/HEAD blob/工作树/字段均匹配） |
+| `ad02-interaction-design-system` | AD-02 | `4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2` | `design/INTERACTION_DESIGN_SYSTEM.md` | `e874b3fa3d90` | `merged_verified`（同上） |
+| `m2-contract-gates` | M2 | `4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2` | `docs/CONTRACT_GATES.md` | `4e53574d0120` | `merged_verified`（同上） |
 
 这三项引用的完整哈希与必需字段以 `scripts/e2e/external-references.json` 为准。`counts_as_m4_acceptance: true` 仅表示引用完整性验收；基线后续若修改这些文档，需同步更新登记或修复漂移，否则校验 fail-closed。
+
+2026-12-20 re-pin：PR #81（`8732c43`）与 PR #84（`4b75991`）先后修改这三份文档后，本表与 `external-references.json` 已一次性 re-pin 到 `main` 合并提交 `4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2`（`git show <sha>:<path> | sha256sum` 的 LF git blob 口径），必需字段未变。
 
 ### 3.6 命令与退出码
 
@@ -134,7 +136,20 @@
 | `node scripts/e2e/audit-pc-ux.mjs --json` | `0`：静态源码检查无 fail；`1`：有检查失败；`2`：参数错误。 |
 | `node scripts/e2e/check-external-refs.mjs --json` | `0`：全部已合并引用的提交、HEAD blob、工作树与字段匹配；`1`：任一缺失/漂移/非祖先提交/不可读；`2`：清单或参数错误。 |
 | `node scripts/e2e/check-external-refs.mjs --json --allow-unmerged` | 与默认一致（兼容参数不放宽校验）：`0` 仅当全部引用合并校验通过；`1` 任一失败；`2` 清单或参数错误。 |
-| `node --test scripts/e2e/e2e.test.mjs` | `0`：全部确定性测试通过。 |
+| `node --test scripts/e2e/e2e.test.mjs` | `0`：全部确定性测试通过（当前 26 项）。 |
+
+### 3.7 Fast Gate / CI 接入
+
+`.github/workflows/ci.yml` 的 `fast-gate` job 在 Node.js 22 就绪后无条件执行以下两步（无 `if`、无 `continue-on-error`、无 `|| true`，任一步失败即阻断 Fast Gate）：
+
+- `node scripts/e2e/check-external-refs.mjs --json`：校验三条已合并外部引用的提交祖先性、合并提交/HEAD blob、归一化工作树 SHA-256 与必需字段；任一引用漂移即返回非零。该步骤依赖完整 git 历史，`fast-gate` 的 checkout 已使用 `fetch-depth: 0`。
+- `node --test scripts/e2e/e2e.test.mjs`：运行 E2E harness 的确定性离线测试（矩阵解析、证据完整性、反伪造、外部引用、loopback 日志脱敏与冻结 Maven 制品摘要校验）。
+
+对应的静态回归断言位于 `.github/workflows/tests/test_pr_gate.py::WorkflowSupplyChainRegression.test_fast_gate_runs_e2e_reference_gates`，约束两步存在、命名且无条件执行，并保留 `fetch-depth: 0`。
+
+2026-12-20 接入时修复了 `e2e.test.mjs` 冻结 Maven 摘要测试的跨平台缺陷：`SHA256SUMS.txt` 的 POM 行记录 CRLF 检出哈希、module 行记录 LF 哈希（见 `contracts/downstream-consumers.json` 的 `sdkPin`，由 `verify_downstream_contracts.py` 冻结校验），原测试直接对工作树原始字节取摘要，导致 Linux LF 检出下 POM 失败、Windows CRLF 检出下 module 失败。现在 POM/module 按 LF 或 CRLF 规范口径匹配记录摘要，AAR 与 sources.jar 仍按原始字节精确匹配；篡改任一制品仍失败。
+
+限制：上述两步只验证离线确定性测试与已合并引用完整性，不执行真机/真实进程 E2E、Android/iOS 构建或 loopback 二进制冒烟；`fast-gate` 原有 job 与 `ci-complete` 必需检查集合不变。
 
 ## 4. 准入规则与禁止伪造规则
 
@@ -271,6 +286,32 @@ PC 运行时补充证据（2026-12-19）：在 `okr-e2e-runtime` 执行 `vitest 
 - Windows/macOS：需要真实 Tauri 或 egui 桌面进程、第二真实对端、屏幕录制/辅助功能权限（macOS Host），并记录真实窗口尺寸、设备/OS、输入事件与日志/制品。
 - Linux：需区分 X11 与原生 Wayland；X11 输入依赖 `xdotool`，原生 Wayland 输入不可用，Host 实时桌面捕获仍缺实现，相关任务保持 blocked/experimental。
 - Web：非 Tauri 运行时仅 demo bridge，所有 Web 任务在矩阵中标为 unsupported；不得把浏览器页面渲染或能力卡点击写成真实串流 pass。
+
+### 6.5 205 组合按设备/网络归类与接入清单
+
+完整真机接入检查清单、只读就绪判定命令及 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` 最小处置选项见 [`docs/DEVICE_ONBOARDING.md`](DEVICE_ONBOARDING.md)（2026-12-20 新增，OKR-G3 / item 108 准备工作，不改变本节与上文的历史状态）。
+
+`scripts/e2e/matrix.json` 展开后的 205 组合归类（P0 共 147）：
+
+| 平台 | 组合 | P0 | 活跃（非 unsupported） | supported | experimental | unsupported | 设备/宿主前提 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| windows | 29 | 21 | 27 | 21 | 6 | 2 | Windows x64 Host/Viewer 双真实进程与采集/输入权限 |
+| macos | 29 | 21 | 27 | 21 | 6 | 2 | Apple Silicon Host/Viewer；屏幕录制/辅助功能权限 |
+| linux | 29 | 21 | 27 | 0 | 27 | 2 | X11 + `xdotool`；Wayland 输入不可用、Host 实时捕获未实现 |
+| android | 30 | 21 | 30 | 27 | 3 | 0 | Pixel/Android 真机 + 真实 Host 对端；系统捕获同意、Accessibility |
+| ios | 29 | 21 | 27 | 0 | 27 | 2 | macOS/Xcode + 签名/provisioning + arm64 真机 + 第二对端 |
+| pico | 30 | 21 | 24 | 0 | 24 | 6 | PICO OS 6 头显 + Spatial Workbench 宿主 + AAR + 第二对端 |
+| web | 29 | 21 | 0 | 0 | 0 | 29 | 仅 demo bridge，无真实协议/视频/输入 |
+| **合计** | **205** | **147** | **162** | **69** | **93** | **43** | 全部组合当前仍为 `blocked` |
+
+网络分布：全量 `direct_p2p` 91、`relay_fallback` 91、`network_switch` 7、`reconnect` 9、`offline` 7；活跃组合为 `direct_p2p` 71、`relay_fallback` 71、`network_switch` 6、`reconnect` 8、`offline` 6。`direct_p2p` 需要同 LAN 双真实终端；`relay_fallback` 需要可达的隔离中继；`network_switch`/`reconnect`/`offline` 需要可控主机网络/热点（仅 `disconnect-reconnect` 全平台与 `pico-multislot-hotswitch` 的 Android/PICO 组合）。模拟弱网（`scripts/perf/simulated-weak-net.mjs`，显式标注「模拟弱网」、plan-only）只用于隔离回环网络整形预演，**不计入**本矩阵任何真实组合或 8h soak 结论。
+
+设备拆分要点：
+
+- Android 30 组合全部活跃：12 项任务各 `direct_p2p` + `relay_fallback`（24，supported）+ `disconnect-reconnect` 3 网络（supported）+ `pico-multislot-hotswitch` 3 网络（experimental，需 Android + PICO 双端）。
+- PICO 30 组合：24 experimental（含 `disconnect-reconnect` 3 与 `pico-multislot-hotswitch` 3），`file-transfer`/`pty-terminal`/`port-forward-socks5` 的 6 个组合 unsupported。
+- iOS 29 组合：除 `pico-multislot-hotswitch` 2 个 unsupported 外 27 个 experimental。
+- `pico-multislot-hotswitch` 共 6 个活跃实验组合（Android 3 + PICO 3），两端均未就绪。
 
 ## 7. 后续条件与遗留风险
 

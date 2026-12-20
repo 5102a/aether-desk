@@ -72,8 +72,9 @@ for (const id of ["P0-01", "P0-02", "P0-04", "P0-06", "P1-03", "P1-06", "P2-01",
   requireContains(userPaths, id, "docs/USER_PATHS.md");
 }
 // AD-02 baseline docs (USER_PATHS.md, INTERACTION_DESIGN_SYSTEM.md) are SHA-256 pinned in
-// scripts/e2e/external-references.json against merged commit 9d420a00; they record the 0.8.4
-// baseline audit. Current source manifests & SDK_CONTRACT_SUMMARY.md must match CURRENT_SDK_VERSION.
+// scripts/e2e/external-references.json against merged commit 4b75991 (re-pinned 2026-12-20);
+// they record the 0.8.4 baseline audit. Current source manifests & SDK_CONTRACT_SUMMARY.md must
+// match CURRENT_SDK_VERSION.
 const CURRENT_SDK_VERSION = "0.8.5";
 const FROZEN_AD02_BASELINE_VERSION = "0.8.4";
 
