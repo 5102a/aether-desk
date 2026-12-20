@@ -1,23 +1,20 @@
 name: Perf Nightly (Scaffold)
 
+# The hardware benchmark job requires a self-hosted runner labeled
+# `aether-perf-hardware`. No such runner exists yet (verified 2026-12-20:
+# repository Actions runners total_count=0), so keeping that job in this
+# scheduled workflow left every scheduled run stuck in `queued` after the
+# contract job had already succeeded (run 50537044090). The hardware benchmark
+# now lives in the manual-only .github/workflows/perf-hardware.yml workflow and
+# is never skipped or fake-passed here. Do not re-add a self-hosted job to this
+# scheduled workflow until a runner with the `aether-perf-hardware` label is
+# provisioned and verified.
+
 on:
   schedule:
     # Daily 02:00 CST (18:00 UTC)
     - cron: "0 18 * * *"
   workflow_dispatch:
-    inputs:
-      profile:
-        description: "Performance profile to run on self-hosted hardware runner"
-        required: true
-        default: "lan-p2p-1080p60"
-        type: choice
-        options:
-          - lan-p2p-1080p60
-          - wan-relay-1080p60
-          - weak-net
-          - codec-resources
-          - input
-          - soak
 
 permissions:
   contents: read
@@ -54,50 +51,3 @@ jobs:
 
       - name: Run deterministic perf harness tests
         run: node --test scripts/tests/perf-harness.test.mjs
-
-  perf-hardware-benchmark:
-    # IMPORTANT: No self-hosted runner with label `aether-perf-hardware` is provisioned yet.
-    # This job intentionally does NOT skip or fake-pass when hardware runners are absent.
-    # Provision runners + secrets (AETHER_PROBE_URL, AETHER_PROBE_TOKEN) before enabling nightly gates.
-    name: Perf Hardware Benchmark (${{ inputs.profile || 'lan-p2p-1080p60' }})
-    needs: [perf-harness-checks]
-    runs-on: [self-hosted, aether-perf-hardware]
-    timeout-minutes: 90
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
-
-      - name: Run hardware profile benchmark
-        env:
-          AETHER_PROBE_URL: ${{ secrets.AETHER_PROBE_URL }}
-          AETHER_PROBE_TOKEN: ${{ secrets.AETHER_PROBE_TOKEN }}
-        run: |
-          set -euo pipefail
-          PROFILE="${{ inputs.profile || 'lan-p2p-1080p60' }}"
-          EXTRA=()
-          if [ "$PROFILE" = "wan-relay-1080p60" ] && [ -n "${AETHER_PROBE_URL:-}" ]; then
-            EXTRA+=(--relay-url "$AETHER_PROBE_URL" --relay-token-env AETHER_PROBE_TOKEN)
-          fi
-          node scripts/perf/run-benchmark.mjs \
-            --profile "$PROFILE" \
-            --hardware-runner \
-            --output artifacts/perf/ci-result.json \
-            "${EXTRA[@]}"
-
-      - name: Enforce strict release-gate contract
-        run: node scripts/perf/check-gate.mjs artifacts/perf/ci-result.json
-
-      - name: Upload perf artifacts
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: perf-nightly-${{ inputs.profile || 'lan-p2p-1080p60' }}
-          path: artifacts/perf/
-          if-no-files-found: error
