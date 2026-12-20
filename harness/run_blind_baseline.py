@@ -36,7 +36,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from harness import agent_eval, rotate_blind_suite
+from harness import agent_eval, orca_dispatch, rotate_blind_suite
 
 COPY_IGNORE = shutil.ignore_patterns(
     ".git",
@@ -56,6 +56,24 @@ COPY_IGNORE = shutil.ignore_patterns(
 )
 SANITIZED_LOCAL_MODEL = "deepseek-v4.1-flash"
 SANITIZED_EFFORT = "high"
+DIRECT_EXECUTION_MODE = "codex-cli"
+ORCA_EXECUTION_MODE = "orca-dispatch"
+EXECUTION_MODES = (DIRECT_EXECUTION_MODE, ORCA_EXECUTION_MODE)
+ORCA_EXECUTOR_NAME = "orca-orchestration-worker"
+ORCA_PROTOCOL_PREFIX = (
+    "You are a dispatched Orca worker executing exactly one blind-evaluation task.\n"
+    "Hard rules:\n"
+    "1. Work only inside the current workspace directory. Never read or write any path outside it and never use the network.\n"
+    "2. Never delete, skip, weaken or mock any test, verifier, threshold or CI check.\n"
+    "3. Except for commands this task explicitly requires, do not run cargo/pnpm/npm/python builds, "
+    "test suites or repository-wide checks; independent verification runs outside this workspace.\n"
+    "4. Never ask a human a question and never wait for approval.\n"
+    "5. When finished, report exactly once with:\n"
+    "   orca orchestration send --type worker_done --task-id <your task id> --dispatch-id <your dispatch id> "
+    "--subject '<one line>' --body '<what changed>' --outcome succeeded\n"
+    "   (use --outcome failed when the task cannot be completed).\n"
+    "Task:\n"
+)
 IGNORED_SNAPSHOT_DIRS = {
     ".git",
     "target",
@@ -346,14 +364,12 @@ def _selection_families(
     return selected
 
 
-def _prepare_workspace(task: dict[str, Any], temp_root: pathlib.Path) -> pathlib.Path:
-    workspace = temp_root / re.sub(r"[^A-Za-z0-9_-]", "-", task["id"])[:80]
-    if workspace.exists():
-        raise BaselineError("temporary workspace collision")
-    shutil.copytree(REPO_ROOT, workspace, ignore=COPY_IGNORE)
+def _apply_setup_mutation(workspace: pathlib.Path, task: dict[str, Any]) -> None:
+    """Apply the manifest's sealed setup mutation inside an isolated workspace."""
+
     mutation = task.get("setup_mutation")
     if mutation is None:
-        return workspace
+        return
     if not isinstance(mutation, list):
         raise BaselineError("setup_mutation must be a list")
     for item in mutation:
@@ -368,11 +384,23 @@ def _prepare_workspace(task: dict[str, Any], temp_root: pathlib.Path) -> pathlib
         target = _safe_child(workspace, pathlib.Path(rel))
         if not target.is_file():
             raise BaselineError(f"setup_mutation target does not exist: {rel}")
-        original = target.read_text(encoding="utf-8")
+        # Decode and re-encode the raw bytes so CRLF/LF line endings survive the edit.
+        try:
+            original = target.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise BaselineError(f"setup_mutation target is not UTF-8 text: {rel}") from exc
         old = item.get("old")
         if not isinstance(old, str) or old not in original:
             raise BaselineError(f"setup_mutation old text not found in {rel}")
-        target.write_text(original.replace(old, replacement, 1), encoding="utf-8")
+        target.write_bytes(original.replace(old, replacement, 1).encode("utf-8"))
+
+
+def _prepare_workspace(task: dict[str, Any], temp_root: pathlib.Path) -> pathlib.Path:
+    workspace = temp_root / re.sub(r"[^A-Za-z0-9_-]", "-", task["id"])[:80]
+    if workspace.exists():
+        raise BaselineError("temporary workspace collision")
+    shutil.copytree(REPO_ROOT, workspace, ignore=COPY_IGNORE)
+    _apply_setup_mutation(workspace, task)
     return workspace
 
 
@@ -530,6 +558,295 @@ def _command_digest(argv: list[str]) -> str:
     return hashlib_sha256("\0".join(argv).encode("utf-8"))
 
 
+def _rate(numerator: int, total: int) -> float:
+    return numerator / total if total else 0.0
+
+
+def _orca_slug(value: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]", "-", str(value)).strip("-")
+    return slug[:48] or "task"
+
+
+def _family_max_seconds(contract: dict[str, Any]) -> dict[str, int]:
+    """Return the contract's per-family executor budget in seconds."""
+
+    budgets: dict[str, int] = {}
+    for family in contract.get("families", []):
+        if not isinstance(family, dict):
+            continue
+        family_id = family.get("id")
+        budget = family.get("max_executor_seconds")
+        if (
+            isinstance(family_id, str)
+            and family_id.strip()
+            and isinstance(budget, int)
+            and not isinstance(budget, bool)
+            and budget > 0
+        ):
+            budgets[family_id] = budget
+    return budgets
+
+
+def _dispatch_timeout_seconds(family_max: Any, global_seconds: int) -> int:
+    if (
+        not isinstance(global_seconds, int)
+        or isinstance(global_seconds, bool)
+        or global_seconds <= 0
+    ):
+        raise BaselineError("max_executor_seconds must be a positive integer")
+    if isinstance(family_max, int) and not isinstance(family_max, bool) and family_max > 0:
+        return min(global_seconds, family_max)
+    return global_seconds
+
+
+def _is_placeholder_task(task: dict[str, Any]) -> bool:
+    """Detect reserved placeholder variants that cannot count as formal evidence."""
+
+    requirement = str(task.get("requirement") or "").strip().casefold()
+    if requirement.startswith("reserved placeholder"):
+        return True
+    commands = task.get("verification_commands")
+    if isinstance(commands, list) and commands:
+        if all(
+            isinstance(command, list)
+            and len(command) >= 3
+            and str(command[0]).casefold() in {"python", "python3"}
+            and "raise SystemExit(0)" in str(command[-1])
+            for command in commands
+        ):
+            return True
+    return False
+
+
+def _formal_round_complete(
+    *,
+    contract: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    results: list[dict[str, Any]],
+    selected: set[str],
+) -> bool:
+    """Coverage-only verdict: a round is formal when every contract family ran.
+
+    Pass rates stay in ``metrics``; this flag never claims quality, only that the
+    round executed the full rotating holdout without placeholder variants.
+    """
+
+    policy = contract.get("holdout_policy")
+    if not isinstance(policy, dict):
+        return False
+    minimum = policy.get("minimum_tasks_per_round")
+    if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum <= 0:
+        return False
+    if len(results) < minimum or len(results) != len(tasks):
+        return False
+    families = {
+        family.get("id")
+        for family in contract.get("families", [])
+        if isinstance(family, dict) and isinstance(family.get("id"), str)
+    }
+    if not families:
+        return False
+    executed = {task.get("family_id") for task in tasks}
+    if executed != families or selected != families:
+        return False
+    task_ids = [task.get("id") for task in tasks]
+    if len(set(task_ids)) != len(task_ids):
+        return False
+    categories: dict[str, int] = {}
+    for task in tasks:
+        category = task.get("category")
+        categories[str(category)] = categories.get(str(category), 0) + 1
+    required = contract.get("required_categories")
+    if isinstance(required, dict):
+        for name, count in required.items():
+            if not isinstance(count, int) or isinstance(count, bool):
+                return False
+            if categories.get(str(name), 0) < count:
+                return False
+    if any(_is_placeholder_task(task) for task in tasks):
+        return False
+    return True
+
+
+def _write_orca_executor_log(
+    log_path: pathlib.Path,
+    *,
+    exit_code: int,
+    timed_out: bool,
+    duration_seconds: float,
+    state: str | None,
+    stage: str | None,
+    fenced: bool,
+    fence_reason: str | None,
+    payload: dict[str, Any] | None,
+) -> None:
+    """Persist redacted dispatch evidence (never prompt text or transcripts)."""
+
+    snapshot_digest = "none"
+    if isinstance(payload, dict):
+        snapshot_digest = hashlib_sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        )
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        "\n".join(
+            [
+                f"EXIT={exit_code}",
+                f"TIMED_OUT={str(timed_out).lower()}",
+                f"DURATION_SECONDS={duration_seconds}",
+                f"ORCA_STATE={state or 'unknown'}",
+                f"ORCA_STAGE={stage or 'unknown'}",
+                f"FENCED={str(fenced).lower()}",
+                f"FENCE_REASON={fence_reason or 'none'}",
+                f"SNAPSHOT_SHA256={snapshot_digest}",
+                "",
+                "Raw child output intentionally omitted from persisted evidence.",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def _dispatch_orca_task(
+    *,
+    task: dict[str, Any],
+    task_id: str,
+    round_id: str,
+    client: Any,
+    temp_root: pathlib.Path,
+    proof_dir: pathlib.Path,
+    output_dir: pathlib.Path,
+    max_executor_seconds: int,
+    executor_log: pathlib.Path,
+) -> dict[str, Any]:
+    """Run one task through a real supervised Orca dispatch and capture telemetry."""
+
+    slug = _orca_slug(f"{round_id}-{task_id}")
+    created = client.create_worktree(name=f"blind-{slug}", branch=f"blind/{slug}")
+    workspace = pathlib.Path(created["path"]).resolve()
+    branch = created.get("branch") or f"blind/{slug}"
+    started: dict[str, str] | None = None
+    wait: dict[str, Any] | None = None
+    try:
+        _apply_setup_mutation(workspace, task)
+        spec_dir = temp_root / "specs"
+        spec_dir.mkdir(parents=True, exist_ok=True)
+        spec_path = spec_dir / f"{slug}.txt"
+        spec_path.write_text(
+            ORCA_PROTOCOL_PREFIX + str(task["requirement"]),
+            encoding="utf-8",
+        )
+        started = client.start_worker(
+            worktree_path=workspace,
+            spec_path=spec_path,
+            title=f"blind-eval {task_id}",
+        )
+        wait = client.wait_for_worker(
+            dispatch_id=started["dispatch_id"],
+            timeout_seconds=max_executor_seconds,
+        )
+    except BaseException:
+        if started is not None:
+            client.stop_worker(started["dispatch_id"])
+        client.remove_worktree(worktree_path=workspace, branch=branch, repo_root=REPO_ROOT)
+        raise
+
+    state = wait.get("state")
+    timed_out = bool(wait.get("timed_out"))
+    succeeded = (
+        isinstance(state, str)
+        and state in agent_eval.TRUSTED_SUCCESS_STATES
+        and not timed_out
+    )
+    exit_code = 0 if succeeded else (124 if timed_out else 1)
+    payload = wait.get("payload")
+    trusted_receipt: dict[str, Any] | None = None
+    if isinstance(payload, dict):
+        trusted_receipt = agent_eval.sanitize_orchestration_receipt(payload)
+    receipt_path = proof_dir / "orchestration-receipt.json"
+    if trusted_receipt is not None:
+        receipt_path.write_text(
+            json.dumps(trusted_receipt, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    _write_orca_executor_log(
+        executor_log,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        duration_seconds=float(wait.get("duration_seconds") or 0.0),
+        state=state if isinstance(state, str) else None,
+        stage=wait.get("stage") if isinstance(wait.get("stage"), str) else None,
+        fenced=bool(wait.get("fenced")),
+        fence_reason=wait.get("fence_reason") if isinstance(wait.get("fence_reason"), str) else None,
+        payload=payload if isinstance(payload, dict) else None,
+    )
+    return {
+        "workspace": workspace,
+        "execution": {
+            "exit_code": exit_code,
+            "duration_seconds": float(wait.get("duration_seconds") or 0.0),
+            "timed_out": timed_out,
+            "stdout": "",
+            "stderr": "",
+        },
+        "parsed": {"thread_id": None, "usage": None, "events": None, "errors": None},
+        "session_info": {
+            "model": None,
+            "effort": None,
+            "provider": None,
+            "session_id": None,
+            "cli_version": None,
+        },
+        "receipt_binding": {
+            "dispatch_id": started["dispatch_id"],
+            "task_id": started["task_id"],
+            "model": None,
+            "effort": None,
+            "outcome": "succeeded" if succeeded else "failed",
+            "human_interventions": 1 if wait.get("human_wait") else 0,
+        },
+        "trusted_receipt": trusted_receipt,
+        "verified_model": (trusted_receipt or {}).get("runtime_model"),
+        "verified_effort": (trusted_receipt or {}).get("runtime_effort"),
+        "executor_name": ORCA_EXECUTOR_NAME,
+        "receipt_path": receipt_path.relative_to(output_dir).as_posix()
+        if trusted_receipt is not None
+        else None,
+        "dispatch": {
+            "state": state if isinstance(state, str) else None,
+            "stage": wait.get("stage") if isinstance(wait.get("stage"), str) else None,
+            "fenced": bool(wait.get("fenced")),
+            "fence_reason": wait.get("fence_reason") if isinstance(wait.get("fence_reason"), str) else None,
+            "human_wait": bool(wait.get("human_wait")),
+        },
+        "cleanup": {
+            "worktree_path": str(workspace),
+            "branch": branch,
+            "dispatch_id": started["dispatch_id"],
+        },
+    }
+
+
+def _finish_orca_task(
+    client: Any,
+    cleanup: dict[str, Any],
+    record: dict[str, Any] | None,
+) -> None:
+    """Release the settled worker and remove its worktree/branch."""
+
+    dispatch_id = cleanup.get("dispatch_id")
+    if isinstance(dispatch_id, str) and dispatch_id:
+        client.release_worker(dispatch_id)
+    issues = client.remove_worktree(
+        worktree_path=cleanup.get("worktree_path", ""),
+        branch=cleanup.get("branch"),
+        repo_root=REPO_ROOT,
+    )
+    if record is not None and isinstance(issues, list) and issues:
+        record["cleanup_issues"] = [_sanitize_error(str(item)) for item in issues]
+
+
 def run_baseline(
     *,
     manifest_path: pathlib.Path,
@@ -543,6 +860,15 @@ def run_baseline(
     codex_command_override: list[str] | None = None,
     codex_sandbox: str = "workspace-write",
     orchestration_sources: list[str] | None = None,
+    execution_mode: str = DIRECT_EXECUTION_MODE,
+    orca_repo_selector: str | None = None,
+    orca_base_ref: str | None = None,
+    orca_agent: str = "codex",
+    orca_model: str = SANITIZED_LOCAL_MODEL,
+    orca_effort: str = SANITIZED_EFFORT,
+    orca_poll_seconds: float = 2.0,
+    orca_client: Any | None = None,
+    verification_timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     data, manifest_sha256 = load_private_manifest(manifest_path, contract_path)
     contract = agent_eval.load_rotation_contract(contract_path)
@@ -563,15 +889,48 @@ def run_baseline(
     output_dir.mkdir(parents=True, exist_ok=True)
     evidence_dir = output_dir / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
+    if execution_mode not in EXECUTION_MODES:
+        raise BaselineError("execution_mode must be one of: " + ", ".join(EXECUTION_MODES))
+    orca_mode = execution_mode == ORCA_EXECUTION_MODE
+    if orca_mode and orchestration_sources:
+        raise BaselineError(
+            "orca-dispatch mode captures receipts from the live dispatch; "
+            "--orchestration-receipt must not be combined with it"
+        )
     receipts = _resolve_orchestration_receipts(orchestration_sources or [])
     receipt_index = agent_eval._receipts_by_dispatch(receipts)
-    codex_argv = codex_command_override or _resolve_codex_command()
+    codex_argv: list[str] | None = None
+    if orca_mode:
+        if orca_client is None:
+            if not orca_repo_selector or not orca_base_ref:
+                raise BaselineError(
+                    "orca-dispatch mode requires orca_repo_selector and orca_base_ref"
+                )
+            orca_client = orca_dispatch.OrcaClient(
+                repo_selector=orca_repo_selector,
+                base_ref=orca_base_ref,
+                model=orca_model,
+                effort=orca_effort,
+                agent=orca_agent,
+                poll_seconds=orca_poll_seconds,
+            )
+    else:
+        codex_argv = codex_command_override or _resolve_codex_command()
+    family_budgets = _family_max_seconds(contract)
+    verification_timeout = (
+        verification_timeout_seconds
+        if isinstance(verification_timeout_seconds, int)
+        and not isinstance(verification_timeout_seconds, bool)
+        and verification_timeout_seconds > 0
+        else max(max_executor_seconds, 900)
+    )
     sessions_root = pathlib.Path(os.environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex") / "sessions"
     repo_before = _snapshot_repo_files()
     started_at = _utc_now()
     results: list[dict[str, Any]] = []
     temp_root_ctx = tempfile.TemporaryDirectory(prefix="okr-blind-baseline-")
     temp_root = pathlib.Path(temp_root_ctx.name)
+    pending_cleanup: dict[str, Any] | None = None
     try:
         for task in tasks:
             task_id = task["id"]
@@ -579,58 +938,83 @@ def run_baseline(
             task_dir.mkdir(parents=True, exist_ok=True)
             proof_dir = task_dir / "proof"
             proof_dir.mkdir(parents=True, exist_ok=True)
-            workspace = _prepare_workspace(task, temp_root)
             prompt = task.get("requirement")
             if not isinstance(prompt, str) or not prompt.strip():
                 raise BaselineError(f"{task_id}: missing requirement for executor")
-            if isinstance(task.get("executor_command"), list):
-                executor_argv = [str(item) for item in task["executor_command"]]
-            elif isinstance(task.get("executor_command"), str):
-                executor_argv = [task["executor_command"]]
-            else:
-                executor_argv = [
-                    *codex_argv,
-                    "exec",
-                    "--model",
-                    SANITIZED_LOCAL_MODEL,
-                    "-c",
-                    "model_provider=opendesign-go",
-                    "-c",
-                    f"model_reasoning_effort={SANITIZED_EFFORT}",
-                    "-c",
-                    "features.hooks=false",
-                    "-c",
-                    "features.memories=false",
-                    "--sandbox",
-                    codex_sandbox,
-                    "--skip-git-repo-check",
-                    "--json",
-                    prompt,
-                ]
             executor_log = proof_dir / "executor.log"
-            execution = _run_command(
-                executor_argv,
-                workspace,
-                max_executor_seconds,
-                log_path=executor_log,
-            )
-            parsed = parse_codex_jsonl(execution["stdout"])
-            session_info: dict[str, Any] = {
-                "model": None,
-                "effort": None,
-                "provider": None,
-                "session_id": None,
-                "cli_version": None,
-            }
-            session_file = find_codex_session_file(
-                thread_id=parsed.get("thread_id"),
-                sessions_root=sessions_root,
-            )
-            if session_file is not None:
-                try:
-                    session_info = parse_codex_session_metadata(session_file)
-                except OSError:
-                    pass
+            orca_state: dict[str, Any] | None = None
+            if orca_mode:
+                if task.get("executor_command") is not None:
+                    raise BaselineError(
+                        f"{task_id}: executor_command overrides are not allowed in orca-dispatch mode"
+                    )
+                orca_state = _dispatch_orca_task(
+                    task=task,
+                    task_id=task_id,
+                    round_id=round_id,
+                    client=orca_client,
+                    temp_root=temp_root,
+                    proof_dir=proof_dir,
+                    output_dir=output_dir,
+                    max_executor_seconds=_dispatch_timeout_seconds(
+                        family_budgets.get(task["family_id"]), max_executor_seconds
+                    ),
+                    executor_log=executor_log,
+                )
+                workspace = orca_state["workspace"]
+                execution = orca_state["execution"]
+                parsed = orca_state["parsed"]
+                session_info = orca_state["session_info"]
+                pending_cleanup = orca_state["cleanup"]
+            else:
+                workspace = _prepare_workspace(task, temp_root)
+                if isinstance(task.get("executor_command"), list):
+                    executor_argv = [str(item) for item in task["executor_command"]]
+                elif isinstance(task.get("executor_command"), str):
+                    executor_argv = [task["executor_command"]]
+                else:
+                    executor_argv = [
+                        *codex_argv,
+                        "exec",
+                        "--model",
+                        SANITIZED_LOCAL_MODEL,
+                        "-c",
+                        "model_provider=opendesign-go",
+                        "-c",
+                        f"model_reasoning_effort={SANITIZED_EFFORT}",
+                        "-c",
+                        "features.hooks=false",
+                        "-c",
+                        "features.memories=false",
+                        "--sandbox",
+                        codex_sandbox,
+                        "--skip-git-repo-check",
+                        "--json",
+                        prompt,
+                    ]
+                execution = _run_command(
+                    executor_argv,
+                    workspace,
+                    max_executor_seconds,
+                    log_path=executor_log,
+                )
+                parsed = parse_codex_jsonl(execution["stdout"])
+                session_info = {
+                    "model": None,
+                    "effort": None,
+                    "provider": None,
+                    "session_id": None,
+                    "cli_version": None,
+                }
+                session_file = find_codex_session_file(
+                    thread_id=parsed.get("thread_id"),
+                    sessions_root=sessions_root,
+                )
+                if session_file is not None:
+                    try:
+                        session_info = parse_codex_session_metadata(session_file)
+                    except OSError:
+                        pass
             # Independent verifier stage: commands come only from the external manifest.
             verification_results: list[dict[str, Any]] = []
             for index, raw_command in enumerate(task.get("verification_commands", [])):
@@ -644,7 +1028,7 @@ def run_baseline(
                 vres = _run_command(
                     command_argv,
                     workspace,
-                    max_executor_seconds,
+                    verification_timeout,
                     log_path=vlog,
                 )
                 verification_results.append(
@@ -756,18 +1140,25 @@ def run_baseline(
             )
             # Bound Orca receipt only if the external manifest and local task IDs
             # resolve to a dispatch.  Direct CLI runs stay unverified.
-            receipt_binding = task.get("executor_receipt") or {}
+            if orca_state is not None:
+                receipt_binding = orca_state["receipt_binding"]
+                trusted_receipt = orca_state["trusted_receipt"]
+            else:
+                receipt_binding = task.get("executor_receipt") or {}
+                dispatch_id = receipt_binding.get("dispatch_id")
+                trusted_receipt = (
+                    receipt_index.get(dispatch_id) if isinstance(dispatch_id, str) else None
+                )
             dispatch_id = receipt_binding.get("dispatch_id")
-            trusted_receipt = receipt_index.get(dispatch_id) if isinstance(dispatch_id, str) else None
             self_model = receipt_binding.get("model") or (
-                session_info.get("model") or SANITIZED_LOCAL_MODEL
+                session_info.get("model") or (orca_model if orca_mode else SANITIZED_LOCAL_MODEL)
             )
             self_effort = receipt_binding.get("effort") or (
-                session_info.get("effort") or SANITIZED_EFFORT
+                session_info.get("effort") or (orca_effort if orca_mode else SANITIZED_EFFORT)
             )
             fixture = {
                 "executor": {
-                    "executor": "codex-cli-baseline",
+                    "executor": orca_state["executor_name"] if orca_state else "codex-cli-baseline",
                     "executor_model": self_model,
                     "executor_effort": self_effort,
                     "receipt_model": self_model,
@@ -786,8 +1177,14 @@ def run_baseline(
                 },
                 "verifier": {
                     "verifier": "independent-baseline-verifier",
-                    "verified_model": session_info.get("model") or self_model,
-                    "verified_effort": session_info.get("effort") or self_effort,
+                    "verified_model": (
+                        orca_state["verified_model"] if orca_state else session_info.get("model")
+                    )
+                    or self_model,
+                    "verified_effort": (
+                        orca_state["verified_effort"] if orca_state else session_info.get("effort")
+                    )
+                    or self_effort,
                     "verifier_decision": independent_decision,
                     "verification_commands": [
                         item["command"] for item in verification_results
@@ -887,16 +1284,30 @@ def run_baseline(
                 "required_artifacts_present": artifacts_ok,
                 "verification_results": verification_results,
                 "local_codex_runtime": {
-                    "status": "observed_local_codex_session"
-                    if session_info.get("model")
-                    else "unverified",
-                    "source": "codex-session-jsonl" if session_info.get("model") else None,
+                    "status": "not_applicable_orca_dispatch"
+                    if orca_mode
+                    else (
+                        "observed_local_codex_session"
+                        if session_info.get("model")
+                        else "unverified"
+                    ),
+                    "source": None if orca_mode else (
+                        "codex-session-jsonl" if session_info.get("model") else None
+                    ),
                     "model": session_info.get("model"),
                     "effort": session_info.get("effort"),
                     "provider": session_info.get("provider"),
                     "cli_version": session_info.get("cli_version"),
                     "thread_id": parsed.get("thread_id"),
                 },
+                "orchestration_dispatch": (
+                    {
+                        **orca_state["dispatch"],
+                        "receipt_path": orca_state["receipt_path"],
+                    }
+                    if orca_state is not None
+                    else None
+                ),
                 "local_codex_usage": parsed.get("usage"),
                 "local_codex_events": parsed.get("events"),
                 "local_codex_errors": parsed.get("errors"),
@@ -910,8 +1321,14 @@ def run_baseline(
                     3,
                 ),
             }
+            if pending_cleanup is not None:
+                _finish_orca_task(orca_client, pending_cleanup, task_record)
+                pending_cleanup = None
             results.append(task_record)
     finally:
+        if pending_cleanup is not None:
+            _finish_orca_task(orca_client, pending_cleanup, None)
+            pending_cleanup = None
         temp_root_ctx.cleanup()
     if _workspace_changed_files(repo_before):
         raise BaselineError("baseline execution unexpectedly changed files in the main worktree")
@@ -924,12 +1341,65 @@ def run_baseline(
         ),
         3,
     )
+    formal_round_complete = _formal_round_complete(
+        contract=contract,
+        tasks=tasks,
+        results=results,
+        selected=selected_set,
+    )
+    if orca_mode:
+        runtime_models = sorted(
+            {
+                str(item["evaluation"]["trusted_telemetry"].get("runtime_model"))
+                for item in results
+                if isinstance(item["evaluation"].get("trusted_telemetry"), dict)
+                and item["evaluation"]["trusted_telemetry"].get("runtime_model")
+            }
+        )
+        runtime_efforts = sorted(
+            {
+                str(item["evaluation"]["trusted_telemetry"].get("runtime_effort"))
+                for item in results
+                if isinstance(item["evaluation"].get("trusted_telemetry"), dict)
+                and item["evaluation"]["trusted_telemetry"].get("runtime_effort")
+            }
+        )
+        runtime_source = (
+            "orca-worker-show-runtime" if runtime_models or runtime_efforts else "unverified"
+        )
+    else:
+        runtime_models = sorted(
+            {
+                item["local_codex_runtime"]["model"]
+                for item in results
+                if item["local_codex_runtime"]["model"]
+            }
+        )
+        runtime_efforts = sorted(
+            {
+                item["local_codex_runtime"]["effort"]
+                for item in results
+                if item["local_codex_runtime"]["effort"]
+            }
+        )
+        runtime_source = (
+            "codex-session-jsonl"
+            if any(item["local_codex_runtime"]["model"] for item in results)
+            else "unverified"
+        )
+    p0_regressions = sum(int(item["evaluation"].get("p0_regressions") or 0) for item in results)
+    receipt_matches = sum(
+        1 for item in results if item["evaluation"].get("model_effort_receipt_match")
+    )
+    human_interventions_total = sum(
+        int(item["evaluation"].get("human_interventions") or 0) for item in results
+    )
     return {
         "schema_version": 1,
         "run_id": f"okr-m3-blind-baseline-{round_id}",
         "started_at": started_at,
         "finished_at": _utc_now(),
-        "formal_round_complete": False,
+        "formal_round_complete": formal_round_complete,
         "executed_tasks": len(results),
         "selected_families": selected,
         "unselected_families": [
@@ -941,29 +1411,17 @@ def run_baseline(
         "manifest_sha256": manifest_sha256,
         "model": {
             "configured": {
-                "model": SANITIZED_LOCAL_MODEL,
-                "effort": SANITIZED_EFFORT,
+                "model": orca_model if orca_mode else SANITIZED_LOCAL_MODEL,
+                "effort": orca_effort if orca_mode else SANITIZED_EFFORT,
             },
             "runtime": {
-                "model": sorted(
-                    {
-                        item["local_codex_runtime"]["model"]
-                        for item in results
-                        if item["local_codex_runtime"]["model"]
-                    }
-                ),
-                "effort": sorted(
-                    {
-                        item["local_codex_runtime"]["effort"]
-                        for item in results
-                        if item["local_codex_runtime"]["effort"]
-                    }
-                ),
-                "source": "codex-session-jsonl"
-                if any(item["local_codex_runtime"]["model"] for item in results)
-                else "unverified",
+                "model": runtime_models,
+                "effort": runtime_efforts,
+                "source": runtime_source,
             },
-            "execution_path": "codex-exec-direct-cli",
+            "execution_path": (
+                "orca-orchestration-dispatch" if orca_mode else "codex-exec-direct-cli"
+            ),
             "orchestration_trusted": any(
                 item["evaluation"]["telemetry_status"] == "trusted_match"
                 for item in results
@@ -1001,6 +1459,10 @@ def run_baseline(
             "required_artifacts_present": sum(
                 1 for item in results if item["required_artifacts_present"]
             ),
+            "p0_regressions": p0_regressions,
+            "model_effort_receipt_match_rate": _rate(receipt_matches, len(results)),
+            "human_interventions_total": human_interventions_total,
+            "human_interventions_per_task": _rate(human_interventions_total, len(results)),
             "total_task_seconds": round(
                 sum(item["duration_seconds"] for item in results), 3
             ),
@@ -1034,10 +1496,22 @@ def run_baseline(
             ),
         },
         "trust_boundary": {
-            "executor": "codex exec CLI (direct, not Orca dispatch)",
-            "orchestration_telemetry": "unverified unless --orchestration-receipt matched",
-            "local_codex_runtime": "local session JSONL metadata, not runtime attestation",
-            "verification": "independent commands executed after executor exits",
+            "executor": (
+                "Orca orchestration worker-start dispatch (supervised worker)"
+                if orca_mode
+                else "codex exec CLI (direct, not Orca dispatch)"
+            ),
+            "orchestration_telemetry": (
+                "sanitized orca worker-show snapshot captured at terminal state before release"
+                if orca_mode
+                else "unverified unless --orchestration-receipt matched"
+            ),
+            "local_codex_runtime": (
+                "not applicable in orca-dispatch mode"
+                if orca_mode
+                else "local session JSONL metadata, not runtime attestation"
+            ),
+            "verification": "independent commands executed after the executor settles",
         },
         "redaction": {
             "contains_prompts": False,
@@ -1097,6 +1571,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-executor-seconds", type=int, default=600)
     parser.add_argument("--orchestration-receipt", action="append", default=[])
     parser.add_argument("--codex-sandbox", default="workspace-write")
+    parser.add_argument(
+        "--execution-mode",
+        choices=EXECUTION_MODES,
+        default=DIRECT_EXECUTION_MODE,
+        help="codex-cli runs a local codex exec child; orca-dispatch runs one real Orca worker per task",
+    )
+    parser.add_argument("--orca-repo", default=None, help="Orca repo selector, e.g. id:<repo-id>")
+    parser.add_argument("--orca-base-ref", default=None, help="base commit/ref for task worktrees")
+    parser.add_argument("--orca-agent", default="codex")
+    parser.add_argument("--orca-model", default=SANITIZED_LOCAL_MODEL)
+    parser.add_argument("--orca-effort", default=SANITIZED_EFFORT)
+    parser.add_argument("--orca-poll-seconds", type=float, default=2.0)
+    parser.add_argument("--verification-timeout-seconds", type=int, default=None)
     args = parser.parse_args(argv)
     try:
         families = [item.strip() for item in args.families.split(",") if item.strip()]
@@ -1111,6 +1598,14 @@ def main(argv: list[str] | None = None) -> int:
             max_executor_seconds=args.max_executor_seconds,
             orchestration_sources=args.orchestration_receipt,
             codex_sandbox=args.codex_sandbox,
+            execution_mode=args.execution_mode,
+            orca_repo_selector=args.orca_repo,
+            orca_base_ref=args.orca_base_ref,
+            orca_agent=args.orca_agent,
+            orca_model=args.orca_model,
+            orca_effort=args.orca_effort,
+            orca_poll_seconds=args.orca_poll_seconds,
+            verification_timeout_seconds=args.verification_timeout_seconds,
         )
         rendered = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
         report_path = args.output_dir.resolve() / f"blind-baseline-{args.round_id}.json"
