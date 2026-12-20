@@ -4,7 +4,7 @@
 name = "aether-desktop-tauri"
 version = "0.8.4"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "Tauri v2 native desktop shell for AetherDesk (HeroUI v3 UI + aether-desk-runtime + native hot-paths)"
 
