@@ -5,7 +5,6 @@
 //! not launch `aether-desk`/`aether-host`, capture the screen, inject input, or execute real power
 //! or privacy-screen actions.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,7 +13,9 @@ use std::time::Duration;
 
 use aether_core::agent_hub::AgentHubService;
 use aether_core::app_config::{now_unix_secs, DeskAppConfig};
-use aether_core::audit::AuditLogger;
+use aether_core::audit::{AssistCodeManager, AuditLogger};
+use aether_core::desktop_registry::DesktopSessionRegistry;
+use aether_core::peer_acl::PeerAcl;
 use aether_core::protocol::agent::{AgentCatalogRequest, AgentRpcRequest};
 use aether_core::protocol::control::{PrivacyScreenConfig, RemotePowerAction};
 use aether_core::protocol::media::{BitDepth, ChromaSubsampling, VideoCodec, VideoDeliveryMode};
@@ -26,9 +27,7 @@ use aether_core::transport::fec::FecFrameDescriptor;
 use aether_core::transport::iroh_backend::{AetherConnection, AetherEndpoint, FrameDisposition};
 use aether_core::transport::session::TransportConfig;
 use aether_core::transport::{SecretKey, TransportError};
-use aether_core::tunnel::{
-    resolve_peer_authorization, serve_tunnel_connection, TunnelClient, TunnelHostContext,
-};
+use aether_core::tunnel::{serve_tunnel_connection, TunnelClient, TunnelHostContext};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -64,8 +63,7 @@ struct TestHost {
     host_ep: AetherEndpoint,
     client_ep: AetherEndpoint,
     client_id: String,
-    perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
-    expiries: Arc<RwLock<HashMap<String, Option<u64>>>>,
+    acl: Arc<RwLock<PeerAcl>>,
     audit_logger: AuditLogger,
     accepted: Arc<Mutex<Vec<AetherConnection>>>,
     accept_task: tokio::task::JoinHandle<()>,
@@ -93,12 +91,9 @@ impl TestHost {
             .await
             .unwrap();
 
-        let peer_key = client_id.to_ascii_lowercase();
-        let perms = Arc::new(RwLock::new(HashMap::from([(
-            peer_key.clone(),
-            initial_permissions,
-        )])));
-        let expiries = Arc::new(RwLock::new(HashMap::from([(peer_key, expires_at)])));
+        let mut acl = PeerAcl::default();
+        acl.insert(&client_id, initial_permissions, expires_at);
+        let acl = Arc::new(RwLock::new(acl));
         let audit_path = temp.path().join("audit.jsonl");
         let audit_logger = AuditLogger::new(audit_path);
 
@@ -109,8 +104,7 @@ impl TestHost {
         )
         .with_audit_logger(audit_logger.clone())
         .with_allow_power_control(Arc::new(AtomicBool::new(true)))
-        .with_peer_permissions(Arc::clone(&perms))
-        .with_peer_expiries(Arc::clone(&expiries));
+        .with_peer_acl(Arc::clone(&acl));
         if with_hub {
             let mut hub_cfg = DeskAppConfig {
                 device_name: label.to_string(),
@@ -155,8 +149,7 @@ impl TestHost {
             host_ep,
             client_ep,
             client_id,
-            perms,
-            expiries,
+            acl,
             audit_logger,
             accepted,
             accept_task,
@@ -164,20 +157,22 @@ impl TestHost {
     }
 
     fn peer_permissions(&self, perms: PeerPermissions) {
-        if let Ok(mut g) = self.perms.write() {
-            g.insert(self.client_id.to_ascii_lowercase(), perms);
+        if let Ok(mut g) = self.acl.write() {
+            if !g.update_permissions(&self.client_id, perms) {
+                g.insert(&self.client_id, perms, None);
+            }
         }
     }
 
     fn remove_peer_permissions(&self) {
-        if let Ok(mut g) = self.perms.write() {
-            g.remove(&self.client_id.to_ascii_lowercase());
+        if let Ok(mut g) = self.acl.write() {
+            g.remove(&self.client_id);
         }
     }
 
     fn set_peer_expiry(&self, expires_at: Option<u64>) {
-        if let Ok(mut g) = self.expiries.write() {
-            g.insert(self.client_id.to_ascii_lowercase(), expires_at);
+        if let Ok(mut g) = self.acl.write() {
+            assert!(g.update_expiry(&self.client_id, expires_at));
         }
     }
 
@@ -253,34 +248,77 @@ fn echo_request(marker: &str) -> ExecRequest {
 }
 
 #[test]
-fn net01_resolve_peer_authorization_fail_closed_and_expiry_boundary() {
+fn net01_peer_acl_fail_closed_and_expiry_boundary() {
     let peer = "ViewerPeer";
-    let key = peer.to_ascii_lowercase();
-    let mut perms = HashMap::new();
-    let mut expiries = HashMap::new();
+    let mut acl = PeerAcl::default();
 
     // Missing peer is denied fail-closed (never falls back to default permissions).
     assert_eq!(
-        resolve_peer_authorization(&perms, &expiries, peer, 1_000).unwrap_err(),
+        acl.resolve(peer, 1_000).unwrap_err(),
         "peer is not in the authorized peer list"
     );
 
-    perms.insert(key.clone(), PeerPermissions::view_only());
+    acl.insert(peer, PeerPermissions::view_only(), None);
     // Permanent grant (no expiry entry or None) is active at any time.
-    assert!(resolve_peer_authorization(&perms, &expiries, peer, 1_000).is_ok());
-    expiries.insert(key.clone(), None);
-    assert!(resolve_peer_authorization(&perms, &expiries, peer, u64::MAX).is_ok());
+    assert!(acl.resolve(peer, 1_000).is_ok());
+    assert!(acl.resolve(peer, u64::MAX).is_ok());
 
     // Exact boundary: now == expires_at is expired; now < expires_at still active.
-    expiries.insert(key, Some(2_000));
-    assert!(resolve_peer_authorization(&perms, &expiries, peer, 1_999).is_ok());
+    assert!(acl.update_expiry(peer, Some(2_000)));
+    assert!(acl.resolve(peer, 1_999).is_ok());
     assert_eq!(
-        resolve_peer_authorization(&perms, &expiries, peer, 2_000).unwrap_err(),
+        acl.resolve(peer, 2_000).unwrap_err(),
         "peer authorization has expired"
     );
     assert_eq!(
-        resolve_peer_authorization(&perms, &expiries, peer, 2_001).unwrap_err(),
+        acl.resolve(peer, 2_001).unwrap_err(),
         "peer authorization has expired"
+    );
+}
+
+#[test]
+fn net01_assist_pair_redeem_writes_one_hour_ttl_and_revocation_is_enforced() {
+    let mgr = AssistCodeManager::default();
+    let code = mgr.generate(600, true).code;
+    let ctx = TunnelHostContext::new(
+        "AssistHost",
+        Arc::new(RwLock::new(TunnelCapabilities::default())),
+        None,
+    )
+    .with_assist_codes(mgr.clone());
+    {
+        let mut acl = ctx.peer_acl.write().unwrap();
+        acl.insert("assist-peer", PeerPermissions::default(), None);
+    }
+
+    assert!(ctx
+        .redeem_assist_code_at(&code, "assist-peer", Duration::from_secs(3600), 10_000)
+        .unwrap());
+    let resolved = ctx.peer_authorization_at("assist-peer", 10_000).unwrap();
+    assert!(resolved.desktop_view);
+    assert!(!resolved.input_control);
+    assert!(ctx.peer_authorization_at("assist-peer", 13_599).is_ok());
+    assert_eq!(
+        ctx.peer_authorization_at("assist-peer", 13_600)
+            .unwrap_err(),
+        "peer authorization has expired"
+    );
+
+    // A second code redeemed for another peer is revoked when the assist code is revoked.
+    let code2 = mgr.generate(600, false).code;
+    {
+        let mut acl = ctx.peer_acl.write().unwrap();
+        acl.insert("assist-peer-2", PeerPermissions::default(), None);
+    }
+    assert!(!ctx
+        .redeem_assist_code_at(&code2, "assist-peer-2", Duration::from_secs(3600), 20_000)
+        .unwrap());
+    assert!(ctx.peer_authorization_at("assist-peer-2", 20_001).is_ok());
+    mgr.revoke();
+    assert_eq!(
+        ctx.peer_authorization_at("assist-peer-2", 20_002)
+            .unwrap_err(),
+        "assist authorization has been revoked"
     );
 }
 
@@ -535,6 +573,22 @@ async fn net01_per_permission_denials_are_enforced_and_audited() {
         host.assert_audited("file_push", false, None);
         host.assert_audited("file_pull", false, None);
 
+        // m2 privacy hygiene: structured audit records must not persist full peer endpoint ids,
+        // absolute paths, or raw command lines; they carry hashed tags/length+sha256 summaries.
+        let entries = host.audit_entries(200);
+        assert!(entries.iter().all(|e| !e.peer_id.contains(&host.client_id)));
+        assert!(entries.iter().all(|e| !e.detail.contains(&base_s)));
+        assert!(entries.iter().all(|e| !e.detail.contains("echo blocked")));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == "exec" && !e.allowed && e.detail.starts_with("command=len=")));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == "fs_list" && !e.allowed && e.detail.starts_with("path=len=")));
+        assert!(entries
+            .iter()
+            .any(|e| e.peer_id.starts_with("peer#") && e.peer_id.len() == 17));
+
         // port_forward=false blocks reverse forward bind with PermissionDenied + audit.
         host.peer_permissions(PeerPermissions {
             audit_read: true,
@@ -633,21 +687,21 @@ async fn net01_per_permission_denials_are_enforced_and_audited() {
         assert!(status.error.as_deref().is_some_and(|m| m.contains("无权")));
         host.assert_audited("privacy_screen", false, None);
 
-        // desktop_view/input_control bit values resolve from the same ACL snapshot; runtime
-        // accept checks reject desktop_view=false sessions and existing host_runtime tests cover
-        // input_control enforcement (no GUI/capture process is started here).
+        // desktop_view/input_control bit values resolve from the same ACL snapshot; desktop
+        // accept/expiry/narrowing enforcement is covered by the registry loopback tests below
+        // (no GUI/capture process is started here).
         let view_only = PeerPermissions::view_only();
         assert!(view_only.desktop_view);
         assert!(!view_only.input_control);
         assert!(!view_only.remote_terminal);
-        let resolved = resolve_peer_authorization(
-            &host.perms.read().unwrap(),
-            &host.expiries.read().unwrap(),
-            &host.client_id,
-            now_unix_secs(),
-        )
-        .unwrap();
+        let resolved = host
+            .acl
+            .read()
+            .unwrap()
+            .resolve(&host.client_id, now_unix_secs())
+            .unwrap();
         assert!(resolved.desktop_view);
+        assert!(resolved.audit_read);
 
         client_conn_probe.close(0, b"done");
         host.stop().await;
@@ -672,26 +726,22 @@ async fn net01_authorized_directions_are_symmetric() {
         let ep_a = AetherEndpoint::bind(cfg_a, Some(key_a)).await.unwrap();
         let ep_b = AetherEndpoint::bind(cfg_b, Some(key_b)).await.unwrap();
 
-        let perms_a = Arc::new(RwLock::new(HashMap::from([(
-            id_b.to_ascii_lowercase(),
-            PeerPermissions::default(),
-        )])));
-        let perms_b = Arc::new(RwLock::new(HashMap::from([(
-            id_a.to_ascii_lowercase(),
-            PeerPermissions::default(),
-        )])));
+        let mut acl_a = PeerAcl::default();
+        acl_a.insert(&id_b, PeerPermissions::default(), None);
+        let mut acl_b = PeerAcl::default();
+        acl_b.insert(&id_a, PeerPermissions::default(), None);
         let ctx_a = TunnelHostContext::new(
             "NodeA",
             Arc::new(RwLock::new(TunnelCapabilities::default())),
             None,
         )
-        .with_peer_permissions(perms_a);
+        .with_peer_acl(Arc::new(RwLock::new(acl_a)));
         let ctx_b = TunnelHostContext::new(
             "NodeB",
             Arc::new(RwLock::new(TunnelCapabilities::default())),
             None,
         )
-        .with_peer_permissions(perms_b);
+        .with_peer_acl(Arc::new(RwLock::new(acl_b)));
 
         let ep_a_bg = ep_a.clone();
         let ctx_a_bg = ctx_a.clone();
@@ -751,7 +801,7 @@ async fn net01_authorized_directions_are_symmetric() {
 }
 
 #[tokio::test]
-async fn net02_headless_tunnel_channels_without_video_and_desktop_toggle() {
+async fn net02_headless_tunnel_channels_without_desktop_video_session() {
     tokio::time::timeout(Duration::from_secs(40), async {
         let host = TestHost::start(
             "HeadlessHost",
@@ -865,7 +915,17 @@ async fn net02_headless_tunnel_channels_without_video_and_desktop_toggle() {
             .await
             .unwrap();
         assert_eq!(report.disposition, FrameDisposition::Sent);
-        assert_eq!(desktop_conn.video_frames_sent(), 1);
+        // MoQ frame writes complete asynchronously; the counter is incremented only after the
+        // stream write/finish succeeds, so poll briefly for the completed-write count.
+        let mut frames_sent = desktop_conn.video_frames_sent();
+        for _ in 0..200 {
+            if frames_sent == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            frames_sent = desktop_conn.video_frames_sent();
+        }
+        assert_eq!(frames_sent, 1);
         assert_eq!(desktop_conn.video_bytes_sent(), payload.len() as u64);
         desktop_conn.close(0, b"video-toggle-off");
         tokio::time::timeout(Duration::from_secs(5), host_desktop_probe.closed())
@@ -900,6 +960,188 @@ async fn net02_headless_tunnel_channels_without_video_and_desktop_toggle() {
     })
     .await
     .expect("net02 headless test timed out");
+}
+
+async fn loopback_desktop_pair(
+    label: &str,
+) -> (
+    TempDir,
+    AetherEndpoint,
+    AetherEndpoint,
+    AetherConnection,
+    AetherConnection,
+    String,
+) {
+    let temp = TempDir::new(label);
+    let host_key = SecretKey::generate();
+    let client_key = SecretKey::generate();
+    let client_id = client_key.public().to_string();
+    let mut host_cfg = TransportConfig::loopback();
+    host_cfg.allowed_peer_ids.push(client_id.clone());
+    let host_ep = AetherEndpoint::bind(host_cfg, Some(host_key))
+        .await
+        .unwrap();
+    let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(client_key))
+        .await
+        .unwrap();
+    let (host_res, client_res) = tokio::join!(
+        host_ep.accept_once(),
+        client_ep.connect(host_ep.endpoint_addr())
+    );
+    let host_conn = host_res.unwrap();
+    let client_conn = client_res.unwrap();
+    (temp, host_ep, client_ep, host_conn, client_conn, client_id)
+}
+
+#[tokio::test]
+async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconnect() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // --- Expiry of the active desktop session is enforced by the shared tick helper. ---
+        let (temp, host_ep, client_ep, host_conn, client_conn, client_id) =
+            loopback_desktop_pair("desktop-expiry").await;
+        let audit_logger = AuditLogger::new(temp.path().join("audit.jsonl"));
+        let mut acl = PeerAcl::default();
+        acl.insert(&client_id, PeerPermissions::default(), Some(1_000));
+        let registry = DesktopSessionRegistry::new();
+        let view_only = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(RwLock::new(PeerPermissions::default()));
+        let (sid, mut stop_rx, replaced) = registry.install_session(
+            &client_id,
+            host_conn.clone(),
+            Arc::clone(&view_only),
+            Arc::clone(&live),
+            PeerPermissions::default(),
+        );
+        assert_eq!(replaced, None);
+        assert_eq!(registry.active_session_id(), Some(sid));
+
+        assert!(registry
+            .enforce_authorization(&acl, 999, None, Some(&audit_logger))
+            .is_none());
+        let rev = registry
+            .enforce_authorization(&acl, 1_000, None, Some(&audit_logger))
+            .expect("expired active desktop session must be terminated");
+        assert_eq!(rev.session_id, sid);
+        assert_eq!(rev.action, "desktop_access_expired");
+        assert!(registry.active_session_id().is_none());
+        stop_rx.changed().await.unwrap();
+        assert_eq!(
+            *stop_rx.borrow(),
+            aether_core::transport::iroh_backend::DesktopSessionState::Stopped
+        );
+        tokio::time::timeout(Duration::from_secs(5), client_conn.closed())
+            .await
+            .expect("expired desktop connection must be closed");
+        let entries = audit_logger.read_recent(50);
+        assert!(entries.iter().any(|e| {
+            e.action == "desktop_access_expired"
+                && !e.allowed
+                && e.peer_id.starts_with("peer#")
+                && !e.peer_id.contains(&client_id)
+        }));
+        client_ep.close().await;
+        host_ep.close().await;
+
+        // --- Same-peer reconnect: an old task finishing must not clear the new slot. ---
+        let (temp2, host_ep2, client_ep2, host_conn1, _client_conn1, client_id2) =
+            loopback_desktop_pair("desktop-reconnect").await;
+        let (temp2b, host_ep3, client_ep3, host_conn2, _client_conn2, _other_client_id) =
+            loopback_desktop_pair("desktop-reconnect-2").await;
+        let registry2 = DesktopSessionRegistry::new();
+        let (sid1, mut stop1, _) = registry2.install_session(
+            &client_id2,
+            host_conn1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(PeerPermissions::default())),
+            PeerPermissions::default(),
+        );
+        let (sid2, _stop2, replaced) = registry2.install_session(
+            &client_id2,
+            host_conn2,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(PeerPermissions::default())),
+            PeerPermissions::default(),
+        );
+        assert_eq!(replaced, Some(sid1));
+        stop1.changed().await.unwrap();
+        assert_eq!(
+            *stop1.borrow(),
+            aether_core::transport::iroh_backend::DesktopSessionState::Replaced
+        );
+        assert!(!registry2.finish_session(sid1));
+        assert_eq!(registry2.active_session_id(), Some(sid2));
+        let mut acl2 = PeerAcl::default();
+        acl2.insert(&client_id2, PeerPermissions::default(), None);
+        acl2.remove(&client_id2);
+        let rev2 = registry2
+            .enforce_authorization(&acl2, now_unix_secs(), None, None)
+            .expect("removing the peer must close the replacement session");
+        assert_eq!(rev2.session_id, sid2);
+        assert_eq!(rev2.action, "desktop_access_revoked");
+        assert!(!registry2.finish_session(sid2));
+        assert!(registry2.active_session_id().is_none());
+        client_ep2.close().await;
+        host_ep2.close().await;
+        client_ep3.close().await;
+        host_ep3.close().await;
+
+        // --- Permission narrowing closes the session; widening updates live permissions. ---
+        let (temp3, host_ep4, client_ep4, host_conn3, _client_conn3, client_id3) =
+            loopback_desktop_pair("desktop-narrow").await;
+        let registry3 = DesktopSessionRegistry::new();
+        let live3 = Arc::new(RwLock::new(PeerPermissions::default()));
+        let (sid3, _stop3, _) = registry3.install_session(
+            &client_id3,
+            host_conn3,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&live3),
+            PeerPermissions::default(),
+        );
+        let mut acl3 = PeerAcl::default();
+        acl3.insert(&client_id3, PeerPermissions::view_only(), None);
+        let rev3 = registry3
+            .enforce_authorization(&acl3, now_unix_secs(), None, None)
+            .expect("narrowing input_control must revoke the desktop session");
+        assert_eq!(rev3.session_id, sid3);
+        assert_eq!(rev3.action, "desktop_access_revoked");
+        assert!(rev3.reason.contains("input_control"));
+        assert!(registry3.active_session_id().is_none());
+        client_ep4.close().await;
+        host_ep4.close().await;
+
+        // Widening while active: no disconnect, live policy updated, view-only remains false
+        // only when the new permissions allow input.
+        let (temp4, host_ep5, client_ep5, host_conn4, _client_conn4, client_id4) =
+            loopback_desktop_pair("desktop-widen").await;
+        let registry4 = DesktopSessionRegistry::new();
+        let live4 = Arc::new(RwLock::new(PeerPermissions::view_only()));
+        let (sid4, _stop4, _) = registry4.install_session(
+            &client_id4,
+            host_conn4,
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&live4),
+            PeerPermissions::view_only(),
+        );
+        let mut acl4 = PeerAcl::default();
+        acl4.insert(&client_id4, PeerPermissions::default(), None);
+        assert!(registry4
+            .enforce_authorization(&acl4, now_unix_secs(), None, None)
+            .is_none());
+        assert_eq!(registry4.active_session_id(), Some(sid4));
+        assert!(live4.read().unwrap().input_control);
+        assert!(registry4.is_active_input_allowed());
+        assert!(registry4.finish_session(sid4));
+        client_ep5.close().await;
+        host_ep5.close().await;
+
+        drop(temp);
+        drop(temp2);
+        drop(temp2b);
+        drop(temp3);
+        drop(temp4);
+    })
+    .await
+    .expect("desktop registry test timed out");
 }
 
 fn jsonrpc_request(agent_id: &str) -> AgentRpcRequest {

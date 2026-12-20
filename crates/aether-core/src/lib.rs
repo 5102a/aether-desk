@@ -13,9 +13,11 @@ pub mod bulk_tcp;
 pub mod clipboard;
 pub mod config;
 pub mod daemon_ipc;
+pub mod desktop_registry;
 pub mod desktop_session;
 pub mod mux;
 pub mod negotiation;
+pub mod peer_acl;
 #[cfg(feature = "host-platform")]
 pub mod service_install;
 pub mod session;

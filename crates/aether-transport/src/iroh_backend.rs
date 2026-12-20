@@ -961,13 +961,16 @@ impl AetherConnection {
         }
     }
 
-    /// Number of encoded video frames successfully handed to the video transport channel on this
-    /// connection (stays 0 for headless tunnel-only sessions that never send video).
+    /// Number of encoded video frames whose transport write completed on this connection
+    /// (stays 0 for headless tunnel-only sessions that never send video). This is a relaxed
+    /// telemetry counter for observability, not a synchronization primitive.
     pub fn video_frames_sent(&self) -> u64 {
         self.video_frames_sent.load(Ordering::Relaxed)
     }
 
-    /// Total encoded video payload bytes handed to the video transport channel on this connection.
+    /// Total encoded video payload bytes (frame payload only, excluding FEC/QUIC/network overhead)
+    /// whose transport write completed on this connection. Relaxed telemetry counter; it does not
+    /// prove peer-side decode or display.
     pub fn video_bytes_sent(&self) -> u64 {
         self.video_bytes_sent.load(Ordering::Relaxed)
     }
@@ -1406,6 +1409,8 @@ impl AetherConnection {
         read_uni_channel(recv).await
     }
 
+    /// Record a frame after its transport write succeeded. Relaxed atomics are sufficient because
+    /// these counters are observability metrics, not ordering/synchronization guards.
     fn record_video_sent(&self, payload_bytes: u64) {
         self.video_frames_sent.fetch_add(1, Ordering::Relaxed);
         self.video_bytes_sent
@@ -2305,8 +2310,9 @@ impl DualTrackVideoSender {
                         .await
                         .map_err(|e| e.to_string())?;
                     send.finish().map_err(|e| e.to_string())
-                } => {
-                    if let Err(e) = res {
+                } => match res {
+                    Ok(()) => conn.record_video_sent(payload_bytes),
+                    Err(e) => {
                         debug!(error = %e, frame_id, "async MoQ frame stream write ended");
                         if *epoch_rx.borrow() == my_epoch {
                             runtime.mark_awaiting_keyframe(my_epoch);
@@ -2316,7 +2322,6 @@ impl DualTrackVideoSender {
             }
         });
 
-        self.conn.record_video_sent(payload_bytes);
         Ok(SendFrameReport::delivered(
             VideoDeliveryMode::RelayCancellableStream,
             0,

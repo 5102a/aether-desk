@@ -950,17 +950,18 @@ mod tests {
         let host_ep_bg = host_ep.clone();
         let viewer_id_for_acl = viewer_id.clone();
         let host_task = rt.spawn(async move {
-            let mut peer_permissions = std::collections::HashMap::new();
-            peer_permissions.insert(
-                viewer_id_for_acl.to_ascii_lowercase(),
+            let mut acl = aether_core::peer_acl::PeerAcl::default();
+            acl.insert(
+                &viewer_id_for_acl.to_ascii_lowercase(),
                 aether_protocol::tunnel::PeerPermissions::default(),
+                None,
             );
             let tunnel_ctx = TunnelHostContext::new(
                 host_cfg.device_name.clone(),
                 Arc::new(std::sync::RwLock::new(TunnelCapabilities::default())),
                 None,
             )
-            .with_peer_permissions(Arc::new(std::sync::RwLock::new(peer_permissions)));
+            .with_peer_acl(Arc::new(std::sync::RwLock::new(acl)));
             let caps = HostMediaCapabilities {
                 supported_codecs: vec![VideoCodec::H264],
                 supported_chroma: vec![ChromaSubsampling::Yuv420],

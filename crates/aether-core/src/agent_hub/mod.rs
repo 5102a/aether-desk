@@ -2491,17 +2491,18 @@ mod tests {
         );
         host_hub.set_shared_endpoint(Some(host_ep.clone()));
 
-        let mut peer_permissions = HashMap::new();
-        peer_permissions.insert(
-            client_id.to_ascii_lowercase(),
+        let mut acl = crate::peer_acl::PeerAcl::default();
+        acl.insert(
+            &client_id.to_ascii_lowercase(),
             aether_protocol::tunnel::PeerPermissions::default(),
+            None,
         );
         let host_ctx = TunnelHostContext::new(
             "Remote-Mac-Test",
             Arc::new(RwLock::new(TunnelCapabilities::default())),
             None,
         )
-        .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)))
+        .with_peer_acl(Arc::new(RwLock::new(acl)))
         .with_agent_hub(Arc::clone(&host_hub));
 
         let host_ep_accept = host_ep.clone();

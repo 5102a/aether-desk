@@ -883,6 +883,9 @@ mod host_runtime {
         pub allow_power_control: Arc<AtomicBool>,
         pub lock_on_disconnect: bool,
         pub peer_permissions: PeerPermissions,
+        /// Optional live permission snapshot shared with the Host ACL. When present, permission
+        /// checks read this lock so narrowing/widening applies to an already-running session.
+        pub live_permissions: Option<Arc<std::sync::RwLock<PeerPermissions>>>,
         pub audit_logger: Option<AuditLogger>,
         pub view_only_flag: Arc<AtomicBool>,
         pub shortcut_dispatcher: Option<HostShortcutDispatcher>,
@@ -897,20 +900,28 @@ mod host_runtime {
     }
 
     impl HostSessionPolicy {
+        pub fn permissions(&self) -> PeerPermissions {
+            self.live_permissions
+                .as_ref()
+                .and_then(|live| live.read().ok().map(|guard| *guard))
+                .unwrap_or(self.peer_permissions)
+        }
+
         pub(super) fn restrict_preference(
             &self,
             pref: &mut aether_protocol::control::SessionPreference,
         ) {
-            pref.enable_clipboard_sync &= self.peer_permissions.clipboard;
-            pref.enable_audio &= self.peer_permissions.audio;
+            let perms = self.permissions();
+            pref.enable_clipboard_sync &= perms.clipboard;
+            pref.enable_audio &= perms.audio;
         }
 
         pub(super) fn power_allowed(&self) -> bool {
-            self.allow_power_control.load(Ordering::Relaxed) && self.peer_permissions.power_control
+            self.allow_power_control.load(Ordering::Relaxed) && self.permissions().power_control
         }
 
         pub(super) fn shortcut_allowed(&self, shortcut: SystemShortcut) -> bool {
-            self.peer_permissions.input_control
+            self.permissions().input_control
                 && !self.view_only_flag.load(Ordering::Relaxed)
                 && (shortcut != SystemShortcut::LockScreen || self.power_allowed())
         }
@@ -935,7 +946,7 @@ mod host_runtime {
         }
 
         pub(super) fn set_view_only(&self, requested: bool) {
-            let blocked = requested || !self.peer_permissions.input_control;
+            let blocked = requested || !self.permissions().input_control;
             let was_blocked = self.view_only_flag.swap(blocked, Ordering::AcqRel);
             if blocked && !was_blocked {
                 // The control stream may overtake the reliable input stream.
@@ -957,6 +968,7 @@ mod host_runtime {
                 allow_power_control: Arc::new(AtomicBool::new(false)),
                 lock_on_disconnect: false,
                 peer_permissions: PeerPermissions::default(),
+                live_permissions: None,
                 audit_logger: None,
                 view_only_flag: Arc::new(AtomicBool::new(false)),
                 shortcut_dispatcher: None,
@@ -1269,7 +1281,7 @@ mod host_runtime {
         } = session;
         let peer_supports_host_notice =
             (negotiated_features & aether_protocol::control::features::HOST_NOTICE) != 0;
-        if !policy.peer_permissions.input_control {
+        if !policy.permissions().input_control {
             policy.view_only_flag.store(true, Ordering::Relaxed);
         }
         let observed_loss_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -2549,7 +2561,7 @@ mod host_runtime {
                         }
                     }
                     ControlMessage::ClipboardText(_) | ControlMessage::ClipboardImage(_) => {
-                        if policy.peer_permissions.clipboard {
+                        if policy.permissions().clipboard {
                             clipboard_sync.apply_remote(msg);
                         }
                     }
@@ -2557,7 +2569,7 @@ mod host_runtime {
                         let _ = ctrl_tx.send(&ControlMessage::Heartbeat { unix_ms }).await;
                     }
                     ControlMessage::SetPrivacyScreen(mut cfg) => {
-                        let status = if !policy.peer_permissions.privacy_screen {
+                        let status = if !policy.permissions().privacy_screen {
                             PrivacyScreenStatus {
                                 active: policy.privacy.is_active(),
                                 blocking_local_input: false,
@@ -2914,6 +2926,51 @@ mod tests {
         state.request_keyframe_throttled(None, 1_000_000);
         assert_eq!(state.last_keyframe_request_us.load(Ordering::Relaxed), 0);
         assert!(state.claim_keyframe_request_slot(1_000_000));
+    }
+
+    #[test]
+    fn live_permission_updates_apply_to_existing_session_policy() {
+        let live = Arc::new(std::sync::RwLock::new(PeerPermissions::default()));
+        let policy = HostSessionPolicy {
+            live_permissions: Some(Arc::clone(&live)),
+            ..Default::default()
+        };
+        let mut pref = ViewerConfig::default().default_preference;
+        pref.enable_clipboard_sync = true;
+        pref.enable_audio = true;
+        policy.restrict_preference(&mut pref);
+        assert!(pref.enable_clipboard_sync);
+        assert!(pref.enable_audio);
+
+        // Narrow clipboard/audio/input/power in the shared live snapshot; the same policy
+        // instance must observe the new values without rebuilding the session.
+        {
+            let mut guard = live.write().unwrap();
+            guard.clipboard = false;
+            guard.audio = false;
+            guard.input_control = false;
+            guard.power_control = false;
+        }
+        let mut pref = ViewerConfig::default().default_preference;
+        pref.enable_clipboard_sync = true;
+        pref.enable_audio = true;
+        policy.restrict_preference(&mut pref);
+        assert!(!pref.enable_clipboard_sync);
+        assert!(!pref.enable_audio);
+        assert!(!policy.permissions().input_control);
+        assert!(!policy.power_allowed());
+        assert!(!policy.shortcut_allowed(SystemShortcut::ShowDesktop));
+        policy.set_view_only(false);
+        assert!(!policy.shortcut_allowed(SystemShortcut::ShowDesktop));
+
+        // Widening back is observed by the same policy instance; an explicit view-only toggle
+        // can then re-enable input shortcuts.
+        *live.write().unwrap() = PeerPermissions::default();
+        assert!(policy.permissions().input_control);
+        assert!(policy.permissions().clipboard);
+        assert!(policy.permissions().audio);
+        policy.set_view_only(false);
+        assert!(policy.shortcut_allowed(SystemShortcut::ShowDesktop));
     }
 
     #[test]
