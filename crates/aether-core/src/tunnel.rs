@@ -84,6 +84,8 @@ pub struct TunnelHostContext {
     pub audit_logger: Option<AuditLogger>,
     pub allow_power_control: Arc<AtomicBool>,
     pub peer_permissions: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    /// Per-peer grant expiry timestamps (`None` = permanent). Mirrors `DeskAppConfig::allowed_peers`.
+    pub peer_expiries: Arc<RwLock<HashMap<String, Option<u64>>>>,
     pub assist_codes: AssistCodeManager,
     pub agent_hub: Option<Arc<crate::agent_hub::AgentHubService>>,
     bulk_hub: Arc<OnceCell<Arc<BulkTcpHub>>>,
@@ -103,6 +105,7 @@ impl TunnelHostContext {
             audit_logger: None,
             allow_power_control: Arc::new(AtomicBool::new(false)),
             peer_permissions: Arc::new(RwLock::new(HashMap::new())),
+            peer_expiries: Arc::new(RwLock::new(HashMap::new())),
             assist_codes: AssistCodeManager::default(),
             agent_hub: None,
             bulk_hub: Arc::new(OnceCell::new()),
@@ -132,6 +135,14 @@ impl TunnelHostContext {
         self
     }
 
+    pub fn with_peer_expiries(
+        mut self,
+        expiries: Arc<RwLock<HashMap<String, Option<u64>>>>,
+    ) -> Self {
+        self.peer_expiries = expiries;
+        self
+    }
+
     pub fn with_assist_codes(mut self, assist_codes: AssistCodeManager) -> Self {
         self.assist_codes = assist_codes;
         self
@@ -157,8 +168,36 @@ impl TunnelHostContext {
         self.peer_permissions
             .read()
             .ok()
-            .and_then(|g| g.get(&peer_id.to_ascii_lowercase()).copied())
+            .and_then(|g| g.get(&peer_id.trim().to_ascii_lowercase()).copied())
             .unwrap_or_default()
+    }
+
+    /// Resolve the peer's live authorization against the shared ACL + expiry snapshots.
+    /// Missing peers are denied (fail-closed) and expired grants are rejected at request time.
+    pub fn peer_authorization(&self, peer_id: &str) -> Result<PeerPermissions, &'static str> {
+        let permissions = self
+            .peer_permissions
+            .read()
+            .map_err(|_| "peer authorization state unavailable")?;
+        let expiries = self
+            .peer_expiries
+            .read()
+            .map_err(|_| "peer expiry state unavailable")?;
+        resolve_peer_authorization(
+            &permissions,
+            &expiries,
+            peer_id,
+            crate::app_config::now_unix_secs(),
+        )
+    }
+
+    pub fn is_peer_expired(&self, peer_id: &str) -> bool {
+        let key = peer_id.trim().to_ascii_lowercase();
+        self.peer_expiries
+            .read()
+            .ok()
+            .and_then(|g| g.get(&key).copied().flatten())
+            .is_some_and(|exp| crate::app_config::now_unix_secs() >= exp)
     }
 
     pub fn record_structured_audit(
@@ -187,6 +226,66 @@ impl TunnelHostContext {
         if let Some(tx) = &self.audit_tx {
             let _ = tx.send(text);
         }
+    }
+}
+
+/// Resolve a peer's effective permissions from the mutable per-peer ACL snapshots.
+///
+/// A peer missing from the map is denied (fail-closed) and an expired grant (`now >= expires_at`)
+/// is rejected. Production accept loops call this for both tunnel and desktop sessions.
+pub fn resolve_peer_authorization(
+    permissions: &HashMap<String, PeerPermissions>,
+    expiries: &HashMap<String, Option<u64>>,
+    peer_id: &str,
+    now_unix: u64,
+) -> Result<PeerPermissions, &'static str> {
+    let key = peer_id.trim().to_ascii_lowercase();
+    let perms = permissions
+        .get(&key)
+        .copied()
+        .ok_or("peer is not in the authorized peer list")?;
+    if expiries
+        .get(&key)
+        .copied()
+        .flatten()
+        .is_some_and(|exp| now_unix >= exp)
+    {
+        return Err("peer authorization has expired");
+    }
+    Ok(perms)
+}
+
+fn tunnel_stream_kind_label(kind: TunnelStreamKind) -> &'static str {
+    match kind {
+        TunnelStreamKind::Info => "info",
+        TunnelStreamKind::TcpForward => "tcp_forward",
+        TunnelStreamKind::ReverseForwardBind => "reverse_forward_bind",
+        TunnelStreamKind::ReverseForwardAccept => "reverse_forward_accept",
+        TunnelStreamKind::Exec => "exec",
+        TunnelStreamKind::PtyShell => "pty",
+        TunnelStreamKind::FilePush => "file_push",
+        TunnelStreamKind::FilePull => "file_pull",
+        TunnelStreamKind::FilePushRaw => "file_push_raw",
+        TunnelStreamKind::FilePullRaw => "file_pull_raw",
+        TunnelStreamKind::BulkChannelNegotiate => "bulk_channel",
+        TunnelStreamKind::DirectUpgrade => "direct_upgrade",
+        TunnelStreamKind::Version => "version",
+        TunnelStreamKind::FsList => "fs_list",
+        TunnelStreamKind::FsMkdir => "fs_mkdir",
+        TunnelStreamKind::FsRemove => "fs_remove",
+        TunnelStreamKind::FsRename => "fs_rename",
+        TunnelStreamKind::Ping => "ping",
+        TunnelStreamKind::PrivacyScreen => "privacy_screen",
+        TunnelStreamKind::PowerAction => "power_action",
+        TunnelStreamKind::AuditQuery => "audit_query",
+        TunnelStreamKind::AssistPair => "assist_pair",
+        TunnelStreamKind::AgentCatalog => "agent_catalog",
+        TunnelStreamKind::AgentRpc => "agent_rpc",
+        TunnelStreamKind::AgentRpcStream => "agent_rpc_stream",
+        TunnelStreamKind::AgentArtifactFetch => "agent_artifact_fetch",
+        TunnelStreamKind::ApprovalRequest => "approval_request",
+        TunnelStreamKind::ApprovalDecision => "approval_decision",
+        TunnelStreamKind::ApprovalStatus => "approval_status",
     }
 }
 
@@ -248,24 +347,65 @@ async fn dispatch_host_stream(
             return Err(err.into());
         }
     };
+    // Every request is re-authorized against the live ACL snapshot so revoking a peer or letting
+    // its grant expire immediately blocks further streams on an already-established connection.
+    // One-time assist-code redemption is the only bootstrap stream: its own code check authorizes
+    // the peer, but an expired grant embedded in the ACL still rejects it.
+    let peer_full = conn.remote_id().to_string();
+    if kind == TunnelStreamKind::AssistPair {
+        if ctx.is_peer_expired(&peer_full) {
+            ctx.record_structured_audit(
+                &peer_full,
+                "stream_access_denied",
+                format!(
+                    "{}: peer authorization has expired",
+                    tunnel_stream_kind_label(kind)
+                ),
+                false,
+            );
+            let _ = send.finish();
+            return Err(CoreError::PermissionDenied(
+                "peer authorization has expired".into(),
+            ));
+        }
+    } else if let Err(reason) = ctx.peer_authorization(&peer_full) {
+        ctx.record_structured_audit(
+            &peer_full,
+            "stream_access_denied",
+            format!("{}: {reason}", tunnel_stream_kind_label(kind)),
+            false,
+        );
+        let _ = send.finish();
+        return Err(CoreError::PermissionDenied(reason.to_string()));
+    }
     match kind {
         TunnelStreamKind::Info => handle_host_info(&mut send, &ctx).await,
-        TunnelStreamKind::TcpForward => handle_host_tcp_forward(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::TcpForward => {
+            handle_host_tcp_forward(conn.clone(), send, recv, &ctx, peer_short).await
+        }
         TunnelStreamKind::ReverseForwardBind => {
             handle_host_reverse_bind(conn, send, recv, &ctx, peer_short).await
         }
         TunnelStreamKind::ReverseForwardAccept => Err(CoreError::Tunnel(
             "unexpected client-initiated ReverseForwardAccept".into(),
         )),
-        TunnelStreamKind::Exec => handle_host_exec(send, recv, &ctx, peer_short).await,
-        TunnelStreamKind::PtyShell => handle_host_pty(send, recv, &ctx, peer_short).await,
-        TunnelStreamKind::FilePush => handle_host_file_push(send, recv, &ctx, peer_short).await,
-        TunnelStreamKind::FilePull => handle_host_file_pull(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::Exec => {
+            handle_host_exec(conn.clone(), send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::PtyShell => {
+            handle_host_pty(conn.clone(), send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::FilePush => {
+            handle_host_file_push(conn.clone(), send, recv, &ctx, peer_short).await
+        }
+        TunnelStreamKind::FilePull => {
+            handle_host_file_pull(conn.clone(), send, recv, &ctx, peer_short).await
+        }
         TunnelStreamKind::FilePushRaw => {
-            handle_host_file_push_raw(send, recv, &ctx, peer_short).await
+            handle_host_file_push_raw(conn.clone(), send, recv, &ctx, peer_short).await
         }
         TunnelStreamKind::FilePullRaw => {
-            handle_host_file_pull_raw(send, recv, &ctx, peer_short).await
+            handle_host_file_pull_raw(conn.clone(), send, recv, &ctx, peer_short).await
         }
         TunnelStreamKind::BulkChannelNegotiate => {
             handle_host_bulk_negotiate(conn, send, recv, &ctx, peer_short).await
@@ -1398,6 +1538,7 @@ async fn handle_host_info(send: &mut SendStream, ctx: &TunnelHostContext) -> Res
 }
 
 async fn handle_host_tcp_forward(
+    conn: AetherConnection,
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
@@ -1408,7 +1549,14 @@ async fn handle_host_tcp_forward(
         .ok_or_else(|| CoreError::Tunnel("EOF before TcpForwardRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_port_forward {
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_port_forward || !peer_perms.port_forward {
+        ctx.record_structured_audit(
+            peer_short,
+            "port_forward",
+            "denied by host policy or peer ACL",
+            false,
+        );
         let resp = TunnelStatusResponse::err("被控端未开启「允许端口共享/转发」权限");
         write_framed_message(&mut send, &resp).await?;
         let _ = send.finish();
@@ -1516,7 +1664,14 @@ async fn handle_host_reverse_bind(
         .ok_or_else(|| CoreError::Tunnel("EOF before ReverseForwardBindRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_port_forward {
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_port_forward || !peer_perms.port_forward {
+        ctx.record_structured_audit(
+            peer_short,
+            "port_forward",
+            "reverse bind denied by host policy or peer ACL",
+            false,
+        );
         let resp = ReverseForwardBindResponse {
             ok: false,
             bound_port: 0,
@@ -1603,6 +1758,7 @@ async fn handle_host_reverse_bind(
 }
 
 async fn handle_host_exec(
+    conn: AetherConnection,
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
@@ -1613,7 +1769,9 @@ async fn handle_host_exec(
         .ok_or_else(|| CoreError::Tunnel("EOF before ExecRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_remote_terminal {
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_remote_terminal || !peer_perms.remote_terminal {
+        ctx.record_structured_audit(peer_short, "exec", &req.command, false);
         write_framed_message(
             &mut send,
             &ExecEvent::Exit {
@@ -1787,6 +1945,7 @@ fn build_exec_command(req: &ExecRequest) -> tokio::process::Command {
     not(any(target_os = "android", target_os = "ios"))
 )))]
 async fn handle_host_pty(
+    _conn: AetherConnection,
     mut send: SendStream,
     _recv: RecvStream,
     _ctx: &TunnelHostContext,
@@ -1806,6 +1965,7 @@ async fn handle_host_pty(
     not(any(target_os = "android", target_os = "ios"))
 ))]
 async fn handle_host_pty(
+    conn: AetherConnection,
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
@@ -1816,7 +1976,14 @@ async fn handle_host_pty(
         .ok_or_else(|| CoreError::Tunnel("EOF before PtyOpenRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_remote_terminal {
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_remote_terminal || !peer_perms.remote_terminal {
+        ctx.record_structured_audit(
+            peer_short,
+            "pty",
+            "denied by host policy or peer ACL",
+            false,
+        );
         write_framed_message(
             &mut send,
             &TunnelStatusResponse::err("被控端未开启「允许远程终端与命令执行」权限"),
@@ -2066,6 +2233,7 @@ fn build_pty_command(req: &PtyOpenRequest) -> CommandBuilder {
 }
 
 async fn handle_host_file_push(
+    conn: AetherConnection,
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
@@ -2076,7 +2244,9 @@ async fn handle_host_file_push(
         .ok_or_else(|| CoreError::Tunnel("EOF before FilePushRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_file_transfer {
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        ctx.record_structured_audit(peer_short, "file_push", &req.remote_path, false);
         write_framed_message(
             &mut send,
             &TunnelStatusResponse::err("被控端未开启「允许双向文件传输」权限"),
@@ -2186,6 +2356,7 @@ async fn handle_host_file_push(
 }
 
 async fn handle_host_file_pull(
+    conn: AetherConnection,
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
@@ -2196,7 +2367,9 @@ async fn handle_host_file_pull(
         .ok_or_else(|| CoreError::Tunnel("EOF before FilePullRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_file_transfer {
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        ctx.record_structured_audit(peer_short, "file_pull", &req.remote_path, false);
         write_framed_message(
             &mut send,
             &FilePullHeader {
@@ -2504,6 +2677,7 @@ async fn recv_file_from_quic_raw(
 }
 
 async fn handle_host_file_push_raw(
+    conn: AetherConnection,
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
@@ -2514,7 +2688,9 @@ async fn handle_host_file_push_raw(
         .ok_or_else(|| CoreError::Tunnel("EOF before FileRawPushRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_file_transfer {
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        ctx.record_structured_audit(peer_short, "file_push", &req.remote_path, false);
         write_framed_message(
             &mut send,
             &TunnelStatusResponse::err("被控端未开启「允许双向文件传输」权限"),
@@ -2606,6 +2782,7 @@ async fn handle_host_file_push_raw(
 }
 
 async fn handle_host_file_pull_raw(
+    conn: AetherConnection,
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
@@ -2616,7 +2793,9 @@ async fn handle_host_file_pull_raw(
         .ok_or_else(|| CoreError::Tunnel("EOF before FileRawPullRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_file_transfer {
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        ctx.record_structured_audit(peer_short, "file_pull", &req.remote_path, false);
         write_framed_message(
             &mut send,
             &FileRawPullHeader {
@@ -2728,6 +2907,7 @@ async fn handle_host_bulk_negotiate(
         .ok_or_else(|| CoreError::Tunnel("EOF before BulkChannelRequest".into()))?;
 
     let caps = ctx.current_capabilities();
+    let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
     let hub = match ctx.ensure_bulk_hub().await {
         Ok(h) => h,
         Err(e) => {
@@ -2748,7 +2928,8 @@ async fn handle_host_bulk_negotiate(
             overwrite,
             hash_alg,
         } => {
-            if !caps.allow_file_transfer {
+            if !caps.allow_file_transfer || !peer_perms.file_transfer {
+                ctx.record_structured_audit(peer_short, "file_push", &remote_path, false);
                 write_framed_message(
                     &mut send,
                     &bulk_offer_error("被控端未开启「允许双向文件传输」权限"),
@@ -2882,7 +3063,8 @@ async fn handle_host_bulk_negotiate(
             remote_path,
             preferred_hash,
         } => {
-            if !caps.allow_file_transfer {
+            if !caps.allow_file_transfer || !peer_perms.file_transfer {
+                ctx.record_structured_audit(peer_short, "file_pull", &remote_path, false);
                 write_framed_message(
                     &mut send,
                     &bulk_offer_error("被控端未开启「允许双向文件传输」权限"),
@@ -2972,7 +3154,13 @@ async fn handle_host_bulk_negotiate(
             target_host,
             target_port,
         } => {
-            if !caps.allow_port_forward {
+            if !caps.allow_port_forward || !peer_perms.port_forward {
+                ctx.record_structured_audit(
+                    peer_short,
+                    "port_forward",
+                    "bulk channel denied by host policy or peer ACL",
+                    false,
+                );
                 write_framed_message(
                     &mut send,
                     &bulk_offer_error("被控端未开启「允许端口共享/转发」权限"),
@@ -4917,7 +5105,13 @@ mod tests {
             .unwrap();
 
         let caps_lock = Arc::new(RwLock::new(caps));
-        let ctx = TunnelHostContext::new("test-host", Arc::clone(&caps_lock), None);
+        let mut peer_permissions = HashMap::new();
+        peer_permissions.insert(
+            client_id.to_string().to_ascii_lowercase(),
+            PeerPermissions::default(),
+        );
+        let ctx = TunnelHostContext::new("test-host", Arc::clone(&caps_lock), None)
+            .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)));
 
         let host_ep_bg = host_ep.clone();
         tokio::spawn(async move {
@@ -5190,11 +5384,17 @@ mod tests {
         host_ep.set_allowed_peer_ids(vec![client_ep.endpoint_id().to_string()]);
 
         let host_addr = host_ep.endpoint_addr();
+        let mut peer_permissions = HashMap::new();
+        peer_permissions.insert(
+            client_ep.endpoint_id().to_string().to_ascii_lowercase(),
+            PeerPermissions::default(),
+        );
         let ctx = TunnelHostContext::new(
             "DirectUpgradeHost",
             Arc::new(RwLock::new(TunnelCapabilities::default())),
             None,
-        );
+        )
+        .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)));
         let host_ep_bg = host_ep.clone();
         let host_task = tokio::spawn(async move {
             let conn = host_ep_bg.accept_once().await.unwrap();

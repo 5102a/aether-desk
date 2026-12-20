@@ -561,11 +561,17 @@ mod tests {
             .await
             .unwrap();
 
+        let mut peer_permissions = std::collections::HashMap::new();
+        peer_permissions.insert(
+            client_ep.endpoint_id().to_string().to_ascii_lowercase(),
+            crate::protocol::tunnel::PeerPermissions::default(),
+        );
         let ctx = TunnelHostContext::new(
             "mux-test-host",
             Arc::new(RwLock::new(TunnelCapabilities::default())),
             None,
-        );
+        )
+        .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)));
         let host_bg = host_ep.clone();
         tokio::spawn(async move {
             if let Ok(conn) = host_bg.accept_authorized().await {
