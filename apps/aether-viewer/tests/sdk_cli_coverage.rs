@@ -63,6 +63,99 @@ fn run_cli_env(
     }
 }
 
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let request_line = head.lines().next().unwrap_or("").to_string();
+    let mut content_length = 0usize;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body_end = buf.len().min(body_start + content_length);
+    let body = String::from_utf8_lossy(&buf[body_start..body_end]).to_string();
+    Some((request_line, body))
+}
+
+async fn serve_fake_gateway(listener: TcpListener, captured: Arc<std::sync::Mutex<Vec<Value>>>) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            break;
+        };
+        let captured = captured.clone();
+        tokio::spawn(async move {
+            let Some((request_line, body)) = read_http_request(&mut stream).await else {
+                return;
+            };
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let (status, content_type, response_body) = if method == "GET" && path == "/health" {
+                ("200 OK", "text/plain", "ok".to_string())
+            } else if method == "POST" && path.ends_with("/rpc") {
+                let parsed = serde_json::from_str::<Value>(&body).ok();
+                if let Some(value) = &parsed {
+                    captured.lock().unwrap().push(value.clone());
+                }
+                let task_id = parsed
+                    .as_ref()
+                    .and_then(|value| value["params"]["taskId"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "task-new".to_string());
+                let response = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "cli-1",
+                    "result": {
+                        "id": task_id,
+                        "contextId": "ctx-1",
+                        "status": {
+                            "state": "completed",
+                            "message": {
+                                "role": "agent",
+                                "parts": [{ "kind": "text", "text": "ok" }]
+                            }
+                        }
+                    }
+                });
+                ("200 OK", "application/json", response.to_string())
+            } else {
+                ("404 Not Found", "text/plain", "not found".to_string())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
 fn parse_json(out: &Output, label: &str) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
         panic!(

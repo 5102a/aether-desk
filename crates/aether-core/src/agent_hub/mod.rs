@@ -3237,6 +3237,147 @@ mod tests {
             send_val["result"]["id"].as_str()
         );
 
+        // Owner revokes Peer B's viewer authorization. Revocation is persisted on the
+        // authorization record, audited as agent_hub_task_revoke, and denies B's subsequent
+        // tasks/get, tasks/cancel, and tasks/resubscribe calls.
+        let revoke_body = serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("revoke-b".to_string()),
+            method: "tasks/authorize".to_string(),
+            params: serde_json::json!({
+                "id": task_id,
+                "viewerPeerId": peer_b,
+                "canCancel": true,
+                "revoked": true,
+            }),
+        })
+        .unwrap();
+        let revoke_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-revoke-b",
+                "echo",
+                &revoke_body,
+                &peer_a,
+                None,
+            ))
+            .await;
+        let revoke_ticket = approve_v2_call(&host_hub, revoke_pending).await;
+        let revoke_resp = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-revoke-b",
+                "echo",
+                &revoke_body,
+                &peer_a,
+                Some(revoke_ticket),
+            ))
+            .await;
+        assert!(
+            revoke_resp.ok,
+            "owner revoke failed: {}",
+            revoke_resp.jsonrpc_body
+        );
+        let revoke_val: Value = serde_json::from_str(&revoke_resp.jsonrpc_body).unwrap();
+        let revoked_record = &revoke_val["result"]["authorizations"][0];
+        assert_eq!(revoked_record["peerId"].as_str(), Some(peer_b.as_str()));
+        assert_eq!(revoked_record["revoked"].as_bool(), Some(true));
+        assert_eq!(revoked_record["canCancel"].as_bool(), Some(false));
+
+        let b_get_revoked = host_hub
+            .on_agent_rpc_v2(v2_request("req-get-b-3", "echo", &get_body, &peer_b, None))
+            .await;
+        assert_eq!(
+            b_get_revoked.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "revoked peer B get must be denied: {}",
+            b_get_revoked.jsonrpc_body
+        );
+
+        let cancel_b_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-cancel-b",
+                "echo",
+                &cancel_body_for_test(task_id),
+                &peer_b,
+                None,
+            ))
+            .await;
+        let cancel_b_ticket = approve_v2_call(&host_hub, cancel_b_pending).await;
+        let cancel_b = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-cancel-b",
+                "echo",
+                &cancel_body_for_test(task_id),
+                &peer_b,
+                Some(cancel_b_ticket),
+            ))
+            .await;
+        assert_eq!(
+            cancel_b.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "revoked peer B cancel must be denied: {}",
+            cancel_b.jsonrpc_body
+        );
+
+        let resubscribe_body = serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("resub-b".to_string()),
+            method: "tasks/resubscribe".to_string(),
+            params: serde_json::json!({ "id": task_id }),
+        })
+        .unwrap();
+        let resub_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-resub-b",
+                "echo",
+                &resubscribe_body,
+                &peer_b,
+                None,
+            ))
+            .await;
+        let resub_ticket = approve_v2_call(&host_hub, resub_pending).await;
+        let resub_b = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-resub-b",
+                "echo",
+                &resubscribe_body,
+                &peer_b,
+                Some(resub_ticket),
+            ))
+            .await;
+        assert_eq!(
+            resub_b.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "revoked peer B resubscribe must be denied: {}",
+            resub_b.jsonrpc_body
+        );
+
+        // A non-owner peer cannot revoke another viewer's authorization.
+        let c_revoke_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-revoke-c",
+                "echo",
+                &revoke_body,
+                &peer_c,
+                None,
+            ))
+            .await;
+        let c_revoke_ticket = approve_v2_call(&host_hub, c_revoke_pending).await;
+        let c_revoke = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-revoke-c",
+                "echo",
+                &revoke_body,
+                &peer_c,
+                Some(c_revoke_ticket),
+            ))
+            .await;
+        assert_eq!(
+            c_revoke.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "non-owner revoke must be denied: {}",
+            c_revoke.jsonrpc_body
+        );
+
         // Peer C is neither owner nor authorized: reads are refused and cancel is refused even
         // after a HITL ticket is granted, with a structured denial audit record.
         let c_get = host_hub

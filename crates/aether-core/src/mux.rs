@@ -558,10 +558,21 @@ impl MuxTaskRegistry {
         let mut tmp_os = self.tasks_file.clone().into_os_string();
         tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
         let tmp = PathBuf::from(tmp_os);
-        if std::fs::write(&tmp, json.as_bytes()).is_ok()
-            && std::fs::rename(&tmp, &self.tasks_file).is_err()
-        {
-            let _ = std::fs::write(&self.tasks_file, json.as_bytes());
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            match std::fs::rename(&tmp, &self.tasks_file) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let fallback = std::fs::write(&self.tasks_file, json.as_bytes());
+                    let _ = std::fs::remove_file(&tmp);
+                    fallback
+                }
+            }
+        })();
+        if write_result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -1931,5 +1942,383 @@ mod tests {
 
         let _ = std::fs::remove_file(mux_tasks_path(&endpoint_path));
         let _ = std::fs::remove_file(mux_lock_path(&endpoint_path));
+    }
+
+    fn test_endpoint(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        mux_endpoint_path(&format!("unit-test-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn mux_daemon_lock_does_not_steal_live_lock_without_endpoint() {
+        let endpoint = test_endpoint("lock-live");
+        let lock_path = mux_lock_path(&endpoint);
+        let _ = std::fs::remove_file(&lock_path);
+
+        let first = MuxDaemonLock::try_acquire(&endpoint)
+            .unwrap()
+            .expect("first lock acquisition");
+        assert!(lock_path.exists());
+        assert!(
+            MuxDaemonLock::try_acquire(&endpoint).unwrap().is_none(),
+            "a live same-process owner must not be stolen even before the endpoint is bound"
+        );
+
+        let foreign = MuxDaemonLock {
+            path: lock_path.clone(),
+            token: "foreign-token".into(),
+        };
+        drop(foreign);
+        assert!(
+            lock_path.exists(),
+            "dropping a lock with a different token must not remove the owner's file"
+        );
+        assert!(MuxDaemonLock::try_acquire(&endpoint).unwrap().is_none());
+
+        drop(first);
+        assert!(!lock_path.exists(), "owner drop removes the lock file");
+        let second = MuxDaemonLock::try_acquire(&endpoint)
+            .unwrap()
+            .expect("lock reacquisition after owner drop");
+        let content = std::fs::read_to_string(&lock_path).unwrap();
+        assert!(content.contains("pid="));
+        assert!(content.contains("token="));
+        drop(second);
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(&endpoint);
+    }
+
+    #[test]
+    fn mux_daemon_lock_reclaims_dead_pid_and_aged_unparseable_lock() {
+        let endpoint = test_endpoint("lock-stale");
+        let lock_path = mux_lock_path(&endpoint);
+        let _ = std::fs::remove_file(&lock_path);
+
+        #[cfg(unix)]
+        let dead_pid = i32::MAX as u32;
+        #[cfg(not(unix))]
+        let dead_pid = u32::MAX;
+        std::fs::write(
+            &lock_path,
+            format!("v1\npid={dead_pid}\ncreated=0\ntoken=dead\n"),
+        )
+        .unwrap();
+        let reclaimed = MuxDaemonLock::try_acquire(&endpoint)
+            .unwrap()
+            .expect("dead owner pid must be reclaimed");
+        let content = std::fs::read_to_string(&lock_path).unwrap();
+        assert!(!content.contains("token=dead"));
+        assert!(content.contains(&format!("pid={}", std::process::id())));
+        drop(reclaimed);
+
+        std::fs::write(&lock_path, "garbage").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let file = OpenOptions::new().write(true).open(&lock_path).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        let reclaimed_aged = MuxDaemonLock::try_acquire(&endpoint)
+            .unwrap()
+            .expect("aged unparseable lock must be reclaimed");
+        drop(reclaimed_aged);
+
+        std::fs::write(&lock_path, "garbage").unwrap();
+        assert!(
+            MuxDaemonLock::try_acquire(&endpoint).unwrap().is_none(),
+            "fresh unparseable lock is given a grace period"
+        );
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(&endpoint);
+    }
+
+    #[test]
+    fn mux_unkeyed_tasks_are_always_new_while_explicit_keys_dedupe() {
+        let endpoint = test_endpoint("reg-key");
+        let reg = MuxTaskRegistry::new(&endpoint);
+        let (first, created_first) = reg.register_idempotent(
+            TransferKind::Push,
+            "local-a".into(),
+            "remote-a".into(),
+            true,
+            None,
+        );
+        assert!(created_first);
+        reg.finish_success(&first.task_id, "digest-1");
+
+        let (second, created_second) = reg.register_idempotent(
+            TransferKind::Push,
+            "local-a".into(),
+            "remote-a".into(),
+            true,
+            None,
+        );
+        assert!(
+            created_second,
+            "unkeyed resubmission must create a new task"
+        );
+        assert_ne!(second.task_id, first.task_id);
+        assert_eq!(second.state, TransferState::Queued);
+        assert_eq!(second.attempts, 1);
+
+        let (blank, created_blank) = reg.register_idempotent(
+            TransferKind::Push,
+            "local-a".into(),
+            "remote-a".into(),
+            true,
+            Some("   "),
+        );
+        assert!(created_blank, "blank request keys must not dedupe");
+        assert_ne!(blank.task_id, first.task_id);
+        assert_ne!(blank.task_id, second.task_id);
+
+        let (keyed, created_keyed) = reg.register_idempotent(
+            TransferKind::Push,
+            "local-a".into(),
+            "remote-a".into(),
+            true,
+            Some("key-1"),
+        );
+        assert!(created_keyed);
+        reg.finish_success(&keyed.task_id, "digest-2");
+        let (keyed_again, created_keyed_again) = reg.register_idempotent(
+            TransferKind::Push,
+            "local-a".into(),
+            "remote-a".into(),
+            true,
+            Some("key-1"),
+        );
+        assert!(!created_keyed_again);
+        assert_eq!(keyed_again.task_id, keyed.task_id);
+        assert_eq!(keyed_again.attempts, 1);
+        assert_eq!(keyed_again.state, TransferState::Completed);
+
+        let (other_key, created_other_key) = reg.register_idempotent(
+            TransferKind::Push,
+            "local-a".into(),
+            "remote-a".into(),
+            true,
+            Some("key-2"),
+        );
+        assert!(created_other_key);
+        assert_ne!(other_key.task_id, keyed.task_id);
+
+        let (other_path, created_other_path) = reg.register_idempotent(
+            TransferKind::Push,
+            "local-b".into(),
+            "remote-a".into(),
+            true,
+            Some("key-1"),
+        );
+        assert!(created_other_path);
+        assert_ne!(other_path.task_id, keyed.task_id);
+
+        let _ = std::fs::remove_file(mux_tasks_path(&endpoint));
+        let _ = std::fs::remove_file(mux_lock_path(&endpoint));
+    }
+
+    #[test]
+    fn mux_registry_bounds_terminal_retention_and_keeps_active_tasks() {
+        let endpoint = test_endpoint("retention");
+        let reg = MuxTaskRegistry::new_with_terminal_limit(&endpoint, 3);
+        let active = reg.register_unique(
+            TransferKind::Push,
+            "active-src".into(),
+            "active-dst".into(),
+            true,
+        );
+        reg.mark_running(&active.task_id);
+
+        let mut terminal_ids = Vec::new();
+        for i in 0..5u64 {
+            let task = reg.register_unique(
+                TransferKind::Push,
+                format!("src-{i}"),
+                format!("dst-{i}"),
+                true,
+            );
+            terminal_ids.push(task.task_id.clone());
+            {
+                let mut map = reg.tasks.lock().unwrap();
+                let record = map.get_mut(&task.task_id).unwrap();
+                record.state = TransferState::Completed;
+                record.updated_at_unix = 1_000 + i;
+            }
+            reg.persist();
+        }
+
+        let listed = reg.list();
+        assert!(listed
+            .iter()
+            .any(|task| task.task_id == active.task_id && task.state == TransferState::Running));
+        let terminal_count = listed.iter().filter(|t| t.state.is_terminal()).count();
+        assert_eq!(terminal_count, 3);
+        assert!(reg.get(&terminal_ids[0]).is_none());
+        assert!(reg.get(&terminal_ids[1]).is_none());
+        for task_id in &terminal_ids[2..] {
+            assert!(
+                reg.get(task_id).is_some(),
+                "recent terminal task kept: {task_id}"
+            );
+        }
+        let (_, persisted) = read_persisted_mux_tasks(&endpoint).expect("persisted journal");
+        assert_eq!(persisted.len(), 4);
+        assert!(persisted.iter().any(|task| task.task_id == active.task_id));
+
+        let _ = std::fs::remove_file(mux_tasks_path(&endpoint));
+        let _ = std::fs::remove_file(mux_lock_path(&endpoint));
+    }
+
+    #[test]
+    fn mux_registry_concurrent_persist_does_not_lose_updates() {
+        let endpoint = test_endpoint("concurrent");
+        let reg = MuxTaskRegistry::new(&endpoint);
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            let reg = reg.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut ids = Vec::new();
+                for i in 0..8 {
+                    let task = reg.register_unique(
+                        TransferKind::Push,
+                        format!("src-{worker}-{i}"),
+                        format!("dst-{worker}-{i}"),
+                        true,
+                    );
+                    ids.push(task.task_id);
+                }
+                ids
+            }));
+        }
+        let mut all_ids = Vec::new();
+        for handle in handles {
+            all_ids.extend(handle.join().unwrap());
+        }
+        all_ids.sort();
+        all_ids.dedup();
+        assert_eq!(all_ids.len(), 64);
+
+        let (_, persisted) = read_persisted_mux_tasks(&endpoint).expect("persisted journal");
+        let mut persisted_ids: Vec<String> =
+            persisted.iter().map(|task| task.task_id.clone()).collect();
+        persisted_ids.sort();
+        assert_eq!(persisted_ids, all_ids);
+
+        let _ = std::fs::remove_file(mux_tasks_path(&endpoint));
+        let _ = std::fs::remove_file(mux_lock_path(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn mux_shutdown_reports_and_interrupts_active_tasks() {
+        let client_key = SecretKey::generate();
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg
+            .allowed_peer_ids
+            .push(client_key.public().to_string());
+
+        let host_ep = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(client_key))
+            .await
+            .unwrap();
+        let ctx = TunnelHostContext::new(
+            "mux-shutdown-host",
+            Arc::new(RwLock::new(TunnelCapabilities::default())),
+            None,
+        );
+        let host_bg = host_ep.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = host_bg.accept_authorized().await {
+                if conn.is_tunnel() {
+                    serve_tunnel_connection(conn, ctx).await;
+                }
+            }
+        });
+        let conn = client_ep
+            .connect_tunnel(host_ep.endpoint_addr())
+            .await
+            .unwrap();
+        let client = TunnelClient::new(conn);
+
+        let endpoint_path = test_endpoint("shutdown-active");
+        let registry = MuxTaskRegistry::new(&endpoint_path);
+        let (active, created) = registry.register_idempotent(
+            TransferKind::Push,
+            "active-local".into(),
+            "active-remote".into(),
+            true,
+            Some("active-key"),
+        );
+        assert!(created);
+        registry.mark_running(&active.task_id);
+        let lock = MuxDaemonLock::try_acquire(&endpoint_path)
+            .unwrap()
+            .expect("daemon lock");
+        let path_srv = endpoint_path.clone();
+        let client_srv = client.clone();
+        let reg_srv = registry.clone();
+        let srv_task = tokio::spawn(async move {
+            serve_mux_daemon_with_registry(
+                &path_srv,
+                client_srv,
+                Duration::from_secs(30),
+                lock,
+                reg_srv,
+            )
+            .await
+        });
+
+        let mut ready = false;
+        for _ in 0..60 {
+            let _ = send_mux_request(&endpoint_path, &MuxRequest::Ping, |ev| {
+                if matches!(ev, MuxEvent::Pong { .. }) {
+                    ready = true;
+                }
+            })
+            .await;
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready, "mux daemon must answer Ping");
+
+        let mut affected = None;
+        assert!(
+            send_mux_request(&endpoint_path, &MuxRequest::Shutdown, |ev| {
+                if let MuxEvent::Stopped { affected_tasks, .. } = ev {
+                    affected = Some(affected_tasks);
+                }
+            })
+            .await
+            .unwrap()
+        );
+        let affected = affected.expect("Stopped event must report active tasks");
+        assert_eq!(affected.len(), 1);
+        assert_eq!(affected[0].task_id, active.task_id);
+        assert_eq!(affected[0].state, TransferState::Interrupted);
+        srv_task.await.unwrap().unwrap();
+
+        let after = registry.get(&active.task_id).expect("task remains listed");
+        assert_eq!(after.state, TransferState::Interrupted);
+        assert!(after
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("service stopped"));
+        let (_, persisted) = read_persisted_mux_tasks(&endpoint_path).expect("persisted journal");
+        assert!(
+            persisted
+                .iter()
+                .any(|task| task.task_id == active.task_id
+                    && task.state == TransferState::Interrupted)
+        );
+
+        client.close();
+        let _ = std::fs::remove_file(&endpoint_path);
+        let _ = std::fs::remove_file(mux_tasks_path(&endpoint_path));
+        let _ = std::fs::remove_file(mux_lock_path(&endpoint_path));
+        host_ep.close().await;
+        client_ep.close().await;
     }
 }

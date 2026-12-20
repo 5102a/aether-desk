@@ -830,8 +830,8 @@ async fn cmd_get(args: &[String]) -> anyhow::Result<i32> {
 }
 
 async fn cmd_authorize(args: &[String]) -> anyhow::Result<i32> {
-    let usage = "usage: aether-viewer agent authorize <TASK_ID> <VIEWER_PEER_ID> [--peer PEER] [--agent AGENT] [--can-cancel] [--json]";
-    let (target, viewer_peer, can_cancel) = parse_task_rpc_target(args, usage, true)?;
+    let usage = "usage: aether-viewer agent authorize <TASK_ID> <VIEWER_PEER_ID> [--peer PEER] [--agent AGENT] [--can-cancel] [--revoke] [--json]";
+    let (target, viewer_peer, can_cancel, revoked) = parse_task_rpc_target(args, usage, true)?;
     let viewer_peer = viewer_peer.context("missing VIEWER_PEER_ID")?;
     let resp = post_task_rpc(
         &target,
