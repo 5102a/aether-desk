@@ -17,8 +17,20 @@ use aether_core::transport::iroh_backend::AetherEndpoint;
 use aether_core::transport::session::TransportConfig;
 use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 fn run_cli(exe: &Path, sub: &str, sub_args: &[String], common: &[String]) -> Output {
+    run_cli_env(exe, sub, sub_args, common, &[])
+}
+
+fn run_cli_env(
+    exe: &Path,
+    sub: &str,
+    sub_args: &[String],
+    common: &[String],
+    envs: &[(&str, &str)],
+) -> Output {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut args = vec![sub.to_string()];
     args.extend(sub_args.iter().cloned());
@@ -31,11 +43,13 @@ fn run_cli(exe: &Path, sub: &str, sub_args: &[String], common: &[String]) -> Out
     let err_path = base.with_extension("err");
     let out_file = File::create(&out_path).expect("create cli stdout capture");
     let err_file = File::create(&err_path).expect("create cli stderr capture");
-    let status = Command::new(exe)
-        .args(&args)
+    let mut cmd = Command::new(exe);
+    cmd.args(&args)
+        .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(err_file))
+        .stderr(Stdio::from(err_file));
+    let status = cmd
         .status()
         .unwrap_or_else(|e| panic!("failed to spawn {} {:?}: {e}", exe.display(), args));
     let stdout = std::fs::read(&out_path).unwrap_or_default();
@@ -451,5 +465,85 @@ async fn sdk03_background_push_exits_cross_entry_query_dedupes_and_survives_stop
     let _ = std::fs::remove_file(&socket_path);
     let _ = std::fs::remove_file(mux_tasks_path(&socket_path));
     let _ = std::fs::remove_file(mux_lock_path(&socket_path));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk04_cli_send_preserves_task_id_and_omits_context_id() {
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_aether-viewer"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("aether-sdkcli-gw-{}-{nonce}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let config_dir = tmp.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server_task = tokio::spawn(serve_fake_gateway(listener, captured.clone()));
+    let descriptor = serde_json::json!({
+        "pid": std::process::id(),
+        "bind_addr": addr.to_string(),
+        "base_url": format!("http://{addr}"),
+        "auth_token": "test-token",
+        "endpoint_id": "fake-host",
+        "device_name": "fake-gateway",
+        "app_version": "0.8.5"
+    });
+    std::fs::write(config_dir.join("agent-hub.json"), descriptor.to_string()).unwrap();
+    let config_dir_str = config_dir.to_string_lossy().to_string();
+
+    for attempt in 0..2 {
+        let out = run_cli_env(
+            &exe,
+            "agent",
+            &[
+                "send".to_string(),
+                "echo".to_string(),
+                "hello".to_string(),
+                "--task-id".to_string(),
+                "task-cli-1".to_string(),
+                "--json".to_string(),
+            ],
+            &[],
+            &[("AETHER_CONFIG_DIR", &config_dir_str)],
+        );
+        assert!(
+            out.status.success(),
+            "agent send attempt {attempt} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value = parse_json(&out, "agent send");
+        assert_eq!(value["result"]["id"].as_str(), Some("task-cli-1"));
+    }
+
+    server_task.abort();
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "both CLI sends must reach the gateway");
+    for request in &requests {
+        assert_eq!(
+            request["params"]["taskId"].as_str(),
+            Some("task-cli-1"),
+            "taskId must be mapped to params.taskId: {request}"
+        );
+        assert!(
+            request["params"].get("contextId").is_none(),
+            "taskId must not be placed in params.contextId: {request}"
+        );
+        assert_eq!(
+            request["params"]["message"]["taskId"].as_str(),
+            Some("task-cli-1"),
+            "message.taskId must match params.taskId: {request}"
+        );
+        assert!(
+            request["params"]["message"].get("contextId").is_none(),
+            "message.contextId must remain absent: {request}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

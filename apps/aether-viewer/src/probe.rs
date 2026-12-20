@@ -957,6 +957,16 @@ async fn run_single_desktop_probe(
     })
 }
 
+fn display_target_failure(requested: u32, advertised: &[u32]) -> Option<String> {
+    if advertised.contains(&requested) {
+        None
+    } else {
+        Some(format!(
+            "requested display {requested} is not advertised by host (available: {advertised:?})"
+        ))
+    }
+}
+
 pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
     let run1 = run_single_desktop_probe(&opts, opts.duration_secs).await?;
 
@@ -985,10 +995,8 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
     }
     if let Some(requested) = opts.display_target_id {
         let advertised: Vec<u32> = run1.displays.iter().map(|d| d.display_id).collect();
-        if !advertised.contains(&requested) {
-            failures.push(format!(
-                "requested display {requested} is not advertised by host (available: {advertised:?})"
-            ));
+        if let Some(failure) = display_target_failure(requested, &advertised) {
+            failures.push(failure);
         }
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1217,5 +1225,13 @@ mod tests {
         assert_eq!(report.owd_samples, 0);
         assert_eq!(report.frame_age_ms_p50, None);
         assert_eq!(report.frame_age_over_budget_ratio, None);
+    }
+
+    #[test]
+    fn display_target_failure_flags_unadvertised_display_only() {
+        assert!(display_target_failure(1, &[0, 1]).is_none());
+        let failure = display_target_failure(3, &[0, 1]).expect("unadvertised display must fail");
+        assert!(failure.contains("requested display 3"));
+        assert!(failure.contains("available: [0, 1]"));
     }
 }

@@ -223,51 +223,195 @@ fn endpoint_is_live(endpoint_path: &Path) -> bool {
     }
 }
 
-/// Exclusive ownership token for a mux daemon endpoint. Dropping it removes the lock file.
+/// How long an unparseable/partially-written lock file is treated as held before reclaiming it.
+const MUX_LOCK_UNPARSEABLE_GRACE: Duration = Duration::from_secs(30);
+
+struct MuxLockOwner {
+    pid: u32,
+    token: Option<String>,
+}
+
+fn new_lock_token() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), nanos, seq)
+}
+
+fn parse_mux_lock_owner(content: &str) -> Option<MuxLockOwner> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(pid) = trimmed.parse::<u32>() {
+        return Some(MuxLockOwner { pid, token: None });
+    }
+    let mut pid = None;
+    let mut token = None;
+    for line in trimmed.lines() {
+        if let Some(value) = line.strip_prefix("pid=") {
+            pid = value.trim().parse::<u32>().ok();
+        } else if let Some(value) = line.strip_prefix("token=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                token = Some(value.to_string());
+            }
+        }
+    }
+    pid.map(|pid| MuxLockOwner { pid, token })
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        #[link_name = "OpenProcess"]
+        fn open_process(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        #[link_name = "CloseHandle"]
+        fn close_handle(handle: Handle) -> i32;
+        #[link_name = "GetLastError"]
+        fn get_last_error() -> u32;
+    }
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` returns either a valid handle or null; a non-null handle is closed
+    // before returning and `GetLastError` is read immediately after the failed call.
+    unsafe {
+        let handle = open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !handle.is_null() {
+            let _ = close_handle(handle);
+            return true;
+        }
+        get_last_error() == ERROR_ACCESS_DENIED
+    }
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: signal 0 performs only existence/permission probing and never delivers a signal.
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        true
+    } else {
+        // EPERM means the process exists but belongs to another user; ESRCH means it is gone.
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn process_is_alive(_pid: u32) -> bool {
+    true
+}
+
+fn mux_lock_is_stale(lock_path: &Path, content: &str) -> bool {
+    match parse_mux_lock_owner(content) {
+        Some(owner) => !process_is_alive(owner.pid),
+        None => {
+            let Ok(meta) = std::fs::metadata(lock_path) else {
+                return true;
+            };
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            SystemTime::now()
+                .duration_since(modified)
+                .map(|age| age >= MUX_LOCK_UNPARSEABLE_GRACE)
+                .unwrap_or(false)
+        }
+    }
+}
+
+/// Exclusive ownership token for a mux daemon endpoint. Dropping it removes the lock file only
+/// when the file still carries this owner's token.
 pub struct MuxDaemonLock {
     path: PathBuf,
+    token: String,
 }
 
 impl MuxDaemonLock {
     /// Acquire the endpoint lock. Returns `Ok(None)` when another live daemon already owns it.
     pub fn try_acquire(endpoint_path: &Path) -> Result<Option<Self>, CoreError> {
         let lock_path = mux_lock_path(endpoint_path);
-        for attempt in 0..2 {
+        let token = new_lock_token();
+        let content = format!(
+            "v1\npid={}\ncreated={}\ntoken={}\n",
+            std::process::id(),
+            now_secs(),
+            token
+        );
+        for _attempt in 0..3 {
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&lock_path)
             {
                 Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(Some(Self { path: lock_path }));
+                    if let Err(e) = file
+                        .write_all(content.as_bytes())
+                        .and_then(|_| file.sync_all())
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        return Err(CoreError::Io(e));
+                    }
+                    return Ok(Some(Self {
+                        path: lock_path,
+                        token,
+                    }));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if endpoint_is_live(endpoint_path) {
                         return Ok(None);
                     }
-                    if attempt == 0 {
-                        let _ = std::fs::remove_file(&lock_path);
-                        let _ = std::fs::remove_file(endpoint_path);
+                    let existing = std::fs::read_to_string(&lock_path).unwrap_or_default();
+                    if !mux_lock_is_stale(&lock_path, &existing) {
+                        return Ok(None);
+                    }
+                    let current = std::fs::read_to_string(&lock_path).unwrap_or_default();
+                    if current != existing {
                         continue;
                     }
-                    return Err(CoreError::Tunnel(format!(
-                        "mux daemon lock is held by another live process: {}",
-                        lock_path.display()
-                    )));
+                    let _ = std::fs::remove_file(&lock_path);
+                    let _ = std::fs::remove_file(endpoint_path);
+                    continue;
                 }
                 Err(e) => return Err(CoreError::Io(e)),
             }
         }
-        Err(CoreError::Tunnel(
-            "unable to acquire mux daemon lock".into(),
-        ))
+        Err(CoreError::Tunnel(format!(
+            "unable to acquire mux daemon lock: {}",
+            lock_path.display()
+        )))
     }
 }
 
 impl Drop for MuxDaemonLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let Ok(current) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        if parse_mux_lock_owner(&current)
+            .and_then(|owner| owner.token)
+            .as_deref()
+            == Some(self.token.as_str())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -283,6 +427,27 @@ fn short_service_id() -> String {
     format!("mux-{}", crate::app_config::short_id(&seed))
 }
 
+/// Maximum number of terminal background-task records retained in memory and in the journal.
+/// Active (queued/running) tasks are never evicted.
+pub const MAX_RETAINED_TERMINAL_TASKS: usize = 256;
+
+fn prune_terminal_tasks(map: &mut HashMap<String, MuxTaskRecord>, limit: usize) -> bool {
+    let mut terminal: Vec<(u64, String)> = map
+        .values()
+        .filter(|task| task.state.is_terminal())
+        .map(|task| (task.updated_at_unix, task.task_id.clone()))
+        .collect();
+    if terminal.len() <= limit {
+        return false;
+    }
+    terminal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let remove_count = terminal.len() - limit;
+    for (_, task_id) in terminal.into_iter().take(remove_count) {
+        map.remove(&task_id);
+    }
+    true
+}
+
 /// Shared durable registry of background transfer tasks for a mux daemon.
 #[derive(Clone)]
 pub struct MuxTaskRegistry {
@@ -290,10 +455,16 @@ pub struct MuxTaskRegistry {
     tasks_file: PathBuf,
     tasks: Arc<Mutex<HashMap<String, MuxTaskRecord>>>,
     aborts: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    persist_lock: Arc<Mutex<()>>,
+    terminal_limit: usize,
 }
 
 impl MuxTaskRegistry {
     pub fn new(endpoint_path: &Path) -> Self {
+        Self::new_with_terminal_limit(endpoint_path, MAX_RETAINED_TERMINAL_TASKS)
+    }
+
+    fn new_with_terminal_limit(endpoint_path: &Path, terminal_limit: usize) -> Self {
         let tasks_file = mux_tasks_path(endpoint_path);
         let service_id = short_service_id();
         let mut tasks = HashMap::new();
@@ -314,13 +485,16 @@ impl MuxTaskRegistry {
                 }
             }
         }
+        let pruned = prune_terminal_tasks(&mut tasks, terminal_limit);
         let reg = Self {
             service_id,
             tasks_file,
             tasks: Arc::new(Mutex::new(tasks)),
             aborts: Arc::new(Mutex::new(HashMap::new())),
+            persist_lock: Arc::new(Mutex::new(())),
+            terminal_limit,
         };
-        if recovered {
+        if recovered || pruned {
             reg.persist();
         }
         reg
@@ -356,9 +530,15 @@ impl MuxTaskRegistry {
     }
 
     fn persist(&self) {
-        let Ok(map) = self.tasks.lock() else {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Ok(mut map) = self.tasks.lock() else {
             return;
         };
+        let _ = prune_terminal_tasks(&mut map, self.terminal_limit);
         let mut tasks: Vec<_> = map.values().cloned().collect();
         drop(map);
         tasks.sort_by(|a, b| {
@@ -374,8 +554,9 @@ impl MuxTaskRegistry {
         let Ok(json) = serde_json::to_string_pretty(&payload) else {
             return;
         };
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = self.tasks_file.clone().into_os_string();
-        tmp_os.push(".tmp");
+        tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
         let tmp = PathBuf::from(tmp_os);
         if std::fs::write(&tmp, json.as_bytes()).is_ok()
             && std::fs::rename(&tmp, &self.tasks_file).is_err()
@@ -385,8 +566,38 @@ impl MuxTaskRegistry {
         }
     }
 
-    /// Register an idempotent background task. Re-submitting the same transfer (and optional
-    /// request key) returns the existing task with `created == false` and does not relaunch it.
+    fn build_record(
+        &self,
+        task_id: String,
+        kind: TransferKind,
+        local_path: String,
+        remote_path: String,
+        overwrite: bool,
+        now: u64,
+    ) -> MuxTaskRecord {
+        MuxTaskRecord {
+            task_id,
+            kind,
+            local_path,
+            remote_path,
+            overwrite,
+            state: TransferState::Queued,
+            done_bytes: 0,
+            total_bytes: 0,
+            digest_hex: None,
+            error: None,
+            permission_denied: false,
+            service_id: self.service_id.clone(),
+            service_pid: std::process::id(),
+            attempts: 1,
+            created_at_unix: now,
+            updated_at_unix: now,
+        }
+    }
+
+    /// Register an idempotent background task. Re-submitting the same transfer with an explicit
+    /// non-empty request key returns the existing task with `created == false` and does not
+    /// relaunch it. Calls without a key always create a fresh task.
     pub fn register_idempotent(
         &self,
         kind: TransferKind,
@@ -396,6 +607,10 @@ impl MuxTaskRegistry {
         request_key: Option<&str>,
     ) -> (MuxTaskRecord, bool) {
         let key = request_key.map(str::trim).unwrap_or("");
+        if key.is_empty() {
+            let record = self.register_unique(kind, local_path, remote_path, overwrite);
+            return (record, true);
+        }
         let fingerprint = format!(
             "{}|{}|{}|{}|{}",
             kind.as_str(),
@@ -413,32 +628,23 @@ impl MuxTaskRegistry {
         if let Some(existing) = map.get(&task_id) {
             return (existing.clone(), false);
         }
-        let now = now_secs();
-        let record = MuxTaskRecord {
-            task_id: task_id.clone(),
+        let record = self.build_record(
+            task_id.clone(),
             kind,
             local_path,
             remote_path,
             overwrite,
-            state: TransferState::Queued,
-            done_bytes: 0,
-            total_bytes: 0,
-            digest_hex: None,
-            error: None,
-            permission_denied: false,
-            service_id: self.service_id.clone(),
-            service_pid: std::process::id(),
-            attempts: 1,
-            created_at_unix: now,
-            updated_at_unix: now,
-        };
+            now_secs(),
+        );
         map.insert(task_id, record.clone());
+        prune_terminal_tasks(&mut map, self.terminal_limit);
         drop(map);
         self.persist();
         (record, true)
     }
 
-    /// Register a fresh non-deduplicated task (used by synchronous CLI push/pull commands).
+    /// Register a fresh non-deduplicated task (used by synchronous CLI push/pull commands and
+    /// unkeyed background submissions).
     pub fn register_unique(
         &self,
         kind: TransferKind,
@@ -448,6 +654,10 @@ impl MuxTaskRegistry {
     ) -> MuxTaskRecord {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let seed = format!(
             "{}|{}|{}|{}|{}|{}|{}",
             kind.as_str(),
@@ -455,32 +665,22 @@ impl MuxTaskRegistry {
             remote_path,
             overwrite,
             std::process::id(),
-            now_secs(),
+            nanos,
             seq
         );
         let digest = blake3::hash(seed.as_bytes()).to_hex();
         let task_id = format!("tx-{}", &digest.as_str()[..16]);
-        let now = now_secs();
-        let record = MuxTaskRecord {
-            task_id: task_id.clone(),
+        let record = self.build_record(
+            task_id.clone(),
             kind,
             local_path,
             remote_path,
             overwrite,
-            state: TransferState::Queued,
-            done_bytes: 0,
-            total_bytes: 0,
-            digest_hex: None,
-            error: None,
-            permission_denied: false,
-            service_id: self.service_id.clone(),
-            service_pid: std::process::id(),
-            attempts: 1,
-            created_at_unix: now,
-            updated_at_unix: now,
-        };
+            now_secs(),
+        );
         if let Ok(mut map) = self.tasks.lock() {
             map.insert(task_id, record.clone());
+            prune_terminal_tasks(&mut map, self.terminal_limit);
         }
         self.persist();
         record
@@ -766,9 +966,19 @@ pub async fn serve_mux_daemon_with_lock(
     endpoint_path: &Path,
     client: TunnelClient,
     idle_timeout: Duration,
-    _lock: MuxDaemonLock,
+    lock: MuxDaemonLock,
 ) -> Result<(), CoreError> {
     let registry = MuxTaskRegistry::new(endpoint_path);
+    serve_mux_daemon_with_registry(endpoint_path, client, idle_timeout, lock, registry).await
+}
+
+async fn serve_mux_daemon_with_registry(
+    endpoint_path: &Path,
+    client: TunnelClient,
+    idle_timeout: Duration,
+    _lock: MuxDaemonLock,
+    registry: MuxTaskRegistry,
+) -> Result<(), CoreError> {
     let last_activity = Arc::new(AtomicU64::new(now_secs()));
     let active_requests = Arc::new(AtomicUsize::new(0));
     let shutdown_notify = Arc::new(Notify::new());

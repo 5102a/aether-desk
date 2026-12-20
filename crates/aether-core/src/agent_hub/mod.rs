@@ -1561,6 +1561,12 @@ impl AgentHubService {
                     .or_else(|| req.params.get("can_cancel"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let revoked = req
+                    .params
+                    .get("revoked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let effective_can_cancel = can_cancel && !revoked;
                 let mut updated_task = None;
                 if let Ok(mut g) = self.tasks.write() {
                     if let Some(managed) = g.get_mut(tid) {
@@ -1571,17 +1577,17 @@ impl AgentHubService {
                             .iter_mut()
                             .find(|auth| auth.peer_id.eq_ignore_ascii_case(viewer_peer))
                         {
-                            existing.can_cancel = can_cancel;
-                            existing.revoked = false;
+                            existing.can_cancel = effective_can_cancel;
+                            existing.revoked = revoked;
                             existing.granted_by = Some(caller_peer.to_string());
                             existing.granted_at_unix = now;
                         } else {
                             managed.task.authorizations.push(TaskAuthorization {
                                 peer_id: viewer_peer.to_string(),
-                                can_cancel,
+                                can_cancel: effective_can_cancel,
                                 granted_by: Some(caller_peer.to_string()),
                                 granted_at_unix: now,
-                                revoked: false,
+                                revoked,
                             });
                         }
                         managed.updated_at_unix = now;
@@ -1596,11 +1602,16 @@ impl AgentHubService {
                     ))
                     .unwrap_or_default();
                 };
+                let audit_action = if revoked {
+                    "agent_hub_task_revoke"
+                } else {
+                    "agent_hub_task_authorize"
+                };
                 self.record_audit(
                     caller_peer,
-                    "agent_hub_task_authorize",
+                    audit_action,
                     format!(
-                        "agent={agent_id} task={tid} viewer={viewer_peer} can_cancel={can_cancel}"
+                        "agent={agent_id} task={tid} viewer={viewer_peer} can_cancel={effective_can_cancel} revoked={revoked}"
                     ),
                     true,
                 );
@@ -2978,6 +2989,16 @@ mod tests {
         }
     }
 
+    fn cancel_body_for_test(task_id: &str) -> String {
+        serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("cancel-b".to_string()),
+            method: "tasks/cancel".to_string(),
+            params: serde_json::json!({ "id": task_id }),
+        })
+        .unwrap()
+    }
+
     async fn approve_v2_call(
         host_hub: &Arc<AgentHubService>,
         first: AgentRpcResponseV2,
@@ -3262,7 +3283,7 @@ mod tests {
         );
         assert!(c_cancel.jsonrpc_body.contains("not the owner"));
 
-        let audit_entries = host_audit.read_recent(200);
+        let audit_entries = host_audit.read_recent(400);
         assert!(
             audit_entries.iter().any(|e| {
                 e.action == "agent_hub_task_denied"
@@ -3277,6 +3298,35 @@ mod tests {
                 e.action == "agent_hub_task_authorize" && e.allowed && e.detail.contains(&peer_b)
             }),
             "expected audited authorization grant for peer B"
+        );
+        assert!(
+            audit_entries.iter().any(|e| {
+                e.action == "agent_hub_task_revoke"
+                    && e.allowed
+                    && e.detail.contains(&peer_b)
+                    && e.detail.contains("revoked=true")
+            }),
+            "expected audited revocation for peer B, entries: {audit_entries:?}"
+        );
+        for denied_method in ["tasks/get", "tasks/cancel", "tasks/resubscribe"] {
+            assert!(
+                audit_entries.iter().any(|e| {
+                    e.action == "agent_hub_task_denied"
+                        && !e.allowed
+                        && e.peer_id == peer_b
+                        && e.detail.contains(&format!("method={denied_method}"))
+                }),
+                "expected audited denial for revoked peer B {denied_method}, entries: {audit_entries:?}"
+            );
+        }
+        assert!(
+            audit_entries.iter().any(|e| {
+                e.action == "agent_hub_task_denied"
+                    && !e.allowed
+                    && e.peer_id == peer_c
+                    && e.detail.contains("method=tasks/authorize")
+            }),
+            "expected audited denial for non-owner revoke, entries: {audit_entries:?}"
         );
 
         // Duplicate owner submission with the same task id (e.g. UI refresh) must return the
@@ -3319,6 +3369,11 @@ mod tests {
             dup_val["result"]["status"]["state"].as_str(),
             Some("completed")
         );
+        assert_eq!(
+            dup_val["result"]["authorizations"][0]["revoked"].as_bool(),
+            Some(true),
+            "duplicate owner replay must not clear the revocation state"
+        );
 
         let launch_count = std::fs::read_to_string(&counter_path)
             .expect("launch counter file")
@@ -3326,7 +3381,7 @@ mod tests {
             .filter(|l| !l.trim().is_empty())
             .count();
         assert_eq!(launch_count, 1, "agent process must launch exactly once");
-        let dedup_audit = host_audit.read_recent(200);
+        let dedup_audit = host_audit.read_recent(400);
         assert!(
             dedup_audit
                 .iter()
