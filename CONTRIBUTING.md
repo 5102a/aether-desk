@@ -4,7 +4,7 @@ Thank you for your interest in contributing to AetherDesk!
 
 ## Prerequisites
 
-- **Rust**: `>= 1.95` (dependency MSRV; `rust-toolchain.toml` pins the toolchain to 1.100.1; install `rustfmt` and `clippy` via `rustup`).
+- **Rust**: `>= 1.95` (dependency MSRV; `rust-toolchain.toml` pins the toolchain to 1.100.1; install `rustfmt` and `clippy` via `rustup`). The 1.95 MSRV is a declared value only: CI pins 1.100.1 and does not run a 1.95 job.
 - **Python 3.11+**: used by local verification (`scripts/verify.py`), meta-gate (`scripts/meta_gate.py`), and license notice generation.
 - **Platform SDKs**:
   - **Windows**: Visual Studio 2022 Build Tools (MSVC + Windows 10/11 SDK).

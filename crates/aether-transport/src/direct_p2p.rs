@@ -273,8 +273,8 @@ impl DirectPunchPrepared {
             (remote_id, local_id)
         };
         let mut shared_token = [0u8; 16];
-        for i in 0..16 {
-            shared_token[i] = self.offer.session_token[i] ^ remote_offer.session_token[i];
+        for (i, token) in shared_token.iter_mut().enumerate() {
+            *token = self.offer.session_token[i] ^ remote_offer.session_token[i];
         }
         let mac_key = derive_punch_mac_key(&shared_token, &host_id, &client_id);
 
