@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -56,6 +58,86 @@ def _manifest(contract: dict, *, second_variant: bool = False) -> dict:
         "nonce": "runner-nonce",
         "families": families,
     }
+
+
+class _FakeOrcaClient:
+    """Offline stand-in for the Orca CLI that plays the dispatched worker."""
+
+    def __init__(self, repo_root: pathlib.Path) -> None:
+        self.repo_root = repo_root
+        self.created: list[tuple[str, str, pathlib.Path]] = []
+        self.released: list[str] = []
+        self.stopped: list[str] = []
+        self.removed: list[tuple[str, str | None]] = []
+        self.task_ids: dict[str, str] = {}
+        self._counter = 0
+
+    def create_worktree(self, *, name: str, branch: str) -> dict[str, str]:
+        path = pathlib.Path(tempfile.mkdtemp(prefix="fake-orca-worktree-"))
+        shutil.copytree(
+            self.repo_root,
+            path,
+            dirs_exist_ok=True,
+            ignore=run_blind_baseline.COPY_IGNORE,
+        )
+        self.created.append((name, branch, path))
+        return {"path": str(path), "branch": branch, "head": "0" * 40, "id": "fake"}
+
+    def start_worker(
+        self, *, worktree_path: str, spec_path: str, title: str
+    ) -> dict[str, str]:
+        self._counter += 1
+        dispatch_id = f"ctx_fake{self._counter:04d}"
+        task_id = f"task_fake{self._counter:04d}"
+        self.task_ids[dispatch_id] = task_id
+        spec = pathlib.Path(spec_path).read_text(encoding="utf-8")
+        match = re.search(r"VARIANT-[A-Za-z0-9_-]+", spec)
+        if match is None:
+            raise AssertionError("sealed spec file did not carry the requirement")
+        artifact = pathlib.Path(worktree_path) / "target" / "out.txt"
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text(match.group(0), encoding="utf-8")
+        return {"dispatch_id": dispatch_id, "task_id": task_id, "state": "ready"}
+
+    def wait_for_worker(self, *, dispatch_id: str, timeout_seconds: int) -> dict:
+        payload = {
+            "dispatchId": dispatch_id,
+            "taskId": self.task_ids[dispatch_id],
+            "state": "succeeded",
+            "stage": "settled",
+            "liveness": "live",
+            "settings": {
+                "configured": {"model": "deepseek-v4.1-flash", "effort": "high"},
+                "runtime": {
+                    "model": "deepseek-v4.1-flash",
+                    "effort": "high",
+                    "source": "admitted",
+                },
+            },
+        }
+        return {
+            "state": "succeeded",
+            "stage": "settled",
+            "payload": payload,
+            "duration_seconds": 1.5,
+            "timed_out": False,
+            "fenced": False,
+            "fence_reason": None,
+            "human_wait": False,
+        }
+
+    def stop_worker(self, dispatch_id: str) -> None:
+        self.stopped.append(dispatch_id)
+
+    def release_worker(self, dispatch_id: str) -> None:
+        self.released.append(dispatch_id)
+
+    def remove_worktree(
+        self, *, worktree_path: str, branch: str | None, repo_root: pathlib.Path
+    ) -> list[str]:
+        shutil.rmtree(worktree_path, ignore_errors=True)
+        self.removed.append((str(worktree_path), branch))
+        return []
 
 
 class RunBlindBaselineTests(unittest.TestCase):
@@ -308,6 +390,28 @@ class RunBlindBaselineTests(unittest.TestCase):
             self.assertEqual(report["tasks"][0]["independent_decision"], "fail")
             self.assertFalse(report["tasks"][0]["evaluation"]["passed"])
 
+    def test_setup_mutation_preserves_crlf_line_endings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = pathlib.Path(temp_dir)
+            target = workspace / "sample.txt"
+            original = b"alpha\r\nbeta\r\n"
+            target.write_bytes(original)
+            task = {
+                "setup_mutation": [
+                    {"path": "sample.txt", "old": "alpha\r\nbeta", "replace": "alpha\r\ngamma"}
+                ]
+            }
+            run_blind_baseline._apply_setup_mutation(workspace, task)
+            self.assertEqual(target.read_bytes(), b"alpha\r\ngamma\r\n")
+
+    def test_snapshot_files_ignores_line_ending_style(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            (root / "lf.txt").write_bytes(b"one\ntwo\n")
+            (root / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+            snapshot = run_blind_baseline._snapshot_files(root)
+            self.assertEqual(snapshot["lf.txt"], snapshot["crlf.txt"])
+
     def test_report_is_redacted_and_fail_closed_on_all_policy_failures(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = pathlib.Path(temp_dir)
@@ -379,6 +483,135 @@ class RunBlindBaselineTests(unittest.TestCase):
             )
             self.assertNotIn("TAMPERED_BY_SETUP", log_text)
             self.assertIn("Raw child output intentionally omitted", log_text)
+
+
+    def test_orca_dispatch_mode_binds_trusted_receipt_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = pathlib.Path(temp_dir)
+            manifest_path = self._write_manifest(temp)
+            output_dir = temp / "out"
+            client = _FakeOrcaClient(ROOT)
+            report = run_blind_baseline.run_baseline(
+                manifest_path=manifest_path,
+                contract_path=CONTRACT_PATH,
+                round_id="orca-round",
+                families=["sdk-migration-and-docs"],
+                seed=None,
+                output_dir=output_dir,
+                max_executor_seconds=30,
+                execution_mode=run_blind_baseline.ORCA_EXECUTION_MODE,
+                orca_client=client,
+            )
+            task = report["tasks"][0]
+            self.assertEqual(task["independent_decision"], "pass")
+            self.assertTrue(task["evaluation"]["passed"])
+            self.assertEqual(task["evaluation"]["telemetry_status"], "trusted_match")
+            self.assertEqual(report["model"]["execution_path"], "orca-orchestration-dispatch")
+            self.assertEqual(report["model"]["runtime"]["source"], "orca-worker-show-runtime")
+            self.assertEqual(report["metrics"]["trusted_telemetry_match_rate"], 1.0)
+            self.assertEqual(report["metrics"]["unverified_tasks"], 0)
+            self.assertEqual(report["metrics"]["model_effort_receipt_match_rate"], 1.0)
+            self.assertFalse(report["formal_round_complete"])
+            self.assertEqual(
+                task["local_codex_runtime"]["status"], "not_applicable_orca_dispatch"
+            )
+            receipt = output_dir / task["orchestration_dispatch"]["receipt_path"]
+            self.assertTrue(receipt.is_file())
+            self.assertEqual(client.released, [task["executor"]["dispatch_id"]])
+            self.assertEqual(len(client.removed), 1)
+            self.assertFalse(pathlib.Path(client.removed[0][0]).exists())
+            self.assertNotIn("VARIANT-", json.dumps(report, ensure_ascii=False))
+
+    def test_orca_mode_refuses_external_receipts_and_executor_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = pathlib.Path(temp_dir)
+            manifest_path = self._write_manifest(temp)
+            client = _FakeOrcaClient(ROOT)
+            with self.assertRaises(run_blind_baseline.BaselineError):
+                run_blind_baseline.run_baseline(
+                    manifest_path=manifest_path,
+                    contract_path=CONTRACT_PATH,
+                    round_id="orca-round",
+                    families=["sdk-migration-and-docs"],
+                    seed=None,
+                    output_dir=temp / "out",
+                    max_executor_seconds=30,
+                    execution_mode=run_blind_baseline.ORCA_EXECUTION_MODE,
+                    orca_client=client,
+                    orchestration_sources=["ctx_external"],
+                )
+            manifest = _manifest(self.contract)
+            family = next(
+                f for f in self.contract["families"] if f["id"] == "sdk-migration-and-docs"
+            )
+            manifest["families"][family["id"]]["variants"][0]["executor_command"] = [
+                sys.executable,
+                "-c",
+                "pass",
+            ]
+            override_manifest = temp / "override-manifest.json"
+            override_manifest.write_text(
+                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+            )
+            with self.assertRaises(run_blind_baseline.BaselineError):
+                run_blind_baseline.run_baseline(
+                    manifest_path=override_manifest,
+                    contract_path=CONTRACT_PATH,
+                    round_id="orca-round",
+                    families=["sdk-migration-and-docs"],
+                    seed=None,
+                    output_dir=temp / "out2",
+                    max_executor_seconds=30,
+                    execution_mode=run_blind_baseline.ORCA_EXECUTION_MODE,
+                    orca_client=client,
+                )
+            self.assertEqual(client.created, [])
+
+    def test_formal_round_completeness_and_placeholder_detection(self) -> None:
+        contract = self.contract
+        families = [family["id"] for family in contract["families"]]
+        tasks = [
+            {
+                "id": f"task-{index}",
+                "family_id": family["id"],
+                "category": family["category"],
+                "requirement": "Do the sealed work.",
+                "verification_commands": [["python", "-B", "-c", "assert True"]],
+            }
+            for index, family in enumerate(contract["families"])
+        ]
+        results = [{} for _ in tasks]
+        self.assertTrue(
+            run_blind_baseline._formal_round_complete(
+                contract=contract,
+                tasks=tasks,
+                results=results,
+                selected=set(families),
+            )
+        )
+        self.assertFalse(
+            run_blind_baseline._formal_round_complete(
+                contract=contract,
+                tasks=tasks,
+                results=results[:-1],
+                selected=set(families),
+            )
+        )
+        self.assertFalse(
+            run_blind_baseline._formal_round_complete(
+                contract=contract,
+                tasks=tasks,
+                results=results,
+                selected=set(families[:-1]),
+            )
+        )
+        placeholder = dict(tasks[0])
+        placeholder["requirement"] = "Reserved placeholder variant; not executed."
+        self.assertTrue(run_blind_baseline._is_placeholder_task(placeholder))
+        noop = dict(tasks[0])
+        noop["verification_commands"] = [["python", "-B", "-c", "raise SystemExit(0)"]]
+        self.assertTrue(run_blind_baseline._is_placeholder_task(noop))
+        self.assertFalse(run_blind_baseline._is_placeholder_task(tasks[0]))
 
 
 if __name__ == "__main__":
