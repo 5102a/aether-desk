@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "consumers": [
+    {
+      "id": "spatial-workbench",
+      "repository": "5102a/spatial-workbench",
+      "verifiedAgainst": {
+        "checkedOn": "2026-12-20",
+        "consumerFiles": [
+          "tools/check_contract_matrix.py",
+          ".github/scripts/contract-external-blockers.json"
+        ],
+        "note": "Read-only snapshot of Spatial Workbench M1 frozen constants and H1 SDK 0.8.4 static directory pin; aether-desk does not modify the downstream repository."
+      },
+      "frozenConstants": [
+        {
+          "id": "contract.a2a.baselineVersion",
+          "consumerSymbol": "A2A_BASELINE",
+          "value": "0.3.0",
+          "sources": [
+            {
+              "path": "crates/aether-core/src/agent_hub/a2a.rs",
+              "needle": "pub const A2A_PROTOCOL_VERSION: &str = \"0.3.0\";"
+            }
+          ]
+        },
+        {
+          "id": "contract.tunnel.alpn",
+          "consumerSymbol": "TUNNEL_ALPN",
+          "value": "aether-tunnel/1",
+          "sources": [
+            {
+              "path": "crates/aether-protocol/src/lib.rs",
+              "needle": "pub const ALPN_AETHER_TUNNEL_V1: &[u8] = b\"aether-tunnel/1\";"
+            }
+          ],
+          "snapshotPath": [
+            "protocol",
+            "alpn",
+            "ALPN_AETHER_TUNNEL_V1"
+          ]
+        },
+        {
+          "id": "contract.gateway.loopback",
+          "consumerSymbol": "GATEWAY_ADDRESS",
+          "value": "127.0.0.1:17860",
+          "sources": [
+            {
+              "path": "crates/aether-core/src/agent_hub/gateway.rs",
+              "needle": "TcpListener::bind((\"127.0.0.1\", preferred_port))"
+            },
+            {
+              "path": "crates/aether-core/src/app_config.rs",
+              "needle": "local_http_port: 17860,"
+            },
+            {
+              "path": "packages/contracts/src/config.ts",
+              "needle": "local_http_port: z.number().int().min(0).max(65535).default(17860),"
+            }
+          ]
+        }
+      ],
+      "sdkPin": {
+        "version": "0.8.4",
+        "coordinate": "com.aetherdesk:aether-client-sdk:0.8.4",
+        "sourceCommit": "d08e1fda633a8ad3d09674634bfd5a9e56290613",
+        "mavenDir": "sdk/android/maven/com/aetherdesk/aether-client-sdk/0.8.4",
+        "sha256sumsFile": "sdk/android/maven/com/aetherdesk/aether-client-sdk/0.8.4/SHA256SUMS.txt",
+        "artifacts": [
+          {
+            "file": "aether-client-sdk-0.8.4.aar",
+            "bytes": 9019170,
+            "sha256": "b1ea910625662f50da6220f95f5456b9e446b0f370678c5e1f5232f2183dfce9",
+            "hashMode": "raw",
+            "sha256sumsBasis": "raw"
+          },
+          {
+            "file": "aether-client-sdk-0.8.4.pom",
+            "bytes": 1786,
+            "sha256": "636f44cf0f1c6fe67c6948f28b3e2393d198fba44bf195867c8f8d1ea3d658f3",
+            "hashMode": "lf",
+            "sha256sumsBasis": "crlf"
+          },
+          {
+            "file": "aether-client-sdk-0.8.4.module",
+            "bytes": 4747,
+            "sha256": "dee70132c1565ae9fd1fa8647a15424311b3b1b3b1e684dc392a6efd2102fc5e",
+            "hashMode": "lf",
+            "sha256sumsBasis": "lf"
+          },
+          {
+            "file": "aether-client-sdk-0.8.4-sources.jar",
+            "bytes": 47537,
+            "sha256": "9f76e7d16ace15fe42f1fa7fa38053f0880d2677d6b4ed548caea8ee58396d71",
+            "hashMode": "raw",
+            "sha256sumsBasis": "raw"
+          }
+        ],
+        "note": "Spatial H1 pins AAR raw SHA-256 b1ea9106... (9,019,170 bytes, aether-desk PR #68 d08e1fd) and the committed-blob LF SHA-256 636f44cf... for the POM. Repo SHA256SUMS.txt records the POM's CRLF checkout hash 28567220... for the same LF content. The 0.8.4 directory is frozen and must not be overwritten with 0.8.5 artifacts."
+      }
+    }
+  ]
+}

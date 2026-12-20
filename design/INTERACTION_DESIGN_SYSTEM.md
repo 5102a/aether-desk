@@ -57,7 +57,7 @@
 | `mobilePrimaryCtaHeightPx` | 48px | 移动主 CTA |
 | `mobileFloatingTabHeightPx` | 56px | 移动底部浮动 Tab |
 
-**已知冲突**：`design/DESIGN.md` 第 100、121 行仍写 `16:10`，且与 OpenDesign 镜像有严格同步校验；本规范不改旧文件，当前实现与接入检查以可执行 Token `16 / 9.5` 为准，后续由设计真源维护者在同步更新时消除文案漂移。
+**历史冲突（已解决）**：`design/DESIGN.md` 第 100、121 行曾写 `16:10`；现已与可执行 Token `16 / 9.5` 及 OpenDesign 镜像同步为 `16 / 9.5`，并由 `node scripts/verify-ux-docs.mjs` 硬失败防止再次回退。
 
 ### 2.5 动效
 
@@ -217,11 +217,11 @@ PC Inspector 固定 Tab 为 `overrides / telemetry / agent`；移动端主导航
 | P0 | 覆写写入入口不统一，活动会话失败回滚语义需统一 | `Modals.applyControlCenterOverride` vs `SettingsView`/`DeviceInspector`；RN `MobileSheets` | 按第 5.3 节统一“仅本次/记住设备 + 失败回滚” |
 | P0 | RN `tools` 为预览占位 | `apps/mobile-rn/src/components/MobileSheets.tsx` 文案“功能预览，暂不执行远程操作” | 保留显式“预览/未实现”标签，直至真实能力接通 |
 | P1 | Android/iOS/egui 一级入口与 Web/RN 数量不同 | 3 / 3 / 5 vs 4 / 4 | 以业务域覆盖验收；平台适配写入各自导航规格 |
-| P1 | `DESIGN.md` 写 `16:10`，实现为 `16 / 9.5` | `design/DESIGN.md` 第 100/121 行 vs `LAYOUT_TOKENS` | 在同步更新旧设计镜像后修正，不单侧漂移 |
+| P1（已解决） | `DESIGN.md` 曾写 `16:10`，实现为 `16 / 9.5` | `design/DESIGN.md` 第 100/121 行 vs `LAYOUT_TOKENS` | 已同步 `design/DESIGN.md`、OpenDesign 镜像与 `contracts/design-system.lock.json`；`verify-ux-docs` 改为硬失败 |
 | P1 | `CROSS_PLATFORM_SDK.md` / `pico-spatial-sdk-contract.md` 写 `0.5.1` | 旧文档 vs 源码 `0.8.4` | 以本文与源码为准；旧文档待单独修订 |
 | P2 | Apple visionOS 尚无当前 Package 平台与 XCFramework slice | `sdk/apple/AetherClientSDK/Package.swift` 仅 iOS/macOS | 标注未来适配，不列入已支持清单 |
 | P2 | 真机、签名、远控链路、Pico Surface、实 Agent 执行未在本任务验证 | 本任务只读文档/静态校验 | 进入集成验收阶段逐项补实测与制品摘要 |
 
 ## 10. 无刷新的离线验证与维护
 
-运行 `node scripts/verify-ux-docs.mjs` 可离线核对三份文档对可执行 Token、导航入口、版本号、关键组件、状态映射与接入边界的覆盖；它还会以 `WARN` 形式报告旧 `DESIGN.md` 的 `16:10` 与旧 SDK 文档的 `0.5.1`，不修改旧真源。运行 `node packages/tokens/scripts/verify-tokens.mjs` 保持既有 Token/OpenDesign 镜像同步检查。
+运行 `node scripts/verify-ux-docs.mjs` 可离线核对三份文档对可执行 Token、导航入口、版本号、关键组件、状态映射与接入边界的覆盖；`DESIGN.md` 若回退为 `16:10`（而可执行 Token 为 `16 / 9.5`）或与 OpenDesign 镜像漂移会直接 `FAIL`，旧 SDK 文档的 `0.5.1` 仍以 `WARN` 报告。运行 `node packages/tokens/scripts/verify-tokens.mjs` 保持既有 Token/OpenDesign 镜像同步检查。
