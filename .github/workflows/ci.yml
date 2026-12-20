@@ -100,6 +100,8 @@ jobs:
           set -euo pipefail
           python3 -I -B scripts/verify_sdk_contracts.py --check
           python3 -I -B scripts/verify_design_system_contracts.py --check
+          python3 -I -B scripts/verify_sdk_compat.py --check
+          python3 -I -B scripts/verify_downstream_contracts.py --check
           python3 -I -B -m unittest discover -s scripts/tests -p "test_*contracts.py" -v
 
       - name: Detect changed domains for fast-gate

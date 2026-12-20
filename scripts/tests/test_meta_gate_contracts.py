@@ -19,9 +19,13 @@ class MetaGateContractTests(unittest.TestCase):
         is_gov = mod["is_governance_path"]
         self.assertTrue(is_gov("scripts/verify_sdk_contracts.py"))
         self.assertTrue(is_gov("scripts/verify_design_system_contracts.py"))
+        self.assertTrue(is_gov("scripts/verify_sdk_compat.py"))
+        self.assertTrue(is_gov("scripts/verify_downstream_contracts.py"))
         # Snapshots must stay updatable alongside product API/token changes.
         self.assertFalse(is_gov("contracts/sdk-contract-snapshot.json"))
         self.assertFalse(is_gov("contracts/design-system.lock.json"))
+        self.assertFalse(is_gov("contracts/sdk-compat-baseline.json"))
+        self.assertFalse(is_gov("contracts/downstream-consumers.json"))
 
     def test_test_file_matchers(self) -> None:
         mod = runpy.run_path(str(META_GATE))
