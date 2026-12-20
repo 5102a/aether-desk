@@ -247,7 +247,7 @@ fun SettingsScreen(
                         state.updatePrefs { it.copy(deviceName = deviceNameDraft.trim().ifEmpty { "Android 手机" }) }
                     }
                     SecondaryGlassButton("复制共享链接", PhIcon.LINK, modifier = Modifier.weight(1f)) {
-                        val uri = state.core.buildShareUri(prefs.defaultRelayUrl, prefs.defaultRelayToken, true)
+                        val uri = state.core.buildShareUri(prefs.defaultRelayUrl, prefs.defaultRelayToken, false)
                         state.copyToClipboard("共享连接 URL", uri)
                     }
                 }

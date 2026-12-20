@@ -20,7 +20,7 @@
         android:label="AetherDesk"
         android:supportsRtl="true"
         android:theme="@style/Theme.AetherDesk"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false">
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"

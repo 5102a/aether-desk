@@ -213,7 +213,7 @@ fun QrShareDialog(
     onDismiss: () -> Unit,
 ) {
     val c = LocalAetherColors.current
-    var includeToken by remember { mutableStateOf(true) }
+    var includeToken by remember { mutableStateOf(false) }
     val shareUri = remember(includeToken, state.prefs.deviceName, state.prefs.defaultRelayUrl, state.prefs.defaultRelayToken) {
         state.core.buildShareUri(
             relayUrl = state.prefs.defaultRelayUrl,
