@@ -156,7 +156,7 @@
 | P0 | 会话内覆写与设置态覆写路径分离，可能与“记住设备”语义不一致 | `Modals.tsx::applyControlCenterOverride` 调 `updateSessionOverrides` 后写 store；`SettingsView`/`DeviceInspector` 直接 `updateHostViewerOverrides` | 明确“仅当前会话/记住该设备”，统一失败回滚与持久化触发点 |
 | P0 | RN `tools` 中诊断仅为预览占位 | `MobileSheets.tsx` 显示“诊断导出预览，未生成文件” | 保留显式未实现标识，或接入真实导出 |
 | P1 | Android/iOS/egui 一级入口与 RN/Web 4 入口不一致 | 3 Tab / 5 入口见第 2.2 节 | 产品确认目标 IA；在未统一前采用业务域映射与交叉链接测试 |
-| P1 | DESIGN 文案 `16:10` 与可执行令牌 `16 / 9.5` 冲突 | `design/DESIGN.md` 第 4.2/5 节 vs `packages/tokens/src/index.ts` | 以 `16 / 9.5` 为当前实现基线，后续单独修正旧设计文档并同步 OpenDesign 镜像 |
+| P1（已解决） | DESIGN 文案曾写 `16:10`，与可执行令牌 `16 / 9.5` 冲突 | `design/DESIGN.md` 第 4.2/5 节 vs `packages/tokens/src/index.ts` | 已统一为 `16 / 9.5` 并同步 OpenDesign 镜像；`verify-ux-docs` 硬失败防回退 |
 | P1 | 旧 SDK 文档写 `0.5.1`，现源码 `0.8.4` | `docs/CROSS_PLATFORM_SDK.md`、`docs/pico-spatial-sdk-contract.md` vs `apps/android/aether-client-sdk/build.gradle.kts` | 以 `0.8.4` 写新契约；旧文档另开清理任务 |
 | P2 | 移动端高级工具在 RN/Android/iOS 的落地程度不同 | RN BottomSheet 入口、Android/iOS Workspace 子页 | 统一入口心智与“可用/未实现”状态标识 |
 

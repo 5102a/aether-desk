@@ -82,6 +82,59 @@ python -B harness/ci_metrics.py --window 30 --no-proxy --workers 4 --timeout 30 
 - CI→release/SDK canary lead time：`7` 个样本，P50 `1236` 秒、P95 `3037` 秒；其中 `release.yml` 1 个样本，`auto-release.yml` 6 个样本，`sdk-release.yml` 当前窗口无可配对样本。
 - PR merge→canary lead time：`11` 个样本，P50 `40` 秒、P95 `3144` 秒；`sdk-release.yml` 2 个（P50 30 秒）、`release.yml` 3 个（P50 96 秒）、`auto-release.yml` 6 个（P50 34 秒，P95 3144 秒）。
 
+### 3.1 2026-12-20 真实复采账本（KR 3.4 收口）
+
+执行环境：Windows worktree（分支 `ci/perf-nightly-ci-ledger`），`gh` 已登录，`--no-proxy` 仅作用于子进程。
+
+```powershell
+python -B harness/ci_metrics.py --window 30 --no-proxy --workers 4 --timeout 30 --json-out artifacts/ci-metrics-live-20261220.json > artifacts/ci-metrics-live-20261220.stdout.log
+```
+
+- 退出码：`0`
+- `status`：`ok`；`blocked`：`null`；`warnings`：`[]`
+- `generated_at`：`2026-12-20T04:33:55Z`；窗口 30 天，cutoff `2026-11-20T04:28:29Z`
+- 样本：workflow run/attempt 记录 `294` 条，唯一 run ID `279` 个，job 记录 `2126` 条；唯一 run 分工作流 `ci.yml=229`、`sdk-release.yml=4`、`release.yml=7`、`auto-release.yml=39`；全部 attempt 分工作流 `ci.yml=239`、`sdk-release.yml=4`、`release.yml=8`、`auto-release.yml=43`
+- 采集回执：`341` 条 API receipts / `341` 个 endpoints；输出 JSON 未包含 email/author/token 等凭据字段
+- 制品：仓库内忽略快照 `artifacts/ci-metrics-live-20261220.json`（`artifacts/` 不入库）；仓库外归档 `C:/Users/lc5102a/.orca/bots/ad/evidence/okr-g4b-ci-metrics-20261220.json`（SHA-256 `b5737e71882f5c33ffed9a99653108c56d3b01e8747ba298087a49c68e7e1abd`，同目录保留 stdout 日志）
+- 2026-12-20 失败的发版事务 `Auto Release on Main` run `50568352908`（`workflow_run`，`2026-12-20T02:05:06Z`–`02:14:03Z`，conclusion `failure`，失败 job 为 `Auto-Publish App Release (v0.8.5) / source`）位于本窗口内：只读 `gh api` 核对 `created>=2026-11-20T04:28:29Z` 的 `auto-release.yml` 共 `39` 个 run 且包含 `50568352908`，已计入下表 `auto-release.yml` 的 unique run `39` / failure `8`。按本工具口径，lead-time 只纳入成功的 release/SDK canary run，因此该失败 run 体现为结果率与失败率，不进入 lead-time 样本。
+
+本窗口观测（单位：秒；比例基于唯一 run 最终结果）：
+
+| Workflow | 唯一 run 样本（attempt） | 时长 P50 | 时长 P95 | 排队 P50 | 排队 P95 | success / failure / cancelled / skipped / other | 重跑数 | failed→success |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| `ci.yml` | 229（239） | 373 | 903 | 0 | 0 | 199 / 14 / 15 / 0 / 1（success/failure/cancelled 86.90% / 6.11% / 6.55%） | 8 | 8 |
+| `sdk-release.yml` | 4（4） | 1504 | 2185 | 0 | 0 | 2 / 2 / 0 / 0 / 0（50% / 50% / 0%） | 0 | 0 |
+| `release.yml` | 7（8） | 531 | 1097 | 0 | 970 | 4 / 1 / 2 / 0 / 0（57.14% / 14.29% / 28.57%） | 1 | 1 |
+| `auto-release.yml` | 39（43） | 297 | 2541 | 0 | 2060 | 20 / 8 / 4 / 7 / 0（51.28% / 20.51% / 10.26%） | 3 | 3 |
+
+`ci.yml` 的 `other=1` 为快照时仍在进行中的 run `50580714374`，不纳入 success/failure/cancelled 比例分子，但计入唯一 run 分母 `229`。
+
+`ci.yml` 关键 job（样本 / 时长样本 / 时长 P50 / P95，秒）：
+
+| Job | 样本（时长样本） | P50 | P95 | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| Fast Gate | 229（229） | 80 | 229 | failure 15，cancelled 4 |
+| Build & Test (Linux x86_64) | 229（228） | 186 | 378 | failure 2，cancelled 7，other 1 |
+| Build & Test (Windows x86_64) | 229（228） | 270 | 836 | failure 2，cancelled 15，other 1 |
+| Build & Test (macOS Apple Silicon) | 229（228） | 192 | 569 | failure 2，cancelled 15，other 1 |
+| Build & Verify Android APK | 229（229） | 260 | 334 | cancelled 4 |
+| iOS device build | 229（229） | 309 | 540 | cancelled 11 |
+| CI Complete | 98（95） | 3 | 6 | success 76，failure 19，skipped 3 |
+
+Job 名称沿用 §3 简写，与 API/JSON 实际 job 名称的映射见 `metrics.jobs["ci.yml"]`；P50/P95 仅基于时长样本数（缺少 `started_at`/`completed_at` 的记录不计入分位数）。
+
+其他关键结果：
+
+- 时长与排队：上表四工作流均在窗口内；`ci.yml` 排队 P95 `0` 秒，`release.yml` 排队 P95 `970` 秒，`auto-release.yml` 排队 P95 `2060` 秒（长排队集中于 release/canary 触发的排队）。
+- flake 代理（run 级 failed→success 重跑去重，不等同单测级 flaky）：`ci.yml` `8/229 = 3.49%`、`auto-release.yml` `3/39 = 7.69%`、`release.yml` `1/7 = 14.29%`、`sdk-release.yml` `0/4`；窗口内有 2 个 run 的 `run_attempt=3`（`50497226463`、`50122842699`，均 attempt 1/2 failure → attempt 3 success），其余 6 个重跑 run 最大 attempt 为 2，flake 代理 `8/229` 不受影响。
+- `sdk-release.yml` 的 `Build Apple Unified Swift SDK`：3 个时长样本，P50 `1693` 秒、P95 `2141` 秒。
+- `release.yml` 的 `Build Installer (windows-x86_64)`：4 个时长样本，P50 `1019` 秒、P95 `1051` 秒。
+- `cache_hit`：`status=unavailable`、`value=null`，原因 API 不暴露缓存命中率；未以 0%/100% 代替。
+- CI→release/SDK canary lead time：`21` 个样本，P50 `2` 秒、P95 `2063` 秒；`release.yml` 1 个（`1236` 秒）、`auto-release.yml` 20 个（P50 `2` 秒、P95 `2063` 秒）、`sdk-release.yml` 当前窗口无可配对样本。
+- PR merge→canary lead time：`25` 个样本，P50 `27` 秒、P95 `3059` 秒；`sdk-release.yml` 2 个（P50 `30` 秒）、`release.yml` 3 个（P50 `96` 秒）、`auto-release.yml` 20 个（P50 `25` 秒、P95 `3059` 秒）。
+- 对照 §4 冻结目标（2026-12-19 基线）：本窗口 `ci.yml` 时长 P50 `373s <= 390s`，但 P95 `903s > 850s`、failure rate `6.11% > 5.0%`、Fast Gate P95 `229s > 220s`、Linux `378s > 350s`、Windows `836s > 800s`、macOS `569s > 560s`、Android APK `334s > 330s`、iOS `540s <= 700s`；CI→canary P95 `2063s <= 3000s`、merge→canary P95 `3059s <= 3100s`。§4 的基线数值保持 2026-12-19 冻结口径不变，上述对照仅为本 30 天窗口观测。
+- `perf-nightly` 定时 run 卡在 `queued` 的根因、处置与已知限制见 [`docs/PERF_HARNESS.md`](PERF_HARNESS.md) §9。
+
 ## 4. 冻结的 KR 3.4 正式数值目标（2026-12-19）
 
 正式目标以 `harness/suites/okr-kr-targets-v1.json` 为机器可读真源，基线为上节 30 天只读快照（`ci.yml` 177 个唯一 run）。目标窗口为 30 天、每个 workflow 至少 20 个唯一 run；样本不足时只观察、不宣称达标。
@@ -119,7 +172,7 @@ python -B harness/ci_metrics.py --window 30 --no-proxy --workers 4 --timeout 30 
 - 重跑/flaky 是 run 级代理，可能包含代码修复后重跑、基础设施问题或人工取消后的成功重跑，不能替代测试级的 flaky 归因。
 - merge→canary 查询最多 50 个唯一 SHA；无合并 PR（例如直接推送）或 API 受限的提交不会产生配对样本，也不能被当成 0 秒 lead time。
 - lead time 使用同一仓库运行记录与时间戳计算，未验证发布制品签名、真机安装、应用商店审核或对外发布结果；这些不属于本只读采集器的已验证范围。
-- `artifacts/` 下的真实 JSON 是本地采集快照，包含运行元数据与 receipts，但已通过 `.gitignore` 排除，不作为跟踪文件提交；当前未发现需写入仓库的敏感字段。
+- `artifacts/` 下的真实 JSON 是本地采集快照，包含运行元数据与 receipts，但已通过 `.gitignore` 排除，不作为跟踪文件提交；当前未发现需写入仓库的敏感字段。2026-12-20 快照另归档于仓库外 `C:/Users/lc5102a/.orca/bots/ad/evidence/okr-g4b-ci-metrics-20261220.json` 供独立复核。
 - KR 3.4 正式数值目标已于 2026-12-19 冻结于 `harness/suites/okr-kr-targets-v1.json`；后续周期按同一测量命令与 30 天窗口重跑并对比 P50/P95、失败率、重跑率和 lead time，不能用单次偶发样本替代窗口结论。
 
 ## 6. 确定性测试

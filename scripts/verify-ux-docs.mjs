@@ -4,7 +4,7 @@
  *
  * Checks documented facts against executable source tokens, navigation specs,
  * contract schemas and SDK versions. It is intentionally read-only and reports
- * legacy document drift as WARN without editing synchronized design mirrors.
+ * legacy SDK document drift as WARN; DESIGN.md/token drift and OpenDesign mirror mismatch fail hard.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -72,8 +72,9 @@ for (const id of ["P0-01", "P0-02", "P0-04", "P0-06", "P1-03", "P1-06", "P2-01",
   requireContains(userPaths, id, "docs/USER_PATHS.md");
 }
 // AD-02 baseline docs (USER_PATHS.md, INTERACTION_DESIGN_SYSTEM.md) are SHA-256 pinned in
-// scripts/e2e/external-references.json against merged commit 9d420a00; they record the 0.8.4
-// baseline audit. Current source manifests & SDK_CONTRACT_SUMMARY.md must match CURRENT_SDK_VERSION.
+// scripts/e2e/external-references.json against merged commit 4b75991 (re-pinned 2026-12-20);
+// they record the 0.8.4 baseline audit. Current source manifests & SDK_CONTRACT_SUMMARY.md must
+// match CURRENT_SDK_VERSION.
 const CURRENT_SDK_VERSION = "0.8.5";
 const FROZEN_AD02_BASELINE_VERSION = "0.8.4";
 
@@ -532,13 +533,28 @@ if (!sdkSummary.includes("CRLF") || !sdkSummary.includes("backupRelayTokens")) {
   errors.push("SDK summary missing positional multi-relay contract details");
 }
 
-// ── Known legacy drift: report as WARN, never edit mirrors ────────────────
-const legacyDesign = requireFile("design/DESIGN.md") ?? "";
-if (/16:10/.test(legacyDesign) && previewAspect === "16 / 9.5") {
-  warnings.push(
-    "WARN: design/DESIGN.md still says 16:10 while executable LAYOUT_TOKENS.previewAspectRatio is 16 / 9.5; mirrored design docs were not modified.",
-  );
+// ── Preview aspect ratio and design mirror must match executable tokens ───
+const designDoc = requireFile("design/DESIGN.md") ?? "";
+const designMirror =
+  requireFile("design/opendesign/aetherdesk-fusion-spatial-bento/DESIGN.md") ?? "";
+if (previewAspect === "16 / 9.5") {
+  if (/16:10/.test(designDoc)) {
+    errors.push(
+      "design/DESIGN.md still says 16:10 while executable LAYOUT_TOKENS.previewAspectRatio is 16 / 9.5",
+    );
+  }
+  if (!designDoc.includes("16 / 9.5")) {
+    errors.push(
+      "design/DESIGN.md must document executable LAYOUT_TOKENS.previewAspectRatio 16 / 9.5",
+    );
+  }
+  if (designMirror !== designDoc) {
+    errors.push(
+      "design/DESIGN.md and design/opendesign/aetherdesk-fusion-spatial-bento/DESIGN.md have drifted apart",
+    );
+  }
 }
+// ── Known legacy SDK doc drift: report as WARN, never edit legacy docs ────
 for (const legacyDoc of ["docs/CROSS_PLATFORM_SDK.md", "docs/pico-spatial-sdk-contract.md"]) {
   const text = requireFile(legacyDoc);
   if (text && /0\.5\.1/.test(text) && rootPackage.version === CURRENT_SDK_VERSION) {
@@ -557,5 +573,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `PASS [verify-ux-docs] User paths, interaction design system and SDK contract summary match current source tokens, navigation, contracts and ${CURRENT_SDK_VERSION} SDK versions.`,
+  `PASS [verify-ux-docs] User paths, interaction design system and SDK contract summary match current source tokens, navigation, contracts, ${CURRENT_SDK_VERSION} SDK versions and previewAspectRatio ${previewAspect}.`,
 );

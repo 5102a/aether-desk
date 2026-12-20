@@ -252,6 +252,32 @@ class WorkflowSupplyChainRegression(unittest.TestCase):
         self.assertNotRegex(runs[0], r"(?m)^\s+(?:if|continue-on-error):")
 
 
+class PerfWorkflowRegression(unittest.TestCase):
+    def test_scheduled_perf_workflow_never_waits_on_unprovisioned_runner(self):
+        nightly = (ROOT / ".github/workflows/perf-nightly.yml").read_text(encoding="utf-8")
+        self.assertRegex(nightly, r"(?m)^  schedule:\n")
+        jobs = nightly.split("\njobs:\n", 1)[1]
+        self.assertIn("runs-on: ubuntu-24.04", jobs)
+        self.assertNotIn("self-hosted", jobs)
+        self.assertNotIn("aether-perf-hardware", jobs)
+        self.assertIn("python3 -I scripts/verify.py --static-only", jobs)
+        self.assertIn("--validate-only", jobs)
+        self.assertIn("node --test scripts/tests/perf-harness.test.mjs", jobs)
+
+    def test_hardware_benchmark_is_manual_only_and_never_fake_passes(self):
+        workflow = (ROOT / ".github/workflows/perf-hardware.yml").read_text(encoding="utf-8")
+        triggers, jobs = workflow.split("\njobs:\n", 1)
+        self.assertRegex(triggers, r"(?m)^  workflow_dispatch:\n")
+        for forbidden in ("schedule:", "pull_request:", "push:"):
+            self.assertNotIn(forbidden, triggers)
+        self.assertRegex(jobs, r"(?m)^    runs-on: \[self-hosted, aether-perf-hardware\]$")
+        self.assertIn("--hardware-runner", jobs)
+        self.assertIn("node scripts/perf/check-gate.mjs artifacts/perf/ci-result.json", jobs)
+        self.assertNotIn("--validate-only", jobs)
+        self.assertNotIn("continue-on-error", jobs)
+        self.assertNotRegex(jobs, r"(?mi)^\s*if:\s*(?:false|\$\{\{\s*false\s*\}\})\s*$")
+
+
 class GateRegression(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

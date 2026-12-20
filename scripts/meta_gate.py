@@ -38,6 +38,8 @@ GOVERNANCE_EXACT = {
     "scripts/meta_gate.py",
     "scripts/verify_sdk_contracts.py",
     "scripts/verify_design_system_contracts.py",
+    "scripts/verify_sdk_compat.py",
+    "scripts/verify_downstream_contracts.py",
 }
 GOVERNANCE_SUBJECT_PREFIXES = (
     "chore(harness):",

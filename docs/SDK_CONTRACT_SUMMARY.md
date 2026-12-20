@@ -232,7 +232,7 @@ UI 遥测浮层使用 8 组行展示：`PATH / DELIVERY / CODEC / RTT / FPS / BI
 
 ## 7. 面向 Spatial Workbench（SPATIAL-01）的接入清单
 
-1. 固定依赖 `com.aetherdesk:aether-client-sdk:0.8.5`；核对本地 AAR 版本与 ABI，不使用旧 `0.8.4` 或 `0.5.1`。
+1. 本仓当前发布 `com.aetherdesk:aether-client-sdk:0.8.5`；但下游 `spatial-workbench` H1 当前仍冻结 pin `com.aetherdesk:aether-client-sdk:0.8.4`（见 `docs/CONTRACT_GATES.md` §3 与 `contracts/downstream-consumers.json`）。升级下游 pin 由 Spatial 单独变更，本仓不得代改；`0.8.4` 静态 Maven 目录保持冻结。
 2. 应用级单例 `AetherMultiWindowClient` + 每空间窗口一 `AetherStreamSlot`（用 WindowContainer ID 作 `slotId`）；不要每窗重复创建 Core。
 3. 生命周期：
    - 创建窗口：`getOrCreateSlot` → `attachSurface` → `connect(target)`（或 `connectSlot`）。
@@ -258,7 +258,7 @@ UI 遥测浮层使用 8 组行展示：`PATH / DELIVERY / CODEC / RTT / FPS / BI
 
 | 风险 | 事实 | 建议 |
 | --- | --- | --- |
-| 旧 SDK 文档版本漂移（历史） | 早期 `CROSS_PLATFORM_SDK.md`、`pico-spatial-sdk-contract.md` 曾写 `0.5.1`，已在 HITL-T2 中同步到当前源码 `0.8.5` | 历史基线 `docs/USER_PATHS.md` 与 `design/INTERACTION_DESIGN_SYSTEM.md` 受 `external-references.json` SHA-256 冻结，仍记录当时 `0.8.4` 审计事实 |
+| 旧 SDK 文档版本漂移（历史） | 早期 `CROSS_PLATFORM_SDK.md`、`pico-spatial-sdk-contract.md` 曾写 `0.5.1`，已在 HITL-T2 中同步到当前源码 `0.8.5` | 历史基线 `docs/USER_PATHS.md` 与 `design/INTERACTION_DESIGN_SYSTEM.md` 受 `external-references.json` SHA-256 冻结（2026-12-20 re-pin 至合并提交 `4b75991`），仍记录当时 `0.8.4` 审计事实 |
 | 旧 Kotlin API 描述可能不完整 | 旧契约文档未覆盖当前多窗 Surface 热切、多中继位置凭据、代理 Hub 方法等 | 按 `AetherMultiWindowClient.kt`/`AetherStreamSlot.kt`/`AetherAgentHubClient.kt` 校核 |
 | visionOS 未在当前 Package.swift 落地 | manifest 仅 `.iOS(.v16)` / `.macOS(.v13)`；README 仅说未来可复用 UIKit 适配 | 在 Pico/visionOS 支持完成前不将 visionOS 列为已支持制品 |
 | Android qualityPreset 默认大小写差异 | Kotlin/Python `AetherConnectTarget` 默认 `"smooth"`，Zod `QualityPresetSchema` 是 `"Smooth"/"CodingSharp"/"BandwidthSaver"` | 集成方传精确契约值或在桥接层统一规范化；补跨端契约测试 |
@@ -269,5 +269,7 @@ UI 遥测浮层使用 8 组行展示：`PATH / DELIVERY / CODEC / RTT / FPS / BI
 ## 10. 离线核对入口
 
 - `node packages/tokens/scripts/verify-tokens.mjs`：既有设计 Token/OpenDesign 镜像同步校验。
-- `node scripts/verify-ux-docs.mjs`：核对本文、交互设计系统与用户路径文档覆盖当前版本、布局 token、导航入口、状态枚举和关键边界，并对已知旧文档漂移输出 `WARN`。
+- `node scripts/verify-ux-docs.mjs`：核对本文、交互设计系统与用户路径文档覆盖当前版本、布局 token、导航入口、状态枚举和关键边界；`design/DESIGN.md` 回退为 `16:10`（可执行 token 为 `16 / 9.5`）或与 OpenDesign 镜像漂移时直接 `FAIL`，历史 SDK 文档 `0.5.1` 漂移仍输出 `WARN`。
+- `python scripts/verify_sdk_compat.py --check`（`pnpm verify:sdk-compat`）：对比 `contracts/sdk-compat-baseline.json`（0.8.4 快照）与当前 `contracts/sdk-contract-snapshot.json`，拒绝删除/重排/改义，允许增量新增。
+- `python scripts/verify_downstream_contracts.py --check`（`pnpm verify:downstream`）：只读核对 Spatial Workbench 冻结的协议常量与 Android SDK 0.8.4 静态制品摘要。
 - `python scripts/verify.py --static-only`：在仓库根运行，要求新文件已暂存，以 `git ls-files` 检查静态边界；本轮不把它等同于完整 Rust 编译、前端 lint/typecheck/test/build 或真机验证。

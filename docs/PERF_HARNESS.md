@@ -26,7 +26,8 @@
 | `scripts/perf/profiles.json` | 7 个标准 profile 的分辨率、帧率、时长、预热、最小样本数与网络默认参数 |
 | `scripts/perf/schema.json` | 结果契约 JSON Schema（Draft 2020-12，`schema_version: 1`） |
 | `scripts/tests/perf-harness.test.mjs` | `node:test` 确定性单测与 CLI/门禁/敏感信息脱敏/资源趋势/SSIM/结构化阻塞回归测试 |
-| `.github/workflows/perf-nightly.yml` | 独立 Nightly + 手动触发 CI 脚手架（不修改 `ci.yml` 必需检查） |
+| `.github/workflows/perf-nightly.yml` | 独立 Nightly + 手动触发 CI 脚手架（仅 `perf-harness-checks` 合约与确定性测试；不修改 `ci.yml` 必需检查） |
+| `.github/workflows/perf-hardware.yml` | 手动触发的真机硬件基准（`workflow_dispatch` only，需 `[self-hosted, aether-perf-hardware]` runner） |
 
 在 `package.json` 已提供快捷命令：
 
@@ -131,9 +132,11 @@ Harness 复用仓库现有入口，并在 OKR-M5-GAPS 中对核心探测做了�
 
 ## 9. 真机 / 弱网 Runner 前置条件与 CI 状态
 
-- **CI 脚手架**：`.github/workflows/perf-nightly.yml` 含两个 job：
-  - `perf-harness-checks`（`ubuntu-24.04`）：执行 `perf-harness.test.mjs`、`--validate-only`（全 7 profile）和 `scripts/verify.py --static-only`。
-  - `perf-hardware-benchmark`（`[self-hosted, aether-perf-hardware]`）：**当前尚未配置对应 Runner 与 Secrets**，不得跳过或伪造通过。
+- **CI 脚手架**：
+  - `.github/workflows/perf-nightly.yml`（`schedule` 每日 02:00 CST + `workflow_dispatch`）：仅含 `perf-harness-checks`（`ubuntu-24.04`），执行 `perf-harness.test.mjs`、`--validate-only`（全 7 profile）和 `scripts/verify.py --static-only`。
+  - `.github/workflows/perf-hardware.yml`（仅 `workflow_dispatch`）：含 `perf-hardware-benchmark`（`[self-hosted, aether-perf-hardware]`），**当前尚未配置对应 Runner 与 Secrets**，不得跳过或伪造通过。
+- **2026-12-20 根因与处置**：`Perf Nightly (Scaffold)` 定时 run `50537044090`（`schedule` 触发，UTC 2026-12-19T20:39:19Z）中，`perf-harness-checks` 已成功完成（20:39:22Z–20:39:35Z），但 `perf-hardware-benchmark` 因仓库 Actions runners `total_count=0`、没有 `[self-hosted, aether-perf-hardware]` runner 而一直 `queued`，导致整个 run 状态停在 `queued` 且无 conclusion。处置：把硬件 job 拆到手动触发的 `perf-hardware.yml`，定时 `perf-nightly.yml` 只保留 ubuntu 合约测试 job，因此后续定时 run 能真正跑完并给出结论；硬件 job 保持无 runner 时不出 `success`（手动触发无匹配 runner 时仍为 `queued`），不 skip、不 fake-pass。
+- **已知限制**：`perf-hardware.yml` 在 runner 与 `AETHER_PROBE_URL` / `AETHER_PROBE_TOKEN` Secrets 配置并验证前不设 `schedule`；旧 run `50537044090` 仍保持 `queued` 历史状态，需人工取消或等待 GitHub 清理。Runner 配置完成后可为 `perf-hardware.yml` 增加定时触发并核对 `perf-nightly.yml` 的定时 run 结论。
 - **人工配置清单**：
   1. 准备隔离的 Windows / macOS / Linux（以及后续 Android / PICO）双端硬件机器并打标 `self-hosted`、`aether-perf-hardware`；各设备只读就绪判定与签名/安装边界见 [`docs/DEVICE_ONBOARDING.md`](DEVICE_ONBOARDING.md)。
   2. 为 `wan-relay-1080p60` 部署隔离的带鉴权中继，在仓库 Secrets/Environment 中配置 `AETHER_PROBE_URL` 与 `AETHER_PROBE_TOKEN`。
