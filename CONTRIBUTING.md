@@ -4,7 +4,7 @@ Thank you for your interest in contributing to AetherDesk!
 
 ## Prerequisites
 
-- **Rust**: `>= 1.91` (`rustfmt` and `clippy` components installed via `rustup`).
+- **Rust**: `>= 1.95` (`rust-toolchain.toml` pins 1.95.0; install `rustfmt` and `clippy` via `rustup`).
 - **Python 3.11+**: used by local verification (`scripts/verify.py`), meta-gate (`scripts/meta_gate.py`), and license notice generation.
 - **Platform SDKs**:
   - **Windows**: Visual Studio 2022 Build Tools (MSVC + Windows 10/11 SDK).

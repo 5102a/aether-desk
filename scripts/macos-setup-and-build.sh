@@ -9,7 +9,7 @@ if ! command -v swiftc >/dev/null 2>&1; then
 fi
 
 if ! command -v cargo >/dev/null 2>&1; then
-  echo "Rust toolchain not found. Installing rustup (>= 1.91)..."
+  echo "Rust toolchain not found. Installing rustup (>= 1.95)..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
   source "$HOME/.cargo/env"
 fi

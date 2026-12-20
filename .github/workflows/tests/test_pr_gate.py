@@ -3,6 +3,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -114,6 +115,72 @@ class AndroidPackageRegression(unittest.TestCase):
                 self.assertNotEqual(self.check_package(workflow, b"ffi", sdk=True, omit_aar=True), 0)
                 self.assertNotEqual(self.check_package(workflow, b"ffi", sdk=True), 0)
                 self.assertNotEqual(self.check_package(workflow, b"ffi", sdk=True, aar_ffi=b""), 0)
+
+
+class WorkflowSupplyChainRegression(unittest.TestCase):
+    def test_external_actions_are_sha_pinned(self):
+        workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+        pinned = re.compile(
+            r"^\s*(?:-\s+)?uses:\s+([^\s@]+)@([0-9a-f]{40})\s+#\s+(v?\d+\.\d+\.\d+)\s*$"
+        )
+        for workflow in workflows:
+            for lineno, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), 1):
+                if "uses:" not in line or line.lstrip().startswith("#"):
+                    continue
+                if re.match(r"^\s*(?:-\s+)?uses:\s+\./", line):
+                    continue
+                with self.subTest(file=workflow.name, line=lineno, content=line.strip()):
+                    self.assertRegex(line, pinned)
+
+    def test_rust_toolchain_matches_manifest(self):
+        manifest = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+        channel = re.search(r'^channel\s*=\s*"([^"]+)"\s*$', manifest, re.MULTILINE)
+        self.assertIsNotNone(channel)
+        version = channel.group(1)
+        pattern = re.compile(
+            r"^\s*(?:-\s+)?uses:\s+dtolnay/rust-toolchain@([0-9a-f]{40})\s+#\s+(\S+)\s*$"
+        )
+        found = 0
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for lineno, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), 1):
+                if "dtolnay/rust-toolchain@" not in line:
+                    continue
+                found += 1
+                match = pattern.match(line)
+                with self.subTest(file=workflow.name, line=lineno):
+                    self.assertIsNotNone(match, line)
+                    self.assertEqual(match.group(2), version)
+        self.assertGreater(found, 0)
+
+    def test_workflows_declare_top_level_permissions(self):
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            with self.subTest(workflow=workflow.name):
+                self.assertRegex(text, r"(?m)^permissions:\n(?:  [a-z-]+: (?:read|write|none)\n)+")
+
+    def test_auto_release_least_privilege(self):
+        text = (ROOT / ".github/workflows/auto-release.yml").read_text(encoding="utf-8")
+        top = text.split("\njobs:\n", 1)[0].rsplit("\npermissions:\n", 1)[1]
+        self.assertEqual(top.strip(), "contents: read")
+
+        def job_block(name):
+            match = re.search(rf"(?ms)^  {name}:\n(.*?)(?=\Z|^  \S)", text)
+            self.assertIsNotNone(match, name)
+            return match.group(1)
+
+        prepare = job_block("prepare")
+        self.assertIn("contents: write", prepare)
+        self.assertNotIn("id-token: write", prepare)
+        self.assertNotIn("attestations: write", prepare)
+        for job in ("publish-app", "publish-sdk"):
+            block = job_block(job)
+            self.assertIn("permissions:\n", block)
+            for key in ("contents: write", "id-token: write", "attestations: write"):
+                self.assertIn(key, block)
+        npm = job_block("publish-npm-direct")
+        self.assertIn("contents: read", npm)
+        self.assertIn("id-token: write", npm)
+        self.assertNotIn("attestations: write", npm)
 
 
 class GateRegression(unittest.TestCase):
