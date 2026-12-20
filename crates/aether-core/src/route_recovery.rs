@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use aether_protocol::tunnel::{
-    is_valid_operation_id, OperationAction, OperationRecord, OperationStatus,
+    is_valid_operation_id, OperationAction, OperationRecord, OperationResponse, OperationStatus,
     OperationSubmitRequest,
 };
 use aether_transport::iroh_backend::{AetherConnection, AetherEndpoint};
@@ -27,6 +27,10 @@ use crate::tunnel::TunnelClient;
 use crate::CoreError;
 
 const MAX_CACHED_OPERATIONS: usize = 256;
+
+/// Bounded backoff for polling a Running operation's terminal state. Replaces a fixed 10 ms poll
+/// loop; over a 60 s wait this cuts OperationQuery RPCs from roughly 6000 to about 240.
+const OPERATION_POLL_BACKOFF_MS: [u64; 4] = [20, 50, 100, 250];
 
 #[derive(Clone)]
 struct CurrentSession {
@@ -511,7 +515,10 @@ impl RouteRecoveryClient {
                 Err(err) => return Err(err),
             };
 
-            match client.query_operation(operation_id).await {
+            match self
+                .query_operation_bounded(&client, operation_id, self.policy.probe_timeout())
+                .await
+            {
                 Ok(resp) if resp.ok => {
                     if let Some(record) = resp.record {
                         match self.wait_for_terminal(&client, operation_id, record).await {
@@ -529,11 +536,15 @@ impl RouteRecoveryClient {
                     }
                     // Host ledger definitively reports the operation does not exist: safe to
                     // submit it for the first time (or after a submit that never arrived).
-                    match client
-                        .submit_operation(OperationSubmitRequest {
-                            operation_id: operation_id.to_string(),
-                            action: action.clone(),
-                        })
+                    match self
+                        .submit_operation_bounded(
+                            &client,
+                            OperationSubmitRequest {
+                                operation_id: operation_id.to_string(),
+                                action: action.clone(),
+                            },
+                            self.policy.operation_timeout(),
+                        )
                         .await
                     {
                         Ok(resp) if resp.ok => match resp.record {
@@ -564,6 +575,11 @@ impl RouteRecoveryClient {
                             ));
                         }
                         Err(err) => {
+                            if self.cancelled.load(Ordering::Acquire) {
+                                return Err(CoreError::Tunnel(
+                                    "route recovery is cancelled".into(),
+                                ));
+                            }
                             last_err = Some(err);
                             self.drop_session_for_retry();
                             continue;
@@ -577,6 +593,9 @@ impl RouteRecoveryClient {
                     ));
                 }
                 Err(err) => {
+                    if self.cancelled.load(Ordering::Acquire) {
+                        return Err(CoreError::Tunnel("route recovery is cancelled".into()));
+                    }
                     last_err = Some(err);
                     self.drop_session_for_retry();
                     continue;
@@ -609,6 +628,50 @@ impl RouteRecoveryClient {
         let _ = self.with_state(|machine| machine.connection_dropped(now));
     }
 
+    async fn query_operation_bounded(
+        &self,
+        client: &TunnelClient,
+        operation_id: &str,
+        timeout: Duration,
+    ) -> Result<OperationResponse, CoreError> {
+        tokio::select! {
+            _ = self.wait_cancelled() => Err(CoreError::Tunnel(
+                "route recovery is cancelled".into(),
+            )),
+            result = tokio::time::timeout(timeout, client.query_operation(operation_id)) => {
+                match result {
+                    Ok(result) => result,
+                    Err(_) => Err(CoreError::Tunnel(format!(
+                        "operation query timed out after {} ms",
+                        timeout.as_millis()
+                    ))),
+                }
+            }
+        }
+    }
+
+    async fn submit_operation_bounded(
+        &self,
+        client: &TunnelClient,
+        request: OperationSubmitRequest,
+        timeout: Duration,
+    ) -> Result<OperationResponse, CoreError> {
+        tokio::select! {
+            _ = self.wait_cancelled() => Err(CoreError::Tunnel(
+                "route recovery is cancelled".into(),
+            )),
+            result = tokio::time::timeout(timeout, client.submit_operation(request)) => {
+                match result {
+                    Ok(result) => result,
+                    Err(_) => Err(CoreError::Tunnel(format!(
+                        "operation submit timed out after {} ms",
+                        timeout.as_millis()
+                    ))),
+                }
+            }
+        }
+    }
+
     async fn wait_for_terminal(
         &self,
         client: &TunnelClient,
@@ -619,6 +682,7 @@ impl RouteRecoveryClient {
             return OperationWaitOutcome::Done(initial);
         }
         let deadline = tokio::time::Instant::now() + self.policy.operation_timeout();
+        let mut poll_step = 0usize;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -626,7 +690,10 @@ impl RouteRecoveryClient {
                     "operation {operation_id} still running after timeout"
                 )));
             }
-            let sleep = tokio::time::sleep(Duration::from_millis(10).min(remaining));
+            let poll_delay_ms =
+                OPERATION_POLL_BACKOFF_MS[poll_step.min(OPERATION_POLL_BACKOFF_MS.len() - 1)];
+            poll_step = poll_step.saturating_add(1);
+            let sleep = tokio::time::sleep(Duration::from_millis(poll_delay_ms).min(remaining));
             tokio::pin!(sleep);
             tokio::select! {
                 _ = self.wait_cancelled() => {
@@ -636,7 +703,17 @@ impl RouteRecoveryClient {
                 }
                 _ = sleep.as_mut() => {}
             }
-            match client.query_operation(operation_id).await {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return OperationWaitOutcome::Fatal(CoreError::Tunnel(format!(
+                    "operation {operation_id} still running after timeout"
+                )));
+            }
+            let rpc_timeout = remaining.min(self.policy.probe_timeout());
+            match self
+                .query_operation_bounded(client, operation_id, rpc_timeout)
+                .await
+            {
                 Ok(resp) if resp.ok => match resp.record {
                     Some(record) if record.status != OperationStatus::Running => {
                         return OperationWaitOutcome::Done(record);
@@ -654,7 +731,19 @@ impl RouteRecoveryClient {
                         "operation query rejected by host",
                     ));
                 }
-                Err(err) => return OperationWaitOutcome::Retry(err),
+                Err(err) => {
+                    if self.cancelled.load(Ordering::Acquire) {
+                        return OperationWaitOutcome::Fatal(CoreError::Tunnel(
+                            "route recovery is cancelled".into(),
+                        ));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return OperationWaitOutcome::Fatal(CoreError::Tunnel(format!(
+                            "operation {operation_id} still running after timeout"
+                        )));
+                    }
+                    return OperationWaitOutcome::Retry(err);
+                }
             }
         }
     }
@@ -778,5 +867,18 @@ fn operation_error_to_core(error: Option<String>, default: &str) -> CoreError {
         CoreError::PermissionDenied(message)
     } else {
         CoreError::Tunnel(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_poll_backoff_is_bounded() {
+        let delays: Vec<u64> = (0..6)
+            .map(|step| OPERATION_POLL_BACKOFF_MS[step.min(OPERATION_POLL_BACKOFF_MS.len() - 1)])
+            .collect();
+        assert_eq!(delays, vec![20, 50, 100, 250, 250, 250]);
     }
 }

@@ -1742,6 +1742,11 @@ const OPERATION_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upper bound for a single `OperationAction::Exec` command.
 const OPERATION_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Upper bound for joining the stdout/stderr reader tasks after the child exits. A grandchild
+/// process that inherited the pipe handles can keep them open indefinitely; the readers are
+/// aborted after this bound and the output captured so far is preserved.
+const OPERATION_READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn operation_error_response(message: impl Into<String>) -> OperationResponse {
     OperationResponse {
         ok: false,
@@ -1777,13 +1782,17 @@ fn operation_action_label(action: &OperationAction) -> String {
     }
 }
 
-async fn read_pipe_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+async fn read_pipe_capped_into<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+    sink: Arc<Mutex<Vec<u8>>>,
+) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let mut out = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if out.len() < cap {
                     let take = (cap - out.len()).min(n);
                     out.extend_from_slice(&buf[..take]);
@@ -1791,7 +1800,23 @@ async fn read_pipe_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Ve
             }
         }
     }
-    out
+}
+
+async fn join_operation_reader(
+    task: Option<tokio::task::JoinHandle<()>>,
+    sink: Arc<Mutex<Vec<u8>>>,
+    timeout: Duration,
+) -> (Vec<u8>, bool) {
+    let mut timed_out = false;
+    if let Some(mut task) = task {
+        if tokio::time::timeout(timeout, &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+            timed_out = true;
+        }
+    }
+    let output = sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    (output, timed_out)
 }
 
 async fn execute_operation_action(operation_id: &str, action: &OperationAction) -> OperationRecord {
@@ -1858,14 +1883,22 @@ async fn run_operation_exec(operation_id: &str, req: &ExecRequest) -> OperationR
         Ok(child) => child,
         Err(e) => return failed_operation_record(operation_id, format!("启动命令失败: {e}")),
     };
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|pipe| tokio::spawn(read_pipe_capped(pipe, MAX_OPERATION_OUTPUT_BYTES)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|pipe| tokio::spawn(read_pipe_capped(pipe, MAX_OPERATION_OUTPUT_BYTES)));
+    let stdout_sink = Arc::new(Mutex::new(Vec::new()));
+    let stderr_sink = Arc::new(Mutex::new(Vec::new()));
+    let stdout_task = child.stdout.take().map(|pipe| {
+        tokio::spawn(read_pipe_capped_into(
+            pipe,
+            MAX_OPERATION_OUTPUT_BYTES,
+            Arc::clone(&stdout_sink),
+        ))
+    });
+    let stderr_task = child.stderr.take().map(|pipe| {
+        tokio::spawn(read_pipe_capped_into(
+            pipe,
+            MAX_OPERATION_OUTPUT_BYTES,
+            Arc::clone(&stderr_sink),
+        ))
+    });
 
     let status = match tokio::time::timeout(OPERATION_EXEC_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => status,
@@ -1892,14 +1925,18 @@ async fn run_operation_exec(operation_id: &str, req: &ExecRequest) -> OperationR
             return failed_operation_record(operation_id, "命令执行超时");
         }
     };
-    let stdout = match stdout_task {
-        Some(task) => task.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let stderr = match stderr_task {
-        Some(task) => task.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
+    let (stdout, stdout_timed_out) =
+        join_operation_reader(stdout_task, stdout_sink, OPERATION_READER_JOIN_TIMEOUT).await;
+    let (stderr, stderr_timed_out) =
+        join_operation_reader(stderr_task, stderr_sink, OPERATION_READER_JOIN_TIMEOUT).await;
+    if stdout_timed_out || stderr_timed_out {
+        warn!(
+            operation_id,
+            stdout_timed_out,
+            stderr_timed_out,
+            "operation reader join timed out; continuing with output captured before timeout"
+        );
+    }
     let exit_code = status.code().unwrap_or(-1);
     let succeeded = status.success();
     OperationRecord {
@@ -6151,5 +6188,40 @@ mod tests {
         owner_ep.close().await;
         other_ep.close().await;
         host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn operation_reader_join_is_bounded_preserves_partial_output_and_aborts_task() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let sink = Arc::new(Mutex::new(b"partial-output".to_vec()));
+        let sink_bg = Arc::clone(&sink);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_bg = Arc::clone(&dropped);
+        let task = tokio::spawn(async move {
+            let _guard = DropFlag(dropped_bg);
+            let _keep_sink = sink_bg;
+            std::future::pending::<()>().await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let (output, timed_out) =
+            join_operation_reader(Some(task), sink, Duration::from_millis(50)).await;
+        assert!(
+            timed_out,
+            "pending reader must hit the bounded join timeout"
+        );
+        assert_eq!(output, b"partial-output");
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "timed-out reader task must be aborted and dropped"
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! network, relay server, OS service, or GUI is touched. Temp directories are unique per test
 //! and removed on completion.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -11,13 +12,15 @@ use std::time::Duration;
 
 use aether_core::route_recovery::RouteRecoveryClient;
 use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
+use aether_core::CoreError;
 use aether_protocol::tunnel::{
-    OperationAction, OperationStatus, OperationSubmitRequest, TunnelCapabilities,
+    OperationAction, OperationStatus, OperationSubmitRequest, PeerPermissions, TunnelCapabilities,
 };
 use aether_transport::iroh_backend::AetherEndpoint;
 use aether_transport::route_failover::{ActivePath, RoutePhase, RoutePolicy, RouteSwitchReason};
 use aether_transport::session::TransportConfig;
 use aether_transport::{EndpointAddr, EndpointId, SecretKey};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
 
@@ -727,4 +730,510 @@ async fn net03_supervisor_promotes_recovered_direct_path_and_stops_cleanly() {
     timeout(Duration::from_secs(60), run)
         .await
         .expect("NET-03 supervisor test timed out");
+}
+
+fn host_context_with(
+    name: &str,
+    caps: Arc<RwLock<TunnelCapabilities>>,
+    audit_tx: Option<mpsc::UnboundedSender<String>>,
+    perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+) -> TunnelHostContext {
+    TunnelHostContext::new(name, caps, audit_tx).with_peer_permissions(perms)
+}
+
+async fn spawn_host_with_peers(
+    host_secret: SecretKey,
+    allowed_clients: &[EndpointId],
+    ctx: TunnelHostContext,
+) -> HostHandle {
+    let mut cfg = TransportConfig::loopback();
+    for client in allowed_clients {
+        cfg.allowed_peer_ids.push(client.to_string());
+    }
+    let endpoint = AetherEndpoint::bind(cfg, Some(host_secret))
+        .await
+        .expect("bind loopback host endpoint");
+    let accept_ep = endpoint.clone();
+    let task = tokio::spawn(async move {
+        while let Ok(conn) = accept_ep.accept_authorized().await {
+            if conn.is_tunnel() {
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    serve_tunnel_connection(conn, ctx).await;
+                });
+            }
+        }
+    });
+    HostHandle { endpoint, task }
+}
+
+/// Accepts authorized tunnel connections but never serves streams, modelling a silent black-hole
+/// peer whose RPCs never produce a response.
+async fn spawn_blackhole_host(host_secret: SecretKey, allowed_client: EndpointId) -> HostHandle {
+    let mut cfg = TransportConfig::loopback();
+    cfg.allowed_peer_ids.push(allowed_client.to_string());
+    let endpoint = AetherEndpoint::bind(cfg, Some(host_secret))
+        .await
+        .expect("bind blackhole host endpoint");
+    let accept_ep = endpoint.clone();
+    let task = tokio::spawn(async move {
+        let mut held_connections = Vec::new();
+        while let Ok(conn) = accept_ep.accept_authorized().await {
+            if conn.is_tunnel() {
+                held_connections.push(conn);
+            }
+        }
+    });
+    HostHandle { endpoint, task }
+}
+
+async fn wait_for_audit_line(
+    rx: &mut mpsc::UnboundedReceiver<String>,
+    needle: &str,
+    max: Duration,
+) -> Vec<String> {
+    let deadline = Instant::now() + max;
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return seen;
+        }
+        match timeout(remaining, rx.recv()).await {
+            Ok(Some(line)) => {
+                let matched = line.contains(needle);
+                seen.push(line);
+                if matched {
+                    return seen;
+                }
+            }
+            _ => return seen,
+        }
+    }
+}
+
+#[tokio::test]
+async fn net05_operation_submit_exec_denied_without_remote_terminal_permission() {
+    let run = async {
+        let host_secret = SecretKey::generate();
+        let client_secret = SecretKey::generate();
+        let client_id = client_secret.public();
+        let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
+        let caps = Arc::new(RwLock::new(TunnelCapabilities {
+            allow_remote_terminal: false,
+            ..Default::default()
+        }));
+        let perms = Arc::new(RwLock::new(HashMap::new()));
+        let ctx = host_context_with("net05-deny-exec-host", caps, Some(audit_tx), perms);
+        let host = spawn_host_with_peers(host_secret, &[client_id], ctx.clone()).await;
+        let client_ep = bind_client(client_secret).await;
+        let recovery =
+            RouteRecoveryClient::connect_with_direct(client_ep, host.addr(), test_policy(), false)
+                .await
+                .expect("connect route recovery client");
+
+        let dir = unique_temp_dir("net05-deny-exec");
+        let marker = dir.join("exec-marker.txt");
+        let err = recovery
+            .run_operation(
+                "op-denied-exec",
+                OperationAction::Exec {
+                    command: format!("echo executed > \"{}\"", marker.display()),
+                    args: Vec::new(),
+                    cwd: None,
+                },
+            )
+            .await
+            .expect_err("Exec must be denied when allow_remote_terminal=false");
+        assert!(
+            matches!(err, CoreError::PermissionDenied(_)),
+            "unexpected error: {err}"
+        );
+        assert!(!marker.exists(), "denied Exec must not run the command");
+        let peer = client_id.to_string();
+        assert!(ctx
+            .operation_ledger()
+            .query(&peer, "op-denied-exec")
+            .is_none());
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&peer, "op-denied-exec"),
+            0
+        );
+        let seen = wait_for_audit_line(
+            &mut audit_rx,
+            "op-denied-exec exec denied",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            seen.iter().any(|line| {
+                line.contains("[DENY]")
+                    && line.contains("operation_submit")
+                    && line.contains("op-denied-exec exec denied")
+            }),
+            "missing DENY audit record: {seen:?}"
+        );
+
+        recovery.shutdown().await;
+        host.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    timeout(Duration::from_secs(30), run)
+        .await
+        .expect("NET-05 denied Exec test timed out");
+}
+
+#[tokio::test]
+async fn net05_operation_submit_append_file_denied_by_capability_or_peer_permission() {
+    let run = async {
+        let host_secret = SecretKey::generate();
+        let client_secret = SecretKey::generate();
+        let client_id = client_secret.public();
+        let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
+        let caps = Arc::new(RwLock::new(TunnelCapabilities::default()));
+        let perms = Arc::new(RwLock::new(HashMap::new()));
+        let ctx = host_context_with(
+            "net05-deny-append-host",
+            Arc::clone(&caps),
+            Some(audit_tx),
+            Arc::clone(&perms),
+        );
+        let host = spawn_host_with_peers(host_secret, &[client_id], ctx.clone()).await;
+        let client_ep = bind_client(client_secret).await;
+        let recovery =
+            RouteRecoveryClient::connect_with_direct(client_ep, host.addr(), test_policy(), false)
+                .await
+                .expect("connect route recovery client");
+
+        let dir = unique_temp_dir("net05-deny-append");
+        let file = dir.join("denied.log");
+        let action = OperationAction::AppendFile {
+            path: file.to_string_lossy().into_owned(),
+            contents: "must-not-write\n".into(),
+        };
+        let peer = client_id.to_string();
+
+        // (a) Host capability allow_file_transfer=false rejects AppendFile.
+        caps.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_file_transfer = false;
+        let err = recovery
+            .run_operation("op-denied-append-caps", action.clone())
+            .await
+            .expect_err("AppendFile must be denied when allow_file_transfer=false");
+        assert!(
+            matches!(err, CoreError::PermissionDenied(_)),
+            "unexpected error: {err}"
+        );
+        assert!(!file.exists(), "denied AppendFile must not create a file");
+        assert!(ctx
+            .operation_ledger()
+            .query(&peer, "op-denied-append-caps")
+            .is_none());
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&peer, "op-denied-append-caps"),
+            0
+        );
+        let seen = wait_for_audit_line(
+            &mut audit_rx,
+            "op-denied-append-caps append_file denied",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            seen.iter().any(|line| {
+                line.contains("[DENY]")
+                    && line.contains("operation_submit")
+                    && line.contains("op-denied-append-caps append_file denied")
+            }),
+            "missing DENY audit record: {seen:?}"
+        );
+
+        // (b) Capability allowed but per-peer file_transfer=false rejects AppendFile.
+        caps.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_file_transfer = true;
+        perms.write().unwrap_or_else(|e| e.into_inner()).insert(
+            peer.clone(),
+            PeerPermissions {
+                file_transfer: false,
+                ..Default::default()
+            },
+        );
+        let err = recovery
+            .run_operation("op-denied-append-perms", action.clone())
+            .await
+            .expect_err("AppendFile must be denied when peer file_transfer=false");
+        assert!(
+            matches!(err, CoreError::PermissionDenied(_)),
+            "unexpected error: {err}"
+        );
+        assert!(!file.exists(), "denied AppendFile must not create a file");
+        assert!(ctx
+            .operation_ledger()
+            .query(&peer, "op-denied-append-perms")
+            .is_none());
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&peer, "op-denied-append-perms"),
+            0
+        );
+        let seen = wait_for_audit_line(
+            &mut audit_rx,
+            "op-denied-append-perms append_file denied",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            seen.iter().any(|line| {
+                line.contains("[DENY]")
+                    && line.contains("operation_submit")
+                    && line.contains("op-denied-append-perms append_file denied")
+            }),
+            "missing DENY audit record: {seen:?}"
+        );
+
+        // (c) Positive control: restoring peer permission allows AppendFile exactly once.
+        perms
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&peer)
+            .expect("peer permission entry")
+            .file_transfer = true;
+        let record = recovery
+            .run_operation("op-allowed-append", action)
+            .await
+            .expect("allowed AppendFile succeeds");
+        assert_eq!(record.status, OperationStatus::Succeeded);
+        assert_eq!(record.execution_count, 1);
+        assert_eq!(non_empty_line_count(&file), 1);
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&peer, "op-allowed-append"),
+            1
+        );
+
+        recovery.shutdown().await;
+        host.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    timeout(Duration::from_secs(30), run)
+        .await
+        .expect("NET-05 denied AppendFile test timed out");
+}
+
+#[tokio::test]
+async fn net05_operation_ledger_is_scoped_per_peer_for_query_and_replay() {
+    let run = async {
+        let host_secret = SecretKey::generate();
+        let secret_a = SecretKey::generate();
+        let secret_b = SecretKey::generate();
+        let id_a = secret_a.public();
+        let id_b = secret_b.public();
+        let ctx = host_context("net05-peer-isolation-host");
+        let host = spawn_host_with_peers(host_secret, &[id_a, id_b], ctx.clone()).await;
+        let ep_a = bind_client(secret_a).await;
+        let ep_b = bind_client(secret_b).await;
+        let recovery_a =
+            RouteRecoveryClient::connect_with_direct(ep_a, host.addr(), test_policy(), false)
+                .await
+                .expect("connect peer A");
+        let recovery_b =
+            RouteRecoveryClient::connect_with_direct(ep_b, host.addr(), test_policy(), false)
+                .await
+                .expect("connect peer B");
+
+        let dir = unique_temp_dir("net05-peer-isolation");
+        let file_a = dir.join("a.log");
+        let file_b = dir.join("b.log");
+        let action_a = OperationAction::AppendFile {
+            path: file_a.to_string_lossy().into_owned(),
+            contents: "from-a\n".into(),
+        };
+        let action_b = OperationAction::AppendFile {
+            path: file_b.to_string_lossy().into_owned(),
+            contents: "from-b\n".into(),
+        };
+        let op_id = "op-shared-id";
+
+        let record_a = recovery_a
+            .run_operation(op_id, action_a)
+            .await
+            .expect("peer A operation");
+        assert_eq!(record_a.status, OperationStatus::Succeeded);
+        assert_eq!(record_a.execution_count, 1);
+        assert_eq!(non_empty_line_count(&file_a), 1);
+        assert_eq!(non_empty_line_count(&file_b), 0);
+
+        // Peer B querying the same operation id must not observe peer A's ledger entry.
+        let query_b = recovery_b
+            .client()
+            .expect("peer B client")
+            .query_operation(op_id)
+            .await
+            .expect("peer B query");
+        assert!(query_b.ok);
+        assert!(!query_b.found);
+        assert!(query_b.record.is_none());
+
+        // Peer B can execute the same operation id for its own peer scope.
+        let record_b = recovery_b
+            .run_operation(op_id, action_b.clone())
+            .await
+            .expect("peer B operation");
+        assert_eq!(record_b.status, OperationStatus::Succeeded);
+        assert_eq!(record_b.execution_count, 1);
+        assert_eq!(non_empty_line_count(&file_a), 1);
+        assert_eq!(non_empty_line_count(&file_b), 1);
+
+        // Peer A still reads its own record; peer B's duplicate replays only peer B's entry.
+        let query_a = recovery_a
+            .client()
+            .expect("peer A client")
+            .query_operation(op_id)
+            .await
+            .expect("peer A query");
+        assert!(query_a.ok && query_a.found);
+        assert_eq!(query_a.record.expect("peer A record").execution_count, 1);
+        let replay_b = recovery_b
+            .client()
+            .expect("peer B client")
+            .submit_operation(OperationSubmitRequest {
+                operation_id: op_id.to_string(),
+                action: action_b,
+            })
+            .await
+            .expect("peer B duplicate replay");
+        assert!(replay_b.ok && replay_b.found && replay_b.replayed);
+        assert_eq!(non_empty_line_count(&file_a), 1);
+        assert_eq!(non_empty_line_count(&file_b), 1);
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&id_a.to_string(), op_id),
+            1
+        );
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&id_b.to_string(), op_id),
+            2
+        );
+
+        recovery_a.shutdown().await;
+        recovery_b.shutdown().await;
+        host.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    timeout(Duration::from_secs(30), run)
+        .await
+        .expect("NET-05 peer isolation test timed out");
+}
+
+#[tokio::test]
+async fn net05_cancel_bounds_in_flight_operation_rpc() {
+    let run = async {
+        let host_secret = SecretKey::generate();
+        let client_secret = SecretKey::generate();
+        let client_id = client_secret.public();
+        let host = spawn_blackhole_host(host_secret, client_id).await;
+        let client_ep = bind_client(client_secret).await;
+        let mut policy = test_policy();
+        policy.probe_timeout_ms = 5_000;
+        policy.operation_timeout_ms = 10_000;
+        policy.max_operation_recovery_rounds = 2;
+        let recovery = Arc::new(
+            RouteRecoveryClient::connect_with_direct(client_ep, host.addr(), policy, false)
+                .await
+                .expect("connect blackhole host"),
+        );
+        assert_eq!(recovery.route_status().phase, RoutePhase::RelayActive);
+
+        let operation_recovery = Arc::clone(&recovery);
+        let operation = tokio::spawn(async move {
+            operation_recovery
+                .run_operation(
+                    "op-blackhole-cancel",
+                    OperationAction::Exec {
+                        command: "echo never".into(),
+                        args: Vec::new(),
+                        cwd: None,
+                    },
+                )
+                .await
+        });
+        sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
+        recovery.cancel();
+        let result = timeout(Duration::from_secs(1), operation)
+            .await
+            .expect("cancel must bound the in-flight RPC")
+            .expect("operation task join");
+        let err = result.expect_err("cancelled operation must not succeed");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "unexpected error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let status = recovery.route_status();
+        assert_eq!(status.phase, RoutePhase::Unavailable);
+        assert!(status.cancelled);
+
+        recovery.shutdown().await;
+        host.stop().await;
+    };
+    timeout(Duration::from_secs(20), run)
+        .await
+        .expect("NET-05 cancel RPC test timed out");
+}
+
+#[tokio::test]
+async fn net05_operation_query_timeout_is_bounded_on_silent_peer() {
+    let run = async {
+        let host_secret = SecretKey::generate();
+        let client_secret = SecretKey::generate();
+        let client_id = client_secret.public();
+        let host = spawn_blackhole_host(host_secret, client_id).await;
+        let client_ep = bind_client(client_secret).await;
+        let mut policy = test_policy();
+        policy.probe_timeout_ms = 150;
+        policy.operation_timeout_ms = 500;
+        policy.max_operation_recovery_rounds = 1;
+        let recovery =
+            RouteRecoveryClient::connect_with_direct(client_ep, host.addr(), policy, false)
+                .await
+                .expect("connect blackhole host");
+
+        let started = Instant::now();
+        let err = recovery
+            .run_operation(
+                "op-blackhole-timeout",
+                OperationAction::Exec {
+                    command: "echo never".into(),
+                    args: Vec::new(),
+                    cwd: None,
+                },
+            )
+            .await
+            .expect_err("silent query must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "query timeout returned too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "query timeout was not bounded: {elapsed:?}"
+        );
+
+        recovery.shutdown().await;
+        host.stop().await;
+    };
+    timeout(Duration::from_secs(15), run)
+        .await
+        .expect("NET-05 query timeout test timed out");
 }
