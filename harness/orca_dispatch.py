@@ -261,7 +261,8 @@ class OrcaClient:
             else:
                 env = agent_eval._trusted_env({**os.environ})
                 deleted = False
-                for attempt in range(3):
+                last_error = ""
+                for attempt in range(4):
                     try:
                         proc = subprocess.run(
                             [git, "-C", str(repo_root), "branch", "-D", branch],
@@ -280,7 +281,8 @@ class OrcaClient:
                     if proc.returncode == 0:
                         deleted = True
                         break
-                    if attempt < 2:
+                    last_error = " ".join((proc.stderr or proc.stdout or "").split())[:160]
+                    if attempt < 3:
                         # Orca may still be releasing the temporary worktree registration.
                         try:
                             subprocess.run(
@@ -295,7 +297,10 @@ class OrcaClient:
                             pass
                         time.sleep(1.0 + attempt)
                 if not deleted:
-                    issues.append("git branch -D did not delete the temporary branch")
+                    detail = f": {last_error}" if last_error else ""
+                    issues.append(
+                        "git branch -D did not delete the temporary branch" + detail
+                    )
         return issues
 
     # ---------------------------------------------------------------- worker --
