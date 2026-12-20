@@ -822,6 +822,18 @@ function sha256File(filePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 }
 
+function checksumDigests(filePath) {
+  const raw = fs.readFileSync(filePath);
+  const text = raw.toString("latin1");
+  const lf = Buffer.from(text.replace(/\r\n/g, "\n"), "latin1");
+  const crlf = Buffer.from(lf.toString("latin1").replace(/\n/g, "\r\n"), "latin1");
+  return new Set(
+    [raw, lf, crlf].map((bytes) =>
+      crypto.createHash("sha256").update(bytes).digest("hex"),
+    ),
+  );
+}
+
 test("repository Maven artifacts for Android SDK 0.8.4 are self-contained and checksum-verified", () => {
   const versionDir = path.join(
     REPO_ROOT,
@@ -853,8 +865,25 @@ test("repository Maven artifacts for Android SDK 0.8.4 are self-contained and ch
       }),
   );
   assert.equal(checksumMap.size, expectedFiles.length);
+  // SHA256SUMS.txt is frozen by contracts/downstream-consumers.json: the POM
+  // line records its CRLF checkout hash while the module line records its LF
+  // hash. Compare text artifacts on either canonical line-ending basis so LF
+  // (Linux CI) and CRLF (Windows autocrlf) checkouts both verify; binary
+  // artifacts must still match raw bytes exactly.
+  const textArtifacts = new Set([
+    "aether-client-sdk-0.8.4.pom",
+    "aether-client-sdk-0.8.4.module",
+  ]);
   for (const name of expectedFiles) {
-    assert.equal(checksumMap.get(name), sha256File(path.join(versionDir, name)), name);
+    const filePath = path.join(versionDir, name);
+    if (textArtifacts.has(name)) {
+      assert.ok(
+        checksumDigests(filePath).has(checksumMap.get(name)),
+        `${name} does not match recorded SHA-256 ${checksumMap.get(name)}`,
+      );
+    } else {
+      assert.equal(checksumMap.get(name), sha256File(filePath), name);
+    }
   }
 
   const aarPath = path.join(versionDir, "aether-client-sdk-0.8.4.aar");

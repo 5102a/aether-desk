@@ -136,7 +136,20 @@
 | `node scripts/e2e/audit-pc-ux.mjs --json` | `0`：静态源码检查无 fail；`1`：有检查失败；`2`：参数错误。 |
 | `node scripts/e2e/check-external-refs.mjs --json` | `0`：全部已合并引用的提交、HEAD blob、工作树与字段匹配；`1`：任一缺失/漂移/非祖先提交/不可读；`2`：清单或参数错误。 |
 | `node scripts/e2e/check-external-refs.mjs --json --allow-unmerged` | 与默认一致（兼容参数不放宽校验）：`0` 仅当全部引用合并校验通过；`1` 任一失败；`2` 清单或参数错误。 |
-| `node --test scripts/e2e/e2e.test.mjs` | `0`：全部确定性测试通过。 |
+| `node --test scripts/e2e/e2e.test.mjs` | `0`：全部确定性测试通过（当前 26 项）。 |
+
+### 3.7 Fast Gate / CI 接入
+
+`.github/workflows/ci.yml` 的 `fast-gate` job 在 Node.js 22 就绪后无条件执行以下两步（无 `if`、无 `continue-on-error`、无 `|| true`，任一步失败即阻断 Fast Gate）：
+
+- `node scripts/e2e/check-external-refs.mjs --json`：校验三条已合并外部引用的提交祖先性、合并提交/HEAD blob、归一化工作树 SHA-256 与必需字段；任一引用漂移即返回非零。该步骤依赖完整 git 历史，`fast-gate` 的 checkout 已使用 `fetch-depth: 0`。
+- `node --test scripts/e2e/e2e.test.mjs`：运行 E2E harness 的确定性离线测试（矩阵解析、证据完整性、反伪造、外部引用、loopback 日志脱敏与冻结 Maven 制品摘要校验）。
+
+对应的静态回归断言位于 `.github/workflows/tests/test_pr_gate.py::WorkflowSupplyChainRegression.test_fast_gate_runs_e2e_reference_gates`，约束两步存在、命名且无条件执行，并保留 `fetch-depth: 0`。
+
+2026-12-20 接入时修复了 `e2e.test.mjs` 冻结 Maven 摘要测试的跨平台缺陷：`SHA256SUMS.txt` 的 POM 行记录 CRLF 检出哈希、module 行记录 LF 哈希（见 `contracts/downstream-consumers.json` 的 `sdkPin`，由 `verify_downstream_contracts.py` 冻结校验），原测试直接对工作树原始字节取摘要，导致 Linux LF 检出下 POM 失败、Windows CRLF 检出下 module 失败。现在 POM/module 按 LF 或 CRLF 规范口径匹配记录摘要，AAR 与 sources.jar 仍按原始字节精确匹配；篡改任一制品仍失败。
+
+限制：上述两步只验证离线确定性测试与已合并引用完整性，不执行真机/真实进程 E2E、Android/iOS 构建或 loopback 二进制冒烟；`fast-gate` 原有 job 与 `ci-complete` 必需检查集合不变。
 
 ## 4. 准入规则与禁止伪造规则
 
