@@ -568,38 +568,6 @@ def _orca_slug(value: str) -> str:
     return slug[:48] or "task"
 
 
-def _family_max_seconds(contract: dict[str, Any]) -> dict[str, int]:
-    """Return the contract's per-family executor budget in seconds."""
-
-    budgets: dict[str, int] = {}
-    for family in contract.get("families", []):
-        if not isinstance(family, dict):
-            continue
-        family_id = family.get("id")
-        budget = family.get("max_executor_seconds")
-        if (
-            isinstance(family_id, str)
-            and family_id.strip()
-            and isinstance(budget, int)
-            and not isinstance(budget, bool)
-            and budget > 0
-        ):
-            budgets[family_id] = budget
-    return budgets
-
-
-def _dispatch_timeout_seconds(family_max: Any, global_seconds: int) -> int:
-    if (
-        not isinstance(global_seconds, int)
-        or isinstance(global_seconds, bool)
-        or global_seconds <= 0
-    ):
-        raise BaselineError("max_executor_seconds must be a positive integer")
-    if isinstance(family_max, int) and not isinstance(family_max, bool) and family_max > 0:
-        return min(global_seconds, family_max)
-    return global_seconds
-
-
 def _is_placeholder_task(task: dict[str, Any]) -> bool:
     """Detect reserved placeholder variants that cannot count as formal evidence."""
 
@@ -917,7 +885,6 @@ def run_baseline(
             )
     else:
         codex_argv = codex_command_override or _resolve_codex_command()
-    family_budgets = _family_max_seconds(contract)
     verification_timeout = (
         verification_timeout_seconds
         if isinstance(verification_timeout_seconds, int)
@@ -957,9 +924,7 @@ def run_baseline(
                     temp_root=temp_root,
                     proof_dir=proof_dir,
                     output_dir=output_dir,
-                    max_executor_seconds=_dispatch_timeout_seconds(
-                        family_budgets.get(task["family_id"]), max_executor_seconds
-                    ),
+                    max_executor_seconds=max_executor_seconds,
                     executor_log=executor_log,
                 )
                 workspace = orca_state["workspace"]

@@ -116,7 +116,7 @@ live 模式明确区分“Harness 实测”“receipt/任务声明”与“Orca 
 正式轮要求执行者必须是真实受监督的 Orca worker，因此 runner 提供与默认 `codex exec` 路径并列的派发模式：
 
 - 每个任务从 `--orca-base-ref` 指定的提交创建独立 worktree（`--no-parent`、`--setup skip`），应用 manifest 的 `setup_mutation` 后写入仓库外的密封 spec 文件，再以 `--agent/--model/--effort` 派发一个 worker。
-- 派发超时取契约中该 family 的 `max_executor_seconds` 与 `--max-executor-seconds` 的较小值；轮询 `worker-show --json` 直到终态，**在 release 之前**把官方快照经 `sanitize_orchestration_receipt()` 脱敏后落盘为 `evidence/<task_id>/proof/orchestration-receipt.json`（`settings.runtime` 在 release/stop 之后会消失，因此不得延后采集）。
+- 派发等待上限由 `--max-executor-seconds` 控制（契约中每 family 的 `max_executor_seconds` 是 `delivery_efficiency` 计分预算，不是强杀阈值）；轮询 `worker-show --json` 直到终态，**在 release 之前**把官方快照经 `sanitize_orchestration_receipt()` 脱敏后落盘为 `evidence/<task_id>/proof/orchestration-receipt.json`（`settings.runtime` 在 release/stop 之后会消失，因此不得延后采集）。
 - 超时或连续多次观察到 worker 在等待人工输入时，runner 会 fence 该 dispatch 并如实记录 `timed_out`/`human_wait`；此时可信遥测可能不完整，按 fail-closed 记为 `untrusted_mismatch` 或 `unverified`，不补齐、不重试覆盖。
 - 该模式与 `--orchestration-receipt` 互斥（回执来自实时派发本身），并拒绝 manifest 中的 `executor_command` 覆盖；每个任务结束后 release worker、移除 worktree 并删除临时分支，清理失败只记录为 `cleanup_issues`。
 - 独立验证命令仍在 worker 结算之后由 runner 执行；`changed_files` 以主工作树为基线计算，因此正式轮执行期间主工作树必须保持与 `--orca-base-ref` 一致且无未跟踪文件。

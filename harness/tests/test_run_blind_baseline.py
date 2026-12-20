@@ -612,10 +612,6 @@ class RunBlindBaselineTests(unittest.TestCase):
         noop["verification_commands"] = [["python", "-B", "-c", "raise SystemExit(0)"]]
         self.assertTrue(run_blind_baseline._is_placeholder_task(noop))
         self.assertFalse(run_blind_baseline._is_placeholder_task(tasks[0]))
-        self.assertEqual(run_blind_baseline._dispatch_timeout_seconds(240, 600), 240)
-        self.assertEqual(run_blind_baseline._dispatch_timeout_seconds(None, 600), 600)
-        with self.assertRaises(run_blind_baseline.BaselineError):
-            run_blind_baseline._dispatch_timeout_seconds(None, 0)
 
 
 if __name__ == "__main__":
