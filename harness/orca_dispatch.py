@@ -259,22 +259,43 @@ class OrcaClient:
             if not git:
                 issues.append("git executable not found; temporary branch was not deleted")
             else:
-                try:
-                    proc = subprocess.run(
-                        [git, "-C", str(repo_root), "branch", "-D", branch],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=120,
-                        env=agent_eval._trusted_env({**os.environ}),
-                        **agent_eval._hidden_subprocess_options(),
-                    )
-                    if proc.returncode != 0:
-                        issues.append("git branch -D did not delete the temporary branch")
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    issues.append(f"git branch -D failed: {exc}")
+                env = agent_eval._trusted_env({**os.environ})
+                deleted = False
+                for attempt in range(3):
+                    try:
+                        proc = subprocess.run(
+                            [git, "-C", str(repo_root), "branch", "-D", branch],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=120,
+                            env=env,
+                            **agent_eval._hidden_subprocess_options(),
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        issues.append(f"git branch -D failed: {exc}")
+                        break
+                    if proc.returncode == 0:
+                        deleted = True
+                        break
+                    if attempt < 2:
+                        # Orca may still be releasing the temporary worktree registration.
+                        try:
+                            subprocess.run(
+                                [git, "-C", str(repo_root), "worktree", "prune"],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                timeout=60,
+                                env=env,
+                                **agent_eval._hidden_subprocess_options(),
+                            )
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                        time.sleep(1.0 + attempt)
+                if not deleted:
+                    issues.append("git branch -D did not delete the temporary branch")
         return issues
 
     # ---------------------------------------------------------------- worker --

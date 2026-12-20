@@ -525,7 +525,8 @@ def _snapshot_files(root: pathlib.Path) -> dict[str, str]:
             continue
         if rel.name in {".DS_Store", "Thumbs.db"}:
             continue
-        snapshot[rel.as_posix()] = hashlib_sha256(path.read_bytes())
+        # Normalize CRLF so git checkouts with different EOL settings compare equal.
+        snapshot[rel.as_posix()] = hashlib_sha256(path.read_bytes().replace(b"\r\n", b"\n"))
     return snapshot
 
 

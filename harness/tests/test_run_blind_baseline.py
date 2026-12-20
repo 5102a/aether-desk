@@ -404,6 +404,14 @@ class RunBlindBaselineTests(unittest.TestCase):
             run_blind_baseline._apply_setup_mutation(workspace, task)
             self.assertEqual(target.read_bytes(), b"alpha\r\ngamma\r\n")
 
+    def test_snapshot_files_ignores_line_ending_style(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            (root / "lf.txt").write_bytes(b"one\ntwo\n")
+            (root / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+            snapshot = run_blind_baseline._snapshot_files(root)
+            self.assertEqual(snapshot["lf.txt"], snapshot["crlf.txt"])
+
     def test_report_is_redacted_and_fail_closed_on_all_policy_failures(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = pathlib.Path(temp_dir)
