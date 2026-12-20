@@ -33,6 +33,8 @@ FLOAT_TOLERANCE = 1e-9
 TARGET_METRIC_ALIASES = {
     "trusted_telemetry_mismatch_tasks": "untrusted_mismatch_tasks",
 }
+# ``run_blind_baseline.py`` emits ``run_id`` without a separate ``round_id``.
+RUN_ID_PREFIX = "okr-m3-blind-baseline-"
 RECOMPUTED_METRIC_KEYS = (
     "passed_tasks",
     "failed_tasks",
@@ -64,6 +66,20 @@ def _require_mapping(value: Any, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise FormalRoundError(f"{label} must be an object")
     return value
+
+
+def _report_round_id(report: dict[str, Any]) -> str | None:
+    """Return the round identifier from ``round_id`` or the runner ``run_id``."""
+
+    round_id = report.get("round_id")
+    if isinstance(round_id, str) and round_id.strip():
+        return round_id.strip()
+    run_id = report.get("run_id")
+    if isinstance(run_id, str) and run_id.startswith(RUN_ID_PREFIX):
+        derived = run_id[len(RUN_ID_PREFIX) :].strip()
+        if derived:
+            return derived
+    return None
 
 
 def load_targets(path: pathlib.Path) -> dict[str, Any]:
@@ -101,9 +117,11 @@ def load_targets(path: pathlib.Path) -> dict[str, Any]:
 
 def load_report(path: pathlib.Path) -> dict[str, Any]:
     report = _require_mapping(_load_json(path), f"report {path.name}")
-    for key in ("schema_version", "round_id", "started_at", "executed_tasks", "metrics", "tasks"):
+    for key in ("schema_version", "started_at", "executed_tasks", "metrics", "tasks"):
         if key not in report:
             raise FormalRoundError(f"report {path.name} is missing {key}")
+    if _report_round_id(report) is None:
+        raise FormalRoundError(f"report {path.name} is missing round_id")
     tasks = report.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         raise FormalRoundError(f"report {path.name} has no task records")
@@ -215,9 +233,9 @@ def evaluate_round(
 ) -> dict[str, Any]:
     recomputed = recompute_metrics(report)
     failures = compare_metrics(report, recomputed)
-    round_id = report.get("round_id")
+    round_id = _report_round_id(report)
     executed = len(report["tasks"])
-    if not isinstance(round_id, str) or not round_id.strip():
+    if round_id is None:
         failures.append("round_id_invalid")
     if report.get("executed_tasks") != executed:
         failures.append("executed_tasks_mismatch")

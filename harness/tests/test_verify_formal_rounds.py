@@ -244,6 +244,27 @@ class VerifyFormalRoundsTests(unittest.TestCase):
             any("target_failed:trusted_telemetry_mismatch_tasks" in item for item in summary["failures"])
         )
 
+    def test_run_id_derived_round_id_is_accepted(self) -> None:
+        report_a = _report("2026-12-20-A")
+        report_a.pop("round_id")
+        summary = self._verify([report_a, _report("2026-12-20-B", variant="variant-b")])
+        self.assertEqual(summary["status"], "pass", summary["failures"])
+        self.assertEqual(summary["rounds"][0]["round_id"], "2026-12-20-A")
+
+    def test_missing_round_and_run_id_is_rejected(self) -> None:
+        report = _report("2026-12-20-A")
+        report.pop("round_id")
+        report.pop("run_id")
+        with self.assertRaises(verify_formal_rounds.FormalRoundError):
+            self._verify([report, _report("2026-12-20-B", variant="variant-b")])
+
+    def test_unrecognized_run_id_without_round_id_is_rejected(self) -> None:
+        report = _report("2026-12-20-A")
+        report.pop("round_id")
+        report["run_id"] = "some-other-report"
+        with self.assertRaises(verify_formal_rounds.FormalRoundError):
+            self._verify([report, _report("2026-12-20-B", variant="variant-b")])
+
     def test_fewer_rounds_than_required_is_rejected(self) -> None:
         with self.assertRaises(verify_formal_rounds.FormalRoundError):
             self._verify([_report("2026-12-20-A")])

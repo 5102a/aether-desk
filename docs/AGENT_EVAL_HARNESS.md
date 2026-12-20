@@ -10,7 +10,7 @@
 - `harness/rotate_blind_suite.py`：读取仓库外私有 manifest，按 round/seed 确定性地选择 variant、生成带哈希 task ID 的轮换 suite 和脱敏 round report；检测并拒绝仓库内 manifest。
 - `harness/run_blind_baseline.py`：为每个盲测任务创建隔离工作区并执行任务，随后由独立验证命令判定；`--execution-mode codex-cli`（默认）走本地 `codex exec`，`--execution-mode orca-dispatch` 为每个任务派发一个真实 Orca 受监督 worker。报告只保留哈希、指标与脱敏证据路径，不保存 prompt、transcript、私有路径或参考补丁。
 - `harness/orca_dispatch.py`：真实 Orca 派发执行器封装（`worktree create` → `orchestration worker-start` → 轮询 `worker-show` 至终态 → 在 release 前捕获官方快照 → `worker-release` + `worktree rm` + 删除临时分支）。超时或持续等待人工输入时 fence 并如实记录，不合成任何遥测字段。
-- `harness/verify_formal_rounds.py`：按 `harness/suites/okr-kr-targets-v1.json` 冻结目标对 ≥2 份脱敏 round 报告做独立判定：逐任务重算全部聚合指标并与报告自报值比对，同时校验轮次数、每轮最小任务数、`formal_round_complete`、冻结日期之后执行与跨轮 variant 不复用；全部满足才返回 0。
+- `harness/verify_formal_rounds.py`：按 `harness/suites/okr-kr-targets-v1.json` 冻结目标对 ≥2 份脱敏 round 报告做独立判定：逐任务重算全部聚合指标并与报告自报值比对，同时校验轮次数、每轮最小任务数、`formal_round_complete`、冻结日期之后执行与跨轮 variant 不复用；轮标识取报告 `round_id`，缺失时由 `run_id`（`okr-m3-blind-baseline-<round>`）派生，两者皆缺即拒绝；全部满足才返回 0。
 - `harness/suites/okr-kr-targets-v1.json`：2026-12-19 冻结的 KR 3.1 / KR 3.4 数值目标、测量口径、最小样本量与红线。
 - `harness/baselines/okr-m3-blind-baseline-20261219.json`：2026-12-19 真实 3 任务盲测切片的脱敏基线报告（原始证据位于被忽略的 `artifacts/`）。
 - `harness/fixtures/okr-blind-v0-pass.json`：完全离线、确定性的 fixture，仅用于验证评分、证据完整性和违规规则；其中的证据文件是 `harness/fixtures/proof/` 下的小型非空静态占位标记（`.log` 60 字节、`.artifact` 62 字节，内容为固定占位文本），只用于路径存在性验证，不是真实测试结果或制品。
@@ -19,7 +19,7 @@
 - `harness/tests/test_rotate_blind_suite.py`：覆盖 16 family 契约、同轮确定性、跨轮轮换、variant 轮换、脱敏、仓库内 manifest 拒绝和外部 manifest 可加载性。
 - `harness/tests/test_run_blind_baseline.py`：覆盖离线执行器路径、缺失模型会话保持 `unverified`、精确 session 匹配、variant 传播、真实 artifact 缺失扣分、token 主计数去重、脱敏与 fail-closed 策略，以及 `orca-dispatch` 模式的可信回执绑定、清理与模式互斥。
 - `harness/tests/test_orca_dispatch.py`：覆盖 Orca 客户端入参校验、终态判定、超时 fence、持续人工等待 fence、轮询连续失败 fail-closed 与 CLI 失败信息脱敏。
-- `harness/tests/test_verify_formal_rounds.py`：覆盖两轮通过、指标篡改重算拒绝、任务数不足、`formal_round_complete` 缺失、跨轮 variant 复用、冻结前执行、目标未达标、无 dispatch 遥测时不适用、`untrusted_mismatch` 硬失败与 CLI 退出码。
+- `harness/tests/test_verify_formal_rounds.py`：覆盖两轮通过、`run_id` 派生轮标识、缺失/无法派生轮标识拒绝、指标篡改重算拒绝、任务数不足、`formal_round_complete` 缺失、跨轮 variant 复用、冻结前执行、目标未达标、无 dispatch 遥测时不适用、`untrusted_mismatch` 硬失败与 CLI 退出码。
 - `harness/tests/test_kr_targets.py`：覆盖冻结目标元数据、数值字段、KR 3.4 基线一致性、`cache_hit=unavailable` 与小样本 workflow 仅观察规则。
 
 基本命令（从仓库根目录执行，使用 `-B` 避免写入字节码）：
