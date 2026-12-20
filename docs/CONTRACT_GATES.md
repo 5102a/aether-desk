@@ -106,12 +106,13 @@
 - **CI 接入点**：`.github/workflows/ci.yml` 的 `fast-gate` job 中新增独立步骤 **`Verify SDK, FFI, C ABI, and Design System contracts`**：
   - 执行 `scripts/verify_sdk_contracts.py --check`
   - 执行 `scripts/verify_design_system_contracts.py --check`
+  - 执行 `scripts/verify_sdk_compat.py --check`
+  - 执行 `scripts/verify_downstream_contracts.py --check`
   - 执行 `python3 -I -B -m unittest discover -s scripts/tests -p "test_*contracts.py" -v`（自动覆盖 `test_sdk_compat_contracts.py` 与 `test_downstream_contracts.py`）
-  - `scripts/verify_sdk_compat.py --check` 与 `scripts/verify_downstream_contracts.py --check` 的直接 Fast Gate 调用在独立 governance PR 中接入（避免与业务/文档改动混改治理路径）。
 - **UX 文档与 SDK 版本一致性门禁**：同一 `fast-gate` job 中另设无条件执行的独立步骤 **`Verify UX docs and SDK version consistency`**，使用 Node.js 22 运行 `node scripts/verify-ux-docs.mjs`（纯 Node 内置模块，无需 `npm install`）。除核对交互设计系统与用户路径文档外，该脚本还校验 `sdk/js/aether-agent-sdk/src/mcp.ts` 的 `SDK_VERSION`、`sdk/js/aether-agent-sdk/package-lock.json` 与 `docs/SDK_CONTRACT_SUMMARY.md` 等当前 SDK 版本源一致性，并保留既有 `WARN` 提示而不修改旧真源。
 - **无漏跑保障**：上述契约校验与 UX 文档校验步骤在 `fast-gate` 中均**无条件执行**（不受 `run_rust` / `run_js` / `run_frontend` path filter 控制），确保任意共享核心、`crates/`、`apps/android/`、`design/`、`packages/`、`contracts/` 或 `docs/` 改动均无法绕过校验；同时保留既有 job 名称集合，`ci-complete` required checks 语义不受影响。
 - **`meta_gate.py` 协同**：
-  - 将 `scripts/verify_sdk_contracts.py` 与 `scripts/verify_design_system_contracts.py` 纳入 `GOVERNANCE_EXACT` 保护，防止业务 PR 顺带篡改校验脚本；`scripts/verify_sdk_compat.py` 与 `scripts/verify_downstream_contracts.py` 的同等保护在独立 governance PR 中加入。
+  - 将 `scripts/verify_sdk_contracts.py`、`scripts/verify_design_system_contracts.py`、`scripts/verify_sdk_compat.py` 与 `scripts/verify_downstream_contracts.py` 纳入 `GOVERNANCE_EXACT` 保护，防止业务 PR 顺带篡改校验脚本。
   - **刻意不将 `contracts/*.json` 放入 `GOVERNANCE_EXACT`**，以允许合法的 API/Token 变更 PR 在同一评审中显式更新基线快照，而不会被治理隔离规则死锁。
   - Check 2（防删测断言数净减少）已保守扩展至 JS/TS 测试文件（`.test.*`/`.spec.*`/`/test(s)/`/`/__tests__/`) 与 Kotlin 测试文件（`/src/test/`、`/src/androidTest/`、`*Test.kt`）。
 
