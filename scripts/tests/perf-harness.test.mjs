@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -41,8 +49,32 @@ import {
   runFfmpegSsim,
   runSsimComparison,
 } from "../perf/ssim.mjs";
+import {
+  HARDWARE_PROFILES,
+  buildBundleSummary,
+  buildUnattendedPlan,
+  evaluateUnitOutcome,
+  executePlan,
+  loadOrCreateCheckpoint,
+  parseUnattendedArgs,
+  runUnattendedPreflight,
+  saveCheckpoint,
+  summaryExitCode,
+  unitResultPath,
+  verifyBundleManifest,
+  writeBundleArtifacts,
+  writeBundleManifest,
+} from "../perf/unattended.mjs";
+import {
+  SIMULATED_WEAK_NET_LABEL,
+  buildSimulatedWeakNetPlan,
+  parseSimulatedWeakNetArgs,
+  renderSimulatedWeakNetShell,
+} from "../perf/simulated-weak-net.mjs";
 
 const RUN_BENCH = path.join(REPO_ROOT, "scripts", "perf", "run-benchmark.mjs");
+const RUN_UNATTENDED = path.join(REPO_ROOT, "scripts", "perf", "run-unattended.mjs");
+const SIMULATED_WEAK_NET = path.join(REPO_ROOT, "scripts", "perf", "simulated-weak-net.mjs");
 const CHECK_GATE = path.join(REPO_ROOT, "scripts", "perf", "check-gate.mjs");
 const COMMIT_A = "a".repeat(40);
 const COMMIT_B = "b".repeat(40);
@@ -661,4 +693,751 @@ test("check-gate accepts valid measured fixture and rejects tampered result", ()
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ── Unattended Pixel harness, soak resume and simulated weak-net plan ──────
+
+const PIXEL_ADB_PROPS = {
+  "ro.product.manufacturer": "Google",
+  "ro.product.model": "Pixel 8a",
+  "ro.product.device": "akita",
+  "ro.build.version.release": "16",
+  "ro.build.version.sdk": "36",
+  "ro.serialno": "R5CT1234567",
+};
+
+function makeFakeAdbRunner({ listOutput, props = PIXEL_ADB_PROPS } = {}) {
+  return (adbPath, args) => {
+    const joined = args.join(" ");
+    if (joined === "devices -l") {
+      return { ok: true, status: 0, stdout: listOutput, stderr: "", error: null };
+    }
+    if (args[0] === "-s" && args[2] === "shell" && args[3] === "getprop") {
+      const prop = args[4];
+      return {
+        ok: true,
+        status: 0,
+        stdout: props[prop] ?? "",
+        stderr: "",
+        error: null,
+      };
+    }
+    return {
+      ok: false,
+      status: 1,
+      stdout: "",
+      stderr: `unexpected adb args: ${joined}`,
+      error: `unexpected adb args: ${joined}`,
+    };
+  };
+}
+
+function makeUnitFixture(unit) {
+  const base = makeMeasuredFixture(unit.profile);
+  const fixture = {
+    ...base,
+    profile: {
+      ...base.profile,
+      duration_sec: unit.duration_sec,
+      warmup_sec: unit.warmup_sec,
+    },
+  };
+  const gate = evaluateReleaseGate(fixture);
+  fixture.checks = {
+    ...fixture.checks,
+    release_gate_eligible: gate.eligible,
+    release_gate_reasons: gate.reasons,
+  };
+  return fixture;
+}
+
+function makeBlockedFixture(profileName = "lan-p2p-1080p60") {
+  const base = makeMeasuredFixture(profileName);
+  return {
+    ...base,
+    status: "blocked",
+    status_reason: "synthetic blocked fixture for unattended harness test",
+    checks: {
+      ...base.checks,
+      probe_pass: false,
+      probe_exit_code: 2,
+      release_gate_eligible: false,
+      release_gate_reasons: ["synthetic blocked fixture"],
+    },
+  };
+}
+
+function readyPreflightContext(outputDir, { profile = "wan-relay-1080p60", env = {}, deps = {}, argsExtra = [] } = {}) {
+  const { profiles: profilesSpec } = loadProfiles();
+  const args = parseUnattendedArgs([
+    "--profile",
+    profile,
+    "--repeats",
+    "1",
+    "--soak-seconds",
+    "60",
+    "--soak-segment-seconds",
+    "60",
+    "--output-dir",
+    outputDir,
+    ...argsExtra,
+  ]);
+  const plan = buildUnattendedPlan({
+    profiles: args.profiles,
+    repeats: args.repeats,
+    soakSeconds: args.soakSeconds,
+    soakSegmentSeconds: args.soakSegmentSeconds,
+    seed: args.seed,
+    profilesSpec,
+  });
+  const baseEnv = {
+    AETHER_PROBE_URL: "https://relay.example.test/probe",
+    AETHER_PROBE_TOKEN: "synthetic-probe-token-value",
+    ...env,
+  };
+  const baseDeps = {
+    platform: "linux",
+    now: () => new Date("2026-12-20T00:00:00.000Z"),
+    hardwareFingerprintFn: () => ({
+      os: "linux 6.8",
+      cpu: "Test CPU",
+      gpu: "none",
+      memory_total_mb: 16384,
+    }),
+    gitProvenanceFn: () => ({ commit: COMMIT_A, branch: "feat/test", dirty: false }),
+    resolveAdbFn: () => ({ path: "/fake/adb", available: true, source: "argument" }),
+    runAdbFn: makeFakeAdbRunner({
+      listOutput:
+        "List of devices attached\nR5CT1234567\tdevice product:akita model:Pixel_8a device:akita transport_id:1\n",
+    }),
+    tcpReachableFn: async ({ host, port }) => host === "relay.example.test" && port === 443,
+    statfsFn: () => ({ bsize: 4096, bavail: 1024 * 1024 * 16 }),
+    existsSyncFn: () => true,
+    hostSamplerFn: () => ({ status: "ok", platform: "linux", sampler: "ps" }),
+    networkInterfacesFn: () => ({
+      eth0: [{ family: "IPv4", internal: false, address: "192.0.2.10" }],
+    }),
+    ...deps,
+  };
+  return { args, plan, profilesSpec, env: baseEnv, deps: baseDeps };
+}
+
+function makeMeasuredUnitRunner(calls, { interruptId = null } = {}) {
+  let interrupted = false;
+  let tick = 0;
+  const stamp = () => new Date(Date.parse("2026-12-20T00:00:00.000Z") + tick++ * 1000).toISOString();
+  return async (unit, context) => {
+    calls.push(unit.id);
+    const startedAt = stamp();
+    if (interruptId && unit.id === interruptId && !interrupted) {
+      interrupted = true;
+      throw new Error("simulated orchestrator interruption");
+    }
+    const resultPath = context.resultPath ?? unitResultPath(context.outputDir, unit);
+    mkdirSync(path.dirname(resultPath), { recursive: true });
+    writeFileSync(resultPath, JSON.stringify(makeUnitFixture(unit), null, 2), "utf8");
+    return { exitCode: 0, startedAt, endedAt: stamp(), resultPath };
+  };
+}
+
+test("unattended plan defaults to 30 repeats and 16 checkpointed 8h soak segments", () => {
+  const { profiles: profilesSpec } = loadProfiles();
+  const args = parseUnattendedArgs(["--profile", "all-hardware", "--output-dir", "tmp/out"]);
+  assert.deepEqual(args.profiles, [...HARDWARE_PROFILES]);
+  assert.equal(args.repeats, 30);
+  assert.equal(args.soakSeconds, 28800);
+  assert.equal(args.soakSegmentSeconds, 1800);
+  assert.throws(() => parseUnattendedArgs(["--profile", "smoke"]), /diagnostic only/);
+  assert.throws(() => parseUnattendedArgs(["--profile", "all-hardware", "--repeats", "0"]), /between 1 and 1000/);
+
+  const repeatPlan = buildUnattendedPlan({
+    profiles: ["lan-p2p-1080p60"],
+    profilesSpec,
+  });
+  assert.equal(repeatPlan.units.length, 30);
+  assert.equal(repeatPlan.units[0].id, "lan-p2p-1080p60::repeat-001");
+  assert.ok(repeatPlan.units.every((unit) => unit.kind === "repeat"));
+
+  const soakPlan = buildUnattendedPlan({ profiles: ["soak"], profilesSpec });
+  assert.equal(soakPlan.units.length, 16);
+  assert.equal(
+    soakPlan.units.reduce((total, unit) => total + unit.duration_sec, 0),
+    28800,
+  );
+  assert.ok(soakPlan.units.every((unit) => unit.kind === "soak-segment"));
+  assert.equal(soakPlan.units[15].id, "soak::segment-016");
+
+  const singleSession = buildUnattendedPlan({
+    profiles: ["soak"],
+    soakSeconds: 28800,
+    soakSegmentSeconds: 28800,
+    profilesSpec,
+  });
+  assert.equal(singleSession.units.length, 1);
+  assert.equal(singleSession.units[0].duration_sec, 28800);
+});
+
+test("unattended preflight ready captures device fingerprint and never prints token", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-preflight-ready-"));
+  try {
+    const context = readyPreflightContext(tmp);
+    const preflight = await runUnattendedPreflight(context);
+    assert.equal(preflight.status, "ready");
+    assert.equal(preflight.blockers.length, 0);
+    assert.equal(preflight.simulated, false);
+    assert.equal(preflight.evidence_class, "real-hardware");
+    assert.equal(preflight.device.kind, "android");
+    assert.equal(preflight.device.expected_family, "Pixel");
+    assert.equal(preflight.device.manufacturer, "Google");
+    assert.equal(preflight.device.model, "Pixel 8a");
+    assert.equal(preflight.device.serial, "R5CT1234567");
+    assert.equal(preflight.device.android_release, "16");
+    assert.equal(preflight.device.sdk_int, 36);
+    assert.equal(preflight.checks.relay.token_present, true);
+    assert.equal(preflight.checks.relay.url.host, "relay.example.test");
+    assert.equal(preflight.checks.host_sampler.status, "ok");
+    assert.equal(preflight.checks.disk.status, "ok");
+    assert.equal(preflight.checks.duration_budget.ok, true);
+    assert.equal(
+      JSON.stringify(preflight).includes(context.env.AETHER_PROBE_TOKEN),
+      false,
+      "probe token value must never appear in preflight output",
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("unattended preflight returns structured blockers for every missing prerequisite", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-preflight-blocked-"));
+  try {
+    const cases = [
+      {
+        name: "missing adb and relay credentials",
+        env: { AETHER_PROBE_URL: "", AETHER_PROBE_TOKEN: "" },
+        deps: {
+          resolveAdbFn: () => ({ path: "/missing/adb", available: false, source: "argument" }),
+          existsSyncFn: (target) => target !== "/missing/adb",
+        },
+        codes: ["adb_not_found", "probe_url_missing", "probe_token_missing"],
+      },
+      {
+        name: "unauthorized pixel",
+        deps: {
+          runAdbFn: makeFakeAdbRunner({
+            listOutput:
+              "List of devices attached\nR5CT1234567\tunauthorized usb:1-1 transport_id:1\n",
+          }),
+        },
+        codes: ["second_endpoint_unauthorized", "no_second_endpoint_online"],
+      },
+      {
+        name: "online non-pixel device",
+        deps: {
+          runAdbFn: makeFakeAdbRunner({
+            listOutput:
+              "List of devices attached\nABC123\tdevice product:foo model:NotAPixel device:foo transport_id:1\n",
+          }),
+        },
+        codes: ["second_endpoint_model_mismatch"],
+      },
+      {
+        name: "explicit serial absent",
+        argsExtra: ["--second-endpoint-serial", "NOPE123"],
+        codes: ["second_endpoint_not_found"],
+      },
+      {
+        name: "relay unreachable",
+        deps: { tcpReachableFn: async () => false },
+        codes: ["relay_unreachable"],
+      },
+      {
+        name: "disk budget insufficient",
+        deps: { statfsFn: () => ({ bsize: 4096, bavail: 1024 }) },
+        codes: ["disk_budget_insufficient"],
+      },
+      {
+        name: "disk probe failure",
+        deps: {
+          statfsFn: () => {
+            throw new Error("synthetic statfs failure");
+          },
+        },
+        codes: ["disk_probe_failed"],
+      },
+      {
+        name: "duration budget exceeded",
+        argsExtra: ["--max-duration-seconds", "60"],
+        codes: ["duration_budget_exceeded"],
+      },
+      {
+        name: "host sampler unavailable",
+        deps: { hostSamplerFn: () => ({ status: "unavailable", reason: "synthetic missing ps" }) },
+        codes: ["host_sampler_unavailable"],
+      },
+      {
+        name: "dirty worktree",
+        deps: { gitProvenanceFn: () => ({ commit: COMMIT_A, branch: "feat/test", dirty: true }) },
+        codes: ["worktree_dirty"],
+      },
+      {
+        name: "weak-net without controlled interface",
+        profile: "weak-net",
+        codes: ["network_impairment_interface_missing"],
+      },
+    ];
+    for (const entry of cases) {
+      const context = readyPreflightContext(tmp, {
+        profile: entry.profile ?? "wan-relay-1080p60",
+        env: entry.env ?? {},
+        deps: entry.deps ?? {},
+        argsExtra: entry.argsExtra ?? [],
+      });
+      const preflight = await runUnattendedPreflight(context);
+      assert.equal(preflight.status, "blocked", `${entry.name} must be blocked`);
+      const codes = preflight.blockers.map((blocker) => blocker.code);
+      for (const code of entry.codes) {
+        assert.ok(codes.includes(code), `${entry.name}: missing blocker ${code} in ${codes.join(",")}`);
+      }
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("evaluateUnitOutcome recomputes release gate and refuses claimed eligibility", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-unit-outcome-"));
+  try {
+    const { profiles: profilesSpec } = loadProfiles();
+    const plan = buildUnattendedPlan({
+      profiles: ["lan-p2p-1080p60"],
+      repeats: 1,
+      soakSeconds: 60,
+      soakSegmentSeconds: 60,
+      profilesSpec,
+    });
+    const unit = plan.units[0];
+    const fixture = makeUnitFixture(unit);
+    fixture.provenance = { ...fixture.provenance, dirty: true };
+    fixture.checks.release_gate_eligible = true;
+    fixture.checks.release_gate_reasons = [];
+    assert.deepEqual(validateAgainstSchema(fixture, loadSchema()), []);
+    const resultPath = path.join(tmp, "result.json");
+    writeFileSync(resultPath, JSON.stringify(fixture, null, 2), "utf8");
+    const outcome = evaluateUnitOutcome({
+      unit,
+      runResult: {
+        exitCode: 0,
+        startedAt: "2026-12-20T00:00:00.000Z",
+        endedAt: "2026-12-20T00:01:00.000Z",
+        resultPath,
+      },
+      outputDir: tmp,
+    });
+    assert.equal(outcome.state, "completed");
+    assert.equal(outcome.attempt.schema_valid, true);
+    assert.equal(outcome.attempt.release_gate_eligible, false);
+    assert.ok(outcome.attempt.release_gate_reasons.some((reason) => /dirty/i.test(reason)));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("unattended executePlan halts on interruption, resumes without repeating completed units, and verifies manifest", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-unattended-resume-"));
+  try {
+    const context = readyPreflightContext(tmp, {
+      profile: "lan-p2p-1080p60",
+      env: { AETHER_PROBE_URL: "", AETHER_PROBE_TOKEN: "" },
+      argsExtra: ["--repeats", "3"],
+    });
+    const preflight = await runUnattendedPreflight(context);
+    assert.equal(preflight.status, "ready");
+    const plan = context.plan;
+    assert.equal(plan.units.length, 3);
+    const checkpoint = loadOrCreateCheckpoint({ outputDir: tmp, plan, resume: false });
+    const calls = [];
+    await executePlan({
+      plan,
+      checkpoint,
+      outputDir: tmp,
+      args: context.args,
+      preflight,
+      runUnit: makeMeasuredUnitRunner(calls, {
+        interruptId: "lan-p2p-1080p60::repeat-002",
+      }),
+    });
+    assert.deepEqual(calls, ["lan-p2p-1080p60::repeat-001", "lan-p2p-1080p60::repeat-002"]);
+    assert.equal(checkpoint.status, "failed");
+    assert.equal(checkpoint.units[0].state, "completed");
+    assert.equal(checkpoint.units[1].state, "failed");
+    assert.equal(checkpoint.units[2].state, "pending");
+    const firstSha = checkpoint.units[0].attempts[0].result_sha256;
+    assert.ok(firstSha);
+
+    const resumed = loadOrCreateCheckpoint({ outputDir: tmp, plan, resume: true });
+    assert.equal(resumed.status, "running");
+    assert.equal(resumed.units[0].state, "completed");
+    await executePlan({
+      plan,
+      checkpoint: resumed,
+      outputDir: tmp,
+      args: context.args,
+      preflight,
+      runUnit: makeMeasuredUnitRunner(calls),
+    });
+    assert.deepEqual(calls, [
+      "lan-p2p-1080p60::repeat-001",
+      "lan-p2p-1080p60::repeat-002",
+      "lan-p2p-1080p60::repeat-002",
+      "lan-p2p-1080p60::repeat-003",
+    ]);
+    assert.equal(resumed.status, "completed");
+    assert.equal(resumed.units[0].attempts.length, 1);
+    assert.equal(resumed.units[0].attempts[0].result_sha256, firstSha);
+    assert.equal(resumed.units[1].attempts.length, 2);
+    assert.equal(resumed.units[1].attempts[0].status, "runner-error");
+    assert.equal(resumed.units[1].attempts[1].status, "measured");
+
+    const { summary } = writeBundleArtifacts({
+      outputDir: tmp,
+      plan,
+      preflight,
+      checkpoint: resumed,
+    });
+    assert.equal(summary.status, "completed");
+    assert.equal(summary.exit_code, 0);
+    assert.equal(summaryExitCode(summary), 0);
+    assert.equal(summary.release_gate_eligible, true);
+    assert.equal(summary.per_profile["lan-p2p-1080p60"].metrics_quantiles.latency_ms.sample_count, 3);
+    assert.equal(summary.per_profile["lan-p2p-1080p60"].metrics_quantiles.latency_ms.p50, 12.5);
+    assert.deepEqual(
+      summary.exit_codes.per_unit.map((entry) => entry.exit_code),
+      [0, 0, 0],
+    );
+    assert.equal(summary.device.model, "Pixel 8a");
+    assert.equal(verifyBundleManifest(tmp).valid, true);
+
+    const summaryPath = path.join(tmp, "summary.json");
+    writeFileSync(summaryPath, `${readFileSync(summaryPath, "utf8")} `, "utf8");
+    const tampered = verifyBundleManifest(tmp);
+    assert.equal(tampered.valid, false);
+    assert.ok(tampered.errors.some((error) => error.includes("summary.json")));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("unattended blocked unit halts repeats with exit 2 and no fabricated quantiles", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-unattended-blocked-"));
+  try {
+    const context = readyPreflightContext(tmp, {
+      profile: "lan-p2p-1080p60",
+      env: { AETHER_PROBE_URL: "", AETHER_PROBE_TOKEN: "" },
+      argsExtra: ["--repeats", "3"],
+    });
+    const preflight = await runUnattendedPreflight(context);
+    const plan = context.plan;
+    const checkpoint = loadOrCreateCheckpoint({ outputDir: tmp, plan, resume: false });
+    const calls = [];
+    const runUnit = async (unit, runContext) => {
+      calls.push(unit.id);
+      const resultPath = runContext.resultPath;
+      mkdirSync(path.dirname(resultPath), { recursive: true });
+      writeFileSync(
+        resultPath,
+        JSON.stringify(makeBlockedFixture(unit.profile), null, 2),
+        "utf8",
+      );
+      return {
+        exitCode: 2,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        resultPath,
+      };
+    };
+    await executePlan({
+      plan,
+      checkpoint,
+      outputDir: tmp,
+      args: context.args,
+      preflight,
+      runUnit,
+    });
+    assert.equal(calls.length, 1, "blocked unit must halt remaining repeats");
+    assert.equal(checkpoint.status, "blocked");
+    const { summary } = writeBundleArtifacts({
+      outputDir: tmp,
+      plan,
+      preflight,
+      checkpoint,
+    });
+    assert.equal(summary.status, "blocked");
+    assert.equal(summary.exit_code, 2);
+    assert.equal(summaryExitCode(summary), 2);
+    assert.equal(summary.release_gate_eligible, false);
+    const profileReport = summary.per_profile["lan-p2p-1080p60"];
+    assert.equal(profileReport.metrics_quantiles.latency_ms.sample_count, 0);
+    assert.equal(profileReport.metrics_quantiles.latency_ms.p50, null);
+    assert.ok(summary.blockers.some((blocker) => blocker.code === "unit_blocked"));
+    assert.equal(summary.units[0].state, "blocked");
+    assert.equal(summary.units[1].state, "pending");
+    assert.equal(verifyBundleManifest(tmp).valid, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("unattended 8h soak segments resume and report coverage honestly", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-soak-resume-"));
+  try {
+    const context = readyPreflightContext(tmp, {
+      profile: "soak",
+      env: { AETHER_PROBE_URL: "", AETHER_PROBE_TOKEN: "" },
+      argsExtra: ["--soak-seconds", "1800", "--soak-segment-seconds", "600"],
+    });
+    const preflight = await runUnattendedPreflight(context);
+    assert.equal(preflight.status, "ready");
+    const plan = context.plan;
+    assert.equal(plan.units.length, 3);
+    assert.deepEqual(
+      plan.units.map((unit) => unit.duration_sec),
+      [600, 600, 600],
+    );
+    const checkpoint = loadOrCreateCheckpoint({ outputDir: tmp, plan, resume: false });
+    const calls = [];
+    await executePlan({
+      plan,
+      checkpoint,
+      outputDir: tmp,
+      args: context.args,
+      preflight,
+      runUnit: makeMeasuredUnitRunner(calls, { interruptId: "soak::segment-003" }),
+    });
+    assert.equal(checkpoint.status, "failed");
+    const partial = buildBundleSummary({
+      plan,
+      preflight,
+      checkpoint,
+      outputDir: tmp,
+    });
+    assert.equal(partial.soak.complete, false);
+    assert.equal(partial.soak.segments_planned, 3);
+    assert.equal(partial.soak.segments_completed, 2);
+    assert.equal(partial.soak.covered_seconds, 1200);
+    assert.equal(partial.soak.remaining_seconds, 600);
+    assert.equal(partial.soak.segmented, true);
+    assert.equal(partial.soak.single_continuous_session, false);
+    assert.equal(partial.release_gate_eligible, false);
+
+    const resumed = loadOrCreateCheckpoint({ outputDir: tmp, plan, resume: true });
+    await executePlan({
+      plan,
+      checkpoint: resumed,
+      outputDir: tmp,
+      args: context.args,
+      preflight,
+      runUnit: makeMeasuredUnitRunner(calls),
+    });
+    assert.equal(resumed.status, "completed");
+    const { summary } = writeBundleArtifacts({
+      outputDir: tmp,
+      plan,
+      preflight,
+      checkpoint: resumed,
+    });
+    assert.equal(summary.status, "completed");
+    assert.equal(summary.soak.complete, true);
+    assert.equal(summary.soak.segments_completed, 3);
+    assert.equal(summary.soak.covered_seconds, 1800);
+    assert.equal(summary.soak.remaining_seconds, 0);
+    assert.equal(summary.soak.inter_segment_gaps_ms.length, 2);
+    assert.equal(summary.release_gate_eligible, true);
+    assert.equal(verifyBundleManifest(tmp).valid, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("unattended checkpoint protects interrupted running units and rejects plan mismatch", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-checkpoint-"));
+  try {
+    const context = readyPreflightContext(tmp, {
+      profile: "lan-p2p-1080p60",
+      env: { AETHER_PROBE_URL: "", AETHER_PROBE_TOKEN: "" },
+    });
+    const plan = context.plan;
+    const checkpoint = loadOrCreateCheckpoint({ outputDir: tmp, plan, resume: false });
+    checkpoint.units[0].state = "running";
+    checkpoint.units[0].current_attempt = {
+      attempt: 1,
+      started_at: "2026-12-20T00:00:00.000Z",
+    };
+    saveCheckpoint(tmp, checkpoint);
+    const resumed = loadOrCreateCheckpoint({
+      outputDir: tmp,
+      plan,
+      resume: true,
+      now: () => new Date("2026-12-20T00:01:00.000Z"),
+    });
+    assert.equal(resumed.units[0].state, "pending");
+    assert.equal(resumed.units[0].interrupted, 1);
+    assert.equal(resumed.units[0].attempts.length, 1);
+    assert.equal(resumed.units[0].attempts[0].status, "interrupted");
+    assert.throws(
+      () => loadOrCreateCheckpoint({ outputDir: tmp, plan, resume: false }),
+      /already exists/,
+    );
+    const otherPlan = buildUnattendedPlan({
+      profiles: ["lan-p2p-1080p60"],
+      repeats: 2,
+      soakSeconds: 60,
+      soakSegmentSeconds: 60,
+      profilesSpec: context.profilesSpec,
+    });
+    assert.throws(
+      () => loadOrCreateCheckpoint({ outputDir: tmp, plan: otherPlan, resume: true }),
+      /does not match/,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("run-unattended CLI reports structured blocked exit 2 on missing Pixel preconditions", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-unattended-cli-"));
+  const beforeEntries = repoPerfEntries();
+  try {
+    const env = { AETHER_PROBE_URL: "", AETHER_PROBE_TOKEN: "" };
+    const outDir = path.join(tmp, "bundle");
+    const preflightRes = makeCli(
+      RUN_UNATTENDED,
+      [
+        "--profile",
+        "wan-relay-1080p60",
+        "--repeats",
+        "1",
+        "--soak-seconds",
+        "60",
+        "--soak-segment-seconds",
+        "60",
+        "--output-dir",
+        outDir,
+        "--adb",
+        path.join(tmp, "missing-adb"),
+        "--preflight-only",
+        "--json",
+      ],
+      env,
+    );
+    assert.equal(preflightRes.status, 2, preflightRes.stderr);
+    const preflightJson = JSON.parse(preflightRes.stdout);
+    assert.equal(preflightJson.status, "blocked");
+    const codes = preflightJson.blockers.map((blocker) => blocker.code);
+    assert.ok(codes.includes("adb_not_found"), codes.join(","));
+    assert.ok(codes.includes("probe_url_missing"), codes.join(","));
+    assert.ok(codes.includes("probe_token_missing"), codes.join(","));
+    assert.equal(existsSync(path.join(outDir, "preflight.json")), true);
+    assert.equal(verifyBundleManifest(outDir).valid, true);
+
+    const fullOut = path.join(tmp, "bundle-full");
+    const fullRes = makeCli(
+      RUN_UNATTENDED,
+      [
+        "--profile",
+        "wan-relay-1080p60",
+        "--repeats",
+        "1",
+        "--soak-seconds",
+        "60",
+        "--soak-segment-seconds",
+        "60",
+        "--output-dir",
+        fullOut,
+        "--adb",
+        path.join(tmp, "missing-adb"),
+        "--json",
+      ],
+      env,
+    );
+    assert.equal(fullRes.status, 2, fullRes.stderr);
+    const fullSummary = JSON.parse(fullRes.stdout);
+    assert.equal(fullSummary.status, "blocked");
+    assert.equal(fullSummary.exit_code, 2);
+    assert.equal(fullSummary.release_gate_eligible, false);
+    assert.equal(existsSync(path.join(fullOut, "summary.json")), true);
+    assert.equal(existsSync(path.join(fullOut, "checkpoint.json")), false);
+    assert.equal(existsSync(path.join(fullOut, "runs")), false);
+    assert.equal(verifyBundleManifest(fullOut).valid, true);
+    assert.deepEqual(repoPerfEntries(), beforeEntries);
+
+    const verifyRes = makeCli(RUN_UNATTENDED, ["--verify-bundle", outDir, "--json"]);
+    assert.equal(verifyRes.status, 0, verifyRes.stderr);
+    assert.equal(JSON.parse(verifyRes.stdout).valid, true);
+    writeFileSync(path.join(outDir, "preflight.json"), "{}\n", "utf8");
+    const badVerify = makeCli(RUN_UNATTENDED, ["--verify-bundle", outDir, "--json"]);
+    assert.equal(badVerify.status, 1);
+    assert.equal(JSON.parse(badVerify.stdout).valid, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("simulated weak-net plan is clearly labeled, plan-only, and never executed", () => {
+  const { profiles: profilesSpec } = loadProfiles();
+  const plan = buildSimulatedWeakNetPlan({
+    namespace: "aether-weaknet-test",
+    seed: 7,
+    profilesSpec,
+  });
+  assert.equal(plan.label, SIMULATED_WEAK_NET_LABEL);
+  assert.match(plan.label, /模拟弱网/);
+  assert.equal(plan.simulated, true);
+  assert.equal(plan.evidence_class, "simulated-weak-net");
+  assert.equal(plan.eligible_for_real_hardware_profile, false);
+  assert.equal(plan.eligible_for_soak_conclusion, false);
+  assert.equal(plan.isolation.affects_host_network, false);
+  assert.equal(plan.parameters.rtt_ms, 80);
+  assert.equal(plan.parameters.jitter_ms, 15);
+  assert.equal(plan.parameters.loss_pct, 3);
+  assert.equal(plan.parameters.burst_pct, 0.5);
+  assert.equal(plan.parameters.one_way_delay_ms, 40);
+  assert.equal(plan.parameters.netem_loss, "3%");
+  const applyText = plan.apply_commands.map((command) => command.join(" ")).join("\n");
+  assert.match(applyText, /ip netns add aether-weaknet-test/);
+  assert.match(applyText, /ip link set lo up/);
+  assert.match(applyText, /tc qdisc add dev lo root netem delay 40ms 15ms distribution normal loss 3%/);
+  const revertText = plan.revert_commands.map((command) => command.join(" ")).join("\n");
+  assert.match(revertText, /tc qdisc del dev lo root/);
+  assert.match(revertText, /ip netns del aether-weaknet-test/);
+  assert.ok(JSON.stringify(plan).includes("模拟弱网"));
+  assert.equal(JSON.stringify(plan).includes("ghp_"), false);
+
+  const shell = renderSimulatedWeakNetShell(plan);
+  assert.match(shell, /模拟弱网/);
+  assert.match(shell, /apply\(\)/);
+  assert.match(shell, /verify\(\)/);
+  assert.match(shell, /revert\(\)/);
+  assert.match(shell, /netem/);
+  assert.throws(() => buildSimulatedWeakNetPlan({ namespace: "BAD NAME", profilesSpec }), /namespace must match/);
+  assert.throws(() => parseSimulatedWeakNetArgs(["--apply"]), /plan-only/);
+
+  const jsonRes = makeCli(SIMULATED_WEAK_NET, ["--namespace", "aether-weaknet-cli", "--seed", "9"]);
+  assert.equal(jsonRes.status, 0, jsonRes.stderr);
+  const cliPlan = JSON.parse(jsonRes.stdout);
+  assert.equal(cliPlan.simulated, true);
+  assert.equal(cliPlan.label, SIMULATED_WEAK_NET_LABEL);
+  assert.equal(cliPlan.namespace, "aether-weaknet-cli");
+  assert.equal(cliPlan.parameters.seed, 9);
+  const shellRes = makeCli(SIMULATED_WEAK_NET, [
+    "--namespace",
+    "aether-weaknet-cli",
+    "--format",
+    "shell",
+  ]);
+  assert.equal(shellRes.status, 0, shellRes.stderr);
+  assert.match(shellRes.stdout, /模拟弱网/);
+  assert.match(shellRes.stdout, /netem delay 40ms 15ms distribution normal loss 3%/);
+  const badRes = makeCli(SIMULATED_WEAK_NET, ["--apply"]);
+  assert.equal(badRes.status, 64);
 });

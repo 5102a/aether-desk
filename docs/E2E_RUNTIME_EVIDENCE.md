@@ -206,3 +206,14 @@ node scripts/e2e/collect-pico.mjs --json --out artifacts/e2e-runtime/pico-collec
 - Maven 仓库：文件存在、`SHA256SUMS.txt` 与 AAR/module 元数据一致、AAR 含 arm64 FFI `.so`、无 Compose 依赖。
 
 所有未列出的平台、设备、网络组合与用户任务仍保持 blocked/unavailable，直到有真实执行证据。
+
+## 8. 2026-12-20 真机接入准备（OKR-G3 / item 108）
+
+本节记录**准备工作**，不产生新的真机运行时证据，也不修改第 1–7 节的历史实测数字与结论。
+
+- 新增 [`docs/DEVICE_ONBOARDING.md`](DEVICE_ONBOARDING.md)：Pixel（USB/无线 ADB、RSA 授权、只读 `getprop`/`pm list packages`/`dumpsys package` 与无人值守 preflight）、`INSTALL_FAILED_UPDATE_INCOMPATIBLE` 成因与最小处置选项（匹配 keystore 或经用户明确授权卸载旧包；只列选项，不代执行）、PICO（AVD/真机 + Spatial Workbench 对端）、iOS（macOS/Xcode 签名与真机）只读就绪判定，以及 `matrix.json` 205 组合按设备/网络归类。
+- 新增 [`scripts/perf/unattended.mjs`](../scripts/perf/unattended.mjs) 与 [`scripts/perf/run-unattended.mjs`](../scripts/perf/run-unattended.mjs)：前置检查（Pixel 在线与型号、探测 URL/token、relay 可达、主机侧采样器、磁盘与时长预算）→ 逐硬件 profile 执行（默认 30 次重复、8h soak 按 16×1800s 分段与 `checkpoint.json` 断点续跑）→ 可核验证据包（`preflight.json`、`checkpoint.json`、`summary.json`、`MANIFEST.json`、原始 `runs/**/result.json` 与 `runner.log`）。前置缺失结构化 `blocked`（exit `2`），不建立 checkpoint/不启动单元；单元 `release_gate_eligible` 由 `evaluateReleaseGate` 重算，不信任自报；无 fake-pass。
+- 新增 [`scripts/perf/simulated-weak-net.mjs`](../scripts/perf/simulated-weak-net.mjs)：仅生成模拟弱网计划（Linux 专用 network namespace 内 `lo` + `tc netem`，默认 RTT 80ms / 抖动 15ms / 丢包 3%），显式标注「模拟弱网」、`simulated: true`、`eligible_for_real_hardware_profile: false`、`eligible_for_soak_conclusion: false`；不执行任何网络命令，拒绝 `--apply`/`--revert`，不得计入真实硬件 profile、8h soak 或 205 组合 E2E 结果。
+- 当前真机与 E2E 状态保持不变：Pixel 历史安装失败（签名不一致）后未执行启动/日志/截图，Android E2E 仍 `blocked`；PICO 仍 `unavailable`（无 PICO OS 6 真机、无 Spatial Workbench 宿主、无多槽位/Surface runner）；iOS 仍 `unverified`/`blocked`（仅 CI 未签名 arm64 构建）；205/205 矩阵组合仍 `blocked`；KR 2.1–2.4 与 8h soak 无真实硬件证据。
+- 本轮未连接、未安装、未卸载、未驱动任何真实设备，未启动/停止 `aether-host`，未修改 `AetherDeskHostDaemon` 计划任务，未执行桌面捕获/输入注入或网络整形命令。低层双端真实硬件 executor 尚未实现：即使真机前置就绪，`run-benchmark.mjs --hardware-runner` 对硬件 profile 仍按设计输出 `blocked`（exit `2`），无人值守编排会在首个单元 halt 并保留断点，不会用本机回环或模拟弱网数据填充。
+- 本切片的静态检查、确定性测试、CLI 前置缺失实测与 `--validate-only` 真实退出码记录在本次交付的 PR 描述与 worker 回执中；未实测项（真实 Pixel/PICO/iOS、真实 relay、真实 `tc netem`、8h 双端 soak）在上文与 [`docs/PERF_HARNESS.md`](PERF_HARNESS.md) 第 15 节如实列明。

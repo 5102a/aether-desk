@@ -272,6 +272,32 @@ PC 运行时补充证据（2026-12-19）：在 `okr-e2e-runtime` 执行 `vitest 
 - Linux：需区分 X11 与原生 Wayland；X11 输入依赖 `xdotool`，原生 Wayland 输入不可用，Host 实时桌面捕获仍缺实现，相关任务保持 blocked/experimental。
 - Web：非 Tauri 运行时仅 demo bridge，所有 Web 任务在矩阵中标为 unsupported；不得把浏览器页面渲染或能力卡点击写成真实串流 pass。
 
+### 6.5 205 组合按设备/网络归类与接入清单
+
+完整真机接入检查清单、只读就绪判定命令及 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` 最小处置选项见 [`docs/DEVICE_ONBOARDING.md`](DEVICE_ONBOARDING.md)（2026-12-20 新增，OKR-G3 / item 108 准备工作，不改变本节与上文的历史状态）。
+
+`scripts/e2e/matrix.json` 展开后的 205 组合归类（P0 共 147）：
+
+| 平台 | 组合 | P0 | 活跃（非 unsupported） | supported | experimental | unsupported | 设备/宿主前提 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| windows | 29 | 21 | 27 | 21 | 6 | 2 | Windows x64 Host/Viewer 双真实进程与采集/输入权限 |
+| macos | 29 | 21 | 27 | 21 | 6 | 2 | Apple Silicon Host/Viewer；屏幕录制/辅助功能权限 |
+| linux | 29 | 21 | 27 | 0 | 27 | 2 | X11 + `xdotool`；Wayland 输入不可用、Host 实时捕获未实现 |
+| android | 30 | 21 | 30 | 27 | 3 | 0 | Pixel/Android 真机 + 真实 Host 对端；系统捕获同意、Accessibility |
+| ios | 29 | 21 | 27 | 0 | 27 | 2 | macOS/Xcode + 签名/provisioning + arm64 真机 + 第二对端 |
+| pico | 30 | 21 | 24 | 0 | 24 | 6 | PICO OS 6 头显 + Spatial Workbench 宿主 + AAR + 第二对端 |
+| web | 29 | 21 | 0 | 0 | 0 | 29 | 仅 demo bridge，无真实协议/视频/输入 |
+| **合计** | **205** | **147** | **162** | **69** | **93** | **43** | 全部组合当前仍为 `blocked` |
+
+网络分布：全量 `direct_p2p` 91、`relay_fallback` 91、`network_switch` 7、`reconnect` 9、`offline` 7；活跃组合为 `direct_p2p` 71、`relay_fallback` 71、`network_switch` 6、`reconnect` 8、`offline` 6。`direct_p2p` 需要同 LAN 双真实终端；`relay_fallback` 需要可达的隔离中继；`network_switch`/`reconnect`/`offline` 需要可控主机网络/热点（仅 `disconnect-reconnect` 全平台与 `pico-multislot-hotswitch` 的 Android/PICO 组合）。模拟弱网（`scripts/perf/simulated-weak-net.mjs`，显式标注「模拟弱网」、plan-only）只用于隔离回环网络整形预演，**不计入**本矩阵任何真实组合或 8h soak 结论。
+
+设备拆分要点：
+
+- Android 30 组合全部活跃：12 项任务各 `direct_p2p` + `relay_fallback`（24，supported）+ `disconnect-reconnect` 3 网络（supported）+ `pico-multislot-hotswitch` 3 网络（experimental，需 Android + PICO 双端）。
+- PICO 30 组合：24 experimental（含 `disconnect-reconnect` 3 与 `pico-multislot-hotswitch` 3），`file-transfer`/`pty-terminal`/`port-forward-socks5` 的 6 个组合 unsupported。
+- iOS 29 组合：除 `pico-multislot-hotswitch` 2 个 unsupported 外 27 个 experimental。
+- `pico-multislot-hotswitch` 共 6 个活跃实验组合（Android 3 + PICO 3），两端均未就绪。
+
 ## 7. 后续条件与遗留风险
 
 1. AD-02 的 `docs/USER_PATHS.md`、`design/INTERACTION_DESIGN_SYSTEM.md` 与 M2 的 `docs/CONTRACT_GATES.md` 已合并进基线；`external-references.json` 已按合并提交登记并通过 3/3 `merged_verified`。后续若引用缺失、提交不可达或工作树漂移仍会 fail-closed。
