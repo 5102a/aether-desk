@@ -89,7 +89,7 @@ class SdkContractGateTests(unittest.TestCase):
             root = make_fixture(pathlib.Path(tmp))
             gradle = root / "apps/android/aether-client-sdk/build.gradle.kts"
             gradle.write_text(
-                gradle.read_text(encoding="utf-8").replace('val sdkVersion = "0.8.4"', 'val sdkVersion = "0.8.5"'),
+                gradle.read_text(encoding="utf-8").replace('val sdkVersion = "0.8.5"', 'val sdkVersion = "0.8.6"'),
                 encoding="utf-8",
             )
             proc = run_verifier(root)

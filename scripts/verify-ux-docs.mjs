@@ -71,7 +71,13 @@ for (const [label, text] of [
 for (const id of ["P0-01", "P0-02", "P0-04", "P0-06", "P1-03", "P1-06", "P2-01", "P2-04", "P3-01", "P3-03", "P3-05"]) {
   requireContains(userPaths, id, "docs/USER_PATHS.md");
 }
-for (const marker of ["L0", "L1", "L2", "L3", "Web/Tauri", "Mobile RN", "Android Compose", "iOS SwiftUI", "Rust egui", "16:10", "16 / 9.5", "0.5.1", "0.8.4"]) {
+// AD-02 baseline docs (USER_PATHS.md, INTERACTION_DESIGN_SYSTEM.md) are SHA-256 pinned in
+// scripts/e2e/external-references.json against merged commit 9d420a00; they record the 0.8.4
+// baseline audit. Current source manifests & SDK_CONTRACT_SUMMARY.md must match CURRENT_SDK_VERSION.
+const CURRENT_SDK_VERSION = "0.8.5";
+const FROZEN_AD02_BASELINE_VERSION = "0.8.4";
+
+for (const marker of ["L0", "L1", "L2", "L3", "Web/Tauri", "Mobile RN", "Android Compose", "iOS SwiftUI", "Rust egui", "16:10", "16 / 9.5", "0.5.1", FROZEN_AD02_BASELINE_VERSION]) {
   requireContains(userPaths, marker, "docs/USER_PATHS.md");
 }
 requireMatch(userPaths, /当前.*源码|当前.*真相|当前.*实现|现状/, "docs/USER_PATHS.md");
@@ -100,7 +106,7 @@ for (const marker of [
   "ToolApprovalRequest",
   "SPATIAL-01",
   "AAP-01",
-  "0.8.4",
+  FROZEN_AD02_BASELINE_VERSION,
 ]) {
   requireContains(interaction, marker, "design/INTERACTION_DESIGN_SYSTEM.md");
 }
@@ -116,9 +122,9 @@ requireMatch(interaction, /visionOS.*未|未.*visionOS/, "design/INTERACTION_DES
 
 // SDK contract summary coverage.
 for (const marker of [
-  "0.8.4",
+  CURRENT_SDK_VERSION,
   "0.5.1",
-  "com.aetherdesk:aether-client-sdk:0.8.4",
+  `com.aetherdesk:aether-client-sdk:${CURRENT_SDK_VERSION}`,
   "@5102a/aetherdesk-sdk",
   "aether-client-sdk",
   "minSdk 26",
@@ -361,19 +367,27 @@ const sdkVersion = extract(androidGradle, /sdkVersion = "([^"]+)"/, "Android SDK
 const pythonToml = requireFile("sdk/python/aether-client/pyproject.toml") ?? "";
 const pythonVersion = extract(pythonToml, /version = "([^"]+)"/, "Python pyproject.toml");
 const jsPkg = JSON.parse(requireFile("sdk/js/aether-agent-sdk/package.json") ?? "{}");
+const jsLock = JSON.parse(requireFile("sdk/js/aether-agent-sdk/package-lock.json") ?? "{}");
+const jsMcp = requireFile("sdk/js/aether-agent-sdk/src/mcp.ts") ?? "";
+const jsMcpVersion = extract(jsMcp, /export const SDK_VERSION = "([^"]+)"/, "sdk/js/aether-agent-sdk/src/mcp.ts");
 const applePkg = requireFile("sdk/apple/AetherClientSDK/Package.swift") ?? "";
 const versions = [
   ["root package.json", rootPackage.version],
   ["Android SDK", sdkVersion],
   ["Python SDK", pythonVersion],
   ["JS Agent SDK", jsPkg.version],
+  ["JS Agent SDK package-lock.json", jsLock.version],
+  ["JS Agent SDK package-lock.json packages['']", jsLock.packages?.[""]?.version],
+  ["JS Agent SDK src/mcp.ts SDK_VERSION", jsMcpVersion],
 ];
 for (const [label, version] of versions) {
-  if (version !== "0.8.4") {
-    errors.push(`SDK version source mismatch: ${label} expected '0.8.4', got '${String(version)}'`);
+  if (version !== CURRENT_SDK_VERSION) {
+    errors.push(`SDK version source mismatch: ${label} expected '${CURRENT_SDK_VERSION}', got '${String(version)}'`);
   }
 }
-if (!sdkSummary.includes("0.8.4")) errors.push("SDK summary missing current version 0.8.4");
+if (!sdkSummary.includes(CURRENT_SDK_VERSION)) {
+  errors.push(`SDK summary missing current version ${CURRENT_SDK_VERSION}`);
+}
 for (const needle of ["minSdk = 26", "compileSdk = 35", "arm64-v8a", "jvmTarget = \"11\""]) {
   requireContains(androidGradle, needle, "Android SDK build.gradle.kts");
 }
@@ -527,9 +541,9 @@ if (/16:10/.test(legacyDesign) && previewAspect === "16 / 9.5") {
 }
 for (const legacyDoc of ["docs/CROSS_PLATFORM_SDK.md", "docs/pico-spatial-sdk-contract.md"]) {
   const text = requireFile(legacyDoc);
-  if (text && /0\.5\.1/.test(text) && rootPackage.version === "0.8.4") {
+  if (text && /0\.5\.1/.test(text) && rootPackage.version === CURRENT_SDK_VERSION) {
     warnings.push(
-      `WARN: ${legacyDoc} still references 0.5.1 while source/package version is 0.8.4; treat this summary as the current contract.`,
+      `WARN: ${legacyDoc} still references 0.5.1 while source/package version is ${CURRENT_SDK_VERSION}; treat this summary as the current contract.`,
     );
   }
 }
@@ -543,5 +557,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  "PASS [verify-ux-docs] User paths, interaction design system and SDK contract summary match current source tokens, navigation, contracts and 0.8.4 SDK versions.",
+  `PASS [verify-ux-docs] User paths, interaction design system and SDK contract summary match current source tokens, navigation, contracts and ${CURRENT_SDK_VERSION} SDK versions.`,
 );

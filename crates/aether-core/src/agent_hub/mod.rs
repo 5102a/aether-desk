@@ -56,8 +56,8 @@ use crate::audit::{AuditLogger, ResilientAuditSink};
 use crate::tunnel::TunnelClient;
 use crate::CoreError;
 use aether_protocol::approval::{
-    AgentRpcRequestV2, AgentRpcResponseV2, ApprovalDecisionPayload, ApprovalState,
-    ApprovalStatusEvent, ApprovalStatusQuery, CallerKind, HitlErrorCode, RiskTier,
+    AgentRpcRequestV2, AgentRpcResponseV2, ApprovalChallenge, ApprovalDecisionPayload,
+    ApprovalState, ApprovalStatusEvent, ApprovalStatusQuery, CallerKind, HitlErrorCode, RiskTier,
     AGENT_RPC_V2_VERSION,
 };
 
@@ -229,6 +229,13 @@ struct ManagedTask {
     owner_peer: Option<String>,
 }
 
+/// Observer hook notified by `AgentHubService` when a HITL approval challenge is emitted or a
+/// pending approval / active task is canceled.
+pub trait ApprovalObserver: Send + Sync {
+    fn on_approval_required(&self, challenge: &ApprovalChallenge);
+    fn on_cancel_rpc(&self, request_id: &str, task_id: &str, reason: &str);
+}
+
 /// Central P2P A2A Agent Hub service shared across the daemon, QUIC tunnel host, GUI, and HTTP gateway.
 pub struct AgentHubService {
     endpoint_id: String,
@@ -242,6 +249,7 @@ pub struct AgentHubService {
     artifacts: ArtifactStore,
     audit_logger: Option<AuditLogger>,
     approval_gate: Arc<ApprovalGate>,
+    approval_observer: RwLock<Option<Arc<dyn ApprovalObserver>>>,
     tasks: RwLock<HashMap<String, ManagedTask>>,
     remote_catalogs: RwLock<HashMap<String, RemotePeerCatalog>>,
 }
@@ -271,6 +279,7 @@ impl AgentHubService {
                     artifacts: ArtifactStore::new(artifacts_dir),
                     audit_logger,
                     approval_gate: Arc::new(ApprovalGate::new_without_audit_sink(endpoint_id)),
+                    approval_observer: RwLock::new(None),
                     tasks: RwLock::new(HashMap::new()),
                     remote_catalogs: RwLock::new(HashMap::new()),
                 });
@@ -288,6 +297,7 @@ impl AgentHubService {
             artifacts: ArtifactStore::new(artifacts_dir),
             audit_logger,
             approval_gate: Arc::new(ApprovalGate::new(endpoint_id, sink)),
+            approval_observer: RwLock::new(None),
             tasks: RwLock::new(HashMap::new()),
             remote_catalogs: RwLock::new(HashMap::new()),
         })
@@ -571,8 +581,42 @@ impl AgentHubService {
         &self.approval_gate
     }
 
+    pub fn audit_logger(&self) -> Option<&AuditLogger> {
+        self.audit_logger.as_ref()
+    }
+
+    pub fn set_approval_observer(&self, observer: Option<Arc<dyn ApprovalObserver>>) {
+        if let Ok(mut g) = self.approval_observer.write() {
+            *g = observer;
+        }
+    }
+
+    fn notify_approval_required(&self, challenge: &ApprovalChallenge) {
+        let obs = self.approval_observer.read().ok().and_then(|g| g.clone());
+        if let Some(observer) = obs {
+            observer.on_approval_required(challenge);
+        }
+    }
+
+    fn notify_cancel_rpc(&self, request_id: &str, task_id: &str, reason: &str) {
+        let obs = self.approval_observer.read().ok().and_then(|g| g.clone());
+        if let Some(observer) = obs {
+            observer.on_cancel_rpc(request_id, task_id, reason);
+        }
+    }
+
+    pub fn cancel_approval_by_task(&self, task_id: &str) -> Option<ApprovalStatusEvent> {
+        let ev = self.approval_gate.cancel_by_task(task_id)?;
+        self.notify_cancel_rpc(
+            &ev.request_id,
+            &ev.task_id,
+            ev.message.as_deref().unwrap_or("canceled"),
+        );
+        Some(ev)
+    }
+
     pub fn cancel_local_task(&self, task_id: &str) -> Option<A2aTask> {
-        let _ = self.approval_gate.cancel_by_task(task_id);
+        let _ = self.cancel_approval_by_task(task_id);
         let mut g = self.tasks.write().ok()?;
         let entry = g.get_mut(task_id)?;
         let _ = entry.cancel_tx.send(true);
@@ -813,6 +857,11 @@ impl AgentHubService {
                         );
                     }
                 }
+                if e.code == HitlErrorCode::ApprovalRequired {
+                    if let Some(ch) = &e.challenge {
+                        self.notify_approval_required(ch);
+                    }
+                }
                 let resp = self.gate_error_response(&req.request_id, &req.trace_id, rpc_id, e);
                 if let Some(tx) = &stream_tx {
                     let _ = tx.send(resp.jsonrpc_body.clone());
@@ -828,13 +877,27 @@ impl AgentHubService {
                 | GatePermit::TicketConsumed { .. }
         );
         let dangerous_cli_flags_allowed = matches!(permit, GatePermit::TicketConsumed { .. });
-        let permit_anchor = match &permit {
-            GatePermit::AllowedT0 { audit_anchor, .. }
-            | GatePermit::AutoApproved { audit_anchor, .. }
-            | GatePermit::TicketConsumed { audit_anchor, .. } => {
-                audit_anchor.as_ref().map(|a| a.tail_hash.clone())
-            }
+        let (permit_tier, permit_anchor) = match &permit {
+            GatePermit::AllowedT0 { tier, audit_anchor }
+            | GatePermit::AutoApproved { tier, audit_anchor }
+            | GatePermit::TicketConsumed {
+                tier, audit_anchor, ..
+            } => (*tier, audit_anchor.as_ref().map(|a| a.tail_hash.clone())),
         };
+        let resolved_anchor = permit_anchor.or_else(|| self.approval_gate.tail_hash());
+        let args_sha256 = crate::audit::canonical_args_sha256(&params.to_string());
+        let caller_kind_str = match caller_kind {
+            CallerKind::LocalUser => "local_user",
+            CallerKind::LocalSubagent => "local_subagent",
+            CallerKind::RemotePeer => "remote_peer",
+            CallerKind::UnverifiedPeer => "unverified_peer",
+        };
+        let proxy_meta = (
+            caller_kind_str,
+            permit_tier.as_str(),
+            args_sha256.as_str(),
+            resolved_anchor.as_deref(),
+        );
 
         let caller_peer = req.caller_peer.clone();
         let caller_agent = req.caller_agent.clone();
@@ -843,7 +906,7 @@ impl AgentHubService {
         let agent_id = req.agent_id.clone();
         let request_id = req.request_id.clone();
         let body = self
-            .execute_authorized_rpc(
+            .execute_authorized_rpc_with_meta(
                 &agent_id,
                 &rpc_body,
                 &caller_peer,
@@ -856,6 +919,7 @@ impl AgentHubService {
                 task_id.clone(),
                 Some(request_id.as_str()),
                 is_message_method.then_some(task_id.as_str()),
+                Some(proxy_meta),
             )
             .await;
         let (ok, error_code, error) = extract_rpc_error_status(&body);
@@ -868,7 +932,7 @@ impl AgentHubService {
             error_code,
             error,
             challenge: None,
-            audit_anchor_hash: permit_anchor.or_else(|| self.approval_gate.tail_hash()),
+            audit_anchor_hash: resolved_anchor,
         }
     }
 
@@ -887,7 +951,16 @@ impl AgentHubService {
         let challenge_id = decision.challenge_id.clone();
         let request_id = decision.request_id.clone();
         match self.approval_gate.decide_for_peer(decision, caller_peer) {
-            Ok(ev) => ev,
+            Ok(ev) => {
+                if ev.state == ApprovalState::Canceled {
+                    self.notify_cancel_rpc(
+                        &ev.request_id,
+                        &ev.task_id,
+                        ev.message.as_deref().unwrap_or("approval canceled"),
+                    );
+                }
+                ev
+            }
             Err(err) => {
                 let state = match err.code {
                     HitlErrorCode::ApprovalExpired => ApprovalState::Expired,
@@ -1052,6 +1125,42 @@ impl AgentHubService {
         v2_request_id: Option<&str>,
         approval_task_id_override: Option<&str>,
     ) -> String {
+        self.execute_authorized_rpc_with_meta(
+            agent_id,
+            rpc_body,
+            caller_peer,
+            caller_agent,
+            trace_id,
+            hop_count,
+            stream_tx,
+            execution_authorized,
+            dangerous_cli_flags_allowed,
+            approval_task_id,
+            v2_request_id,
+            approval_task_id_override,
+            None,
+        )
+        .await
+    }
+
+    // reason: internal v2 dispatch forwards HITL risk/digest/anchor headers to A2aHttp bridges
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_authorized_rpc_with_meta(
+        self: &Arc<Self>,
+        agent_id: &str,
+        rpc_body: &str,
+        caller_peer: &str,
+        caller_agent: Option<&str>,
+        trace_id: Option<&str>,
+        hop_count: u8,
+        stream_tx: Option<mpsc::UnboundedSender<String>>,
+        execution_authorized: bool,
+        dangerous_cli_flags_allowed: bool,
+        approval_task_id: String,
+        v2_request_id: Option<&str>,
+        approval_task_id_override: Option<&str>,
+        proxy_meta: Option<(&str, &str, &str, Option<&str>)>,
+    ) -> String {
         let req: JsonRpcRequest = match serde_json::from_str(rpc_body) {
             Ok(r) => r,
             Err(e) => {
@@ -1175,14 +1284,21 @@ impl AgentHubService {
                 true,
             );
             let timeout = Duration::from_secs(hub_cfg.task_timeout_secs.max(30));
+            let (meta_caller_kind, meta_risk_tier, meta_args_sha256, meta_audit_anchor) =
+                proxy_meta.unwrap_or(("", "", "", None));
             let ctx = crate::agent_hub::adapters::A2aHttpProxyContext {
                 caller_peer: caller_peer.to_string(),
+                caller_agent: caller_agent.unwrap_or("").to_string(),
+                caller_kind: meta_caller_kind.to_string(),
                 trace_id: trace_id.unwrap_or("").to_string(),
                 hop_count,
                 request_id: v2_request_id
                     .map(ToString::to_string)
                     .or_else(|| req.id.as_str().map(ToString::to_string))
                     .unwrap_or_else(|| approval_task_id.clone()),
+                risk_tier: meta_risk_tier.to_string(),
+                canonical_args_sha256: meta_args_sha256.to_string(),
+                audit_anchor_hash: meta_audit_anchor.unwrap_or("").to_string(),
             };
             return match proxy_http_a2a_with_context(&agent_cfg, rpc_body, timeout, stream_tx, &ctx)
                 .await

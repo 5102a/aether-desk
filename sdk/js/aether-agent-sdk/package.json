@@ -1,6 +1,6 @@
 {
   "name": "@5102a/aetherdesk-sdk",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "TypeScript/Node.js SDK, CLI, and MCP stdio bridge for AetherDesk's E2EE P2P A2A Agent Hub",
   "author": "5102a",
   "keywords": [

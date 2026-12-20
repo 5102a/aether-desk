@@ -614,6 +614,18 @@ impl Default for AuditChainState {
     }
 }
 
+fn evict_oldest_non_active_shard(
+    shards: &mut Vec<AuditShardInfo>,
+    active_name: &str,
+) -> Option<AuditShardInfo> {
+    let (idx, _) = shards
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.file_name != active_name)
+        .min_by_key(|(_, s)| (s.last_seq, s.updated_at_unix_ms))?;
+    Some(shards.remove(idx))
+}
+
 /// Append-only sharded JSONL audit logger with SHA-256 hash chain, `manifest.json`,
 /// 4 MiB shard rotation, max 8 shards (≤32 MiB), and 30-day retention.
 #[derive(Clone)]
@@ -920,8 +932,7 @@ impl AuditLogger {
             }
         }
         while kept.len() > self.rotation.max_shards {
-            if let Some(idx) = kept.iter().position(|s| s.file_name != active_name) {
-                let removed = kept.remove(idx);
+            if let Some(removed) = evict_oldest_non_active_shard(&mut kept, &active_name) {
                 pruned_paths.push(self.dir().join(&removed.file_name));
             } else {
                 break;
@@ -1065,16 +1076,13 @@ impl AuditLogger {
             });
         }
 
-        // Enforce shard cap after pushing the active shard.
+        // Enforce shard cap after pushing the active shard; defer unlinking until manifest commits.
+        let mut cap_pruned_paths = Vec::new();
         while st.manifest.shards.len() > self.rotation.max_shards {
-            if let Some(idx) = st
-                .manifest
-                .shards
-                .iter()
-                .position(|s| s.file_name != active_name)
+            if let Some(removed) =
+                evict_oldest_non_active_shard(&mut st.manifest.shards, &active_name)
             {
-                let removed = st.manifest.shards.remove(idx);
-                let _ = std::fs::remove_file(self.dir().join(&removed.file_name));
+                cap_pruned_paths.push(self.dir().join(&removed.file_name));
             } else {
                 break;
             }
@@ -1090,7 +1098,7 @@ impl AuditLogger {
             return Err(e);
         }
         // Delete pruned shards only after the new manifest has been durably persisted.
-        for p in pruned_paths {
+        for p in pruned_paths.into_iter().chain(cap_pruned_paths) {
             let _ = std::fs::remove_file(p);
         }
 
@@ -2103,6 +2111,97 @@ mod tests {
         drop(st2);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn audit_open_failure_rolls_back_and_max_shards_evicts_oldest_first() {
+        // 1. Direct OpenOptions::open() failure: replacing active shard path with a directory
+        // fails open() cross-platform (EISDIR on Unix, AccessDenied on Windows) and must roll back.
+        let dir_open = unique_audit_dir("open-fail");
+        let path_open = dir_open.join("audit.jsonl");
+        std::fs::create_dir(&path_open).expect("create dir at audit file path");
+        let logger_open = AuditLogger::new_with_limits(path_open, 1_048_576, 4, 30);
+        let seed_hash = "b".repeat(64);
+        {
+            let mut st = logger_open.state.lock().unwrap();
+            st.initialized = true;
+            st.next_seq = 5;
+            st.prev_hash = seed_hash.clone();
+            st.manifest.tail_seq = 4;
+            st.manifest.tail_hash = seed_hash.clone();
+        }
+        let err = logger_open
+            .record_v2(audit_test_input(5, "open-must-fail", "preview"))
+            .expect_err("open() on directory must fail");
+        assert!(
+            err.contains("open audit log"),
+            "expected open() failure error, got: {err}"
+        );
+        {
+            let st = logger_open.state.lock().unwrap();
+            assert_eq!(st.next_seq, 5, "next_seq must roll back on open() failure");
+            assert_eq!(st.prev_hash, seed_hash, "prev_hash must roll back");
+            assert_eq!(st.manifest.tail_seq, 4, "manifest tail_seq must roll back");
+            assert_eq!(st.manifest.tail_hash, seed_hash);
+        }
+        let _ = std::fs::remove_dir_all(&dir_open);
+
+        // 2. max_shards eviction order: even when manifest.shards is out of order,
+        // the shard with lowest (last_seq, updated_at_unix_ms) is evicted first, never active.
+        let dir_cap = unique_audit_dir("max-shards-order");
+        let path_cap = dir_cap.join("audit.jsonl");
+        let logger_cap = AuditLogger::new_with_limits(path_cap, 4096, 2, 30);
+        let now_ms = now_unix_ms();
+        let make_shard = |name: &str, seq: u64, ts: u64| AuditShardInfo {
+            file_name: name.to_string(),
+            size_bytes: 10,
+            entry_count: 1,
+            first_seq: seq,
+            last_seq: seq,
+            first_hash: "1".repeat(64),
+            last_hash: "1".repeat(64),
+            created_at_unix_ms: ts,
+            updated_at_unix_ms: ts,
+        };
+        let mut st = AuditChainState {
+            initialized: true,
+            next_seq: 5,
+            prev_hash: "c".repeat(64),
+            manifest: AuditManifest {
+                schema_version: AGENT_RPC_V2_VERSION,
+                active_shard: "audit.jsonl".to_string(),
+                // Intentionally place newest rotated shard BEFORE older shards and active first.
+                shards: vec![
+                    make_shard("audit.jsonl", 4, now_ms),
+                    make_shard("shard-newest.jsonl", 3, now_ms - 100),
+                    make_shard("shard-oldest.jsonl", 1, now_ms - 300),
+                    make_shard("shard-middle.jsonl", 2, now_ms - 200),
+                ],
+                tail_seq: 4,
+                tail_hash: "c".repeat(64),
+                updated_at_unix_ms: now_ms,
+            },
+        };
+        let pruned = logger_cap
+            .rotate_and_prune_locked(&mut st, 64, now_ms)
+            .expect("cap prune succeeds");
+        let pruned_names: Vec<String> = pruned
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .collect();
+        assert_eq!(
+            pruned_names,
+            vec!["shard-oldest.jsonl", "shard-middle.jsonl"],
+            "oldest shards must be evicted before newer shards"
+        );
+        let remaining_names: Vec<&str> = st
+            .manifest
+            .shards
+            .iter()
+            .map(|s| s.file_name.as_str())
+            .collect();
+        assert_eq!(remaining_names, vec!["audit.jsonl", "shard-newest.jsonl"]);
+        let _ = std::fs::remove_dir_all(&dir_cap);
     }
 
     #[test]

@@ -60,15 +60,16 @@
 
 ## 3. 四大平台 SDK 规划与目录布局
 
-### 3.1 Android / XR 通用 SDK（当前版本基线 0.8.4）
+### 3.1 Android / XR 通用 SDK（当前版本基线 0.8.5）
 - **适用范围**：Android 8.0–17 手机/平板、Pico Space Pro（PICO OS 6）、Meta Quest、Android XR / TV / 车机。
 - **代码位置**：`apps/android/aether-client-sdk/`
 - **产物与坐标**：
-  - Maven：`com.aetherdesk:aether-client-sdk:0.8.4`（当前支持 `mavenLocal()`，后续可发 GitHub Packages / Maven Central）
+  - Maven：`com.aetherdesk:aether-client-sdk:0.8.5`（当前支持 `mavenLocal()` 与构建目录离线 AAR；旧 `0.8.4` 仓库内 Maven 目录保持原样不覆盖）
   - 独立制品：`apps/android/aether-client-sdk/build/outputs/aar/aether-client-sdk-release.aar`
   - 构建脚本：`scripts/android-build-sdk.ps1`
 - **关键技术规格**：`arm64-v8a`（16 KB 页对齐）、`minSdk = 26`、`compileSdk = 35`、`jvmTarget = 11`、零 `androidx.compose.*` 传递依赖。
-- **对接文档**：见 `docs/pico-spatial-sdk-contract.md`。
+- **HITL v2 能力（0.8.5 新增，详见 `docs/HITL_T2_FFI_SDK.md`）**：保留 v1 `MobileAgentHostCallback` 不变，新增 `MobileAgentHostCallbackV2`（`on_agent_rpc_v2`、`on_approval_required`、`on_cancel_rpc`，统一由 Tokio `aether-mobile-rt` 线程池 `spawn_blocking` 分发，非 Android 主线程）、链式 `audit_logger` 注入与校验（T2/T3 失败 fail-closed `-32008`）、单次审批票据与取消语义及错误码 `-32005..-32011` 一致映射。
+- **对接文档**：见 `docs/pico-spatial-sdk-contract.md` 与 `docs/HITL_T2_FFI_SDK.md`。
 
 ---
 
