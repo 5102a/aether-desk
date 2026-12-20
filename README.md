@@ -35,7 +35,7 @@ If an update is interrupted, keep the existing app and data. Verify a fresh desk
 
 ## Build and check locally
 
-From the repository root, use [rustup](https://rustup.rs/) with Rust 1.91 or later, `rustfmt`, `clippy` and Python 3.11+. Windows builds need MSVC and the Windows SDK. On macOS install Xcode Command Line Tools. For Linux packages see [CI](.github/workflows/ci.yml). The first build may download dependencies.
+From the repository root, use [rustup](https://rustup.rs/) with Rust 1.95 or later (dependency MSRV; `rust-toolchain.toml` pins the toolchain to 1.100.1), `rustfmt`, `clippy` and Python 3.11+. Windows builds need MSVC and the Windows SDK. On macOS install Xcode Command Line Tools. For Linux packages see [CI](.github/workflows/ci.yml). The first build may download dependencies.
 
 ```sh
 cargo test --locked -p aether-protocol --test compat_vectors
