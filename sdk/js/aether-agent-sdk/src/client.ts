@@ -491,4 +491,35 @@ export class AetherAgentHubClient {
       timeoutMs,
     });
   }
+
+  /**
+   * Authorize another peer to observe a task (and optionally cancel it), or revoke an existing
+   * viewer authorization. Only the task owner (or local user) may grant or revoke access; the
+   * host records the change in the task and audit log.
+   */
+  async authorizeTask(
+    target: string,
+    taskId: string,
+    viewerPeerId: string,
+    opts?: { canCancel?: boolean; revoked?: boolean; timeoutMs?: number },
+  ): Promise<JsonRpcResponse<A2aTask>> {
+    return this.requestJson("POST", this.routeForTarget(target), {
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: this.nextId(),
+        method: "tasks/authorize",
+        params: {
+          id: taskId,
+          viewerPeerId,
+          canCancel: opts?.canCancel ?? false,
+          revoked: opts?.revoked ?? false,
+        },
+      }),
+      headers: {
+        "Content-Type": "application/json",
+        "X-Aether-Caller-Agent": this.defaultCallerAgent,
+      },
+      timeoutMs: opts?.timeoutMs ?? 15_000,
+    });
+  }
 }

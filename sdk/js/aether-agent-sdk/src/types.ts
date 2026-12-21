@@ -84,6 +84,14 @@ export interface A2aArtifact {
   metadata?: Record<string, unknown>;
 }
 
+export interface TaskAuthorization {
+  peerId: string;
+  canCancel: boolean;
+  grantedBy?: string;
+  grantedAtUnix: number;
+  revoked: boolean;
+}
+
 export interface A2aTask {
   id: string;
   contextId: string;
@@ -91,6 +99,7 @@ export interface A2aTask {
   artifacts?: A2aArtifact[];
   history?: A2aMessage[];
   metadata?: Record<string, unknown>;
+  authorizations?: TaskAuthorization[];
 }
 
 export interface JsonRpcError {

@@ -347,6 +347,21 @@ pub struct A2aArtifact {
     pub metadata: Option<Value>,
 }
 
+/// Explicit authorization for another peer to observe (and optionally cancel) a task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskAuthorization {
+    pub peer_id: String,
+    #[serde(default)]
+    pub can_cancel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_by: Option<String>,
+    #[serde(default)]
+    pub granted_at_unix: u64,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct A2aTask {
@@ -359,6 +374,8 @@ pub struct A2aTask {
     pub history: Vec<A2aMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorizations: Vec<TaskAuthorization>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

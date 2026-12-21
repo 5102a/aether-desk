@@ -38,7 +38,8 @@ use tracing::{debug, info};
 use crate::agent_hub::a2a::{
     build_agent_card, build_agent_card_wire, iso8601_now, parse_artifact_uri,
     parse_message_from_params, A2aArtifact, A2aMessage, A2aPart, A2aTask, AgentCard,
-    JsonRpcRequest, JsonRpcResponse, TaskState, TaskStatus, TaskStatusUpdateEvent,
+    JsonRpcRequest, JsonRpcResponse, TaskAuthorization, TaskState, TaskStatus,
+    TaskStatusUpdateEvent,
 };
 use crate::agent_hub::adapters::{
     execute_cli_agent_approved, probe_local_agent, probe_local_agents, proxy_http_a2a_with_context,
@@ -670,6 +671,49 @@ impl AgentHubService {
         }
     }
 
+    fn record_task_access_denied(
+        &self,
+        caller_peer: &str,
+        method: &str,
+        task_id: &str,
+        agent_id: &str,
+        detail: &str,
+    ) {
+        self.record_audit(
+            caller_peer,
+            "agent_hub_task_denied",
+            format!("agent={agent_id} method={method} task={task_id}: {detail}"),
+            false,
+        );
+    }
+
+    fn caller_is_authorized_viewer(
+        &self,
+        task_id: &str,
+        caller_peer: &str,
+        require_cancel: bool,
+    ) -> bool {
+        let g = self.tasks.read().ok();
+        let Some(managed) = g.as_ref().and_then(|map| map.get(task_id)) else {
+            return false;
+        };
+        managed.task.authorizations.iter().any(|auth| {
+            !auth.revoked
+                && auth.peer_id.eq_ignore_ascii_case(caller_peer)
+                && (!require_cancel || auth.can_cancel)
+        })
+    }
+
+    fn caller_can_view_task(&self, task_id: &str, caller_peer: &str) -> bool {
+        self.caller_owns_task(task_id, caller_peer)
+            || self.caller_is_authorized_viewer(task_id, caller_peer, false)
+    }
+
+    fn caller_can_cancel_task(&self, task_id: &str, caller_peer: &str) -> bool {
+        self.caller_owns_task(task_id, caller_peer)
+            || self.caller_is_authorized_viewer(task_id, caller_peer, true)
+    }
+
     fn gate_error_response(
         &self,
         request_id: &str,
@@ -847,14 +891,25 @@ impl AgentHubService {
             Err(e) => {
                 if let Some(task_state) = TaskState::from_hitl_error_code(e.code) {
                     if let Some(ch) = &e.challenge {
-                        self.update_task_status(
-                            &ch.task_id,
-                            TaskStatus {
-                                state: task_state,
-                                message: Some(A2aMessage::agent_text(e.message.clone())),
-                                timestamp: iso8601_now(),
-                            },
-                        );
+                        // A pending approval must not resurrect a terminal task, must not
+                        // overwrite an existing task snapshot for an idempotent message/send
+                        // replay, and control RPCs (authorize/cancel) must never change the
+                        // task's execution status.
+                        let should_update = is_message_method
+                            && match self.get_task(&ch.task_id) {
+                                None => true,
+                                Some(existing) => !existing.status.state.is_terminal(),
+                            };
+                        if should_update {
+                            self.update_task_status(
+                                &ch.task_id,
+                                TaskStatus {
+                                    state: task_state,
+                                    message: Some(A2aMessage::agent_text(e.message.clone())),
+                                    timestamp: iso8601_now(),
+                                },
+                            );
+                        }
                     }
                 }
                 if e.code == HitlErrorCode::ApprovalRequired {
@@ -1321,11 +1376,18 @@ impl AgentHubService {
                     .or_else(|| req.params.get("taskId"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if !self.caller_owns_task(tid, caller_peer) {
+                if !self.caller_can_view_task(tid, caller_peer) {
+                    self.record_task_access_denied(
+                        caller_peer,
+                        "tasks/get",
+                        tid,
+                        agent_id,
+                        "caller peer is not the owner or an authorized viewer of this task",
+                    );
                     return serde_json::to_string(&JsonRpcResponse::err(
                         req.id,
                         HitlErrorCode::ApprovalDenied.code(),
-                        "caller peer is not the owner of this task",
+                        "caller peer is not the owner or an authorized viewer of this task",
                     ))
                     .unwrap_or_default();
                 }
@@ -1350,11 +1412,18 @@ impl AgentHubService {
                     .or_else(|| req.params.get("taskId"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if !self.caller_owns_task(tid, caller_peer) {
+                if !self.caller_can_cancel_task(tid, caller_peer) {
+                    self.record_task_access_denied(
+                        caller_peer,
+                        "tasks/cancel",
+                        tid,
+                        agent_id,
+                        "caller peer is not the owner or a cancel-authorized participant",
+                    );
                     return serde_json::to_string(&JsonRpcResponse::err(
                         req.id,
                         HitlErrorCode::ApprovalDenied.code(),
-                        "caller peer is not the owner of this task",
+                        "caller peer is not the owner or a cancel-authorized participant",
                     ))
                     .unwrap_or_default();
                 }
@@ -1379,11 +1448,18 @@ impl AgentHubService {
                     .or_else(|| req.params.get("taskId"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if !self.caller_owns_task(tid, caller_peer) {
+                if !self.caller_can_view_task(tid, caller_peer) {
+                    self.record_task_access_denied(
+                        caller_peer,
+                        "tasks/resubscribe",
+                        tid,
+                        agent_id,
+                        "caller peer is not the owner or an authorized viewer of this task",
+                    );
                     return serde_json::to_string(&JsonRpcResponse::err(
                         req.id,
                         HitlErrorCode::ApprovalDenied.code(),
-                        "caller peer is not the owner of this task",
+                        "caller peer is not the owner or an authorized viewer of this task",
                     ))
                     .unwrap_or_default();
                 }
@@ -1424,6 +1500,124 @@ impl AgentHubService {
                 serde_json::to_string(&JsonRpcResponse::ok(
                     req.id,
                     serde_json::to_value(final_task).unwrap_or(Value::Null),
+                ))
+                .unwrap_or_default()
+            }
+            "tasks/authorize" => {
+                let tid = req
+                    .params
+                    .get("id")
+                    .or_else(|| req.params.get("taskId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !self.caller_owns_task(tid, caller_peer) {
+                    self.record_task_access_denied(
+                        caller_peer,
+                        "tasks/authorize",
+                        tid,
+                        agent_id,
+                        "only the owning peer or local user may authorize viewers",
+                    );
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        HitlErrorCode::ApprovalDenied.code(),
+                        "only the owning peer or local user may authorize viewers",
+                    ))
+                    .unwrap_or_default();
+                }
+                let viewer_peer = req
+                    .params
+                    .get("viewerPeerId")
+                    .or_else(|| req.params.get("viewer_peer_id"))
+                    .or_else(|| req.params.get("peerId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if viewer_peer.is_empty()
+                    || viewer_peer.eq_ignore_ascii_case("local")
+                    || viewer_peer.eq_ignore_ascii_case(&self.endpoint_id)
+                {
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        -32602,
+                        "viewerPeerId must name a remote peer distinct from the host",
+                    ))
+                    .unwrap_or_default();
+                }
+                if self
+                    .task_owner(tid)
+                    .is_some_and(|owner| owner.eq_ignore_ascii_case(viewer_peer))
+                {
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        -32602,
+                        "viewerPeerId must differ from the task owner",
+                    ))
+                    .unwrap_or_default();
+                }
+                let can_cancel = req
+                    .params
+                    .get("canCancel")
+                    .or_else(|| req.params.get("can_cancel"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let revoked = req
+                    .params
+                    .get("revoked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let effective_can_cancel = can_cancel && !revoked;
+                let mut updated_task = None;
+                if let Ok(mut g) = self.tasks.write() {
+                    if let Some(managed) = g.get_mut(tid) {
+                        let now = now_unix_secs();
+                        if let Some(existing) = managed
+                            .task
+                            .authorizations
+                            .iter_mut()
+                            .find(|auth| auth.peer_id.eq_ignore_ascii_case(viewer_peer))
+                        {
+                            existing.can_cancel = effective_can_cancel;
+                            existing.revoked = revoked;
+                            existing.granted_by = Some(caller_peer.to_string());
+                            existing.granted_at_unix = now;
+                        } else {
+                            managed.task.authorizations.push(TaskAuthorization {
+                                peer_id: viewer_peer.to_string(),
+                                can_cancel: effective_can_cancel,
+                                granted_by: Some(caller_peer.to_string()),
+                                granted_at_unix: now,
+                                revoked,
+                            });
+                        }
+                        managed.updated_at_unix = now;
+                        updated_task = Some(managed.task.clone());
+                    }
+                }
+                let Some(task) = updated_task else {
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        -32002,
+                        format!("task '{tid}' not found"),
+                    ))
+                    .unwrap_or_default();
+                };
+                let audit_action = if revoked {
+                    "agent_hub_task_revoke"
+                } else {
+                    "agent_hub_task_authorize"
+                };
+                self.record_audit(
+                    caller_peer,
+                    audit_action,
+                    format!(
+                        "agent={agent_id} task={tid} viewer={viewer_peer} can_cancel={effective_can_cancel} revoked={revoked}"
+                    ),
+                    true,
+                );
+                serde_json::to_string(&JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(task).unwrap_or(Value::Null),
                 ))
                 .unwrap_or_default()
             }
@@ -1491,15 +1685,47 @@ impl AgentHubService {
             .or_else(|| approval_task_id_override.map(ToString::to_string))
             .unwrap_or_else(generate_task_id);
         // If the caller is resuming/updating an existing task, enforce ownerPeerId binding.
+        // A brand-new client-supplied task id has no owner yet; it is claimed by the first caller.
         if msg.task_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && self.get_task(&task_id).is_some()
             && !self.caller_owns_task(&task_id, caller_peer)
         {
+            self.record_task_access_denied(
+                caller_peer,
+                req.method.as_str(),
+                &task_id,
+                &agent_cfg.id,
+                "caller peer is not the owner of this task",
+            );
             return serde_json::to_string(&JsonRpcResponse::err(
                 req.id,
                 HitlErrorCode::ApprovalDenied.code(),
                 "caller peer is not the owner of this task",
             ))
             .unwrap_or_default();
+        }
+        // Idempotent re-submission: a duplicate message for an existing task id (for example an
+        // updated UI view refreshing) returns the existing task snapshot and never spawns a second
+        // agent process or overwrites task state.
+        if msg.task_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            if let Some(existing) = self.get_task(&task_id) {
+                self.record_audit(
+                    caller_peer,
+                    "agent_hub_task_deduplicated",
+                    format!(
+                        "agent={} task={} state={}",
+                        agent_cfg.id,
+                        task_id,
+                        existing.status.state.as_str()
+                    ),
+                    true,
+                );
+                return serde_json::to_string(&JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(existing).unwrap_or(Value::Null),
+                ))
+                .unwrap_or_default();
+            }
         }
         let owner_peer = msg
             .metadata
@@ -1516,6 +1742,13 @@ impl AgentHubService {
             && !owner_peer.eq_ignore_ascii_case(caller_peer)
             && caller_peer != "local"
         {
+            self.record_task_access_denied(
+                caller_peer,
+                req.method.as_str(),
+                &task_id,
+                &agent_cfg.id,
+                "ownerPeerId does not match caller peer",
+            );
             return serde_json::to_string(&JsonRpcResponse::err(
                 req.id,
                 HitlErrorCode::ApprovalDenied.code(),
@@ -1596,6 +1829,7 @@ impl AgentHubService {
                 "traceId": trace_id.unwrap_or(""),
                 "ownerPeerId": owner_peer,
             })),
+            authorizations: Vec::new(),
         };
 
         self.insert_managed_task(ManagedTask {
@@ -1807,6 +2041,7 @@ impl AgentHubService {
             artifacts: artifact.into_iter().collect(),
             history: Vec::new(),
             metadata: None,
+            authorizations: Vec::new(),
         }
     }
 
@@ -1836,6 +2071,7 @@ impl AgentHubService {
             artifacts: Vec::new(),
             history: Vec::new(),
             metadata: None,
+            authorizations: Vec::new(),
         };
         self.insert_managed_task(ManagedTask {
             task,
@@ -2732,6 +2968,576 @@ mod tests {
         host_task.abort();
         client_ep.close().await;
         host_ep.close().await;
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    fn v2_request(
+        request_id: &str,
+        agent_id: &str,
+        jsonrpc_body: &str,
+        caller_peer: &str,
+        ticket: Option<aether_protocol::approval::ApprovalTicket>,
+    ) -> AgentRpcRequestV2 {
+        AgentRpcRequestV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id: request_id.to_string(),
+            agent_id: agent_id.to_string(),
+            jsonrpc_body: jsonrpc_body.to_string(),
+            caller_peer: caller_peer.to_string(),
+            caller_agent: Some(format!(
+                "peer-agent-{}",
+                &caller_peer[..caller_peer.len().min(8)]
+            )),
+            caller_kind: CallerKind::RemotePeer,
+            trace_id: format!("trace-{request_id}"),
+            hop_count: 0,
+            approval_ticket: ticket,
+            peer_supports_v2: true,
+        }
+    }
+
+    fn cancel_body_for_test(task_id: &str) -> String {
+        serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("cancel-b".to_string()),
+            method: "tasks/cancel".to_string(),
+            params: serde_json::json!({ "id": task_id }),
+        })
+        .unwrap()
+    }
+
+    async fn approve_v2_call(
+        host_hub: &Arc<AgentHubService>,
+        first: AgentRpcResponseV2,
+    ) -> aether_protocol::approval::ApprovalTicket {
+        assert_eq!(
+            first.error_code,
+            Some(HitlErrorCode::ApprovalRequired.code()),
+            "expected HITL approval challenge, body: {}",
+            first.jsonrpc_body
+        );
+        let challenge = first.challenge.expect("challenge in v2 response");
+        let status = host_hub.on_approval_decision(ApprovalDecisionPayload {
+            challenge_id: challenge.challenge_id.clone(),
+            request_id: challenge.request_id.clone(),
+            mode: ApprovalMode::ApproveOnce,
+            channel: ConfirmationChannel::PhysicalConfirm,
+            approver_id: "local-owner".to_string(),
+            decided_at_unix_ms: now_unix_secs() * 1000,
+            reason: Some("sdk-04 authorization test".to_string()),
+        });
+        assert_eq!(status.state, ApprovalState::Approved, "status: {status:?}");
+        status.ticket.expect("approved ticket")
+    }
+
+    #[tokio::test]
+    async fn sdk04_three_peer_task_authorization_cancel_denial_and_idempotent_launch() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "aether-sdk04-three-peer-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let counter_path = tmp_root.join("launch-count.log");
+        let counter_display = counter_path.to_string_lossy().to_string();
+        #[cfg(target_os = "windows")]
+        let counter_arg = counter_display.replace('\'', "''");
+
+        #[cfg(target_os = "windows")]
+        let (agent_exe, agent_args) = (
+            "powershell.exe".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                format!(
+                    "$in = [Console]::In.ReadToEnd(); Add-Content -LiteralPath '{counter_arg}' -Value 'launch'; Start-Sleep -Milliseconds 700; Write-Output ('SDK04:' + $in.Trim())"
+                ),
+            ],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (agent_exe, agent_args) = (
+            "/bin/sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!("echo launch >> '{counter_display}'; sleep 0.7; printf 'SDK04:DONE'"),
+            ],
+        );
+
+        let host_key = SecretKey::generate();
+        let host_id = host_key.public().to_string();
+        let peer_a = SecretKey::generate().public().to_string();
+        let peer_b = SecretKey::generate().public().to_string();
+        let peer_c = SecretKey::generate().public().to_string();
+
+        let mut host_cfg = DeskAppConfig {
+            device_name: "SDK04-Host".into(),
+            ..Default::default()
+        };
+        host_cfg.agent_hub.local_http_port = 0;
+        host_cfg.agent_hub.agents = vec![LocalAgentConfig {
+            id: "echo".into(),
+            name: "SDK04 Echo".into(),
+            description: "Counts launches and returns a deterministic artifact".into(),
+            adapter: LocalAgentAdapter::CustomCli,
+            enabled: true,
+            expose_to_peers: true,
+            executable: agent_exe,
+            extra_args: agent_args,
+            skills: vec!["testing".into()],
+            ..Default::default()
+        }];
+
+        let host_audit_path = tmp_root.join("host-audit").join("audit.jsonl");
+        let host_audit = AuditLogger::new(host_audit_path.clone());
+        let host_hub = AgentHubService::new(
+            host_id.clone(),
+            &host_cfg,
+            Some(host_key),
+            tmp_root.join("host-art"),
+            Some(host_audit.clone()),
+        );
+
+        // ── Peer A (owner) dispatches a task (T2 HITL ticket consumed). ───────────────
+        let task_id = "task-sdk04-owned";
+        let send_body = build_message_rpc_request(
+            "send-1",
+            "message/send",
+            "report status",
+            vec![],
+            Some(task_id),
+            None,
+        );
+        let send_req = v2_request("req-send-1", "echo", &send_body, &peer_a, None);
+        let pending = host_hub.on_agent_rpc_v2(send_req.clone()).await;
+        let ticket = approve_v2_call(&host_hub, pending).await;
+        let send_req_approved = v2_request("req-send-1", "echo", &send_body, &peer_a, Some(ticket));
+        let mut send_task = Some(tokio::spawn({
+            let hub = Arc::clone(&host_hub);
+            async move { hub.on_agent_rpc_v2(send_req_approved).await }
+        }));
+
+        // Wait until the managed task is visible (working), then owner authorizes Peer B.
+        let mut saw_working = false;
+        let mut early_response = None;
+        for _ in 0..100 {
+            if let Some(task) = host_hub.get_task(task_id) {
+                saw_working = task.status.state == TaskState::Working;
+                break;
+            }
+            if send_task.as_ref().is_some_and(|h| h.is_finished()) {
+                early_response = Some(send_task.take().unwrap().await.unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !saw_working {
+            panic!(
+                "task should become visible in Working state; early_response={early_response:?}; summaries={:?}",
+                host_hub.list_task_summaries()
+            );
+        }
+        let send_task = send_task.take().expect("send task still running");
+
+        let authorize_body = serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("authorize-1".to_string()),
+            method: "tasks/authorize".to_string(),
+            params: serde_json::json!({
+                "id": task_id,
+                "viewerPeerId": peer_b,
+                "canCancel": false,
+            }),
+        })
+        .unwrap();
+        let auth_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-auth-1",
+                "echo",
+                &authorize_body,
+                &peer_a,
+                None,
+            ))
+            .await;
+        let auth_ticket = approve_v2_call(&host_hub, auth_pending).await;
+        let auth_ok = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-auth-1",
+                "echo",
+                &authorize_body,
+                &peer_a,
+                Some(auth_ticket),
+            ))
+            .await;
+        assert!(
+            auth_ok.ok,
+            "owner authorize failed: {}",
+            auth_ok.jsonrpc_body
+        );
+        let auth_val: Value = serde_json::from_str(&auth_ok.jsonrpc_body).unwrap();
+        let auth_record = &auth_val["result"]["authorizations"][0];
+        assert_eq!(auth_record["peerId"].as_str(), Some(peer_b.as_str()));
+        assert_eq!(auth_record["grantedBy"].as_str(), Some(peer_a.as_str()));
+        assert_eq!(auth_record["canCancel"].as_bool(), Some(false));
+
+        // Peer B reads the same task while working (same task id and owner metadata).
+        let get_body = serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("get-b-1".to_string()),
+            method: "tasks/get".to_string(),
+            params: serde_json::json!({ "id": task_id }),
+        })
+        .unwrap();
+        let b_get = host_hub
+            .on_agent_rpc_v2(v2_request("req-get-b-1", "echo", &get_body, &peer_b, None))
+            .await;
+        assert!(
+            b_get.ok,
+            "authorized peer B get failed: {}",
+            b_get.jsonrpc_body
+        );
+        let b_val: Value = serde_json::from_str(&b_get.jsonrpc_body).unwrap();
+        assert_eq!(b_val["result"]["id"].as_str(), Some(task_id));
+        assert_eq!(
+            b_val["result"]["status"]["state"].as_str(),
+            Some("working"),
+            "authorized viewer must observe the same in-progress state"
+        );
+        assert_eq!(
+            b_val["result"]["metadata"]["ownerPeerId"].as_str(),
+            Some(peer_a.as_str())
+        );
+
+        // Owner's send completes and exposes the artifact.
+        let send_resp = send_task.await.unwrap();
+        assert!(
+            send_resp.ok,
+            "owner send failed: {}",
+            send_resp.jsonrpc_body
+        );
+        let send_val: Value = serde_json::from_str(&send_resp.jsonrpc_body).unwrap();
+        assert_eq!(
+            send_val["result"]["status"]["state"].as_str(),
+            Some("completed")
+        );
+        let owner_artifact = send_val["result"]["artifacts"][0]["artifactId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Peer B reads the completed task and sees the same artifact output.
+        let b_get_done = host_hub
+            .on_agent_rpc_v2(v2_request("req-get-b-2", "echo", &get_body, &peer_b, None))
+            .await;
+        assert!(b_get_done.ok, "peer B completed read failed");
+        let b_done_val: Value = serde_json::from_str(&b_get_done.jsonrpc_body).unwrap();
+        assert_eq!(
+            b_done_val["result"]["status"]["state"].as_str(),
+            Some("completed")
+        );
+        assert_eq!(
+            b_done_val["result"]["artifacts"][0]["artifactId"].as_str(),
+            Some(owner_artifact.as_str())
+        );
+        assert_eq!(
+            b_done_val["result"]["id"].as_str(),
+            send_val["result"]["id"].as_str()
+        );
+
+        // Owner revokes Peer B's viewer authorization. Revocation is persisted on the
+        // authorization record, audited as agent_hub_task_revoke, and denies B's subsequent
+        // tasks/get, tasks/cancel, and tasks/resubscribe calls.
+        let revoke_body = serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("revoke-b".to_string()),
+            method: "tasks/authorize".to_string(),
+            params: serde_json::json!({
+                "id": task_id,
+                "viewerPeerId": peer_b,
+                "canCancel": true,
+                "revoked": true,
+            }),
+        })
+        .unwrap();
+        let revoke_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-revoke-b",
+                "echo",
+                &revoke_body,
+                &peer_a,
+                None,
+            ))
+            .await;
+        let revoke_ticket = approve_v2_call(&host_hub, revoke_pending).await;
+        let revoke_resp = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-revoke-b",
+                "echo",
+                &revoke_body,
+                &peer_a,
+                Some(revoke_ticket),
+            ))
+            .await;
+        assert!(
+            revoke_resp.ok,
+            "owner revoke failed: {}",
+            revoke_resp.jsonrpc_body
+        );
+        let revoke_val: Value = serde_json::from_str(&revoke_resp.jsonrpc_body).unwrap();
+        let revoked_record = &revoke_val["result"]["authorizations"][0];
+        assert_eq!(revoked_record["peerId"].as_str(), Some(peer_b.as_str()));
+        assert_eq!(revoked_record["revoked"].as_bool(), Some(true));
+        assert_eq!(revoked_record["canCancel"].as_bool(), Some(false));
+
+        let b_get_revoked = host_hub
+            .on_agent_rpc_v2(v2_request("req-get-b-3", "echo", &get_body, &peer_b, None))
+            .await;
+        assert_eq!(
+            b_get_revoked.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "revoked peer B get must be denied: {}",
+            b_get_revoked.jsonrpc_body
+        );
+
+        let cancel_b_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-cancel-b",
+                "echo",
+                &cancel_body_for_test(task_id),
+                &peer_b,
+                None,
+            ))
+            .await;
+        let cancel_b_ticket = approve_v2_call(&host_hub, cancel_b_pending).await;
+        let cancel_b = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-cancel-b",
+                "echo",
+                &cancel_body_for_test(task_id),
+                &peer_b,
+                Some(cancel_b_ticket),
+            ))
+            .await;
+        assert_eq!(
+            cancel_b.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "revoked peer B cancel must be denied: {}",
+            cancel_b.jsonrpc_body
+        );
+
+        let resubscribe_body = serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("resub-b".to_string()),
+            method: "tasks/resubscribe".to_string(),
+            params: serde_json::json!({ "id": task_id }),
+        })
+        .unwrap();
+        let resub_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-resub-b",
+                "echo",
+                &resubscribe_body,
+                &peer_b,
+                None,
+            ))
+            .await;
+        let resub_ticket = approve_v2_call(&host_hub, resub_pending).await;
+        let resub_b = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-resub-b",
+                "echo",
+                &resubscribe_body,
+                &peer_b,
+                Some(resub_ticket),
+            ))
+            .await;
+        assert_eq!(
+            resub_b.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "revoked peer B resubscribe must be denied: {}",
+            resub_b.jsonrpc_body
+        );
+
+        // A non-owner peer cannot revoke another viewer's authorization.
+        let c_revoke_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-revoke-c",
+                "echo",
+                &revoke_body,
+                &peer_c,
+                None,
+            ))
+            .await;
+        let c_revoke_ticket = approve_v2_call(&host_hub, c_revoke_pending).await;
+        let c_revoke = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-revoke-c",
+                "echo",
+                &revoke_body,
+                &peer_c,
+                Some(c_revoke_ticket),
+            ))
+            .await;
+        assert_eq!(
+            c_revoke.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "non-owner revoke must be denied: {}",
+            c_revoke.jsonrpc_body
+        );
+
+        // Peer C is neither owner nor authorized: reads are refused and cancel is refused even
+        // after a HITL ticket is granted, with a structured denial audit record.
+        let c_get = host_hub
+            .on_agent_rpc_v2(v2_request("req-get-c-1", "echo", &get_body, &peer_c, None))
+            .await;
+        assert_eq!(
+            c_get.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "unauthorized peer C get must be denied: {}",
+            c_get.jsonrpc_body
+        );
+
+        let cancel_body = serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Value::String("cancel-c".to_string()),
+            method: "tasks/cancel".to_string(),
+            params: serde_json::json!({ "id": task_id }),
+        })
+        .unwrap();
+        let c_cancel_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-cancel-c",
+                "echo",
+                &cancel_body,
+                &peer_c,
+                None,
+            ))
+            .await;
+        let c_cancel_ticket = approve_v2_call(&host_hub, c_cancel_pending).await;
+        let c_cancel = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-cancel-c",
+                "echo",
+                &cancel_body,
+                &peer_c,
+                Some(c_cancel_ticket),
+            ))
+            .await;
+        assert_eq!(
+            c_cancel.error_code,
+            Some(HitlErrorCode::ApprovalDenied.code()),
+            "unauthorized peer C cancel must be denied: {}",
+            c_cancel.jsonrpc_body
+        );
+        assert!(c_cancel.jsonrpc_body.contains("not the owner"));
+
+        let audit_entries = host_audit.read_recent(400);
+        assert!(
+            audit_entries.iter().any(|e| {
+                e.action == "agent_hub_task_denied"
+                    && !e.allowed
+                    && e.peer_id == peer_c
+                    && e.detail.contains("method=tasks/cancel")
+            }),
+            "expected audited denial for peer C cancel, entries: {audit_entries:?}"
+        );
+        assert!(
+            audit_entries.iter().any(|e| {
+                e.action == "agent_hub_task_authorize" && e.allowed && e.detail.contains(&peer_b)
+            }),
+            "expected audited authorization grant for peer B"
+        );
+        assert!(
+            audit_entries.iter().any(|e| {
+                e.action == "agent_hub_task_revoke"
+                    && e.allowed
+                    && e.detail.contains(&peer_b)
+                    && e.detail.contains("revoked=true")
+            }),
+            "expected audited revocation for peer B, entries: {audit_entries:?}"
+        );
+        for denied_method in ["tasks/get", "tasks/cancel", "tasks/resubscribe"] {
+            assert!(
+                audit_entries.iter().any(|e| {
+                    e.action == "agent_hub_task_denied"
+                        && !e.allowed
+                        && e.peer_id == peer_b
+                        && e.detail.contains(&format!("method={denied_method}"))
+                }),
+                "expected audited denial for revoked peer B {denied_method}, entries: {audit_entries:?}"
+            );
+        }
+        assert!(
+            audit_entries.iter().any(|e| {
+                e.action == "agent_hub_task_denied"
+                    && !e.allowed
+                    && e.peer_id == peer_c
+                    && e.detail.contains("method=tasks/authorize")
+            }),
+            "expected audited denial for non-owner revoke, entries: {audit_entries:?}"
+        );
+
+        // Duplicate owner submission with the same task id (e.g. UI refresh) must return the
+        // same completed task and never launch the agent a second time.
+        let duplicate_body = build_message_rpc_request(
+            "send-2",
+            "message/send",
+            "report status",
+            vec![],
+            Some(task_id),
+            None,
+        );
+        let dup_pending = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-send-2",
+                "echo",
+                &duplicate_body,
+                &peer_a,
+                None,
+            ))
+            .await;
+        let dup_ticket = approve_v2_call(&host_hub, dup_pending).await;
+        let dup_resp = host_hub
+            .on_agent_rpc_v2(v2_request(
+                "req-send-2",
+                "echo",
+                &duplicate_body,
+                &peer_a,
+                Some(dup_ticket),
+            ))
+            .await;
+        assert!(
+            dup_resp.ok,
+            "duplicate send failed: {}",
+            dup_resp.jsonrpc_body
+        );
+        let dup_val: Value = serde_json::from_str(&dup_resp.jsonrpc_body).unwrap();
+        assert_eq!(dup_val["result"]["id"].as_str(), Some(task_id));
+        assert_eq!(
+            dup_val["result"]["status"]["state"].as_str(),
+            Some("completed")
+        );
+        assert_eq!(
+            dup_val["result"]["authorizations"][0]["revoked"].as_bool(),
+            Some(true),
+            "duplicate owner replay must not clear the revocation state"
+        );
+
+        let launch_count = std::fs::read_to_string(&counter_path)
+            .expect("launch counter file")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        assert_eq!(launch_count, 1, "agent process must launch exactly once");
+        let dedup_audit = host_audit.read_recent(400);
+        assert!(
+            dedup_audit
+                .iter()
+                .any(|e| e.action == "agent_hub_task_deduplicated" && e.allowed),
+            "expected deduplication audit record"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

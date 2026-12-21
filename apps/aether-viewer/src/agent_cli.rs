@@ -39,6 +39,8 @@ pub async fn run_agent_subcommand(args: &[String]) -> anyhow::Result<i32> {
         "peer-discovery" => cmd_peer_discovery(rest).await,
         "send" | "call" => cmd_send(rest).await,
         "tasks" => cmd_tasks(rest).await,
+        "get" | "task" => cmd_get(rest).await,
+        "authorize" | "authorise" => cmd_authorize(rest).await,
         "cancel" => cmd_cancel(rest).await,
         "-h" | "--help" | "help" => {
             print_agent_help();
@@ -61,9 +63,13 @@ fn print_agent_help() {
                                         [--model MODEL] [--skill TAG]... [--private]\n\
            aether-viewer agent unregister <ID>\n\
            aether-viewer agent peer-discovery <PEER_ID_OR_LABEL> <on|off>\n\
-           aether-viewer agent send <PEER:AGENT | AGENT> <PROMPT> [--file PATH]... [--stream] [--json]\n\
+           aether-viewer agent send <PEER:AGENT | AGENT> <PROMPT> [--file PATH]... [--stream]\n\
+                                    [--task-id TASK_ID] [--json]\n\
            aether-viewer agent tasks [--json]\n\
-           aether-viewer agent cancel <TASK_ID> [--peer PEER] [--agent AGENT]\n\
+           aether-viewer agent get <TASK_ID> [--peer PEER] [--agent AGENT] [--json]\n\
+           aether-viewer agent authorize <TASK_ID> <VIEWER_PEER_ID> [--peer PEER] [--agent AGENT]\n\
+                                    [--can-cancel] [--revoke] [--json]\n\
+           aether-viewer agent cancel <TASK_ID> [--target PEER:AGENT | --peer PEER] [--agent AGENT] [--json]\n\
            aether-viewer mcp-hub                          # Start standard MCP stdio server for Codex/Claude/Agy"
     );
 }
@@ -399,6 +405,15 @@ async fn cmd_peer_discovery(args: &[String]) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+fn build_cli_message_rpc_request(
+    method: &str,
+    prompt: &str,
+    file_parts: Vec<A2aFileContent>,
+    task_id: Option<&str>,
+) -> String {
+    build_message_rpc_request("cli-1", method, prompt, file_parts, task_id, None)
+}
+
 fn split_target(raw: &str) -> (Option<String>, String) {
     if let Some((peer, agent)) = raw.split_once(':') {
         let p = peer.trim();
@@ -418,6 +433,7 @@ async fn cmd_send(args: &[String]) -> anyhow::Result<i32> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut stream_mode = false;
     let mut as_json = false;
+    let mut task_id: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -428,13 +444,21 @@ async fn cmd_send(args: &[String]) -> anyhow::Result<i32> {
             }
             "--stream" | "-s" => stream_mode = true,
             "--json" => as_json = true,
+            "--task-id" => {
+                i += 1;
+                let tid = args.get(i).context("missing value for --task-id")?;
+                if tid.trim().is_empty() {
+                    bail!("--task-id must not be empty");
+                }
+                task_id = Some(tid.clone());
+            }
             other => positional.push(other.to_string()),
         }
         i += 1;
     }
 
     if positional.len() < 2 {
-        bail!("usage: aether-viewer agent send <PEER:AGENT | AGENT> <PROMPT> [--file PATH]... [--stream] [--json]");
+        bail!("usage: aether-viewer agent send <PEER:AGENT | AGENT> <PROMPT> [--file PATH]... [--stream] [--task-id TASK_ID] [--json]");
     }
     let (peer_opt, agent_id) = split_target(&positional[0]);
     let prompt = positional[1..].join(" ");
@@ -461,7 +485,8 @@ async fn cmd_send(args: &[String]) -> anyhow::Result<i32> {
                 uri: Some(uri),
             });
         }
-        let rpc_body = build_message_rpc_request("cli-1", method, &prompt, file_parts, None, None);
+        let rpc_body =
+            build_cli_message_rpc_request(method, &prompt, file_parts, task_id.as_deref());
         let route = match &peer_opt {
             Some(peer) => format!("/a2a/peers/{peer}/{agent_id}/rpc"),
             None => format!("/a2a/local/{agent_id}/rpc"),
@@ -547,7 +572,7 @@ async fn cmd_send(args: &[String]) -> anyhow::Result<i32> {
         });
     }
     let rpc_body =
-        build_message_rpc_request("cli-1", "message/send", &prompt, file_parts, None, None);
+        build_cli_message_rpc_request("message/send", &prompt, file_parts, task_id.as_deref());
     let resp_str = match peer_opt {
         Some(peer) => {
             let r = hub
@@ -619,53 +644,231 @@ async fn cmd_tasks(args: &[String]) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-async fn cmd_cancel(args: &[String]) -> anyhow::Result<i32> {
-    let task_id = args
-        .first()
-        .context("usage: aether-viewer agent cancel <TASK_ID> [--peer PEER] [--agent AGENT]")?;
+fn rpc_error_message(resp: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(resp).ok()?;
+    let err = val.get("error")?;
+    let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown A2A error");
+    Some(format!("A2A error ({code}): {msg}"))
+}
+
+struct TaskRpcTarget {
+    task_id: String,
+    peer_opt: Option<String>,
+    agent_id: String,
+    as_json: bool,
+}
+
+fn parse_task_rpc_target(
+    args: &[String],
+    usage: &str,
+    allow_can_cancel: bool,
+) -> anyhow::Result<(TaskRpcTarget, Option<String>, bool, bool)> {
+    let mut viewer_peer: Option<String> = None;
     let mut peer_opt: Option<String> = None;
-    let mut agent_id = "codex".to_string();
-    let mut i = 1;
+    let mut agent_id: Option<String> = None;
+    let mut as_json = false;
+    let mut can_cancel = false;
+    let mut revoked = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--peer" => {
                 i += 1;
-                peer_opt = args.get(i).cloned();
+                peer_opt = Some(args.get(i).cloned().context("missing value for --peer")?);
             }
             "--agent" => {
                 i += 1;
-                if let Some(a) = args.get(i) {
-                    agent_id = a.clone();
+                agent_id = Some(args.get(i).cloned().context("missing value for --agent")?);
+            }
+            "--target" => {
+                i += 1;
+                let raw = args.get(i).cloned().context("missing value for --target")?;
+                let (peer, agent) = split_target(&raw);
+                if peer.is_some() {
+                    peer_opt = peer;
+                }
+                if !agent.is_empty() {
+                    agent_id = Some(agent);
                 }
             }
-            _ => {}
+            "--json" => as_json = true,
+            "--can-cancel" if allow_can_cancel => can_cancel = true,
+            "--revoke" if allow_can_cancel => revoked = true,
+            other if other.starts_with('-') => bail!("unknown option: {other}"),
+            other => positional.push(other.to_string()),
         }
         i += 1;
     }
+    if positional.len() > if allow_can_cancel { 2 } else { 1 } {
+        bail!("{usage}");
+    }
+    if positional.len() >= 2 && allow_can_cancel {
+        viewer_peer = Some(positional[1].clone());
+    }
+    let task_id = positional
+        .first()
+        .cloned()
+        .with_context(|| usage.to_string())?;
+    if allow_can_cancel && viewer_peer.as_deref().unwrap_or("").trim().is_empty() {
+        bail!("{usage}");
+    }
+    Ok((
+        TaskRpcTarget {
+            task_id,
+            peer_opt,
+            agent_id: agent_id.unwrap_or_else(|| "codex".to_string()),
+            as_json,
+        },
+        viewer_peer,
+        can_cancel,
+        revoked,
+    ))
+}
 
+async fn post_task_rpc(
+    target: &TaskRpcTarget,
+    method: &str,
+    params: Value,
+) -> anyhow::Result<String> {
     let desc_path = DeskAppConfig::agent_hub_descriptor_file_path();
     let Some(desc) = load_live_gateway_descriptor(&desc_path).await else {
         bail!("AetherDesk Agent Hub daemon is not running");
     };
     let rpc = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
-        "id": "cancel-1",
-        "method": "tasks/cancel",
-        "params": { "id": task_id }
+        "id": format!("{method}-1"),
+        "method": method,
+        "params": params,
     }))?;
-    let route = match peer_opt {
-        Some(p) => format!("/a2a/peers/{p}/{agent_id}/rpc"),
-        None => format!("/a2a/local/{agent_id}/rpc"),
+    let route = match &target.peer_opt {
+        Some(p) => format!("/a2a/peers/{p}/{}/rpc", target.agent_id),
+        None => format!("/a2a/local/{}/rpc", target.agent_id),
     };
-    let resp = gateway_post_raw(
+    gateway_post_raw(
         &desc,
         &route,
         rpc,
         Some("aether-cli"),
         Duration::from_secs(10),
     )
+    .await
+    .map_err(anyhow::Error::from)
+}
+
+fn print_task_detail(resp: &str, as_json: bool) -> anyhow::Result<()> {
+    let val: Value = serde_json::from_str(resp)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+    let Some(task) = val.get("result") else {
+        println!("{resp}");
+        return Ok(());
+    };
+    println!(
+        "Task {} [{}] context={}",
+        task.get("id").and_then(Value::as_str).unwrap_or(""),
+        task.get("status")
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+        task.get("contextId").and_then(Value::as_str).unwrap_or("")
+    );
+    if let Some(auths) = task.get("authorizations").and_then(Value::as_array) {
+        for a in auths {
+            println!(
+                "  viewer: {} can_cancel={} revoked={}",
+                a.get("peerId").and_then(Value::as_str).unwrap_or(""),
+                a.get("canCancel").and_then(Value::as_bool).unwrap_or(false),
+                a.get("revoked").and_then(Value::as_bool).unwrap_or(false)
+            );
+        }
+    }
+    if let Some(arts) = task.get("artifacts").and_then(Value::as_array) {
+        println!("Artifacts ({}):", arts.len());
+        for a in arts {
+            println!(
+                "  - {} name={}",
+                a.get("artifactId").and_then(Value::as_str).unwrap_or(""),
+                a.get("name").and_then(Value::as_str).unwrap_or("")
+            );
+        }
+    }
+    if let Some(text) = task
+        .get("status")
+        .and_then(|s| s.get("message"))
+        .and_then(|m| m.get("parts"))
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(|p| p.get("text"))
+        .and_then(Value::as_str)
+    {
+        println!("Message: {text}");
+    }
+    Ok(())
+}
+
+async fn cmd_get(args: &[String]) -> anyhow::Result<i32> {
+    let usage = "usage: aether-viewer agent get <TASK_ID> [--peer PEER] [--agent AGENT] [--json]";
+    let (target, _, _, _) = parse_task_rpc_target(args, usage, false)?;
+    let resp = post_task_rpc(&target, "tasks/get", json!({ "id": target.task_id })).await?;
+    if let Some(err) = rpc_error_message(&resp) {
+        if target.as_json {
+            println!("{}", serde_json::to_string_pretty(&json!({"error": err}))?);
+        } else {
+            eprintln!("{err}");
+        }
+        return Ok(1);
+    }
+    print_task_detail(&resp, target.as_json)?;
+    Ok(0)
+}
+
+async fn cmd_authorize(args: &[String]) -> anyhow::Result<i32> {
+    let usage = "usage: aether-viewer agent authorize <TASK_ID> <VIEWER_PEER_ID> [--peer PEER] [--agent AGENT] [--can-cancel] [--revoke] [--json]";
+    let (target, viewer_peer, can_cancel, revoked) = parse_task_rpc_target(args, usage, true)?;
+    let viewer_peer = viewer_peer.context("missing VIEWER_PEER_ID")?;
+    let resp = post_task_rpc(
+        &target,
+        "tasks/authorize",
+        json!({
+            "id": target.task_id,
+            "viewerPeerId": viewer_peer,
+            "canCancel": if revoked { false } else { can_cancel },
+            "revoked": revoked,
+        }),
+    )
     .await?;
-    println!("{resp}");
+    if let Some(err) = rpc_error_message(&resp) {
+        if target.as_json {
+            println!("{}", serde_json::to_string_pretty(&json!({"error": err}))?);
+        } else {
+            eprintln!("{err}");
+        }
+        return Ok(1);
+    }
+    print_task_detail(&resp, target.as_json)?;
+    Ok(0)
+}
+
+async fn cmd_cancel(args: &[String]) -> anyhow::Result<i32> {
+    let usage = "usage: aether-viewer agent cancel <TASK_ID> [--target PEER:AGENT | --peer PEER] [--agent AGENT] [--json]";
+    let (target, _, _, _) = parse_task_rpc_target(args, usage, false)?;
+    let resp = post_task_rpc(&target, "tasks/cancel", json!({ "id": target.task_id })).await?;
+    if let Some(err) = rpc_error_message(&resp) {
+        if target.as_json {
+            println!("{}", serde_json::to_string_pretty(&json!({"error": err}))?);
+        } else {
+            eprintln!("{err}");
+        }
+        return Ok(1);
+    }
+    print_task_detail(&resp, target.as_json)?;
     Ok(0)
 }
 
@@ -1187,5 +1390,79 @@ mod tests {
             "Working step 1\n",
             "Final overridden summary"
         ));
+    }
+
+    #[test]
+    fn task_rpc_target_parses_authorize_and_target_flags() {
+        let args = vec![
+            "task_1".to_string(),
+            "peer_b".to_string(),
+            "--peer".to_string(),
+            "peer_a".to_string(),
+            "--agent".to_string(),
+            "echo".to_string(),
+            "--can-cancel".to_string(),
+            "--json".to_string(),
+        ];
+        let (target, viewer, can_cancel, revoked) =
+            parse_task_rpc_target(&args, "usage", true).unwrap();
+        assert_eq!(target.task_id, "task_1");
+        assert_eq!(target.peer_opt.as_deref(), Some("peer_a"));
+        assert_eq!(target.agent_id, "echo");
+        assert!(target.as_json);
+        assert!(can_cancel);
+        assert!(!revoked);
+        assert_eq!(viewer.as_deref(), Some("peer_b"));
+
+        let args2 = vec![
+            "task_2".to_string(),
+            "--target".to_string(),
+            "peer_c:claude".to_string(),
+        ];
+        let (target2, viewer2, can_cancel2, revoked2) =
+            parse_task_rpc_target(&args2, "usage", false).unwrap();
+        assert_eq!(target2.task_id, "task_2");
+        assert_eq!(target2.peer_opt.as_deref(), Some("peer_c"));
+        assert_eq!(target2.agent_id, "claude");
+        assert!(!target2.as_json);
+        assert!(!can_cancel2);
+        assert!(!revoked2);
+        assert!(viewer2.is_none());
+
+        let args3 = vec![
+            "task_3".to_string(),
+            "peer_b".to_string(),
+            "--revoke".to_string(),
+        ];
+        let (target3, viewer3, can_cancel3, revoked3) =
+            parse_task_rpc_target(&args3, "usage", true).unwrap();
+        assert_eq!(target3.task_id, "task_3");
+        assert_eq!(viewer3.as_deref(), Some("peer_b"));
+        assert!(!can_cancel3);
+        assert!(revoked3);
+    }
+
+    #[test]
+    fn cli_message_request_maps_task_id_not_context_id() {
+        let rpc = build_cli_message_rpc_request(
+            "message/send",
+            "hello",
+            Vec::new(),
+            Some("task-existing"),
+        );
+        let val: Value = serde_json::from_str(&rpc).unwrap();
+        assert_eq!(val["id"].as_str(), Some("cli-1"));
+        assert_eq!(val["params"]["taskId"].as_str(), Some("task-existing"));
+        assert!(val["params"].get("contextId").is_none());
+        assert_eq!(
+            val["params"]["message"]["taskId"].as_str(),
+            Some("task-existing")
+        );
+        assert!(val["params"]["message"].get("contextId").is_none());
+
+        let rpc_none = build_cli_message_rpc_request("message/send", "hello", Vec::new(), None);
+        let val_none: Value = serde_json::from_str(&rpc_none).unwrap();
+        assert!(val_none["params"].get("taskId").is_none());
+        assert!(val_none["params"].get("contextId").is_none());
     }
 }
