@@ -11,8 +11,9 @@ use std::thread;
 
 use aether_core::agent_hub::tasks::{
     ActionDescriptor, ActionLiveContext, ApprovalBroker, ApprovalRequestInput, BlockerKind,
-    DispatchOutcome, DispatchRequest, HubAuditEvent, HubTaskState, SceneAction, SceneScope,
-    StepPatch, StepState, TaskBlocker, TaskHub, TaskHubError, TaskIntegrity, TaskOverviewQuery,
+    DispatchOutcome, DispatchRequest, HubAuditEvent, HubTaskState, LateReceiptKind, SceneAction,
+    SceneScope, StepPatch, StepState, TaskBlocker, TaskHub, TaskHubError, TaskIntegrity,
+    TaskOverviewQuery,
 };
 use aether_protocol::approval::{ApprovalMode, ApprovalState, ConfirmationChannel};
 use serde_json::{json, Value};
@@ -466,6 +467,9 @@ fn task02_dispatch_attach_resume_messages_and_artifact_flow() {
     assert_eq!(fx.hub.task_state(&task_id).unwrap(), HubTaskState::Running);
 
     advance(&fx, 100);
+    fx.hub
+        .grant_task_participant(&task_id, "sess-phone", "sess-mac")
+        .unwrap();
     let attached = fx.hub.attach_task(&task_id, "sess-mac").unwrap();
     assert!(!attached.already_attached);
     assert_eq!(attached.device_id, "mac-1");
@@ -499,9 +503,8 @@ fn task02_dispatch_attach_resume_messages_and_artifact_flow() {
     assert_eq!(
         fx.hub
             .post_task_message(&task_id, "sess-tablet", "not attached"),
-        Err(TaskHubError::SessionNotAttached {
-            task_id: task_id.clone(),
-            session_id: "sess-tablet".to_string()
+        Err(TaskHubError::PermissionDenied {
+            reason: format!("session sess-tablet is not a participant of task {task_id}")
         })
     );
     let phone_history = fx.hub.task_messages(&task_id, "sess-phone").unwrap();
@@ -511,9 +514,8 @@ fn task02_dispatch_attach_resume_messages_and_artifact_flow() {
     assert_eq!(phone_history[0].text, "please check totals");
     assert_eq!(
         fx.hub.task_messages(&task_id, "sess-tablet"),
-        Err(TaskHubError::SessionNotAttached {
-            task_id: task_id.clone(),
-            session_id: "sess-tablet".to_string()
+        Err(TaskHubError::PermissionDenied {
+            reason: format!("session sess-tablet is not a participant of task {task_id}")
         })
     );
 
@@ -549,9 +551,8 @@ fn task02_dispatch_attach_resume_messages_and_artifact_flow() {
     assert_eq!(phone_artifacts[0], artifact);
     assert_eq!(
         fx.hub.fetch_artifacts(&task_id, "sess-tablet"),
-        Err(TaskHubError::SessionNotAttached {
-            task_id: task_id.clone(),
-            session_id: "sess-tablet".to_string()
+        Err(TaskHubError::PermissionDenied {
+            reason: format!("session sess-tablet is not a participant of task {task_id}")
         })
     );
 
@@ -562,7 +563,7 @@ fn task02_dispatch_attach_resume_messages_and_artifact_flow() {
     assert_eq!(projection.state.known(), Some(&HubTaskState::Succeeded));
     let result = projection.result.known().expect("result known");
     assert_eq!(result.summary, "report package ready");
-    assert_eq!(result.completed_at_ms, 1_100);
+    assert_eq!(result.completed_at_ms.known(), Some(&1_100));
     assert_eq!(
         fx.hub.complete_task(&task_id, "sess-win", "again"),
         Err(TaskHubError::InvalidTransition {
@@ -1717,7 +1718,12 @@ fn task05_scene_jump_from_blocker_and_return_with_context() {
     assert_eq!(open.issued_at_ms, 2_000);
     assert_eq!(open.expires_at_ms, 62_000);
     assert!(open.note.contains("descriptor only"));
-    assert!(!fx.hub.scene_jump(&grant.jump_id).unwrap().returned);
+    assert!(
+        !fx.hub
+            .scene_jump(&grant.jump_id, "sess-phone")
+            .unwrap()
+            .returned
+    );
     let events = fx.hub.audit_events();
     assert_eq!(count_audit(&events, "scene.jump_opened", Some(true)), 1);
 
@@ -1732,10 +1738,11 @@ fn task05_scene_jump_from_blocker_and_return_with_context() {
     };
     let record = fx
         .hub
-        .return_from_scene(&grant.jump_id, action.clone())
+        .return_from_scene(&grant.jump_id, "sess-phone", action.clone())
         .unwrap();
     assert_eq!(record.jump_id, "jump-0001");
     assert_eq!(record.task_id, task_id);
+    assert_eq!(record.actor_session, "sess-phone");
     assert_eq!(record.returned_at_ms, 2_000);
     assert_eq!(record.before.task_id, task_id);
     assert_eq!(record.before.state, HubTaskState::Blocked);
@@ -1769,17 +1776,19 @@ fn task05_scene_jump_from_blocker_and_return_with_context() {
 
     let returns = fx.hub.task_scene_returns(&task_id, "sess-phone").unwrap();
     assert_eq!(returns, vec![record.clone()]);
-    let jump_view = fx.hub.scene_jump(&grant.jump_id).unwrap();
+    let jump_view = fx.hub.scene_jump(&grant.jump_id, "sess-phone").unwrap();
     assert!(jump_view.returned);
     assert_eq!(jump_view.return_record, Some(record.clone()));
     assert_eq!(
-        fx.hub.return_from_scene(&grant.jump_id, action.clone()),
+        fx.hub
+            .return_from_scene(&grant.jump_id, "sess-phone", action.clone()),
         Err(TaskHubError::SceneJumpAlreadyReturned {
             jump_id: "jump-0001".to_string()
         })
     );
     assert_eq!(
-        fx.hub.return_from_scene("jump-9999", action.clone()),
+        fx.hub
+            .return_from_scene("jump-9999", "sess-phone", action.clone()),
         Err(TaskHubError::SceneJumpNotFound {
             jump_id: "jump-9999".to_string()
         })
@@ -1811,13 +1820,19 @@ fn task05_scene_jump_from_blocker_and_return_with_context() {
         blocker_addressed: false,
     };
     assert_eq!(
-        fx.hub.return_from_scene(&grant2.jump_id, bad_action),
+        fx.hub
+            .return_from_scene(&grant2.jump_id, "sess-phone", bad_action),
         Err(TaskHubError::StepNotFound {
             task_id: task_id.clone(),
             step_id: "step-999".to_string()
         })
     );
-    assert!(!fx.hub.scene_jump(&grant2.jump_id).unwrap().returned);
+    assert!(
+        !fx.hub
+            .scene_jump(&grant2.jump_id, "sess-phone")
+            .unwrap()
+            .returned
+    );
     let unchanged = fx.hub.project_task(&task_id).unwrap();
     assert_eq!(
         unchanged.steps.known().unwrap()[1].state,
@@ -1843,7 +1858,7 @@ fn task05_scene_jump_from_blocker_and_return_with_context() {
     };
     let second_record = fx
         .hub
-        .return_from_scene(&grant2.jump_id, valid_second)
+        .return_from_scene(&grant2.jump_id, "sess-phone", valid_second)
         .unwrap();
     assert_eq!(second_record.before.progress[1].state, StepState::Pending);
     assert_eq!(second_record.after.progress[1].state, StepState::Running);
@@ -2005,4 +2020,861 @@ fn task05_scene_jump_rejects_invalid_targets_and_unauthorized_devices() {
     assert_eq!(still_blocked.blocker.known(), Some(&blocker));
     assert!(count_audit(&fx.hub.audit_events(), "scene.jump_opened", Some(true)) == 1);
     assert!(count_audit(&fx.hub.audit_events(), "scene.jump_rejected", Some(false)) >= 8);
+}
+
+#[test]
+fn fix1_m1_attach_authorization_and_participant_only_reads() {
+    let fx = setup_hub();
+    let task = dispatch_from_phone(
+        &fx,
+        "fix1-m1",
+        "win-pc",
+        "win-agent",
+        "Guard task context",
+        &["step one"],
+    );
+    let task_id = task.task_id;
+    let before = fx.hub.project_task(&task_id).unwrap();
+    assert_eq!(
+        fx.hub.attach_task(&task_id, "sess-tablet"),
+        Err(TaskHubError::PermissionDenied {
+            reason: format!("session sess-tablet is not authorized to attach to task {task_id}")
+        })
+    );
+    assert_eq!(fx.hub.project_task(&task_id).unwrap(), before);
+    assert_eq!(
+        count_audit(&fx.hub.audit_events(), "task.attach_rejected", Some(false)),
+        1
+    );
+    assert!(matches!(
+        fx.hub
+            .grant_task_participant(&task_id, "sess-tablet", "sess-tablet"),
+        Err(TaskHubError::PermissionDenied { .. })
+    ));
+    assert_eq!(
+        fx.hub.attach_task(&task_id, "sess-mac"),
+        Err(TaskHubError::PermissionDenied {
+            reason: format!("session sess-mac is not authorized to attach to task {task_id}")
+        })
+    );
+    fx.hub
+        .grant_task_participant(&task_id, "sess-phone", "sess-mac")
+        .unwrap();
+    let attached = fx.hub.attach_task(&task_id, "sess-mac").unwrap();
+    assert!(!attached.already_attached);
+    let denied = format!("session sess-tablet is not a participant of task {task_id}");
+    assert_eq!(
+        fx.hub.fetch_artifacts(&task_id, "sess-tablet"),
+        Err(TaskHubError::PermissionDenied {
+            reason: denied.clone()
+        })
+    );
+    assert_eq!(
+        fx.hub.task_messages(&task_id, "sess-tablet"),
+        Err(TaskHubError::PermissionDenied {
+            reason: denied.clone()
+        })
+    );
+    assert_eq!(
+        fx.hub.task_transitions(&task_id, "sess-tablet"),
+        Err(TaskHubError::PermissionDenied {
+            reason: denied.clone()
+        })
+    );
+    assert_eq!(
+        fx.hub.rejected_late_receipts(&task_id, "sess-tablet"),
+        Err(TaskHubError::PermissionDenied {
+            reason: denied.clone()
+        })
+    );
+    assert_eq!(
+        fx.hub.task_scene_returns(&task_id, "sess-tablet"),
+        Err(TaskHubError::PermissionDenied {
+            reason: denied.clone()
+        })
+    );
+    assert!(!fx
+        .hub
+        .task_transitions(&task_id, "sess-mac")
+        .unwrap()
+        .is_empty());
+
+    fx.hub
+        .bind_session("sess-win-2", "win-agent", "peer-win-2")
+        .unwrap();
+    assert!(
+        !fx.hub
+            .attach_task(&task_id, "sess-win-2")
+            .unwrap()
+            .already_attached
+    );
+    fx.hub
+        .bind_session("sess-phone-2", "phone-agent", "peer-phone-2")
+        .unwrap();
+    assert!(
+        !fx.hub
+            .attach_task(&task_id, "sess-phone-2")
+            .unwrap()
+            .already_attached
+    );
+    fx.hub
+        .grant_task_participant(&task_id, "sess-win", "sess-tablet")
+        .unwrap();
+    assert!(
+        !fx.hub
+            .attach_task(&task_id, "sess-tablet")
+            .unwrap()
+            .already_attached
+    );
+    assert!(fx
+        .hub
+        .task_messages(&task_id, "sess-tablet")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn fix1_m2_approval_normalizes_whitespace_before_fingerprinting() {
+    let (_now, clock) = logical_clock(1_000);
+    let broker = ApprovalBroker::with_clock(clock);
+    let mut input = approval_input(" req-padded ", 10_000, Some(2_000));
+    input.device_id = "  win-pc  ".to_string();
+    input.instance_id = "  win-agent  ".to_string();
+    input.session_id = "  sess-win  ".to_string();
+    input.action.action_type = "  file.write  ".to_string();
+    input.action.target = "  C:/work/report.md  ".to_string();
+    input.action.summary = "  Append line to report.md  ".to_string();
+    input.impact = "  Modifies report.md on win-pc  ".to_string();
+    let view = broker.request_approval(input).unwrap();
+    assert_eq!(view.request_id, "req-padded");
+    assert_eq!(view.device_id, "win-pc");
+    assert_eq!(view.instance_id, "win-agent");
+    assert_eq!(view.session_id, "sess-win");
+    assert_eq!(view.action_type, "file.write");
+    assert_eq!(view.action_target, "C:/work/report.md");
+    assert_eq!(view.action_params_summary, "Append line to report.md");
+    assert_eq!(view.impact, "Modifies report.md on win-pc");
+    let ticket = broker
+        .decide(
+            "req-padded",
+            "approver-phone",
+            ApprovalMode::ApproveOnce,
+            ConfirmationChannel::PhysicalConfirm,
+        )
+        .unwrap()
+        .ticket
+        .expect("clean request ticket");
+    let live = matching_live();
+    let receipt = broker
+        .execute_approved_action("op-padded", &ticket, &live, |action| {
+            assert_eq!(action.target, "C:/work/report.md");
+            "clean-executed".to_string()
+        })
+        .unwrap();
+    assert_eq!(receipt.result, "clean-executed");
+
+    let mut padded_live = matching_live();
+    padded_live.device_id = " win-pc ".to_string();
+    padded_live.instance_id = " win-agent ".to_string();
+    padded_live.session_id = " sess-win ".to_string();
+    padded_live.action.target = " C:/work/report.md ".to_string();
+    padded_live.action.action_type = " file.write ".to_string();
+    padded_live.action.summary = " Append line to report.md ".to_string();
+    broker
+        .request_approval(approval_input("req-padded-live", 10_000, None))
+        .unwrap();
+    let ticket_live = broker
+        .decide(
+            "req-padded-live",
+            "approver-phone",
+            ApprovalMode::ApproveOnce,
+            ConfirmationChannel::PhysicalConfirm,
+        )
+        .unwrap()
+        .ticket
+        .expect("padded live ticket");
+    let live_receipt = broker
+        .execute_approved_action("op-padded-live", &ticket_live, &padded_live, |action| {
+            assert_eq!(action.action_type, "file.write");
+            assert_eq!(action.summary, "Append line to report.md");
+            "padded-live-executed".to_string()
+        })
+        .unwrap();
+    assert_eq!(live_receipt.result, "padded-live-executed");
+
+    broker
+        .request_approval(approval_input("req-padded-target", 10_000, None))
+        .unwrap();
+    let target_ticket = broker
+        .decide(
+            "req-padded-target",
+            "approver-phone",
+            ApprovalMode::ApproveOnce,
+            ConfirmationChannel::PhysicalConfirm,
+        )
+        .unwrap()
+        .ticket
+        .expect("target ticket");
+    let mut wrong_live = matching_live();
+    wrong_live.action.target = "C:/work/other.md".to_string();
+    assert_eq!(
+        broker.execute_approved_action("op-padded-target", &target_ticket, &wrong_live, |_| {
+            "must-not-run".to_string()
+        }),
+        Err(TaskHubError::TargetMismatch {
+            request_id: "req-padded-target".to_string()
+        })
+    );
+    broker
+        .request_approval(approval_input("req-padded-action", 10_000, None))
+        .unwrap();
+    let action_ticket = broker
+        .decide(
+            "req-padded-action",
+            "approver-phone",
+            ApprovalMode::ApproveOnce,
+            ConfirmationChannel::PhysicalConfirm,
+        )
+        .unwrap()
+        .ticket
+        .expect("action ticket");
+    let mut changed_params = matching_live();
+    changed_params.action.params = json!({
+        "path": "C:/work/report.md",
+        "mode": "append",
+        "content": "y",
+    });
+    assert_eq!(
+        broker.execute_approved_action("op-padded-action", &action_ticket, &changed_params, |_| {
+            "must-not-run".to_string()
+        }),
+        Err(TaskHubError::ActionMismatch {
+            request_id: "req-padded-action".to_string()
+        })
+    );
+}
+
+#[test]
+fn fix1_m3_scene_return_and_query_require_authorized_session_and_unexpired_grant() {
+    let fx = setup_hub();
+    let task = dispatch_from_phone(
+        &fx,
+        "fix1-m3",
+        "win-pc",
+        "win-agent",
+        "Blocked scene task",
+        &["step one"],
+    );
+    let task_id = task.task_id;
+    fx.hub.start_task(&task_id, "sess-win").unwrap();
+    fx.hub
+        .block_task(
+            &task_id,
+            "sess-win",
+            TaskBlocker {
+                kind: BlockerKind::ExecutionError,
+                reason: "blocked".to_string(),
+                reference: None,
+            },
+        )
+        .unwrap();
+    let grant = fx
+        .hub
+        .request_scene_jump(&task_id, "sess-phone", SceneScope::Desktop)
+        .unwrap();
+    let action = SceneAction {
+        description: "resolve".to_string(),
+        step_updates: vec![StepPatch {
+            step_id: "step-1".to_string(),
+            state: StepState::Done,
+            note: Some("done".to_string()),
+        }],
+        blocker_addressed: true,
+    };
+    assert_eq!(
+        fx.hub
+            .return_from_scene(&grant.jump_id, "sess-tablet", action.clone()),
+        Err(TaskHubError::PermissionDenied {
+            reason: format!(
+                "session sess-tablet is not authorized to return jump {}",
+                grant.jump_id
+            )
+        })
+    );
+    assert_eq!(
+        fx.hub.scene_jump(&grant.jump_id, "sess-tablet"),
+        Err(TaskHubError::PermissionDenied {
+            reason: format!(
+                "session sess-tablet is not authorized to query jump {}",
+                grant.jump_id
+            )
+        })
+    );
+    assert_eq!(
+        count_audit(&fx.hub.audit_events(), "scene.return_rejected", Some(false)),
+        1
+    );
+    assert_eq!(
+        count_audit(
+            &fx.hub.audit_events(),
+            "scene.jump_query_rejected",
+            Some(false)
+        ),
+        1
+    );
+    assert!(
+        !fx.hub
+            .scene_jump(&grant.jump_id, "sess-phone")
+            .unwrap()
+            .returned
+    );
+    let before = fx.hub.project_task(&task_id).unwrap();
+    advance(&fx, 60_000);
+    assert_eq!(
+        fx.hub
+            .return_from_scene(&grant.jump_id, "sess-phone", action),
+        Err(TaskHubError::SceneJumpExpired {
+            jump_id: grant.jump_id.clone()
+        })
+    );
+    assert_eq!(fx.hub.project_task(&task_id).unwrap(), before);
+    assert!(
+        !fx.hub
+            .scene_jump(&grant.jump_id, "sess-phone")
+            .unwrap()
+            .returned
+    );
+    assert!(fx
+        .hub
+        .task_scene_returns(&task_id, "sess-phone")
+        .unwrap()
+        .is_empty());
+    assert!(count_audit(&fx.hub.audit_events(), "scene.return_rejected", Some(false)) >= 2);
+}
+
+#[test]
+fn fix1_m4_scene_return_rejected_after_cancel_without_mutation() {
+    let fx = setup_hub();
+    let task = dispatch_from_phone(
+        &fx,
+        "fix1-m4",
+        "win-pc",
+        "win-agent",
+        "Cancelled scene task",
+        &["step one"],
+    );
+    let task_id = task.task_id;
+    fx.hub.start_task(&task_id, "sess-win").unwrap();
+    fx.hub
+        .block_task(
+            &task_id,
+            "sess-win",
+            TaskBlocker {
+                kind: BlockerKind::ExecutionError,
+                reason: "blocked".to_string(),
+                reference: None,
+            },
+        )
+        .unwrap();
+    let grant = fx
+        .hub
+        .request_scene_jump(&task_id, "sess-phone", SceneScope::Desktop)
+        .unwrap();
+    let action = SceneAction {
+        description: "late return".to_string(),
+        step_updates: vec![StepPatch {
+            step_id: "step-1".to_string(),
+            state: StepState::Done,
+            note: Some("should not apply".to_string()),
+        }],
+        blocker_addressed: false,
+    };
+    let requested = fx.hub.cancel_task(&task_id, "sess-phone").unwrap();
+    assert_eq!(requested.state, HubTaskState::CancelRequested);
+    let after_cancel_request = fx.hub.project_task(&task_id).unwrap();
+    assert_eq!(
+        fx.hub
+            .return_from_scene(&grant.jump_id, "sess-phone", action.clone()),
+        Err(TaskHubError::LateReceiptAfterCancel {
+            task_id: task_id.clone(),
+            attempted: HubTaskState::Blocked
+        })
+    );
+    assert_eq!(fx.hub.project_task(&task_id).unwrap(), after_cancel_request);
+    assert!(
+        !fx.hub
+            .scene_jump(&grant.jump_id, "sess-phone")
+            .unwrap()
+            .returned
+    );
+    let confirmed = fx.hub.confirm_cancel(&task_id, "sess-win").unwrap();
+    assert_eq!(confirmed.state, HubTaskState::Cancelled);
+    let after_confirm = fx.hub.project_task(&task_id).unwrap();
+    assert_eq!(
+        fx.hub
+            .return_from_scene(&grant.jump_id, "sess-phone", action),
+        Err(TaskHubError::LateReceiptAfterCancel {
+            task_id: task_id.clone(),
+            attempted: HubTaskState::Blocked
+        })
+    );
+    assert_eq!(fx.hub.project_task(&task_id).unwrap(), after_confirm);
+    assert!(
+        !fx.hub
+            .scene_jump(&grant.jump_id, "sess-phone")
+            .unwrap()
+            .returned
+    );
+    assert!(fx
+        .hub
+        .task_scene_returns(&task_id, "sess-phone")
+        .unwrap()
+        .is_empty());
+    let late = fx
+        .hub
+        .rejected_late_receipts(&task_id, "sess-phone")
+        .unwrap();
+    assert_eq!(late.len(), 2);
+    assert!(late
+        .iter()
+        .all(|entry| entry.kind == LateReceiptKind::StepUpdate));
+    assert!(late
+        .iter()
+        .all(|entry| entry.attempted_state == Some(HubTaskState::Blocked)));
+    assert_eq!(
+        count_audit(
+            &fx.hub.audit_events(),
+            "task.late_receipt_rejected",
+            Some(false)
+        ),
+        2
+    );
+}
+
+#[test]
+fn fix1_m5_external_missing_nested_timestamps_are_unknown_and_partial() {
+    let fx = setup_hub();
+    let id = fx
+        .hub
+        .import_external_task(
+            r#"{
+                "task_id":"ext-nested-missing",
+                "state":"succeeded",
+                "source_device":"phone-1",
+                "source_instance":"phone-agent",
+                "target_device":"win-pc",
+                "target_instance":"win-agent",
+                "instruction_summary":"legacy task",
+                "updated_at_ms":5000,
+                "steps":[{"step_id":"s1","title":"do work","state":"done"}],
+                "result":{"summary":"done"}
+            }"#,
+        )
+        .unwrap();
+    assert_eq!(id, "ext-nested-missing");
+    let projection = fx.hub.project_task(&id).unwrap();
+    let steps = projection.steps.known().expect("steps known");
+    assert_eq!(
+        steps[0].updated_at_ms.unknown_reason(),
+        Some("missing field: steps[0].updated_at_ms")
+    );
+    let result = projection.result.known().expect("result known");
+    assert_eq!(
+        result.completed_at_ms.unknown_reason(),
+        Some("missing field: result.completed_at_ms")
+    );
+    assert_eq!(projection.updated_at_ms.known(), Some(&5_000));
+    match projection.integrity {
+        TaskIntegrity::Partial {
+            reason,
+            missing_fields,
+        } => {
+            assert!(missing_fields.contains(&"steps[0].updated_at_ms".to_string()));
+            assert!(missing_fields.contains(&"result.completed_at_ms".to_string()));
+            assert!(missing_fields.contains(&"blocker".to_string()));
+            assert!(reason.contains("steps[0].updated_at_ms"));
+            assert!(reason.contains("result.completed_at_ms"));
+        }
+        other => panic!("expected Partial integrity, got {other:?}"),
+    }
+
+    let invalid_ts_id = fx
+        .hub
+        .import_external_task(
+            r#"{
+                "task_id":"ext-nested-invalid-ts",
+                "state":"succeeded",
+                "source_device":"phone-1",
+                "source_instance":"phone-agent",
+                "target_device":"win-pc",
+                "target_instance":"win-agent",
+                "instruction_summary":"legacy task",
+                "updated_at_ms":5000,
+                "steps":[{"step_id":"s1","title":"do work","state":"done","updated_at_ms":"oops"}],
+                "blocker":{"kind":"other","reason":"legacy"},
+                "result":{"summary":"done","completed_at_ms":"oops"}
+            }"#,
+        )
+        .unwrap();
+    let invalid_projection = fx.hub.project_task(&invalid_ts_id).unwrap();
+    assert!(invalid_projection.steps.known().unwrap()[0]
+        .updated_at_ms
+        .unknown_reason()
+        .is_some_and(|reason| reason.contains("invalid field: steps[0].updated_at_ms")));
+    assert!(invalid_projection
+        .result
+        .known()
+        .unwrap()
+        .completed_at_ms
+        .unknown_reason()
+        .is_some_and(|reason| reason.contains("invalid field: result.completed_at_ms")));
+    match invalid_projection.integrity {
+        TaskIntegrity::Partial { missing_fields, .. } => {
+            assert!(missing_fields.contains(&"steps[0].updated_at_ms".to_string()));
+            assert!(missing_fields.contains(&"result.completed_at_ms".to_string()));
+        }
+        other => panic!("expected Partial integrity, got {other:?}"),
+    }
+
+    let valid_id = fx
+        .hub
+        .import_external_task(
+            r#"{
+                "task_id":"ext-nested-valid",
+                "state":"succeeded",
+                "source_device":"phone-1",
+                "source_instance":"phone-agent",
+                "target_device":"win-pc",
+                "target_instance":"win-agent",
+                "instruction_summary":"legacy task",
+                "updated_at_ms":6000,
+                "cancel_requested":false,
+                "steps":[{"step_id":"s1","title":"do work","state":"done","updated_at_ms":5500}],
+                "blocker":{"kind":"other","reason":"legacy"},
+                "result":{"summary":"done","completed_at_ms":5600}
+            }"#,
+        )
+        .unwrap();
+    let valid_projection = fx.hub.project_task(&valid_id).unwrap();
+    assert_eq!(valid_projection.integrity, TaskIntegrity::Valid);
+    assert_eq!(
+        valid_projection.steps.known().unwrap()[0]
+            .updated_at_ms
+            .known(),
+        Some(&5_500)
+    );
+    assert_eq!(
+        valid_projection
+            .result
+            .known()
+            .unwrap()
+            .completed_at_ms
+            .known(),
+        Some(&5_600)
+    );
+}
+
+#[test]
+fn fix1_m1_corrupt_prefix_import_rejected_and_overview_ids_unique() {
+    let fx = setup_hub();
+    let corrupt_id = fx.hub.import_external_task("{not-json").unwrap();
+    assert_eq!(corrupt_id, "corrupt:corrupt-0001");
+    assert_eq!(
+        fx.hub
+            .import_external_task(r#"{"task_id":"corrupt:corrupt-0001","state":"queued"}"#),
+        Err(TaskHubError::InvalidRequest {
+            reason: "task_id must not start with reserved prefix 'corrupt:'".to_string()
+        })
+    );
+    assert_eq!(
+        fx.hub
+            .import_external_task(r#"{"task_id":"  corrupt:custom  ","state":"queued"}"#),
+        Err(TaskHubError::InvalidRequest {
+            reason: "task_id must not start with reserved prefix 'corrupt:'".to_string()
+        })
+    );
+    let overview = fx.hub.list_overview(&TaskOverviewQuery::default()).unwrap();
+    assert_eq!(overview.total_registered, 1);
+    let ids: Vec<&str> = overview
+        .entries
+        .iter()
+        .map(|entry| entry.task_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["corrupt:corrupt-0001"]);
+    assert!(matches!(
+        overview.entries[0].integrity,
+        TaskIntegrity::Corrupt { .. }
+    ));
+    assert_eq!(
+        count_audit(
+            &fx.hub.audit_events(),
+            "task.external_import_rejected",
+            Some(false)
+        ),
+        2
+    );
+}
+
+#[test]
+fn fix1_m2_scene_jump_authorization_checked_before_task_state() {
+    let fx = setup_hub();
+    let queued = dispatch_from_phone(
+        &fx,
+        "fix1-m2-queued",
+        "win-pc",
+        "win-agent",
+        "Queued task",
+        &["step one"],
+    );
+    assert_eq!(
+        fx.hub
+            .request_scene_jump(&queued.task_id, "sess-tablet", SceneScope::Desktop),
+        Err(TaskHubError::PermissionDenied {
+            reason: "device tablet-1 has no scene access to device win-pc".to_string()
+        })
+    );
+    let blocked = dispatch_from_phone(
+        &fx,
+        "fix1-m2-blocked",
+        "win-pc",
+        "win-agent",
+        "Blocked task",
+        &["step one"],
+    );
+    fx.hub.start_task(&blocked.task_id, "sess-win").unwrap();
+    fx.hub
+        .block_task(
+            &blocked.task_id,
+            "sess-win",
+            TaskBlocker {
+                kind: BlockerKind::ExecutionError,
+                reason: "blocked".to_string(),
+                reference: None,
+            },
+        )
+        .unwrap();
+    fx.hub.set_device_online("win-pc", false).unwrap();
+    assert_eq!(
+        fx.hub
+            .request_scene_jump(&blocked.task_id, "sess-tablet", SceneScope::Desktop),
+        Err(TaskHubError::PermissionDenied {
+            reason: "device tablet-1 has no scene access to device win-pc".to_string()
+        })
+    );
+    assert_eq!(
+        fx.hub
+            .request_scene_jump(&blocked.task_id, "sess-phone", SceneScope::Desktop),
+        Err(TaskHubError::DeviceOffline {
+            device_id: "win-pc".to_string()
+        })
+    );
+    assert_eq!(
+        count_audit(&fx.hub.audit_events(), "scene.jump_rejected", Some(false)),
+        3
+    );
+}
+
+#[test]
+fn fix1_m3_dispatch_idempotency_scoped_to_source_and_visible_on_replay() {
+    let fx = setup_hub();
+    let phone = dispatch_from_phone(
+        &fx,
+        "shared-key",
+        "win-pc",
+        "win-agent",
+        "Phone task",
+        &["step one"],
+    );
+    assert_eq!(phone.task_id, "task-0001");
+    let mac = fx
+        .hub
+        .dispatch_task(DispatchRequest {
+            idempotency_key: "shared-key".to_string(),
+            source_session: "sess-mac".to_string(),
+            target_device: "win-pc".to_string(),
+            target_instance: "win-agent".to_string(),
+            instruction_summary: "Mac task".to_string(),
+            steps: vec!["mac step".to_string()],
+        })
+        .unwrap();
+    assert!(!mac.reused);
+    assert_eq!(mac.task_id, "task-0002");
+    let mac_replay = fx
+        .hub
+        .dispatch_task(DispatchRequest {
+            idempotency_key: "shared-key".to_string(),
+            source_session: "sess-mac".to_string(),
+            target_device: "win-pc".to_string(),
+            target_instance: "win-agent".to_string(),
+            instruction_summary: "Mac task".to_string(),
+            steps: vec!["mac step".to_string()],
+        })
+        .unwrap();
+    assert!(mac_replay.reused);
+    assert_eq!(mac_replay.task_id, "task-0002");
+    assert_eq!(
+        fx.hub.dispatch_task(DispatchRequest {
+            idempotency_key: "shared-key".to_string(),
+            source_session: "sess-mac".to_string(),
+            target_device: "win-pc".to_string(),
+            target_instance: "win-agent".to_string(),
+            instruction_summary: "Mac changed".to_string(),
+            steps: vec!["mac step".to_string()],
+        }),
+        Err(TaskHubError::IdempotencyConflict {
+            idempotency_key: "shared-key".to_string()
+        })
+    );
+    assert_eq!(
+        fx.hub.dispatch_task(DispatchRequest {
+            idempotency_key: "shared-key".to_string(),
+            source_session: "sess-phone".to_string(),
+            target_device: "win-pc".to_string(),
+            target_instance: "win-agent".to_string(),
+            instruction_summary: "Phone changed".to_string(),
+            steps: vec!["step one".to_string()],
+        }),
+        Err(TaskHubError::IdempotencyConflict {
+            idempotency_key: "shared-key".to_string()
+        })
+    );
+
+    fx.hub
+        .bind_session("sess-phone-2", "phone-agent", "peer-phone-2")
+        .unwrap();
+    let replay_other_session = fx.hub.dispatch_task(DispatchRequest {
+        idempotency_key: "shared-key".to_string(),
+        source_session: "sess-phone-2".to_string(),
+        target_device: "win-pc".to_string(),
+        target_instance: "win-agent".to_string(),
+        instruction_summary: "Phone task".to_string(),
+        steps: vec!["step one".to_string()],
+    });
+    assert_eq!(
+        replay_other_session,
+        Err(TaskHubError::PermissionDenied {
+            reason: format!(
+                "session sess-phone-2 is not a participant of task {}",
+                phone.task_id
+            )
+        })
+    );
+    assert_eq!(
+        count_audit(
+            &fx.hub.audit_events(),
+            "task.dispatch_replay_rejected",
+            Some(false)
+        ),
+        1
+    );
+    fx.hub
+        .grant_task_participant(&phone.task_id, "sess-phone", "sess-phone-2")
+        .unwrap();
+    fx.hub.attach_task(&phone.task_id, "sess-phone-2").unwrap();
+    let replay_after_attach = fx.hub.dispatch_task(DispatchRequest {
+        idempotency_key: "shared-key".to_string(),
+        source_session: "sess-phone-2".to_string(),
+        target_device: "win-pc".to_string(),
+        target_instance: "win-agent".to_string(),
+        instruction_summary: "Phone task".to_string(),
+        steps: vec!["step one".to_string()],
+    });
+    let replay_outcome = replay_after_attach.unwrap();
+    assert!(replay_outcome.reused);
+    assert_eq!(replay_outcome.task_id, phone.task_id);
+}
+
+#[test]
+fn fix1_m4_mixed_approve_and_deny_race_has_single_terminal_state() {
+    for round in 0..8 {
+        let (_now, clock) = logical_clock(10_000);
+        let broker = Arc::new(ApprovalBroker::with_clock(clock));
+        let request_id = format!("req-mixed-{round}");
+        broker
+            .request_approval(approval_input(&request_id, 10_000, None))
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let broker_a = Arc::clone(&broker);
+        let barrier_a = Arc::clone(&barrier);
+        let request_a = request_id.clone();
+        let handle_a = thread::spawn(move || {
+            barrier_a.wait();
+            broker_a.decide(
+                &request_a,
+                "approver-approve",
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::PhysicalConfirm,
+            )
+        });
+        let broker_d = Arc::clone(&broker);
+        let barrier_d = Arc::clone(&barrier);
+        let request_d = request_id.clone();
+        let handle_d = thread::spawn(move || {
+            barrier_d.wait();
+            broker_d.decide(
+                &request_d,
+                "approver-deny",
+                ApprovalMode::Deny,
+                ConfirmationChannel::PhysicalConfirm,
+            )
+        });
+        let outcomes = vec![
+            handle_a.join().expect("approve thread should not panic"),
+            handle_d.join().expect("deny thread should not panic"),
+        ]
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("both decisions should return Ok");
+        assert_eq!(
+            outcomes.iter().filter(|entry| entry.newly_decided).count(),
+            1
+        );
+        let winner = outcomes
+            .iter()
+            .find(|entry| entry.newly_decided)
+            .expect("exactly one winner");
+        let view = broker.query_approval(&request_id).unwrap();
+        assert_eq!(view.state, winner.state);
+        assert!(matches!(
+            view.state,
+            ApprovalState::Approved | ApprovalState::Denied
+        ));
+        let tickets: Vec<_> = outcomes
+            .iter()
+            .filter_map(|entry| entry.ticket.as_ref())
+            .collect();
+        if view.state == ApprovalState::Approved {
+            assert_eq!(tickets.len(), 1);
+            let executions = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&executions);
+            let live = matching_live();
+            let receipt = broker
+                .execute_approved_action(
+                    &format!("op-mixed-{round}"),
+                    tickets[0],
+                    &live,
+                    move |_| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        "executed".to_string()
+                    },
+                )
+                .unwrap();
+            assert_eq!(executions.load(Ordering::SeqCst), 1);
+            assert_eq!(receipt.state, ApprovalState::Consumed);
+        } else {
+            assert!(tickets.is_empty());
+            assert_eq!(
+                broker.query_execution_by_request(&request_id),
+                Err(TaskHubError::RequestHasNoExecution {
+                    request_id: request_id.clone()
+                })
+            );
+        }
+        let decided_audit = broker
+            .audit_events()
+            .into_iter()
+            .filter(|event| event.action == "approval.decided")
+            .count();
+        assert_eq!(decided_audit, 1);
+    }
 }

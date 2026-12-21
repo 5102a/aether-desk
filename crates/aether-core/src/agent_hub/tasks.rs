@@ -86,6 +86,8 @@ pub enum TaskHubError {
     SceneJumpNotFound { jump_id: String },
     #[error("scene jump already returned: {jump_id}")]
     SceneJumpAlreadyReturned { jump_id: String },
+    #[error("scene jump expired: {jump_id}")]
+    SceneJumpExpired { jump_id: String },
     #[error("unknown approval request: {request_id}")]
     UnknownApprovalRequest { request_id: String },
     #[error("approval request {request_id} already decided in state {state:?}")]
@@ -236,7 +238,7 @@ pub struct TaskStep {
     pub step_id: String,
     pub title: String,
     pub state: StepState,
-    pub updated_at_ms: u64,
+    pub updated_at_ms: TaskField<u64>,
     pub note: Option<String>,
 }
 
@@ -277,7 +279,7 @@ pub struct TaskBlocker {
 pub struct TaskResult {
     pub summary: String,
     pub detail: Option<String>,
-    pub completed_at_ms: u64,
+    pub completed_at_ms: TaskField<u64>,
 }
 
 /// Recorded task state transition (every legal transition appends one entry).
@@ -317,9 +319,16 @@ pub struct RejectedLateReceipt {
 #[serde(rename_all = "snake_case")]
 pub enum TaskIntegrity {
     Valid,
-    Partial { reason: String },
-    Orphan { reason: String },
-    Corrupt { reason: String },
+    Partial {
+        reason: String,
+        missing_fields: Vec<String>,
+    },
+    Orphan {
+        reason: String,
+    },
+    Corrupt {
+        reason: String,
+    },
 }
 
 /// Projection of a hub task for the network-wide overview (TASK-01).
@@ -551,6 +560,7 @@ pub struct TaskContextSnapshot {
 pub struct SceneReturnRecord {
     pub jump_id: String,
     pub task_id: String,
+    pub actor_session: String,
     pub before: TaskContextSnapshot,
     pub after: TaskContextSnapshot,
     pub action: SceneAction,
@@ -710,6 +720,15 @@ fn target_fingerprint(
     sha256_hex(canonicalize_json(&payload).as_bytes())
 }
 
+fn normalize_action_descriptor(action: &ActionDescriptor) -> ActionDescriptor {
+    ActionDescriptor {
+        action_type: action.action_type.trim().to_string(),
+        target: action.target.trim().to_string(),
+        params: action.params.clone(),
+        summary: action.summary.trim().to_string(),
+    }
+}
+
 fn action_fingerprint(
     device_id: &str,
     instance_id: &str,
@@ -805,6 +824,10 @@ fn binding_is_participant(task: &TaskRecord, session_id: &str) -> bool {
     task.source_session == session_id || task.attachments.contains_key(session_id)
 }
 
+fn participant_denied_reason(task_id: &str, session_id: &str) -> String {
+    format!("session {session_id} is not a participant of task {task_id}")
+}
+
 fn snapshot_task_record(task: &TaskRecord, captured_at_ms: u64) -> TaskContextSnapshot {
     TaskContextSnapshot {
         task_id: task.task_id.clone(),
@@ -880,6 +903,7 @@ struct TaskRecord {
     artifacts: Vec<TaskArtifact>,
     messages: Vec<TaskMessage>,
     attachments: BTreeMap<String, TaskAttachment>,
+    invited_sessions: BTreeSet<String>,
     transitions: Vec<StateTransition>,
     late_receipts: Vec<RejectedLateReceipt>,
     scene_returns: Vec<SceneReturnRecord>,
@@ -922,8 +946,10 @@ struct ExternalTaskRecord {
     target_instance: Option<String>,
     instruction_summary: Option<String>,
     steps: Option<Vec<TaskStep>>,
+    steps_missing_fields: Vec<String>,
     blocker: Option<TaskBlocker>,
     result: Option<TaskResult>,
+    result_missing_fields: Vec<String>,
     updated_at_ms: Option<u64>,
     field_reasons: BTreeMap<String, String>,
 }
@@ -949,7 +975,7 @@ struct HubState {
     sessions: BTreeMap<String, SessionBinding>,
     scene_grants: BTreeSet<(String, String)>,
     tasks: BTreeMap<String, TaskRecord>,
-    idempotency: BTreeMap<String, String>,
+    idempotency: BTreeMap<(String, String, String), String>,
     external_tasks: BTreeMap<String, ExternalTaskRecord>,
     corrupt_records: Vec<CorruptRecord>,
     jumps: BTreeMap<String, SceneJumpRecord>,
@@ -1232,7 +1258,10 @@ impl HubState {
             }
         };
         let steps = match &record.steps {
-            Some(steps) if !steps.is_empty() => TaskField::Known(steps.clone()),
+            Some(steps) if !steps.is_empty() => {
+                missing_fields.extend(record.steps_missing_fields.iter().cloned());
+                TaskField::Known(steps.clone())
+            }
             Some(_) => {
                 missing_fields.push("steps".to_string());
                 TaskField::Unknown {
@@ -1256,7 +1285,10 @@ impl HubState {
             }
         };
         let result = match &record.result {
-            Some(result) => TaskField::Known(result.clone()),
+            Some(result) => {
+                missing_fields.extend(record.result_missing_fields.iter().cloned());
+                TaskField::Known(result.clone())
+            }
             None => {
                 missing_fields.push("result".to_string());
                 TaskField::Unknown {
@@ -1285,6 +1317,7 @@ impl HubState {
                     missing_fields.len(),
                     missing_fields.join(", ")
                 ),
+                missing_fields,
             }
         } else {
             TaskIntegrity::Valid
@@ -1583,7 +1616,9 @@ impl TaskHub {
             .remove(&(grantee_device.to_string(), target_device.to_string()))
     }
 
-    /// Dispatch a task to a target device/instance (TASK-02). Idempotent per key.
+    /// Dispatch a task to a target device/instance (TASK-02). Idempotency is scoped to
+    /// `(source_device, source_instance, idempotency_key)`; keys from another source scope do
+    /// not collide, and replay visibility is checked against task participants/executor.
     pub fn dispatch_task(&self, req: DispatchRequest) -> Result<DispatchOutcome, TaskHubError> {
         let idempotency_key = req.idempotency_key.trim().to_string();
         if idempotency_key.is_empty() {
@@ -1607,23 +1642,53 @@ impl TaskHub {
         let mut state = self.lock_state()?;
         let source = state.session(&req.source_session)?;
         let fingerprint = dispatch_fingerprint(&source.device_id, &source.instance_id, &req);
-        if let Some(existing_id) = state.idempotency.get(&idempotency_key).cloned() {
-            let task = state
-                .tasks
-                .get(&existing_id)
-                .ok_or_else(|| TaskHubError::TaskNotFound {
-                    task_id: existing_id.clone(),
-                })?;
-            if task.idempotency_key == idempotency_key {
-                if task.idempotency_fingerprint == fingerprint {
-                    return Ok(DispatchOutcome {
-                        task_id: task.task_id.clone(),
-                        reused: true,
-                        state: task.state,
+        let scope = (
+            source.device_id.clone(),
+            source.instance_id.clone(),
+            idempotency_key.clone(),
+        );
+        if let Some(existing_id) = state.idempotency.get(&scope).cloned() {
+            let (visible, reused_outcome, fingerprint_matches) =
+                {
+                    let task = state.tasks.get(&existing_id).ok_or_else(|| {
+                        TaskHubError::TaskNotFound {
+                            task_id: existing_id.clone(),
+                        }
+                    })?;
+                    let visible = binding_is_participant(task, &source.session_id)
+                        || binding_is_executor(task, &source);
+                    (
+                        visible,
+                        DispatchOutcome {
+                            task_id: task.task_id.clone(),
+                            reused: true,
+                            state: task.state,
+                        },
+                        task.idempotency_key == idempotency_key
+                            && task.source_device == source.device_id
+                            && task.source_instance == source.instance_id
+                            && task.idempotency_fingerprint == fingerprint,
+                    )
+                };
+            if fingerprint_matches {
+                if !visible {
+                    state.push_audit(
+                        now,
+                        "task.dispatch_replay_rejected",
+                        Some(&existing_id),
+                        None,
+                        Some(&source.session_id),
+                        Some(&source.device_id),
+                        false,
+                        "idempotency replay caller is not a task participant",
+                    );
+                    return Err(TaskHubError::PermissionDenied {
+                        reason: participant_denied_reason(&existing_id, &source.session_id),
                     });
                 }
-                return Err(TaskHubError::IdempotencyConflict { idempotency_key });
+                return Ok(reused_outcome);
             }
+            return Err(TaskHubError::IdempotencyConflict { idempotency_key });
         }
         let target_instance = state
             .instances
@@ -1665,7 +1730,7 @@ impl TaskHub {
                 step_id: format!("step-{}", idx + 1),
                 title: title.clone(),
                 state: StepState::Pending,
-                updated_at_ms: now,
+                updated_at_ms: TaskField::Known(now),
                 note: None,
             })
             .collect();
@@ -1686,6 +1751,7 @@ impl TaskHub {
             artifacts: Vec::new(),
             messages: Vec::new(),
             attachments: BTreeMap::new(),
+            invited_sessions: BTreeSet::new(),
             transitions: Vec::new(),
             late_receipts: Vec::new(),
             scene_returns: Vec::new(),
@@ -1703,7 +1769,7 @@ impl TaskHub {
             "dispatched",
         );
         state.tasks.insert(task_id.clone(), task);
-        state.idempotency.insert(idempotency_key, task_id.clone());
+        state.idempotency.insert(scope, task_id.clone());
         state.push_audit(
             now,
             "task.dispatched",
@@ -1832,7 +1898,7 @@ impl TaskHub {
                         step_id: step_id.to_string(),
                     })?;
                 step.state = new_state;
-                step.updated_at_ms = now;
+                step.updated_at_ms = TaskField::Known(now);
                 step.note = note.map(ToString::to_string);
                 let updated = step.clone();
                 task.updated_at_ms = now;
@@ -2022,7 +2088,7 @@ impl TaskHub {
                 task.result = Some(TaskResult {
                     summary: summary.to_string(),
                     detail: None,
-                    completed_at_ms: now,
+                    completed_at_ms: TaskField::Known(now),
                 });
                 task.updated_at_ms = now;
                 task.record_transition(
@@ -2117,7 +2183,7 @@ impl TaskHub {
                 task.result = Some(TaskResult {
                     summary: reason.to_string(),
                     detail: None,
-                    completed_at_ms: now,
+                    completed_at_ms: TaskField::Known(now),
                 });
                 task.updated_at_ms = now;
                 task.record_transition(
@@ -2469,27 +2535,103 @@ impl TaskHub {
         task_id: &str,
         viewer_session: &str,
     ) -> Result<Vec<TaskArtifact>, TaskHubError> {
-        let state = self.lock_state()?;
+        let now = self.now_ms();
+        let mut state = self.lock_state()?;
         let binding = state.session(viewer_session)?;
+        let allowed = {
+            let task = state
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| TaskHubError::TaskNotFound {
+                    task_id: task_id.to_string(),
+                })?;
+            binding_is_participant(task, viewer_session) || binding_is_executor(task, &binding)
+        };
+        if !allowed {
+            let reason = participant_denied_reason(task_id, viewer_session);
+            state.push_audit(
+                now,
+                "task.artifacts_read_rejected",
+                Some(task_id),
+                None,
+                Some(viewer_session),
+                Some(&binding.device_id),
+                false,
+                &reason,
+            );
+            return Err(TaskHubError::PermissionDenied { reason });
+        }
         let task = state
             .tasks
             .get(task_id)
             .ok_or_else(|| TaskHubError::TaskNotFound {
                 task_id: task_id.to_string(),
             })?;
-        let allowed =
-            binding_is_participant(task, viewer_session) || binding_is_executor(task, &binding);
-        if !allowed {
-            return Err(TaskHubError::SessionNotAttached {
-                task_id: task_id.to_string(),
-                session_id: viewer_session.to_string(),
-            });
-        }
         Ok(task.artifacts.clone())
     }
 
+    /// Explicitly invite/grant another registered session access to a task context. Only an
+    /// existing participant (source/attached) or the bound executor may grant access.
+    pub fn grant_task_participant(
+        &self,
+        task_id: &str,
+        granter_session: &str,
+        grantee_session: &str,
+    ) -> Result<(), TaskHubError> {
+        let now = self.now_ms();
+        let mut state = self.lock_state()?;
+        let granter = state.session(granter_session)?;
+        let grantee = state.session(grantee_session)?;
+        let (allowed, already_participant) = {
+            let task = state
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| TaskHubError::TaskNotFound {
+                    task_id: task_id.to_string(),
+                })?;
+            let allowed = binding_is_participant(task, granter_session)
+                || binding_is_executor(task, &granter);
+            let already = binding_is_participant(task, grantee_session)
+                || binding_is_executor(task, &grantee);
+            (allowed, already)
+        };
+        if !allowed {
+            let reason = format!(
+                "session {granter_session} is not authorized to grant participants for task {task_id}"
+            );
+            state.push_audit(
+                now,
+                "task.participant_grant_rejected",
+                Some(task_id),
+                None,
+                Some(granter_session),
+                Some(&granter.device_id),
+                false,
+                &reason,
+            );
+            return Err(TaskHubError::PermissionDenied { reason });
+        }
+        if !already_participant {
+            if let Some(task) = state.tasks.get_mut(task_id) {
+                task.invited_sessions.insert(grantee_session.to_string());
+            }
+        }
+        state.push_audit(
+            now,
+            "task.participant_granted",
+            Some(task_id),
+            None,
+            Some(granter_session),
+            Some(&granter.device_id),
+            true,
+            format!("granted participant session {grantee_session}"),
+        );
+        Ok(())
+    }
+
     /// Attach a registered session (another device) to an existing task context (TASK-02).
-    /// Never creates a new task or duplicates history.
+    /// Only sessions on the source/target device, the bound executor, or explicitly invited
+    /// sessions may attach; unrelated devices are rejected with `PermissionDenied`.
     pub fn attach_task(
         &self,
         task_id: &str,
@@ -2498,6 +2640,35 @@ impl TaskHub {
         let now = self.now_ms();
         let mut state = self.lock_state()?;
         let binding = state.session(session_id)?;
+        let allowed = {
+            let task = state
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| TaskHubError::TaskNotFound {
+                    task_id: task_id.to_string(),
+                })?;
+            binding.device_id == task.source_device
+                || binding.device_id == task.target_device
+                || binding_is_executor(task, &binding)
+                || task.source_session == session_id
+                || task.attachments.contains_key(session_id)
+                || task.invited_sessions.contains(session_id)
+        };
+        if !allowed {
+            let reason =
+                format!("session {session_id} is not authorized to attach to task {task_id}");
+            state.push_audit(
+                now,
+                "task.attach_rejected",
+                Some(task_id),
+                None,
+                Some(session_id),
+                Some(&binding.device_id),
+                false,
+                &reason,
+            );
+            return Err(TaskHubError::PermissionDenied { reason });
+        }
         let device_online = matches!(state.devices.get(&binding.device_id), Some(d) if d.online);
         if !device_online {
             return Err(TaskHubError::DeviceOffline {
@@ -2534,6 +2705,7 @@ impl TaskHub {
                 attached_at_ms: now,
                 already_attached: false,
             };
+            task.invited_sessions.remove(session_id);
             task.attachments
                 .insert(session_id.to_string(), attachment.clone());
             task.updated_at_ms = now;
@@ -2581,10 +2753,18 @@ impl TaskHub {
             binding_is_participant(task, session_id) || binding_is_executor(task, &binding)
         };
         if !allowed {
-            return Err(TaskHubError::SessionNotAttached {
-                task_id: task_id.to_string(),
-                session_id: session_id.to_string(),
-            });
+            let reason = participant_denied_reason(task_id, session_id);
+            state.push_audit(
+                now,
+                "task.message_rejected",
+                Some(task_id),
+                None,
+                Some(session_id),
+                Some(&binding.device_id),
+                false,
+                &reason,
+            );
+            return Err(TaskHubError::PermissionDenied { reason });
         }
         state.message_seq += 1;
         let message_id = format!("msg-{:04}", state.message_seq);
@@ -2609,33 +2789,84 @@ impl TaskHub {
         task_id: &str,
         viewer_session: &str,
     ) -> Result<Vec<TaskMessage>, TaskHubError> {
-        let state = self.lock_state()?;
+        let now = self.now_ms();
+        let mut state = self.lock_state()?;
         let binding = state.session(viewer_session)?;
+        let allowed = {
+            let task = state
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| TaskHubError::TaskNotFound {
+                    task_id: task_id.to_string(),
+                })?;
+            binding_is_participant(task, viewer_session) || binding_is_executor(task, &binding)
+        };
+        if !allowed {
+            let reason = participant_denied_reason(task_id, viewer_session);
+            state.push_audit(
+                now,
+                "task.messages_read_rejected",
+                Some(task_id),
+                None,
+                Some(viewer_session),
+                Some(&binding.device_id),
+                false,
+                &reason,
+            );
+            return Err(TaskHubError::PermissionDenied { reason });
+        }
         let task = state
             .tasks
             .get(task_id)
             .ok_or_else(|| TaskHubError::TaskNotFound {
                 task_id: task_id.to_string(),
             })?;
-        let allowed =
-            binding_is_participant(task, viewer_session) || binding_is_executor(task, &binding);
-        if !allowed {
-            return Err(TaskHubError::SessionNotAttached {
-                task_id: task_id.to_string(),
-                session_id: viewer_session.to_string(),
-            });
-        }
         Ok(task.messages.clone())
     }
 
-    /// Read recorded state transitions of a task.
+    fn require_task_participant(
+        state: &mut HubState,
+        now: u64,
+        task_id: &str,
+        viewer_session: &str,
+        binding: &SessionBinding,
+    ) -> Result<(), TaskHubError> {
+        let allowed = {
+            let task = state
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| TaskHubError::TaskNotFound {
+                    task_id: task_id.to_string(),
+                })?;
+            binding_is_participant(task, viewer_session) || binding_is_executor(task, binding)
+        };
+        if allowed {
+            return Ok(());
+        }
+        let reason = participant_denied_reason(task_id, viewer_session);
+        state.push_audit(
+            now,
+            "task.metadata_read_rejected",
+            Some(task_id),
+            None,
+            Some(viewer_session),
+            Some(&binding.device_id),
+            false,
+            &reason,
+        );
+        Err(TaskHubError::PermissionDenied { reason })
+    }
+
+    /// Read recorded state transitions of a task; participants/executor only.
     pub fn task_transitions(
         &self,
         task_id: &str,
         viewer_session: &str,
     ) -> Result<Vec<StateTransition>, TaskHubError> {
-        let state = self.lock_state()?;
-        let _ = state.session(viewer_session)?;
+        let now = self.now_ms();
+        let mut state = self.lock_state()?;
+        let binding = state.session(viewer_session)?;
+        Self::require_task_participant(&mut state, now, task_id, viewer_session, &binding)?;
         let task = state
             .tasks
             .get(task_id)
@@ -2645,14 +2876,16 @@ impl TaskHub {
         Ok(task.transitions.clone())
     }
 
-    /// Read late receipts rejected after cancellation for a task.
+    /// Read late receipts rejected after cancellation for a task; participants/executor only.
     pub fn rejected_late_receipts(
         &self,
         task_id: &str,
         viewer_session: &str,
     ) -> Result<Vec<RejectedLateReceipt>, TaskHubError> {
-        let state = self.lock_state()?;
-        let _ = state.session(viewer_session)?;
+        let now = self.now_ms();
+        let mut state = self.lock_state()?;
+        let binding = state.session(viewer_session)?;
+        Self::require_task_participant(&mut state, now, task_id, viewer_session, &binding)?;
         let task = state
             .tasks
             .get(task_id)
@@ -2711,6 +2944,21 @@ impl TaskHub {
             );
             return Ok(id);
         };
+        if task_id.starts_with("corrupt:") {
+            state.push_audit(
+                now,
+                "task.external_import_rejected",
+                Some(&task_id),
+                None,
+                None,
+                None,
+                false,
+                "task_id uses reserved corrupt: prefix",
+            );
+            return Err(TaskHubError::InvalidRequest {
+                reason: "task_id must not start with reserved prefix 'corrupt:'".to_string(),
+            });
+        }
         if state.tasks.contains_key(&task_id) || state.external_tasks.contains_key(&task_id) {
             let id = corrupt(
                 &mut state,
@@ -2771,13 +3019,13 @@ impl TaskHub {
                 }
             },
         };
-        let steps = match obj.get("steps") {
-            None | Some(Value::Null) => None,
-            Some(value) => match parse_external_steps(value, now) {
-                Ok(steps) => Some(steps),
+        let (steps, steps_missing_fields) = match obj.get("steps") {
+            None | Some(Value::Null) => (None, Vec::new()),
+            Some(value) => match parse_external_steps(value) {
+                Ok((steps, missing)) => (Some(steps), missing),
                 Err(err) => {
                     field_reasons.insert("steps".to_string(), format!("invalid steps: {err}"));
-                    None
+                    (None, Vec::new())
                 }
             },
         };
@@ -2791,13 +3039,13 @@ impl TaskHub {
                 }
             },
         };
-        let result = match obj.get("result") {
-            None | Some(Value::Null) => None,
-            Some(value) => match parse_external_result(value, now) {
-                Ok(result) => Some(result),
+        let (result, result_missing_fields) = match obj.get("result") {
+            None | Some(Value::Null) => (None, Vec::new()),
+            Some(value) => match parse_external_result(value) {
+                Ok((result, missing)) => (Some(result), missing),
                 Err(err) => {
                     field_reasons.insert("result".to_string(), format!("invalid result: {err}"));
-                    None
+                    (None, Vec::new())
                 }
             },
         };
@@ -2812,8 +3060,10 @@ impl TaskHub {
             target_instance,
             instruction_summary,
             steps,
+            steps_missing_fields,
             blocker,
             result,
+            result_missing_fields,
             updated_at_ms,
             field_reasons,
         };
@@ -2906,6 +3156,29 @@ impl TaskHub {
             .ok_or_else(|| TaskHubError::TaskNotFound {
                 task_id: task_id.to_string(),
             })?;
+        let permitted = binding.device_id == task.source_device
+            || binding.device_id == task.target_device
+            || binding_is_executor(&task, &binding)
+            || state
+                .scene_grants
+                .contains(&(binding.device_id.clone(), task.target_device.clone()));
+        if !permitted {
+            let reason = format!(
+                "device {} has no scene access to device {}",
+                binding.device_id, task.target_device
+            );
+            state.push_audit(
+                now,
+                "scene.jump_rejected",
+                Some(task_id),
+                None,
+                Some(requester_session),
+                Some(&binding.device_id),
+                false,
+                &reason,
+            );
+            return Err(TaskHubError::PermissionDenied { reason });
+        }
         let blocker = match (task.state, task.blocker.clone()) {
             (HubTaskState::Blocked, Some(blocker)) => blocker,
             _ => {
@@ -3031,33 +3304,6 @@ impl TaskHub {
                 instance_id: target_instance.instance_id,
             });
         };
-        let permitted = binding.device_id == task.source_device
-            || binding.device_id == task.target_device
-            || state
-                .scene_grants
-                .contains(&(binding.device_id.clone(), task.target_device.clone()));
-        if !permitted {
-            state.push_audit(
-                now,
-                "scene.jump_rejected",
-                Some(task_id),
-                None,
-                Some(requester_session),
-                Some(&binding.device_id),
-                false,
-                format!(
-                    "device {} has no scene access to device {}",
-                    binding.device_id, task.target_device
-                ),
-            );
-            return Err(TaskHubError::PermissionDenied {
-                reason: format!(
-                    "device {} has no scene access to device {}",
-                    binding.device_id, task.target_device
-                ),
-            });
-        }
-
         state.jump_seq += 1;
         let seq = state.jump_seq;
         let jump_id = format!("jump-{:04}", seq);
@@ -3106,14 +3352,17 @@ impl TaskHub {
     }
 
     /// Apply a synthetic scene action and return to the original task, recording before/after
-    /// context snapshots. Never clears the blocker or changes task ownership.
+    /// context snapshots. Requires an authorized actor session, a non-expired grant, and a task
+    /// that is still `Blocked`; cancelled/terminal tasks reject late returns without mutation.
     pub fn return_from_scene(
         &self,
         jump_id: &str,
+        actor_session: &str,
         action: SceneAction,
     ) -> Result<SceneReturnRecord, TaskHubError> {
         let now = self.now_ms();
         let mut state = self.lock_state()?;
+        let binding = state.session(actor_session)?;
         let jump =
             state
                 .jumps
@@ -3122,12 +3371,91 @@ impl TaskHub {
                 .ok_or_else(|| TaskHubError::SceneJumpNotFound {
                     jump_id: jump_id.to_string(),
                 })?;
+        let task_id = jump.open_request.task_id.clone();
+        let (allowed, task_state) = {
+            let task = state
+                .tasks
+                .get(&task_id)
+                .ok_or_else(|| TaskHubError::TaskNotFound {
+                    task_id: task_id.clone(),
+                })?;
+            let allowed = actor_session == jump.requester_session
+                || actor_session == jump.open_request.route.target_session
+                || binding_is_participant(task, actor_session)
+                || binding_is_executor(task, &binding);
+            (allowed, task.state)
+        };
+        if !allowed {
+            let reason =
+                format!("session {actor_session} is not authorized to return jump {jump_id}");
+            state.push_audit(
+                now,
+                "scene.return_rejected",
+                Some(&task_id),
+                None,
+                Some(actor_session),
+                Some(&binding.device_id),
+                false,
+                &reason,
+            );
+            return Err(TaskHubError::PermissionDenied { reason });
+        }
         if jump.return_record.is_some() {
             return Err(TaskHubError::SceneJumpAlreadyReturned {
                 jump_id: jump_id.to_string(),
             });
         }
-        let task_id = jump.open_request.task_id.clone();
+        if now >= jump.open_request.expires_at_ms {
+            state.push_audit(
+                now,
+                "scene.return_rejected",
+                Some(&task_id),
+                None,
+                Some(actor_session),
+                Some(&binding.device_id),
+                false,
+                format!(
+                    "jump={jump_id} expired at {} (now={now})",
+                    jump.open_request.expires_at_ms
+                ),
+            );
+            return Err(TaskHubError::SceneJumpExpired {
+                jump_id: jump_id.to_string(),
+            });
+        }
+        if task_state != HubTaskState::Blocked {
+            let late_kind = matches!(
+                task_state,
+                HubTaskState::CancelRequested | HubTaskState::Cancelled
+            );
+            Self::reject_late_receipt_locked(
+                &mut state,
+                &task_id,
+                actor_session,
+                &binding.device_id,
+                RejectedLateReceipt {
+                    at_ms: now,
+                    actor_session: actor_session.to_string(),
+                    kind: LateReceiptKind::StepUpdate,
+                    attempted_state: Some(HubTaskState::Blocked),
+                    detail: format!(
+                        "late scene return rejected in state {}",
+                        task_state.as_str()
+                    ),
+                },
+            );
+            if late_kind {
+                return Err(TaskHubError::LateReceiptAfterCancel {
+                    task_id: task_id.clone(),
+                    attempted: HubTaskState::Blocked,
+                });
+            }
+            return Err(TaskHubError::InvalidTransition {
+                task_id: task_id.clone(),
+                from: task_state,
+                to: HubTaskState::Blocked,
+            });
+        }
         let before = {
             let task = state
                 .tasks
@@ -3161,7 +3489,7 @@ impl TaskHub {
                 {
                     step.state = patch.state;
                     step.note = patch.note.clone();
-                    step.updated_at_ms = now;
+                    step.updated_at_ms = TaskField::Known(now);
                 }
             }
             task.updated_at_ms = now;
@@ -3177,6 +3505,7 @@ impl TaskHub {
         let record = SceneReturnRecord {
             jump_id: jump_id.to_string(),
             task_id: task_id.clone(),
+            actor_session: actor_session.to_string(),
             before,
             after: after.clone(),
             action: action.clone(),
@@ -3195,8 +3524,8 @@ impl TaskHub {
             "scene.returned",
             Some(&task_id),
             None,
-            Some(&jump.requester_session),
-            Some(&after.owner_device),
+            Some(actor_session),
+            Some(&binding.device_id),
             true,
             format!(
                 "jump={jump_id} blocker_addressed={} action={}",
@@ -3207,15 +3536,50 @@ impl TaskHub {
         Ok(record)
     }
 
-    /// Query a scene jump's open request and optional return record.
-    pub fn scene_jump(&self, jump_id: &str) -> Result<SceneJumpView, TaskHubError> {
-        let state = self.lock_state()?;
-        let jump = state
-            .jumps
-            .get(jump_id)
-            .ok_or_else(|| TaskHubError::SceneJumpNotFound {
-                jump_id: jump_id.to_string(),
-            })?;
+    /// Query a scene jump's open request and optional return record; only authorized sessions
+    /// (requester, target session, or task participants/executor) may query.
+    pub fn scene_jump(
+        &self,
+        jump_id: &str,
+        viewer_session: &str,
+    ) -> Result<SceneJumpView, TaskHubError> {
+        let now = self.now_ms();
+        let mut state = self.lock_state()?;
+        let binding = state.session(viewer_session)?;
+        let jump =
+            state
+                .jumps
+                .get(jump_id)
+                .cloned()
+                .ok_or_else(|| TaskHubError::SceneJumpNotFound {
+                    jump_id: jump_id.to_string(),
+                })?;
+        let task_id = jump.open_request.task_id.clone();
+        let allowed = viewer_session == jump.requester_session
+            || viewer_session == jump.open_request.route.target_session
+            || state
+                .tasks
+                .get(&task_id)
+                .map(|task| {
+                    binding_is_participant(task, viewer_session)
+                        || binding_is_executor(task, &binding)
+                })
+                .unwrap_or(false);
+        if !allowed {
+            let reason =
+                format!("session {viewer_session} is not authorized to query jump {jump_id}");
+            state.push_audit(
+                now,
+                "scene.jump_query_rejected",
+                Some(&task_id),
+                None,
+                Some(viewer_session),
+                Some(&binding.device_id),
+                false,
+                &reason,
+            );
+            return Err(TaskHubError::PermissionDenied { reason });
+        }
         Ok(SceneJumpView {
             jump_id: jump.jump_id.clone(),
             open_request: jump.open_request.clone(),
@@ -3224,14 +3588,16 @@ impl TaskHub {
         })
     }
 
-    /// Query scene return records attached to a task.
+    /// Query scene return records attached to a task; participants/executor only.
     pub fn task_scene_returns(
         &self,
         task_id: &str,
         viewer_session: &str,
     ) -> Result<Vec<SceneReturnRecord>, TaskHubError> {
-        let state = self.lock_state()?;
-        let _ = state.session(viewer_session)?;
+        let now = self.now_ms();
+        let mut state = self.lock_state()?;
+        let binding = state.session(viewer_session)?;
+        Self::require_task_participant(&mut state, now, task_id, viewer_session, &binding)?;
         let task = state
             .tasks
             .get(task_id)
@@ -3276,11 +3642,12 @@ fn scene_capability(scope: &SceneScope) -> SceneCapability {
     }
 }
 
-fn parse_external_steps(value: &Value, now: u64) -> Result<Vec<TaskStep>, String> {
+fn parse_external_steps(value: &Value) -> Result<(Vec<TaskStep>, Vec<String>), String> {
     let arr = value
         .as_array()
         .ok_or_else(|| "steps must be an array".to_string())?;
     let mut steps = Vec::with_capacity(arr.len());
+    let mut missing_fields = Vec::new();
     for (idx, item) in arr.iter().enumerate() {
         let obj = item
             .as_object()
@@ -3297,10 +3664,24 @@ fn parse_external_steps(value: &Value, now: u64) -> Result<Vec<TaskStep>, String
             }
             None => StepState::Pending,
         };
-        let updated_at_ms = obj
-            .get("updated_at_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(now);
+        let timestamp_path = format!("steps[{idx}].updated_at_ms");
+        let updated_at_ms = match obj.get("updated_at_ms") {
+            None | Some(Value::Null) => {
+                missing_fields.push(timestamp_path.clone());
+                TaskField::Unknown {
+                    reason: format!("missing field: {timestamp_path}"),
+                }
+            }
+            Some(value) => match value.as_u64() {
+                Some(ts) => TaskField::Known(ts),
+                None => {
+                    missing_fields.push(timestamp_path.clone());
+                    TaskField::Unknown {
+                        reason: format!("invalid field: {timestamp_path} must be unsigned integer"),
+                    }
+                }
+            },
+        };
         let note = obj
             .get("note")
             .and_then(Value::as_str)
@@ -3320,7 +3701,7 @@ fn parse_external_steps(value: &Value, now: u64) -> Result<Vec<TaskStep>, String
             note,
         });
     }
-    Ok(steps)
+    Ok((steps, missing_fields))
 }
 
 fn parse_external_blocker(value: &Value) -> Result<TaskBlocker, String> {
@@ -3350,7 +3731,7 @@ fn parse_external_blocker(value: &Value) -> Result<TaskBlocker, String> {
     })
 }
 
-fn parse_external_result(value: &Value, now: u64) -> Result<TaskResult, String> {
+fn parse_external_result(value: &Value) -> Result<(TaskResult, Vec<String>), String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "result must be an object".to_string())?;
@@ -3364,15 +3745,33 @@ fn parse_external_result(value: &Value, now: u64) -> Result<TaskResult, String> 
         .get("detail")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let completed_at_ms = obj
-        .get("completed_at_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(now);
-    Ok(TaskResult {
-        summary: summary.to_string(),
-        detail,
-        completed_at_ms,
-    })
+    let mut missing_fields = Vec::new();
+    let timestamp_path = "result.completed_at_ms".to_string();
+    let completed_at_ms = match obj.get("completed_at_ms") {
+        None | Some(Value::Null) => {
+            missing_fields.push(timestamp_path.clone());
+            TaskField::Unknown {
+                reason: format!("missing field: {timestamp_path}"),
+            }
+        }
+        Some(value) => match value.as_u64() {
+            Some(ts) => TaskField::Known(ts),
+            None => {
+                missing_fields.push(timestamp_path.clone());
+                TaskField::Unknown {
+                    reason: format!("invalid field: {timestamp_path} must be unsigned integer"),
+                }
+            }
+        },
+    };
+    Ok((
+        TaskResult {
+            summary: summary.to_string(),
+            detail,
+            completed_at_ms,
+        },
+        missing_fields,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3588,28 +3987,27 @@ impl ApprovalBroker {
         input: ApprovalRequestInput,
     ) -> Result<ApprovalRequestView, TaskHubError> {
         let request_id = input.request_id.trim().to_string();
+        let device_id = input.device_id.trim().to_string();
+        let instance_id = input.instance_id.trim().to_string();
+        let session_id = input.session_id.trim().to_string();
+        let action = normalize_action_descriptor(&input.action);
+        let impact = input.impact.trim().to_string();
         if request_id.is_empty() {
             return Err(TaskHubError::InvalidRequest {
                 reason: "request_id must not be empty".to_string(),
             });
         }
-        if input.device_id.trim().is_empty()
-            || input.instance_id.trim().is_empty()
-            || input.session_id.trim().is_empty()
-        {
+        if device_id.is_empty() || instance_id.is_empty() || session_id.is_empty() {
             return Err(TaskHubError::InvalidRequest {
                 reason: "device_id, instance_id and session_id must not be empty".to_string(),
             });
         }
-        if input.action.action_type.trim().is_empty()
-            || input.action.target.trim().is_empty()
-            || input.action.summary.trim().is_empty()
-        {
+        if action.action_type.is_empty() || action.target.is_empty() || action.summary.is_empty() {
             return Err(TaskHubError::InvalidRequest {
                 reason: "action_type, target and summary must not be empty".to_string(),
             });
         }
-        if input.impact.trim().is_empty() {
+        if impact.is_empty() {
             return Err(TaskHubError::InvalidRequest {
                 reason: "impact must not be empty".to_string(),
             });
@@ -3633,31 +4031,16 @@ impl ApprovalBroker {
                 reason: format!("duplicate approval request id: {request_id}"),
             });
         }
-        let target_fp = target_fingerprint(
-            &input.device_id,
-            &input.instance_id,
-            &input.session_id,
-            &input.action.target,
-        );
-        let action_fp = action_fingerprint(
-            &input.device_id,
-            &input.instance_id,
-            &input.session_id,
-            &input.action,
-        );
+        let target_fp = target_fingerprint(&device_id, &instance_id, &session_id, &action.target);
+        let action_fp = action_fingerprint(&device_id, &instance_id, &session_id, &action);
         state.request_seq += 1;
         let record = ApprovalRequestRecord {
             request_id: request_id.clone(),
-            device_id: input.device_id.trim().to_string(),
-            instance_id: input.instance_id.trim().to_string(),
-            session_id: input.session_id.trim().to_string(),
-            action: ActionDescriptor {
-                action_type: input.action.action_type.trim().to_string(),
-                target: input.action.target.trim().to_string(),
-                params: input.action.params,
-                summary: input.action.summary.trim().to_string(),
-            },
-            impact: input.impact.trim().to_string(),
+            device_id,
+            instance_id,
+            session_id,
+            action,
+            impact,
             target_fingerprint: target_fp,
             action_fingerprint: action_fp,
             state: ApprovalState::Pending,
@@ -3894,6 +4277,10 @@ impl ApprovalBroker {
                 reason: "operation_id must not be empty".to_string(),
             });
         }
+        let live_device_id = live.device_id.trim().to_string();
+        let live_instance_id = live.instance_id.trim().to_string();
+        let live_session_id = live.session_id.trim().to_string();
+        let live_action = normalize_action_descriptor(&live.action);
         let now = self.now_ms();
         let mut state = self.lock_state()?;
         let stored = match state.tickets.get(&ticket.ticket_id).cloned() {
@@ -4033,10 +4420,10 @@ impl ApprovalBroker {
         }
 
         let live_target_fp = target_fingerprint(
-            &live.device_id,
-            &live.instance_id,
-            &live.session_id,
-            &live.action.target,
+            &live_device_id,
+            &live_instance_id,
+            &live_session_id,
+            &live_action.target,
         );
         if live_target_fp != stored.ticket.target_fingerprint {
             if let Some(record) = state.tickets.get_mut(&ticket.ticket_id) {
@@ -4050,14 +4437,14 @@ impl ApprovalBroker {
                 now,
                 "approval.target_mismatch",
                 Some(&stored.ticket.request_id),
-                Some(&live.session_id),
-                Some(&live.device_id),
+                Some(&live_session_id),
+                Some(&live_device_id),
                 false,
                 format!(
                     "ticket {} bound to target {} not live target {}; approval invalidated",
                     ticket.ticket_id,
                     truncate_preview(&stored.ticket.action_target, 80),
-                    truncate_preview(&live.action.target, 80)
+                    truncate_preview(&live_action.target, 80)
                 ),
             );
             return Err(TaskHubError::TargetMismatch {
@@ -4065,10 +4452,10 @@ impl ApprovalBroker {
             });
         }
         let live_action_fp = action_fingerprint(
-            &live.device_id,
-            &live.instance_id,
-            &live.session_id,
-            &live.action,
+            &live_device_id,
+            &live_instance_id,
+            &live_session_id,
+            &live_action,
         );
         if live_action_fp != stored.ticket.action_fingerprint {
             if let Some(record) = state.tickets.get_mut(&ticket.ticket_id) {
@@ -4082,8 +4469,8 @@ impl ApprovalBroker {
                 now,
                 "approval.action_mismatch",
                 Some(&stored.ticket.request_id),
-                Some(&live.session_id),
-                Some(&live.device_id),
+                Some(&live_session_id),
+                Some(&live_device_id),
                 false,
                 format!(
                     "ticket {} action fingerprint mismatch; approval invalidated",
@@ -4102,7 +4489,7 @@ impl ApprovalBroker {
             request.state = ApprovalState::Consumed;
             request.decided_at_ms = Some(now);
         }
-        let result = executor(&live.action);
+        let result = executor(&live_action);
         let receipt = ActionExecutionReceipt {
             operation_id: operation_id.to_string(),
             request_id: stored.ticket.request_id.clone(),
@@ -4121,13 +4508,13 @@ impl ApprovalBroker {
             now,
             "approval.action_executed",
             Some(&stored.ticket.request_id),
-            Some(&live.session_id),
-            Some(&live.device_id),
+            Some(&live_session_id),
+            Some(&live_device_id),
             true,
             format!(
                 "operation={operation_id} ticket={} action_type={} result={}",
                 ticket.ticket_id,
-                live.action.action_type,
+                live_action.action_type,
                 truncate_preview(&receipt.result, 120)
             ),
         );
