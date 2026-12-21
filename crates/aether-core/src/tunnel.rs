@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::power::{PowerActionCoordinator, PowerActionExecutor, SystemPowerExecutor};
 use aether_platform::current_os;
-use aether_platform::privacy::{execute_power_action, PrivacyCurtainController};
+use aether_platform::privacy::PrivacyCurtainController;
 use aether_protocol::agent::{
     AgentArtifactFetchRequest, AgentArtifactFrame, AgentArtifactHeader, AgentCatalogRequest,
     AgentCatalogResponse, AgentRpcRequest, AgentRpcResponse, AgentStreamFrame,
@@ -32,11 +33,12 @@ use aether_protocol::tunnel::{
     BulkChannelOffer, BulkChannelPurpose, BulkChannelRequest, ExecEvent, ExecRequest, FileHashAlg,
     FilePullHeader, FilePullRequest, FilePushRequest, FileRawPullHeader, FileRawPullRequest,
     FileRawPushRequest, FileStreamFrame, FsEntry, FsListRequest, FsListResponse, FsMkdirRequest,
-    FsRemoveRequest, FsRenameRequest, PeerPermissions, PtyClientMessage, PtyOpenRequest,
-    PtyServerMessage, ReverseForwardAcceptHeader, ReverseForwardBindRequest,
-    ReverseForwardBindResponse, TcpForwardRequest, TunnelCapabilities, TunnelInfoResponse,
-    TunnelPingRequest, TunnelPingResponse, TunnelStatusResponse, TunnelStreamKind,
-    TunnelVersionResponse, FILE_TRANSFER_CHUNK_BYTES, MAX_TUNNEL_FRAME_BYTES,
+    FsRemoveRequest, FsRenameRequest, PeerPermissions, PowerActionRequest, PowerActionResponse,
+    PowerActionWire, PtyClientMessage, PtyOpenRequest, PtyServerMessage,
+    ReverseForwardAcceptHeader, ReverseForwardBindRequest, ReverseForwardBindResponse,
+    TcpForwardRequest, TunnelCapabilities, TunnelInfoResponse, TunnelPingRequest,
+    TunnelPingResponse, TunnelStatusResponse, TunnelStreamKind, TunnelVersionResponse,
+    FILE_TRANSFER_CHUNK_BYTES, MAX_TUNNEL_FRAME_BYTES,
 };
 use aether_transport::direct_p2p::DirectPunchPrepared;
 use aether_transport::iroh_backend::{
@@ -86,6 +88,8 @@ pub struct TunnelHostContext {
     pub peer_permissions: Arc<RwLock<HashMap<String, PeerPermissions>>>,
     pub assist_codes: AssistCodeManager,
     pub agent_hub: Option<Arc<crate::agent_hub::AgentHubService>>,
+    pub power_executor: Arc<dyn PowerActionExecutor>,
+    pub power_coordinator: Arc<Mutex<PowerActionCoordinator>>,
     bulk_hub: Arc<OnceCell<Arc<BulkTcpHub>>>,
 }
 
@@ -105,6 +109,8 @@ impl TunnelHostContext {
             peer_permissions: Arc::new(RwLock::new(HashMap::new())),
             assist_codes: AssistCodeManager::default(),
             agent_hub: None,
+            power_executor: Arc::new(SystemPowerExecutor),
+            power_coordinator: Arc::new(Mutex::new(PowerActionCoordinator::new())),
             bulk_hub: Arc::new(OnceCell::new()),
         }
     }
@@ -139,6 +145,11 @@ impl TunnelHostContext {
 
     pub fn with_agent_hub(mut self, agent_hub: Arc<crate::agent_hub::AgentHubService>) -> Self {
         self.agent_hub = Some(agent_hub);
+        self
+    }
+
+    pub fn with_power_executor(mut self, executor: Arc<dyn PowerActionExecutor>) -> Self {
+        self.power_executor = executor;
         self
     }
 
@@ -891,6 +902,10 @@ async fn handle_host_agent_artifact_fetch(
     Ok(())
 }
 
+fn now_unix_ms() -> u64 {
+    now_unix_us() / 1_000
+}
+
 fn now_unix_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1192,43 +1207,81 @@ async fn handle_host_power_action(
     ctx: &TunnelHostContext,
     peer_short: &str,
 ) -> Result<(), CoreError> {
-    let action: RemotePowerAction = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+    let wire: PowerActionWire = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
-        .ok_or_else(|| CoreError::Tunnel("EOF before RemotePowerAction".into()))?;
+        .ok_or_else(|| CoreError::Tunnel("EOF before PowerActionWire".into()))?;
     let peer_perms = ctx.peer_permissions_for(&conn.remote_id().to_string());
-    if !ctx.allow_power_control.load(Ordering::Relaxed) || !peer_perms.power_control {
-        ctx.record_structured_audit(peer_short, "power_action", format!("{action:?}"), false);
-        write_framed_message(
-            &mut send,
-            &TunnelStatusResponse::err("被控端未开启「允许远端电源操作」权限（默认出于安全关闭）"),
-        )
-        .await?;
+    let authorized = ctx.allow_power_control.load(Ordering::Relaxed) && peer_perms.power_control;
+    if let Some(action) = wire.legacy_action() {
+        if !authorized {
+            ctx.record_structured_audit(peer_short, "power_action", format!("{action:?}"), false);
+            write_framed_message(
+                &mut send,
+                &TunnelStatusResponse::err(
+                    "被控端未开启「允许远端电源操作」权限（默认出于安全关闭）",
+                ),
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+        let resp = match ctx.power_executor.execute(action) {
+            Ok(report) => {
+                ctx.record_structured_audit(
+                    peer_short,
+                    "power_action",
+                    format!("{action:?}: {}", report.detail),
+                    true,
+                );
+                TunnelStatusResponse {
+                    ok: true,
+                    error: Some(report.detail),
+                }
+            }
+            Err(e) => {
+                ctx.record_structured_audit(
+                    peer_short,
+                    "power_action",
+                    format!("{action:?} err: {e}"),
+                    false,
+                );
+                TunnelStatusResponse::err(e)
+            }
+        };
+        write_framed_message(&mut send, &resp).await?;
         let _ = send.finish();
         return Ok(());
     }
-    let resp = match execute_power_action(action) {
-        Ok(msg) => {
-            ctx.record_structured_audit(
-                peer_short,
-                "power_action",
-                format!("{action:?}: {msg}"),
-                true,
-            );
-            TunnelStatusResponse {
-                ok: true,
-                error: Some(msg),
-            }
-        }
-        Err(e) => {
-            ctx.record_structured_audit(
-                peer_short,
-                "power_action",
-                format!("{action:?} err: {e}"),
-                false,
-            );
-            TunnelStatusResponse::err(e.to_string())
-        }
+    let PowerActionWire::V2(request) = wire else {
+        return Err(CoreError::Tunnel(
+            "unexpected power action wire variant".into(),
+        ));
     };
+    let resp = {
+        let mut coordinator = ctx
+            .power_coordinator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        coordinator.submit(
+            &request,
+            authorized,
+            ctx.power_executor.as_ref(),
+            now_unix_ms(),
+        )
+    };
+    let allowed = resp.ok;
+    let detail = format!(
+        "op={} action={:?} disposition={:?} outcome={:?} executed={} duplicate={} detail={} error={}",
+        resp.operation_id,
+        resp.action,
+        resp.disposition,
+        resp.outcome,
+        resp.executed,
+        resp.duplicate,
+        resp.detail.as_deref().unwrap_or(""),
+        resp.error.as_deref().unwrap_or("")
+    );
+    ctx.record_structured_audit(peer_short, "power_action_v2", detail, allowed);
     write_framed_message(&mut send, &resp).await?;
     let _ = send.finish();
     Ok(())
@@ -3616,11 +3669,13 @@ impl TunnelClient {
     }
 
     /// Trigger a gated remote system power action (lock/sleep/restart/shutdown).
+    ///
+    /// Sends the legacy wire variant, byte-identical to the pre-v2 `RemotePowerAction` payload.
     pub async fn power_action(&self, action: RemotePowerAction) -> Result<String, CoreError> {
         let (mut send, mut recv) = self
             .open_tagged_stream(TunnelStreamKind::PowerAction)
             .await?;
-        write_framed_message(&mut send, &action).await?;
+        write_framed_message(&mut send, &PowerActionWire::from(action)).await?;
         let _ = send.finish();
         let resp: TunnelStatusResponse = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
             .await?
@@ -3633,6 +3688,22 @@ impl TunnelClient {
             return Err(CoreError::Tunnel(msg));
         }
         Ok(resp.error.unwrap_or_else(|| "ok".into()))
+    }
+
+    /// Submit a POWER-03 request with stable `operation_id`, impact acknowledgement, cancellation,
+    /// expiry, and honest outcome classification over the existing `0x14` tunnel stream.
+    pub async fn power_action_v2(
+        &self,
+        request: PowerActionRequest,
+    ) -> Result<PowerActionResponse, CoreError> {
+        let (mut send, mut recv) = self
+            .open_tagged_stream(TunnelStreamKind::PowerAction)
+            .await?;
+        write_framed_message(&mut send, &PowerActionWire::V2(request)).await?;
+        let _ = send.finish();
+        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+            .await?
+            .ok_or_else(|| CoreError::Tunnel("host closed PowerAction stream".into()))
     }
 
     /// Query recent structured security audit log entries from Host.

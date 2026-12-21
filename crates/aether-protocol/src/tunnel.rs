@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::control::OsKind;
+use crate::control::{OsKind, RemotePowerAction};
 use crate::wire::ProtocolError;
 
 /// Maximum single tunnel control/data frame size (4 MiB).
@@ -186,6 +186,136 @@ impl TunnelStatusResponse {
             error: Some(msg.into()),
         }
     }
+}
+
+/// Wire envelope for `TunnelStreamKind::PowerAction` (`0x14`).
+///
+/// Backward compatibility: postcard encodes the variant index first, so the first four unit
+/// variants are byte-identical to the legacy `RemotePowerAction` payload (`LockScreen=0` through
+/// `Shutdown=3`). Legacy clients keep sending those four variants; new clients send `V2(...)`
+/// carrying a stable idempotency key and impact acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerActionWire {
+    LockScreen,
+    Sleep,
+    Restart,
+    Shutdown,
+    V2(PowerActionRequest),
+}
+
+impl From<RemotePowerAction> for PowerActionWire {
+    fn from(action: RemotePowerAction) -> Self {
+        match action {
+            RemotePowerAction::LockScreen => Self::LockScreen,
+            RemotePowerAction::Sleep => Self::Sleep,
+            RemotePowerAction::Restart => Self::Restart,
+            RemotePowerAction::Shutdown => Self::Shutdown,
+        }
+    }
+}
+
+impl PowerActionWire {
+    /// Returns the legacy action for the first four variants, or `None` for `V2`.
+    pub const fn legacy_action(&self) -> Option<RemotePowerAction> {
+        match self {
+            Self::LockScreen => Some(RemotePowerAction::LockScreen),
+            Self::Sleep => Some(RemotePowerAction::Sleep),
+            Self::Restart => Some(RemotePowerAction::Restart),
+            Self::Shutdown => Some(RemotePowerAction::Shutdown),
+            Self::V2(_) => None,
+        }
+    }
+}
+
+/// POWER-03 remote power request with stable idempotency key, impact acknowledgement, optional
+/// cancellation, and optional expiry timestamp (Unix epoch milliseconds; `0` means no expiry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerActionRequest {
+    pub operation_id: String,
+    pub action: RemotePowerAction,
+    pub impact_acknowledged: bool,
+    pub cancel: bool,
+    pub expires_at_unix_ms: u64,
+}
+
+/// Server-derived impact description for a power action (never trusted from the client).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerActionImpact {
+    pub action: RemotePowerAction,
+    pub summary: String,
+    pub disruptive: bool,
+    pub requires_confirmation: bool,
+    pub recovery_expectation: String,
+}
+
+impl PowerActionImpact {
+    pub fn for_action(action: RemotePowerAction) -> Self {
+        let (summary, disruptive, recovery_expectation) = match action {
+            RemotePowerAction::LockScreen => (
+                "锁定远端当前会话屏幕；已登录会话与后台任务继续运行，解锁需要远端本机认证",
+                false,
+                "锁屏后等待本机认证；控制端不保存锁屏密码",
+            ),
+            RemotePowerAction::Sleep => (
+                "远端进入睡眠；网络连接与会话将暂停，需可用的唤醒路径才能恢复",
+                true,
+                "睡眠后需 WOL、常在线节点代发或云管理接口唤醒，并等待对端实际响应",
+            ),
+            RemotePowerAction::Restart => (
+                "远端重启；所有进行中的会话、任务与未保存状态可能中断，重启后需重新连接核对",
+                true,
+                "重启后按真实结果标记 recovered / interrupted / needs-verification",
+            ),
+            RemotePowerAction::Shutdown => (
+                "远端关机；所有进行中的会话与任务将中断，重新开机需要外部电源或唤醒路径",
+                true,
+                "关机后默认 needs-verification，除非对端或独立管理接口确认恢复",
+            ),
+        };
+        Self {
+            action,
+            summary: summary.to_string(),
+            disruptive,
+            requires_confirmation: true,
+            recovery_expectation: recovery_expectation.to_string(),
+        }
+    }
+}
+
+/// Disposition of a POWER-03 request. `Executed` means the injected executor ran once; the
+/// separate `outcome` field carries the honest post-action classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerActionDisposition {
+    Pending,
+    Executed,
+    Duplicate,
+    Rejected,
+    Canceled,
+    Expired,
+    Conflict,
+}
+
+/// Honest post-action result classification (never optimistic success).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerOutcome {
+    Recovered,
+    Interrupted,
+    NeedsVerification,
+}
+
+/// Response for `PowerActionWire::V2`; legacy requests still receive `TunnelStatusResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerActionResponse {
+    pub ok: bool,
+    pub operation_id: String,
+    pub action: RemotePowerAction,
+    pub impact: PowerActionImpact,
+    pub disposition: PowerActionDisposition,
+    pub outcome: Option<PowerOutcome>,
+    pub executed: bool,
+    pub duplicate: bool,
+    pub detail: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -506,6 +636,36 @@ pub struct AssistPairResponse {
 mod tests {
     use super::*;
     use crate::wire::{decode_payload, encode_payload};
+
+    #[test]
+    fn power_action_wire_keeps_legacy_bytes_and_roundtrips_v2() {
+        use crate::wire::{decode_payload, encode_payload};
+
+        for action in [
+            RemotePowerAction::LockScreen,
+            RemotePowerAction::Sleep,
+            RemotePowerAction::Restart,
+            RemotePowerAction::Shutdown,
+        ] {
+            let legacy = encode_payload(&action).expect("encode legacy");
+            let wire = encode_payload(&PowerActionWire::from(action)).expect("encode wire");
+            assert_eq!(legacy, wire, "legacy variant bytes must stay identical");
+            let decoded: PowerActionWire = decode_payload(&legacy).expect("decode legacy wire");
+            assert_eq!(decoded.legacy_action(), Some(action));
+        }
+
+        let req = PowerActionRequest {
+            operation_id: "op-1".into(),
+            action: RemotePowerAction::Restart,
+            impact_acknowledged: true,
+            cancel: false,
+            expires_at_unix_ms: 42,
+        };
+        let encoded = encode_payload(&PowerActionWire::V2(req.clone())).expect("encode v2");
+        let decoded: PowerActionWire = decode_payload(&encoded).expect("decode v2");
+        assert_eq!(decoded, PowerActionWire::V2(req));
+        assert!(decoded.legacy_action().is_none());
+    }
 
     #[test]
     fn tunnel_stream_kinds_and_payloads_roundtrip() {
