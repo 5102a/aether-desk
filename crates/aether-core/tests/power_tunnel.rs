@@ -3,12 +3,12 @@
 //! These tests bind isolated loopback endpoints and inject a fake power executor, so no real OS
 //! power, lock-screen, sleep, restart, or shutdown command is ever invoked.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use aether_core::audit::AuditLogger;
+use aether_core::peer_acl::PeerAcl;
 use aether_core::power::{
     PowerActionExecutor, PowerExecutionReport, PowerObservation, MAX_OPERATION_ID_CHARS,
 };
@@ -68,13 +68,14 @@ async fn power_v2_loopback_requires_authorization_and_never_executes_when_denied
     std::fs::create_dir_all(&audit_dir).unwrap();
     let audit_path = audit_dir.join("audit.jsonl");
 
-    let mut peer_permissions = HashMap::new();
-    peer_permissions.insert(
-        client_endpoint_id.to_ascii_lowercase(),
+    let mut acl = PeerAcl::default();
+    acl.insert(
+        &client_endpoint_id,
         PeerPermissions {
             audit_read: true,
             ..Default::default()
         },
+        None,
     );
 
     let fake = Arc::new(FakePowerExecutor {
@@ -86,7 +87,7 @@ async fn power_v2_loopback_requires_authorization_and_never_executes_when_denied
         Arc::new(RwLock::new(TunnelCapabilities::default())),
         None,
     )
-    .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)))
+    .with_peer_acl(Arc::new(RwLock::new(acl)))
     .with_audit_logger(AuditLogger::new(audit_path))
     .with_power_executor(executor);
 
@@ -166,14 +167,15 @@ async fn power_v2_loopback_is_idempotent_and_audits_honest_outcomes() {
     std::fs::create_dir_all(&audit_dir).unwrap();
     let audit_path = audit_dir.join("audit.jsonl");
 
-    let mut peer_permissions = HashMap::new();
-    peer_permissions.insert(
-        client_endpoint_id.to_ascii_lowercase(),
+    let mut acl = PeerAcl::default();
+    acl.insert(
+        &client_endpoint_id,
         PeerPermissions {
             power_control: true,
             audit_read: true,
             ..Default::default()
         },
+        None,
     );
 
     let fake = Arc::new(FakePowerExecutor {
@@ -186,7 +188,7 @@ async fn power_v2_loopback_is_idempotent_and_audits_honest_outcomes() {
         None,
     )
     .with_allow_power_control(Arc::new(std::sync::atomic::AtomicBool::new(true)))
-    .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)))
+    .with_peer_acl(Arc::new(RwLock::new(acl)))
     .with_audit_logger(AuditLogger::new(audit_path))
     .with_power_executor(executor);
 
@@ -368,13 +370,14 @@ async fn power_legacy_loopback_path_remains_byte_compatible_and_uses_injected_ex
     let client_endpoint_id = client_ep.endpoint_id().to_string();
     host_ep.set_allowed_peer_ids(vec![client_endpoint_id.clone()]);
 
-    let mut peer_permissions = HashMap::new();
-    peer_permissions.insert(
-        client_endpoint_id.to_ascii_lowercase(),
+    let mut acl = PeerAcl::default();
+    acl.insert(
+        &client_endpoint_id,
         PeerPermissions {
             power_control: true,
             ..Default::default()
         },
+        None,
     );
     let fake = Arc::new(FakePowerExecutor {
         calls: AtomicUsize::new(0),
@@ -386,7 +389,7 @@ async fn power_legacy_loopback_path_remains_byte_compatible_and_uses_injected_ex
         None,
     )
     .with_allow_power_control(Arc::new(std::sync::atomic::AtomicBool::new(true)))
-    .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)))
+    .with_peer_acl(Arc::new(RwLock::new(acl)))
     .with_power_executor(executor);
 
     let host_addr = host_ep.endpoint_addr();
@@ -420,13 +423,14 @@ async fn power_v2_loopback_concurrent_same_operation_id_executes_once() {
     let client_endpoint_id = client_ep.endpoint_id().to_string();
     host_ep.set_allowed_peer_ids(vec![client_endpoint_id.clone()]);
 
-    let mut peer_permissions = HashMap::new();
-    peer_permissions.insert(
-        client_endpoint_id.to_ascii_lowercase(),
+    let mut acl = PeerAcl::default();
+    acl.insert(
+        &client_endpoint_id,
         PeerPermissions {
             power_control: true,
             ..Default::default()
         },
+        None,
     );
     let fake = Arc::new(FakePowerExecutor {
         calls: AtomicUsize::new(0),
@@ -438,7 +442,7 @@ async fn power_v2_loopback_concurrent_same_operation_id_executes_once() {
         None,
     )
     .with_allow_power_control(Arc::new(std::sync::atomic::AtomicBool::new(true)))
-    .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)))
+    .with_peer_acl(Arc::new(RwLock::new(acl)))
     .with_power_executor(executor);
 
     let host_addr = host_ep.endpoint_addr();
@@ -477,4 +481,110 @@ async fn power_v2_loopback_concurrent_same_operation_id_executes_once() {
     let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
     client_ep.close().await;
     host_ep.close().await;
+}
+
+async fn wait_for_audit_line(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    needle: &str,
+    max: Duration,
+) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + max;
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return seen;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(line)) => {
+                let matched = line.contains(needle);
+                seen.push(line);
+                if matched {
+                    return seen;
+                }
+            }
+            _ => return seen,
+        }
+    }
+}
+
+#[tokio::test]
+async fn power_stream_gate_denies_unregistered_and_expired_peers_with_audit() {
+    async fn assert_gate_denies(register_expired: bool, expected_detail: &str) {
+        let host_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let client_endpoint_id = client_ep.endpoint_id().to_string();
+        host_ep.set_allowed_peer_ids(vec![client_endpoint_id.clone()]);
+
+        let (audit_tx, mut audit_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut acl = PeerAcl::default();
+        if register_expired {
+            acl.insert(
+                &client_endpoint_id,
+                PeerPermissions {
+                    power_control: true,
+                    ..Default::default()
+                },
+                Some(1),
+            );
+        }
+        let fake = Arc::new(FakePowerExecutor {
+            calls: AtomicUsize::new(0),
+        });
+        let executor: Arc<dyn PowerActionExecutor> = fake.clone();
+        let ctx = TunnelHostContext::new(
+            "PowerGateHost",
+            Arc::new(RwLock::new(TunnelCapabilities::default())),
+            Some(audit_tx),
+        )
+        .with_allow_power_control(Arc::new(std::sync::atomic::AtomicBool::new(true)))
+        .with_peer_acl(Arc::new(RwLock::new(acl)))
+        .with_power_executor(executor);
+
+        let host_addr = host_ep.endpoint_addr();
+        let host_ep_bg = host_ep.clone();
+        let host_task = tokio::spawn(async move {
+            if let Ok(conn) = host_ep_bg.accept_once().await {
+                serve_tunnel_connection(conn, ctx).await;
+            }
+        });
+
+        let client = TunnelClient::new(client_ep.connect_tunnel(host_addr).await.unwrap());
+        let err = client
+            .power_action_v2(request("op-blocked", RemotePowerAction::LockScreen))
+            .await
+            .expect_err("stream gate must deny before handler");
+        assert!(
+            matches!(err, aether_core::CoreError::Tunnel(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+        let seen = wait_for_audit_line(
+            &mut audit_rx,
+            "stream_access_denied",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            seen.iter().any(|line| {
+                line.contains("[DENY]")
+                    && line.contains("stream_access_denied")
+                    && line.contains("power_action")
+                    && line.contains(expected_detail)
+            }),
+            "missing stream gate denial audit record: {seen:?}"
+        );
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        client_ep.close().await;
+        host_ep.close().await;
+    }
+
+    assert_gate_denies(false, "peer is not in the authorized peer list").await;
+    assert_gate_denies(true, "peer authorization has expired").await;
 }
