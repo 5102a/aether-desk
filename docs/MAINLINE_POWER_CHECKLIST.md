@@ -58,15 +58,20 @@
 | 步骤 | 操作 | 预期观察 | 证据 |
 | --- | --- | --- | --- |
 | 1 | 关闭 Host 的 `allow_power_control`（或撤销 peer ACL 的 `power_control`），从测试控制端发送 v2 请求（如 LockScreen） | 返回 `Rejected`、`executed=false`、错误含未授权；Host 未执行动作；审计 `power_action_v2` allowed=false；执行器调用计数为 0 | 控制端响应、Host 审计、系统事件日志（无锁屏/电源事件） |
-| 2 | 开启权限但发送 `impact_acknowledged=false` | 返回 `Rejected`，未执行；审计 allowed=false | 响应、审计、系统事件日志 |
-| 3 | 发送 `expires_at_unix_ms` 已过期的请求 | 返回 `Expired`，未执行；审计记录过期 | 响应、审计、系统事件日志 |
-| 4 | 发送 `cancel=true` 请求，再用同一 `operation_id` 发送非取消请求 | 第一次返回 `Canceled`；后续仍为 `Canceled` 且未执行；executor 调用计数为 0 | 两次响应、审计、系统事件日志 |
-| 5 | 授权后对 LockScreen 发送 v2 请求（先确认影响说明），记录 `operation_id` | 执行一次；返回 `Executed`、`executed=true`；结果按真实观察标 `Recovered`/`Interrupted`/`NeedsVerification`（平台成功派发通常为 `NeedsVerification`）；审计 allowed=true | 响应、操作前后截图、系统事件日志、审计 |
+| 2 | 开启权限但发送 `impact_acknowledged=false` | 返回 `Rejected`，未执行；审计 `disposition=Rejected`（授权与输入校验通过，故 allowed=true）；该 `operation_id` 被永久占用，步骤 5 必须使用新的 `operation_id` | 响应、审计、系统事件日志 |
+| 3 | 发送 `expires_at_unix_ms` 已过期的请求（使用未出现过的新 `operation_id`） | 返回 `Expired`，未执行；审计 `disposition=Expired`（allowed=true 仅表示授权与输入校验通过） | 响应、审计、系统事件日志 |
+| 4 | 发送 `cancel=true` 请求，再用同一 `operation_id` 发送非取消请求 | 第一次返回 `Canceled`；后续仍为 `Canceled` 且未执行；executor 调用计数为 0；审计 `disposition=Canceled` | 两次响应、审计、系统事件日志 |
+| 5 | 授权后对 LockScreen 发送 v2 请求（先确认影响说明，使用新 `operation_id`，不要复用步骤 2 的 id），记录 `operation_id` | 执行一次；返回 `Executed`、`executed=true`；结果按真实观察标 `Recovered`/`Interrupted`/`NeedsVerification`（平台成功派发通常为 `NeedsVerification`）；审计 `allowed=true`、`disposition=Executed` | 响应、操作前后截图、系统事件日志、审计 |
 | 6 | 用同一 `operation_id` + 同一动作重发 | 返回 `Duplicate`、`executed=false`、`duplicate=true`；不产生第二次系统动作；executor 调用计数仍为 1 | 响应、系统事件日志计数、审计 |
 | 7 | 用同一 `operation_id` + 不同动作重发 | 返回 `Conflict`，不执行 | 响应、审计 |
 | 8 | 分别对 Sleep、Restart、Shutdown 重复步骤 5–6（每次用新 `operation_id`，每次确认可恢复） | 每个动作只执行一次；观察真实恢复/中断/未确认并如实分类；重启/关机后重新连接核对 | 每次响应、操作前后截图/系统日志、重连时间线、审计 |
 | 9 | 模拟执行器失败（测试环境可断开平台命令或注入失败） | 返回 `executed=true` 但 `ok=false`、`outcome=Interrupted`；不谎报成功 | 响应、日志、审计 |
 | 10 | 用旧客户端/旧 `power_action` 路径发送 legacy 动作（授权开启时） | 仍按旧协议执行并返回旧 `TunnelStatusResponse`；审计 action=`power_action`；未授权时仍拒绝 | 响应、审计、既有测试对照 |
+
+**注意**：
+- `impact_acknowledged=false` 被拒绝后会写入 `Rejected` 并永久占用该 `operation_id`；步骤 5 及以后必须换用新的 `operation_id`，否则会得到 `Rejected`/`Conflict` 而不会执行。
+- 已执行（`Completed`）的 `operation_id` 若被带已过期 `expires_at_unix_ms` 的请求重放，必须仍返回 `Duplicate`（同动作）或 `Conflict`（不同动作），不得误报 `Expired`/“未执行任何动作”，也不得覆盖原 `Completed` 记录；可在步骤 6–7 中把 `expires_at_unix_ms` 设为已过期值再重放验证。
+- 审计 `allowed` 只表示输入校验与授权门控通过，不表示物理动作执行成功；结果以 `disposition`/`outcome`/`executed` 为准。未授权、空或超长 `operation_id` 才记 `allowed=false`。
 
 **通过标准**：步骤 1–4 均无物理动作；步骤 5–7 幂等且冲突不执行；步骤 8 每个动作真实状态与 `outcome` 一致；步骤 9 失败不伪装成功；步骤 10 旧协议不回归。
 

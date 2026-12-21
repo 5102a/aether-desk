@@ -14,6 +14,34 @@ use aether_protocol::tunnel::{
     PowerOutcome,
 };
 
+/// Maximum accepted `operation_id` length in Unicode scalar values.
+pub const MAX_OPERATION_ID_CHARS: usize = 128;
+
+/// Returns true when an operation id is non-blank and within the bounded length.
+pub fn is_valid_operation_id(operation_id: &str) -> bool {
+    !operation_id.trim().is_empty() && operation_id.chars().count() <= MAX_OPERATION_ID_CHARS
+}
+
+fn operation_id_error(operation_id: &str) -> Option<String> {
+    if operation_id.trim().is_empty() {
+        Some("operationId 不能为空".to_string())
+    } else if operation_id.chars().count() > MAX_OPERATION_ID_CHARS {
+        Some(format!(
+            "operationId 超过 {MAX_OPERATION_ID_CHARS} 字符上限"
+        ))
+    } else {
+        None
+    }
+}
+
+fn audit_operation_id(operation_id: &str) -> &str {
+    if is_valid_operation_id(operation_id) {
+        operation_id
+    } else {
+        ""
+    }
+}
+
 /// Whether an executor could observe the post-action state or only dispatched the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerObservation {
@@ -74,6 +102,8 @@ pub fn classify_execution_result(result: &Result<PowerExecutionReport, String>) 
 pub struct PowerAuditEvent {
     pub operation_id: String,
     pub action: RemotePowerAction,
+    /// True only when the request passed input validation and the power-control authorization
+    /// gate. It does not mean the action executed; `disposition`/`outcome` carry the decision.
     pub allowed: bool,
     pub disposition: PowerActionDisposition,
     pub outcome: Option<PowerOutcome>,
@@ -105,6 +135,9 @@ enum PowerOperationState {
 
 /// POWER-03 request coordinator with stable `operation_id` idempotency, impact acknowledgement,
 /// cancellation tombstones, expiry checks, and exactly-once executor invocation.
+///
+/// All state is process-local and intentionally in-memory; a host restart loses the ledger
+/// (documented as a residual in `docs/MAINLINE_POWER_STATE_MACHINE.md`).
 #[derive(Debug, Default)]
 pub struct PowerActionCoordinator {
     operations: BTreeMap<String, PowerOperationState>,
@@ -146,18 +179,22 @@ impl PowerActionCoordinator {
         });
     }
 
-    /// Validates authorization, expiry, impact acknowledgement, and duplicate state before an
-    /// action can become pending. Never invokes an executor.
+    /// Validates operation id, authorization, existing operation state, expiry, impact
+    /// acknowledgement, and duplicate state before an action can become pending. Never invokes
+    /// an executor.
+    ///
+    /// Existing state always wins over expiry: an expired replay of a completed/canceled/rejected
+    /// operation returns the original Duplicate/Conflict/Canceled/Rejected classification and never
+    /// overwrites the stored state.
     pub fn stage(
         &mut self,
         request: &PowerActionRequest,
         authorized: bool,
         now_unix_ms: u64,
     ) -> PowerActionResponse {
-        if request.operation_id.trim().is_empty() {
-            let error = "operationId 不能为空".to_string();
+        if let Some(error) = operation_id_error(&request.operation_id) {
             self.record(
-                "",
+                audit_operation_id(&request.operation_id),
                 request.action,
                 false,
                 PowerActionDisposition::Rejected,
@@ -201,6 +238,23 @@ impl PowerActionCoordinator {
         if request.cancel {
             return self.cancel(request, authorized);
         }
+        if let Some(existing) = self.operations.get(&request.operation_id) {
+            let resp = existing_response(existing, &request.operation_id, request.action);
+            let detail = resp
+                .detail
+                .clone()
+                .or_else(|| resp.error.clone())
+                .unwrap_or_default();
+            self.record(
+                &request.operation_id,
+                request.action,
+                true,
+                resp.disposition,
+                resp.outcome,
+                detail,
+            );
+            return resp;
+        }
         if request.expires_at_unix_ms != 0 && now_unix_ms >= request.expires_at_unix_ms {
             let error = "请求已过期，未执行任何动作".to_string();
             self.operations.insert(
@@ -228,29 +282,6 @@ impl PowerActionCoordinator {
                 Some(error),
             );
         }
-        if let Some(existing) = self.operations.get(&request.operation_id) {
-            let resp = existing_response(existing, &request.operation_id, request.action);
-            let allowed = matches!(
-                resp.disposition,
-                PowerActionDisposition::Pending
-                    | PowerActionDisposition::Duplicate
-                    | PowerActionDisposition::Canceled
-            );
-            let detail = resp
-                .detail
-                .clone()
-                .or_else(|| resp.error.clone())
-                .unwrap_or_default();
-            self.record(
-                &request.operation_id,
-                request.action,
-                allowed,
-                resp.disposition,
-                resp.outcome,
-                detail,
-            );
-            return resp;
-        }
         if !request.impact_acknowledged {
             let impact = PowerActionImpact::for_action(request.action);
             let error = format!("需要确认影响说明后才能执行：{}", impact.summary);
@@ -264,7 +295,7 @@ impl PowerActionCoordinator {
             self.record(
                 &request.operation_id,
                 request.action,
-                false,
+                true,
                 PowerActionDisposition::Rejected,
                 None,
                 error.clone(),
@@ -420,7 +451,7 @@ impl PowerActionCoordinator {
                 self.record(
                     operation_id,
                     action,
-                    false,
+                    true,
                     PowerActionDisposition::Rejected,
                     None,
                     error.clone(),
@@ -467,10 +498,9 @@ impl PowerActionCoordinator {
         request: &PowerActionRequest,
         authorized: bool,
     ) -> PowerActionResponse {
-        if request.operation_id.trim().is_empty() {
-            let error = "operationId 不能为空".to_string();
+        if let Some(error) = operation_id_error(&request.operation_id) {
             self.record(
-                "",
+                audit_operation_id(&request.operation_id),
                 request.action,
                 false,
                 PowerActionDisposition::Rejected,
@@ -596,7 +626,7 @@ impl PowerActionCoordinator {
                     self.record(
                         &request.operation_id,
                         action,
-                        false,
+                        true,
                         PowerActionDisposition::Rejected,
                         None,
                         error.clone(),
@@ -899,6 +929,7 @@ pub enum StaleReason {
     EpochMismatch,
     SequenceReplay,
     PreResumeCapture,
+    FutureTimestamp,
     TimestampExpired,
 }
 
@@ -979,10 +1010,14 @@ impl ViewerPowerStateMachine {
         }
     }
 
+    /// Enters `Locked`; repeated calls and transitions from `Backgrounded` are allowed and
+    /// idempotent (last presence event wins), while remote work continues.
     pub fn lock(&mut self) -> PresenceTransition {
         self.suspend(ViewerPresence::Locked)
     }
 
+    /// Enters `Backgrounded`; repeated calls and transitions from `Locked` are allowed and
+    /// idempotent (last presence event wins), while remote work continues.
     pub fn background(&mut self) -> PresenceTransition {
         self.suspend(ViewerPresence::Backgrounded)
     }
@@ -1071,6 +1106,9 @@ impl ViewerPowerStateMachine {
 
     /// Resumes the viewer: bumps the epoch and asks the caller to query all unfinished tracked
     /// work before considering any deferred/resubmitted submissions.
+    ///
+    /// Calling `resume` while already `Active` is a safe resync boundary: it bumps the epoch and
+    /// resets sequence counters so pre-resume frames are dropped rather than accepted.
     pub fn resume(&mut self, now_unix_ms: u64) -> ResumePlan {
         self.presence = ViewerPresence::Active;
         self.epoch = self.epoch.saturating_add(1);
@@ -1115,10 +1153,15 @@ impl ViewerPowerStateMachine {
                     QueryResolution::SubmitDeferred {
                         work_id: work_id.to_string(),
                     }
-                } else {
+                } else if existing.kind == WorkKind::UnhandledItem {
+                    // drain_ready_submissions also releases unsubmitted UnhandledItem entries.
                     QueryResolution::EligibleForResubmit {
                         work_id: work_id.to_string(),
                     }
+                } else {
+                    // Never submitted and not deferred: drain_ready_submissions would not release
+                    // it, so keep the two APIs consistent and do not suggest a resubmission.
+                    QueryResolution::DoNotResubmit { state }
                 }
             }
         }
@@ -1172,6 +1215,9 @@ impl ViewerPowerStateMachine {
         }
         if captured_at_unix_ms < self.resumed_at_unix_ms {
             return Err(StaleReason::PreResumeCapture);
+        }
+        if captured_at_unix_ms > now_unix_ms {
+            return Err(StaleReason::FutureTimestamp);
         }
         if now_unix_ms.saturating_sub(captured_at_unix_ms) > self.max_frame_age_ms {
             return Err(StaleReason::TimestampExpired);
@@ -1452,11 +1498,28 @@ pub enum WakeResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WakeAttemptStatus {
     NotNeeded,
-    Unavailable { reason: String },
-    AwaitingResponse { kind: WakePathKind },
-    Confirmed { kind: WakePathKind, detail: String },
-    Failed { kind: WakePathKind, reason: String },
-    NeedsVerification { kind: WakePathKind, detail: String },
+    Unavailable {
+        reason: String,
+    },
+    AlreadyAwaiting {
+        request_id: String,
+        kind: WakePathKind,
+    },
+    AwaitingResponse {
+        kind: WakePathKind,
+    },
+    Confirmed {
+        kind: WakePathKind,
+        detail: String,
+    },
+    Failed {
+        kind: WakePathKind,
+        reason: String,
+    },
+    NeedsVerification {
+        kind: WakePathKind,
+        detail: String,
+    },
     UnknownRequest,
 }
 
@@ -1482,12 +1545,20 @@ impl WakeStateMachine {
         self.active.is_some()
     }
 
+    /// Starts one wake attempt. If an attempt is already awaiting a response, the active attempt
+    /// is preserved and returned as `AlreadyAwaiting` instead of being silently overwritten.
     pub fn start(
         &mut self,
         request_id: &str,
         mode: PowerMode,
         available_paths: &[WakePathKind],
     ) -> WakeAttemptStatus {
+        if let Some(active) = &self.active {
+            return WakeAttemptStatus::AlreadyAwaiting {
+                request_id: active.request_id.clone(),
+                kind: active.kind,
+            };
+        }
         match resolve_wake_path(mode, available_paths) {
             WakePathResolution::NotNeeded => WakeAttemptStatus::NotNeeded,
             WakePathResolution::Unavailable { reason } => WakeAttemptStatus::Unavailable { reason },
@@ -2145,6 +2216,245 @@ mod tests {
             }
             other => panic!("expected needs-verification timeout, got {other:?}"),
         }
+        assert!(!machine.is_awaiting_response());
+    }
+
+    #[test]
+    fn power_action_completed_then_expired_replay_preserves_state_and_executor_count() {
+        let executor = FakeExecutor::new(Ok(PowerExecutionReport {
+            detail: "dispatched".into(),
+            observation: PowerObservation::ConfirmedRecovered,
+        }));
+        let mut coordinator = PowerActionCoordinator::new();
+        let first = coordinator.submit(
+            &request("op-completed", RemotePowerAction::LockScreen),
+            true,
+            &executor,
+            1_000,
+        );
+        assert!(first.ok);
+        assert_eq!(first.disposition, PowerActionDisposition::Executed);
+        assert_eq!(first.outcome, Some(PowerOutcome::Recovered));
+        assert_eq!(executor.calls(), 1);
+
+        let mut expired_same = request("op-completed", RemotePowerAction::LockScreen);
+        expired_same.expires_at_unix_ms = 500;
+        let replay = coordinator.submit(&expired_same, true, &executor, 2_000);
+        assert!(replay.ok);
+        assert_eq!(replay.disposition, PowerActionDisposition::Duplicate);
+        assert_eq!(replay.outcome, Some(PowerOutcome::Recovered));
+        assert!(!replay.executed);
+        assert!(replay.duplicate);
+        assert!(replay.error.is_none());
+        assert_eq!(executor.calls(), 1);
+
+        let mut expired_conflict = request("op-completed", RemotePowerAction::Shutdown);
+        expired_conflict.expires_at_unix_ms = 500;
+        let conflict_resp = coordinator.submit(&expired_conflict, true, &executor, 2_001);
+        assert!(!conflict_resp.ok);
+        assert_eq!(conflict_resp.disposition, PowerActionDisposition::Conflict);
+        assert_eq!(executor.calls(), 1);
+
+        let replay_after = coordinator.submit(
+            &request("op-completed", RemotePowerAction::LockScreen),
+            true,
+            &executor,
+            2_002,
+        );
+        assert_eq!(replay_after.disposition, PowerActionDisposition::Duplicate);
+        assert_eq!(replay_after.outcome, Some(PowerOutcome::Recovered));
+        assert_eq!(executor.calls(), 1);
+
+        let audit = coordinator.audit_events();
+        assert!(audit.iter().all(|event| event.allowed));
+        assert_eq!(audit[0].disposition, PowerActionDisposition::Executed);
+        assert!(audit.iter().any(|event| {
+            event.operation_id == "op-completed"
+                && event.disposition == PowerActionDisposition::Duplicate
+        }));
+        assert!(audit.iter().any(|event| {
+            event.operation_id == "op-completed"
+                && event.disposition == PowerActionDisposition::Conflict
+        }));
+        assert!(!audit
+            .iter()
+            .any(|event| event.disposition == PowerActionDisposition::Expired));
+    }
+
+    #[test]
+    fn power_action_rejects_oversized_operation_id_without_recording() {
+        let executor = FakeExecutor::new(Ok(PowerExecutionReport {
+            detail: "dispatched".into(),
+            observation: PowerObservation::ConfirmedRecovered,
+        }));
+        let mut coordinator = PowerActionCoordinator::new();
+        let too_long = "x".repeat(MAX_OPERATION_ID_CHARS + 1);
+
+        let resp = coordinator.submit(
+            &request(&too_long, RemotePowerAction::LockScreen),
+            true,
+            &executor,
+            1_000,
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.disposition, PowerActionDisposition::Rejected);
+        assert!(resp.error.as_deref().unwrap_or_default().contains("128"));
+        assert_eq!(executor.calls(), 0);
+
+        let mut cancel = request(&too_long, RemotePowerAction::LockScreen);
+        cancel.cancel = true;
+        let cancel_resp = coordinator.submit(&cancel, true, &executor, 1_001);
+        assert!(!cancel_resp.ok);
+        assert_eq!(cancel_resp.disposition, PowerActionDisposition::Rejected);
+        assert_eq!(executor.calls(), 0);
+        assert_eq!(coordinator.pending_count(), 0);
+
+        let audit = coordinator.audit_events();
+        assert_eq!(audit.len(), 2);
+        assert!(audit
+            .iter()
+            .all(|event| !event.allowed && event.operation_id.is_empty()));
+
+        let max_id = "y".repeat(MAX_OPERATION_ID_CHARS);
+        let accepted = coordinator.submit(
+            &request(&max_id, RemotePowerAction::LockScreen),
+            true,
+            &executor,
+            1_002,
+        );
+        assert_eq!(accepted.disposition, PowerActionDisposition::Executed);
+        assert_eq!(executor.calls(), 1);
+    }
+
+    #[test]
+    fn power_01_future_timestamps_are_rejected_without_consuming_sequence() {
+        let mut viewer = ViewerPowerStateMachine::new(1_000);
+        let plan = viewer.resume(10_000);
+        assert_eq!(plan.epoch, 2);
+
+        assert_eq!(
+            viewer.admit_frame(2, 1, 10_001, 10_000),
+            FrameDecision::DropStale(StaleReason::FutureTimestamp)
+        );
+        assert_eq!(
+            viewer.admit_state_snapshot(2, 1, 10_001, 10_000),
+            FrameDecision::DropStale(StaleReason::FutureTimestamp)
+        );
+        assert_eq!(viewer.stale_frames_dropped(), 1);
+        assert_eq!(viewer.stale_states_dropped(), 1);
+
+        assert_eq!(
+            viewer.admit_frame(2, 1, 10_000, 10_100),
+            FrameDecision::AcceptFresh
+        );
+        assert_eq!(
+            viewer.admit_state_snapshot(2, 1, 10_000, 10_100),
+            FrameDecision::AcceptFresh
+        );
+    }
+
+    #[test]
+    fn power_01_presence_transitions_and_active_resume_are_explicit() {
+        let mut viewer = ViewerPowerStateMachine::new(1_000);
+        assert_eq!(viewer.lock().presence, ViewerPresence::Locked);
+        assert_eq!(viewer.lock().presence, ViewerPresence::Locked);
+        assert_eq!(viewer.background().presence, ViewerPresence::Backgrounded);
+        assert_eq!(viewer.background().presence, ViewerPresence::Backgrounded);
+        assert_eq!(viewer.lock().presence, ViewerPresence::Locked);
+
+        let first_resume = viewer.resume(10_000);
+        assert_eq!(first_resume.epoch, 2);
+        assert_eq!(viewer.presence(), ViewerPresence::Active);
+
+        let second_resume = viewer.resume(11_000);
+        assert_eq!(second_resume.epoch, 3);
+        assert_eq!(
+            viewer.admit_frame(2, 1, 10_500, 10_600),
+            FrameDecision::DropStale(StaleReason::EpochMismatch)
+        );
+        assert_eq!(
+            viewer.admit_frame(3, 1, 11_000, 11_100),
+            FrameDecision::AcceptFresh
+        );
+    }
+
+    #[test]
+    fn power_01_unsubmitted_query_semantics_match_drain_ready_submissions() {
+        let mut viewer = ViewerPowerStateMachine::new(2_000);
+        viewer.track_work("never-submitted", WorkKind::InFlightTask, false);
+        viewer.track_work("unhandled", WorkKind::UnhandledItem, false);
+
+        let plan = viewer.resume(5_000);
+        assert!(plan.queries.contains(&"never-submitted".to_string()));
+        assert!(plan.queries.contains(&"unhandled".to_string()));
+
+        assert_eq!(
+            viewer.apply_remote_query("never-submitted", RemoteWorkState::Failed),
+            QueryResolution::DoNotResubmit {
+                state: RemoteWorkState::Failed
+            }
+        );
+        assert_eq!(
+            viewer.apply_remote_query("unhandled", RemoteWorkState::NotFound),
+            QueryResolution::EligibleForResubmit {
+                work_id: "unhandled".to_string()
+            }
+        );
+        assert_eq!(
+            viewer.drain_ready_submissions(),
+            vec!["unhandled".to_string()]
+        );
+        assert!(viewer.drain_ready_submissions().is_empty());
+    }
+
+    #[test]
+    fn power_04_wake_start_does_not_overwrite_active_request() {
+        let mut machine = WakeStateMachine::new();
+        assert_eq!(
+            machine.start("wake-idle", PowerMode::Awake, &[]),
+            WakeAttemptStatus::NotNeeded
+        );
+        assert_eq!(
+            machine.start(
+                "wake-active",
+                PowerMode::SleepSuspend,
+                &[WakePathKind::CloudManagement]
+            ),
+            WakeAttemptStatus::AwaitingResponse {
+                kind: WakePathKind::CloudManagement
+            }
+        );
+        assert_eq!(
+            machine.start(
+                "wake-other",
+                PowerMode::Shutdown,
+                &[WakePathKind::AlwaysOnlineProxy]
+            ),
+            WakeAttemptStatus::AlreadyAwaiting {
+                request_id: "wake-active".to_string(),
+                kind: WakePathKind::CloudManagement
+            }
+        );
+        assert_eq!(
+            machine.start("wake-not-needed", PowerMode::Awake, &[]),
+            WakeAttemptStatus::AlreadyAwaiting {
+                request_id: "wake-active".to_string(),
+                kind: WakePathKind::CloudManagement
+            }
+        );
+        assert!(machine.is_awaiting_response());
+        assert_eq!(
+            machine.complete(
+                "wake-active",
+                WakeResponse::Confirmed {
+                    detail: "online".into()
+                }
+            ),
+            WakeAttemptStatus::Confirmed {
+                kind: WakePathKind::CloudManagement,
+                detail: "online".to_string()
+            }
+        );
         assert!(!machine.is_awaiting_response());
     }
 }

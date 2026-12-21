@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::power::{PowerActionCoordinator, PowerActionExecutor, SystemPowerExecutor};
+use crate::power::{
+    is_valid_operation_id, PowerActionCoordinator, PowerActionExecutor, SystemPowerExecutor,
+};
 use aether_platform::current_os;
 use aether_platform::privacy::PrivacyCurtainController;
 use aether_protocol::agent::{
@@ -1269,10 +1271,17 @@ async fn handle_host_power_action(
             now_unix_ms(),
         )
     };
-    let allowed = resp.ok;
+    // Audit `allowed` means input validation and authorization passed, not that the action
+    // executed; `disposition`/`outcome`/`executed` carry the result.
+    let allowed = authorized && is_valid_operation_id(&request.operation_id);
+    let audit_operation_id = if is_valid_operation_id(&resp.operation_id) {
+        resp.operation_id.as_str()
+    } else {
+        "<invalid>"
+    };
     let detail = format!(
         "op={} action={:?} disposition={:?} outcome={:?} executed={} duplicate={} detail={} error={}",
-        resp.operation_id,
+        audit_operation_id,
         resp.action,
         resp.disposition,
         resp.outcome,
@@ -3692,6 +3701,9 @@ impl TunnelClient {
 
     /// Submit a POWER-03 request with stable `operation_id`, impact acknowledgement, cancellation,
     /// expiry, and honest outcome classification over the existing `0x14` tunnel stream.
+    ///
+    /// Like the legacy `power_action` call, this method has no built-in timeout; callers should
+    /// wrap it with their own deadline when waiting on a host response.
     pub async fn power_action_v2(
         &self,
         request: PowerActionRequest,
