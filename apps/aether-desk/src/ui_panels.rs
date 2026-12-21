@@ -2871,7 +2871,9 @@ impl AetherDeskApp {
             card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("白名单为空：仅已授权设备或持有临时协助码的主控端可接入本机。")
+                    RichText::new(
+                        "白名单为空：当前拒绝所有主控端接入本机。临时协助码只对已在白名单中且仍有效的设备生效；请先在下方添加并授权设备。",
+                    )
                         .size(12.0)
                         .color(pal.text_muted),
                 );
@@ -4643,6 +4645,7 @@ impl AetherDeskApp {
                         remote_host: "127.0.0.1".to_string(),
                         remote_port: default_port,
                         auto_start: false,
+                        extra_fields: Default::default(),
                     });
                     actions.save_config = true;
                     self.selected_forward_id = Some(new_id);

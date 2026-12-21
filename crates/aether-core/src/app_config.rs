@@ -2,6 +2,7 @@
 //! used identically by `AetherDesk` (Desktop GUI), `aether-host` (Headless Core Daemon),
 //! and `aether-viewer` (Full CLI).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +21,213 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{HostConfig, ViewerConfig};
 use crate::CoreError;
+
+/// Unknown JSON fields kept structurally equal across load/save cycles so legacy fields and
+/// fields written by newer schema versions are never silently dropped.
+///
+/// Preservation is structural, not lexical: reserialization is idempotent, numbers follow
+/// `serde_json::Value` semantics (no arbitrary-precision preservation), and extra keys are
+/// written in `BTreeMap` lexicographic order after the known fields rather than preserving the
+/// original formatting or key order.
+pub type ExtraConfigFields = BTreeMap<String, serde_json::Value>;
+
+const PEER_ENTRY_KNOWN_FIELDS: &[&str] = &[
+    "id",
+    "label",
+    "permissions",
+    "expires_at_unix",
+    "bound_nic_mac",
+    "granted_at_unix",
+];
+
+/// Explicit one-to-one table for every field on [`PeerPermissions`].
+const PEER_PERMISSION_KEYS: &[&str] = &[
+    "desktop_view",
+    "input_control",
+    "clipboard",
+    "audio",
+    "file_transfer",
+    "port_forward",
+    "remote_terminal",
+    "privacy_screen",
+    "power_control",
+    "agent_hub",
+    "audit_read",
+];
+
+const TOP_LEVEL_KNOWN_FIELDS: &[&str] = &[
+    "schema_version",
+    "device_name",
+    "relay_url",
+    "backup_relay_urls",
+    "relay_from_invite",
+    "relay_token",
+    "allow_relay_fallback",
+    "allow_relay_media",
+    "disable_os_input",
+    "allowed_peers",
+    "saved_hosts",
+    "quality_preset",
+    "modifier_map",
+    "invert_scroll",
+    "target_fps",
+    "enable_virtual_display",
+    "match_viewer_resolution",
+    "virtual_width",
+    "virtual_height",
+    "auto_start_host",
+    "enable_clipboard_sync",
+    "enable_audio",
+    "minimize_to_tray_on_close",
+    "launch_at_startup",
+    "tunnel_capabilities",
+    "privacy_screensaver",
+    "saved_forwards",
+    "allow_power_control",
+    "lock_on_disconnect",
+    "idle_timeout_mins",
+    "display_scale_mode",
+    "theme_mode",
+    "show_live_stats_overlay",
+    "show_host_floating_orb",
+    "remote_hud_style",
+    "socks5_bind_port",
+    "agent_hub",
+];
+
+const PER_HOST_OVERRIDE_KNOWN_FIELDS: &[&str] = &[
+    "quality_preset",
+    "target_fps",
+    "display_scale_mode",
+    "enable_audio",
+    "enable_clipboard_sync",
+    "privacy_screen",
+    "view_only",
+];
+
+const SAVED_HOST_KNOWN_FIELDS: &[&str] = &[
+    "id",
+    "label",
+    "direct_addr",
+    "mac_address",
+    "last_connected_at",
+    "last_os",
+    "viewer_overrides",
+    "agent_discovery_enabled",
+];
+
+const AGENT_HUB_KNOWN_FIELDS: &[&str] = &[
+    "enabled",
+    "expose_to_peers",
+    "auto_wake_agents",
+    "local_http_port",
+    "max_hops",
+    "task_timeout_secs",
+    "agents",
+];
+
+const SAVED_FORWARD_KNOWN_FIELDS: &[&str] = &[
+    "id",
+    "label",
+    "target_host_id",
+    "target_host_label",
+    "is_reverse",
+    "local_bind",
+    "local_port",
+    "remote_host",
+    "remote_port",
+    "auto_start",
+];
+
+const PRIVACY_SCREENSAVER_KNOWN_FIELDS: &[&str] = &[
+    "auto_enable_on_connect",
+    "block_local_input",
+    "mode",
+    "title",
+    "subtitle",
+    "bg_rgb",
+    "fg_rgb",
+    "image_path",
+    "image_fit",
+];
+
+fn serialize_extra_fields_excluding<S>(
+    fields: &ExtraConfigFields,
+    known: &[&str],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(None)?;
+    for (key, value) in fields {
+        if !known.contains(&key.as_str()) {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    map.end()
+}
+
+fn serialize_top_level_extra_fields<S>(
+    fields: &ExtraConfigFields,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_extra_fields_excluding(fields, TOP_LEVEL_KNOWN_FIELDS, serializer)
+}
+
+fn serialize_per_host_override_extra_fields<S>(
+    fields: &ExtraConfigFields,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_extra_fields_excluding(fields, PER_HOST_OVERRIDE_KNOWN_FIELDS, serializer)
+}
+
+fn serialize_saved_host_extra_fields<S>(
+    fields: &ExtraConfigFields,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_extra_fields_excluding(fields, SAVED_HOST_KNOWN_FIELDS, serializer)
+}
+
+fn serialize_agent_hub_extra_fields<S>(
+    fields: &ExtraConfigFields,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_extra_fields_excluding(fields, AGENT_HUB_KNOWN_FIELDS, serializer)
+}
+
+fn serialize_saved_forward_extra_fields<S>(
+    fields: &ExtraConfigFields,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_extra_fields_excluding(fields, SAVED_FORWARD_KNOWN_FIELDS, serializer)
+}
+
+fn serialize_privacy_screensaver_extra_fields<S>(
+    fields: &ExtraConfigFields,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_extra_fields_excluding(fields, PRIVACY_SCREENSAVER_KNOWN_FIELDS, serializer)
+}
 
 const SEALED_RELAY_CREDS_VERSION: u32 = 1;
 const SEALED_RELAY_CREDS_AAD: &[u8] = b"aetherdesk-relay-creds-v1";
@@ -81,22 +289,188 @@ pub fn parse_grant_ttl(raw: &str) -> Result<Option<u64>, CoreError> {
     Ok(Some(secs))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeerEntry {
     pub id: String,
     pub label: String,
-    #[serde(default)]
+    /// Missing values default to `PeerPermissions::default()`.
     pub permissions: PeerPermissions,
     /// Optional Unix timestamp (seconds) when this peer authorization expires.
     /// `None` means permanent (unlimited) authorization until explicitly revoked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<u64>,
     /// Optional bound physical NIC MAC address (`AA:BB:CC:DD:EE:FF`) recorded for this peer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_nic_mac: Option<String>,
     /// Unix timestamp (seconds) when this authorization was granted or renewed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_at_unix: Option<u64>,
+    /// Unknown fields on the peer entry itself, kept structurally equal across load/save.
+    pub extra_fields: ExtraConfigFields,
+    /// Unknown fields inside `permissions`, kept structurally equal across load/save.
+    pub permissions_extra_fields: ExtraConfigFields,
+}
+
+impl Serialize for PeerEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut permissions = match serde_json::to_value(self.permissions) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => {
+                return Err(serde::ser::Error::custom(
+                    "serialize peer permissions failed",
+                ))
+            }
+        };
+        for (key, value) in &self.permissions_extra_fields {
+            if !PEER_PERMISSION_KEYS.contains(&key.as_str()) {
+                permissions
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("label", &self.label)?;
+        map.serialize_entry("permissions", &serde_json::Value::Object(permissions))?;
+        if let Some(expires_at_unix) = self.expires_at_unix {
+            map.serialize_entry("expires_at_unix", &expires_at_unix)?;
+        }
+        if let Some(bound_nic_mac) = &self.bound_nic_mac {
+            map.serialize_entry("bound_nic_mac", bound_nic_mac)?;
+        }
+        if let Some(granted_at_unix) = self.granted_at_unix {
+            map.serialize_entry("granted_at_unix", &granted_at_unix)?;
+        }
+        for (key, value) in &self.extra_fields {
+            if !PEER_ENTRY_KNOWN_FIELDS.contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct PeerPermissionsWire {
+    permissions: PeerPermissions,
+    extra_fields: ExtraConfigFields,
+}
+
+impl<'de> Deserialize<'de> for PeerPermissionsWire {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{Error as _, MapAccess, Visitor};
+        use std::fmt;
+
+        struct PermissionsVisitor;
+
+        impl<'de> Visitor<'de> for PermissionsVisitor {
+            type Value = PeerPermissionsWire;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("struct PeerPermissions")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut permissions = PeerPermissions::default();
+                let mut extra_fields = ExtraConfigFields::new();
+                let mut seen = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(A::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "desktop_view" => permissions.desktop_view = map.next_value()?,
+                        "input_control" => permissions.input_control = map.next_value()?,
+                        "clipboard" => permissions.clipboard = map.next_value()?,
+                        "audio" => permissions.audio = map.next_value()?,
+                        "file_transfer" => permissions.file_transfer = map.next_value()?,
+                        "port_forward" => permissions.port_forward = map.next_value()?,
+                        "remote_terminal" => permissions.remote_terminal = map.next_value()?,
+                        "privacy_screen" => permissions.privacy_screen = map.next_value()?,
+                        "power_control" => permissions.power_control = map.next_value()?,
+                        "agent_hub" => permissions.agent_hub = map.next_value()?,
+                        "audit_read" => permissions.audit_read = map.next_value()?,
+                        _ if PEER_PERMISSION_KEYS.contains(&key.as_str()) => {
+                            return Err(A::Error::custom(format!(
+                                "known permission field `{key}` is not handled"
+                            )));
+                        }
+                        _ => {
+                            extra_fields.insert(key, map.next_value()?);
+                        }
+                    }
+                }
+                Ok(PeerPermissionsWire {
+                    permissions,
+                    extra_fields,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PermissionsVisitor)
+    }
+}
+
+/// Distinguishes an absent `permissions` field (defaults for legacy configs) from an explicit
+/// `permissions: null` or wrong type, which must fail closed just like the derived struct did.
+#[derive(Default)]
+enum PeerPermissionsField {
+    #[default]
+    Missing,
+    Present(PeerPermissionsWire),
+}
+
+impl<'de> Deserialize<'de> for PeerPermissionsField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        PeerPermissionsWire::deserialize(deserializer).map(PeerPermissionsField::Present)
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct PeerEntryWire {
+            id: String,
+            label: String,
+            #[serde(default)]
+            permissions: PeerPermissionsField,
+            #[serde(default)]
+            expires_at_unix: Option<u64>,
+            #[serde(default)]
+            bound_nic_mac: Option<String>,
+            #[serde(default)]
+            granted_at_unix: Option<u64>,
+            #[serde(flatten)]
+            extra_fields: ExtraConfigFields,
+        }
+        let wire = PeerEntryWire::deserialize(deserializer)?;
+        let (permissions, permissions_extra_fields) = match wire.permissions {
+            PeerPermissionsField::Missing => (PeerPermissions::default(), ExtraConfigFields::new()),
+            PeerPermissionsField::Present(wire) => (wire.permissions, wire.extra_fields),
+        };
+        Ok(Self {
+            id: wire.id,
+            label: wire.label,
+            permissions,
+            expires_at_unix: wire.expires_at_unix,
+            bound_nic_mac: wire.bound_nic_mac,
+            granted_at_unix: wire.granted_at_unix,
+            extra_fields: wire.extra_fields,
+            permissions_extra_fields,
+        })
+    }
 }
 
 impl PeerEntry {
@@ -143,7 +517,7 @@ impl PeerEntry {
 ///   (never mutating the Host's own defaults for other controllers).
 /// - On subsequent connections by this Viewer to the same Host, any `Some(...)` override takes
 ///   precedence over the Host's default; `None` fields continue inheriting Host defaults.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PerHostViewerOverrides {
     pub quality_preset: Option<QualityPreset>,
@@ -153,6 +527,9 @@ pub struct PerHostViewerOverrides {
     pub enable_clipboard_sync: Option<bool>,
     pub privacy_screen: Option<bool>,
     pub view_only: Option<bool>,
+    /// Unknown fields kept structurally equal across load/save (see [`ExtraConfigFields`]).
+    #[serde(flatten, serialize_with = "serialize_per_host_override_extra_fields")]
+    pub extra_fields: ExtraConfigFields,
 }
 
 impl PerHostViewerOverrides {
@@ -167,7 +544,7 @@ impl PerHostViewerOverrides {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SavedHost {
     pub id: String,
     pub label: String,
@@ -188,6 +565,9 @@ pub struct SavedHost {
     /// Whether this saved peer participates in P2P A2A Agent Hub discovery & cross-device dispatch.
     #[serde(default = "default_true")]
     pub agent_discovery_enabled: bool,
+    /// Unknown fields kept structurally equal across load/save (see [`ExtraConfigFields`]).
+    #[serde(flatten, serialize_with = "serialize_saved_host_extra_fields")]
+    pub extra_fields: ExtraConfigFields,
 }
 
 /// Supported local AI Agent adapter backends registered in the built-in AetherDesk Agent Hub.
@@ -370,7 +750,7 @@ impl LocalAgentConfig {
 }
 
 /// Persistent A2A Agent Hub settings stored inside `DeskAppConfig` (preserved across upgrades).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AgentHubConfig {
     /// Master switch for running the built-in local A2A HTTP/SSE Hub service.
@@ -387,6 +767,9 @@ pub struct AgentHubConfig {
     pub task_timeout_secs: u64,
     /// Registered local AI Agents (defaults to Codex, Claude Code, and Antigravity presets).
     pub agents: Vec<LocalAgentConfig>,
+    /// Unknown fields kept structurally equal across load/save (see [`ExtraConfigFields`]).
+    #[serde(flatten, serialize_with = "serialize_agent_hub_extra_fields")]
+    pub extra_fields: ExtraConfigFields,
 }
 
 impl Default for AgentHubConfig {
@@ -403,11 +786,12 @@ impl Default for AgentHubConfig {
                 LocalAgentConfig::preset_claude(),
                 LocalAgentConfig::preset_agy(),
             ],
+            extra_fields: ExtraConfigFields::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SavedForwardTemplate {
     pub id: String,
@@ -420,6 +804,9 @@ pub struct SavedForwardTemplate {
     pub remote_host: String,
     pub remote_port: u16,
     pub auto_start: bool,
+    /// Unknown fields kept structurally equal across load/save (see [`ExtraConfigFields`]).
+    #[serde(flatten, serialize_with = "serialize_saved_forward_extra_fields")]
+    pub extra_fields: ExtraConfigFields,
 }
 
 impl Default for SavedForwardTemplate {
@@ -435,12 +822,13 @@ impl Default for SavedForwardTemplate {
             remote_host: "127.0.0.1".to_string(),
             remote_port: 8080,
             auto_start: false,
+            extra_fields: ExtraConfigFields::new(),
         }
     }
 }
 
 /// Persistent Host-side privacy curtain & custom screensaver configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PrivacyScreensaverSettings {
     /// Automatically activate privacy curtain when an authorized Viewer connects.
@@ -456,6 +844,9 @@ pub struct PrivacyScreensaverSettings {
     /// Local path to custom PNG/JPEG wallpaper image when `mode == "image"`.
     pub image_path: String,
     pub image_fit: PrivacyScreenFit,
+    /// Unknown fields kept structurally equal across load/save (see [`ExtraConfigFields`]).
+    #[serde(flatten, serialize_with = "serialize_privacy_screensaver_extra_fields")]
+    pub extra_fields: ExtraConfigFields,
 }
 
 impl Default for PrivacyScreensaverSettings {
@@ -470,6 +861,7 @@ impl Default for PrivacyScreensaverSettings {
             fg_rgb: [226, 232, 240],
             image_path: String::new(),
             image_fit: PrivacyScreenFit::Cover,
+            extra_fields: ExtraConfigFields::new(),
         }
     }
 }
@@ -610,6 +1002,10 @@ pub struct DeskAppConfig {
     /// Built-in P2P A2A Agent Hub configuration (registered local CLI/HTTP agents & gateway).
     #[serde(default)]
     pub agent_hub: AgentHubConfig,
+    /// Unknown top-level fields from legacy or newer schema versions, kept structurally equal on
+    /// save (see [`ExtraConfigFields`]).
+    #[serde(flatten, serialize_with = "serialize_top_level_extra_fields")]
+    pub extra_fields: ExtraConfigFields,
 }
 
 fn default_schema_version() -> u32 {
@@ -672,6 +1068,7 @@ impl Default for DeskAppConfig {
             remote_hud_style: default_remote_hud_style(),
             socks5_bind_port: 1080,
             agent_hub: AgentHubConfig::default(),
+            extra_fields: ExtraConfigFields::new(),
         }
     }
 }
@@ -969,6 +1366,8 @@ impl DeskAppConfig {
             expires_at_unix,
             bound_nic_mac: normalized_nic,
             granted_at_unix: Some(now),
+            extra_fields: ExtraConfigFields::new(),
+            permissions_extra_fields: ExtraConfigFields::new(),
         });
         true
     }
@@ -1050,6 +1449,7 @@ impl DeskAppConfig {
             last_os: String::new(),
             viewer_overrides: PerHostViewerOverrides::default(),
             agent_discovery_enabled: true,
+            extra_fields: ExtraConfigFields::new(),
         });
     }
 
@@ -1117,6 +1517,7 @@ impl DeskAppConfig {
             last_os: os.unwrap_or_default().trim().to_string(),
             viewer_overrides: PerHostViewerOverrides::default(),
             agent_discovery_enabled: true,
+            extra_fields: ExtraConfigFields::new(),
         });
     }
 
@@ -1860,6 +2261,75 @@ mod tests {
         assert_eq!(
             cfg.active_allowed_peer_ids_at(2_000),
             vec!["peer-perm".to_string()]
+        );
+    }
+
+    #[test]
+    fn known_permission_and_field_tables_match_serialized_schemas() {
+        let serialized_permissions: BTreeSet<String> =
+            serde_json::to_value(PeerPermissions::default())
+                .expect("serialize default permissions")
+                .as_object()
+                .expect("permissions object")
+                .keys()
+                .cloned()
+                .collect();
+        let expected_permissions: BTreeSet<String> = PEER_PERMISSION_KEYS
+            .iter()
+            .map(|key| (*key).to_string())
+            .collect();
+        assert_eq!(serialized_permissions, expected_permissions);
+
+        fn assert_known_table<T: Serialize>(value: &T, known: &[&str]) {
+            let serialized = serde_json::to_value(value).expect("serialize known-field probe");
+            let object = serialized.as_object().expect("JSON object");
+            let missing: Vec<&String> = object
+                .keys()
+                .filter(|key| !known.contains(&key.as_str()))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "known-field table is missing serialized keys: {missing:?}"
+            );
+        }
+
+        assert_known_table(&DeskAppConfig::default(), TOP_LEVEL_KNOWN_FIELDS);
+        assert_known_table(
+            &PerHostViewerOverrides::default(),
+            PER_HOST_OVERRIDE_KNOWN_FIELDS,
+        );
+        assert_known_table(
+            &PrivacyScreensaverSettings::default(),
+            PRIVACY_SCREENSAVER_KNOWN_FIELDS,
+        );
+        assert_known_table(&AgentHubConfig::default(), AGENT_HUB_KNOWN_FIELDS);
+        assert_known_table(&SavedForwardTemplate::default(), SAVED_FORWARD_KNOWN_FIELDS);
+        assert_known_table(
+            &SavedHost {
+                id: "host".to_string(),
+                label: "Host".to_string(),
+                direct_addr: String::new(),
+                mac_address: String::new(),
+                last_connected_at: Some(1),
+                last_os: String::new(),
+                viewer_overrides: PerHostViewerOverrides::default(),
+                agent_discovery_enabled: true,
+                extra_fields: ExtraConfigFields::new(),
+            },
+            SAVED_HOST_KNOWN_FIELDS,
+        );
+        assert_known_table(
+            &PeerEntry {
+                id: "peer".to_string(),
+                label: "Peer".to_string(),
+                permissions: PeerPermissions::default(),
+                expires_at_unix: Some(1),
+                bound_nic_mac: Some("AA:BB:CC:DD:EE:FF".to_string()),
+                granted_at_unix: Some(1),
+                extra_fields: ExtraConfigFields::new(),
+                permissions_extra_fields: ExtraConfigFields::new(),
+            },
+            PEER_ENTRY_KNOWN_FIELDS,
         );
     }
 }

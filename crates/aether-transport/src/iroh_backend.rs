@@ -944,6 +944,8 @@ pub struct AetherConnection {
     config: TransportConfig,
     direct: Arc<RwLock<Option<Arc<DirectQuicLink>>>>,
     direct_notify: Arc<Notify>,
+    video_frames_sent: Arc<AtomicU64>,
+    video_bytes_sent: Arc<AtomicU64>,
 }
 
 impl AetherConnection {
@@ -954,7 +956,23 @@ impl AetherConnection {
             config,
             direct: Arc::new(RwLock::new(None)),
             direct_notify: Arc::new(Notify::new()),
+            video_frames_sent: Arc::new(AtomicU64::new(0)),
+            video_bytes_sent: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Number of encoded video frames whose transport write completed on this connection
+    /// (stays 0 for headless tunnel-only sessions that never send video). This is a relaxed
+    /// telemetry counter for observability, not a synchronization primitive.
+    pub fn video_frames_sent(&self) -> u64 {
+        self.video_frames_sent.load(Ordering::Relaxed)
+    }
+
+    /// Total encoded video payload bytes (frame payload only, excluding FEC/QUIC/network overhead)
+    /// whose transport write completed on this connection. Relaxed telemetry counter; it does not
+    /// prove peer-side decode or display.
+    pub fn video_bytes_sent(&self) -> u64 {
+        self.video_bytes_sent.load(Ordering::Relaxed)
     }
 
     pub fn remote_id(&self) -> EndpointId {
@@ -1389,6 +1407,14 @@ impl AetherConnection {
     pub async fn accept_uni_channel(&self) -> Result<IncomingUniChannel, TransportError> {
         let recv = self.accept_raw_uni().await?;
         read_uni_channel(recv).await
+    }
+
+    /// Record a frame after its transport write succeeded. Relaxed atomics are sufficient because
+    /// these counters are observability metrics, not ordering/synchronization guards.
+    fn record_video_sent(&self, payload_bytes: u64) {
+        self.video_frames_sent.fetch_add(1, Ordering::Relaxed);
+        self.video_bytes_sent
+            .fetch_add(payload_bytes, Ordering::Relaxed);
     }
 
     /// Construct a Route A2 dual-track video sender bound to this dual-path connection.
@@ -2044,6 +2070,7 @@ impl DualTrackVideoSender {
                             }
                             self.runtime.clear_awaiting_keyframe_up_to(next_epoch);
                         }
+                        self.conn.record_video_sent(payload.len() as u64);
                         Ok(SendFrameReport::delivered(
                             VideoDeliveryMode::P2pDatagramFec,
                             count,
@@ -2084,6 +2111,7 @@ impl DualTrackVideoSender {
         encode_us: u32,
         payload: Bytes,
     ) -> Result<SendFrameReport, TransportError> {
+        let payload_bytes = payload.len() as u64;
         let payload_len = u32::try_from(payload.len()).map_err(|_| {
             TransportError::Protocol(ProtocolError::FrameTooLarge {
                 limit: MAX_MEDIA_STREAM_FRAME_BYTES,
@@ -2282,8 +2310,9 @@ impl DualTrackVideoSender {
                         .await
                         .map_err(|e| e.to_string())?;
                     send.finish().map_err(|e| e.to_string())
-                } => {
-                    if let Err(e) = res {
+                } => match res {
+                    Ok(()) => conn.record_video_sent(payload_bytes),
+                    Err(e) => {
                         debug!(error = %e, frame_id, "async MoQ frame stream write ended");
                         if *epoch_rx.borrow() == my_epoch {
                             runtime.mark_awaiting_keyframe(my_epoch);

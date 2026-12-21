@@ -64,7 +64,7 @@ use tracing::info;
 use tracing::{debug, warn};
 
 #[cfg(feature = "host-platform")]
-use crate::audit::AuditLogger;
+use crate::audit::{sanitize_audit_text, AuditLogger};
 #[cfg(feature = "host-platform")]
 use crate::session::HostSession;
 
@@ -883,6 +883,9 @@ mod host_runtime {
         pub allow_power_control: Arc<AtomicBool>,
         pub lock_on_disconnect: bool,
         pub peer_permissions: PeerPermissions,
+        /// Optional live permission snapshot shared with the Host ACL. When present, permission
+        /// checks read this lock so narrowing/widening applies to an already-running session.
+        pub live_permissions: Option<Arc<std::sync::RwLock<PeerPermissions>>>,
         pub audit_logger: Option<AuditLogger>,
         pub view_only_flag: Arc<AtomicBool>,
         pub shortcut_dispatcher: Option<HostShortcutDispatcher>,
@@ -896,21 +899,44 @@ mod host_runtime {
         pub allow_os_input_injection: bool,
     }
 
+    /// Record a desktop-session audit event with the canonical privacy-safe peer tag. Detail text
+    /// (including privacy status summaries) is always sanitized and length-bounded before writing.
+    #[cfg(feature = "host-platform")]
+    pub(super) fn record_desktop_session_audit(
+        logger: &AuditLogger,
+        peer_id: &str,
+        action: &str,
+        detail: impl Into<String>,
+        allowed: bool,
+    ) {
+        let peer_tag = crate::tunnel::audit_peer_tag(peer_id);
+        let detail = sanitize_audit_text(&detail.into(), 160);
+        logger.record(&peer_tag, action, detail, allowed);
+    }
+
     impl HostSessionPolicy {
+        pub fn permissions(&self) -> PeerPermissions {
+            self.live_permissions
+                .as_ref()
+                .and_then(|live| live.read().ok().map(|guard| *guard))
+                .unwrap_or(self.peer_permissions)
+        }
+
         pub(super) fn restrict_preference(
             &self,
             pref: &mut aether_protocol::control::SessionPreference,
         ) {
-            pref.enable_clipboard_sync &= self.peer_permissions.clipboard;
-            pref.enable_audio &= self.peer_permissions.audio;
+            let perms = self.permissions();
+            pref.enable_clipboard_sync &= perms.clipboard;
+            pref.enable_audio &= perms.audio;
         }
 
         pub(super) fn power_allowed(&self) -> bool {
-            self.allow_power_control.load(Ordering::Relaxed) && self.peer_permissions.power_control
+            self.allow_power_control.load(Ordering::Relaxed) && self.permissions().power_control
         }
 
         pub(super) fn shortcut_allowed(&self, shortcut: SystemShortcut) -> bool {
-            self.peer_permissions.input_control
+            self.permissions().input_control
                 && !self.view_only_flag.load(Ordering::Relaxed)
                 && (shortcut != SystemShortcut::LockScreen || self.power_allowed())
         }
@@ -935,7 +961,7 @@ mod host_runtime {
         }
 
         pub(super) fn set_view_only(&self, requested: bool) {
-            let blocked = requested || !self.peer_permissions.input_control;
+            let blocked = requested || !self.permissions().input_control;
             let was_blocked = self.view_only_flag.swap(blocked, Ordering::AcqRel);
             if blocked && !was_blocked {
                 // The control stream may overtake the reliable input stream.
@@ -957,6 +983,7 @@ mod host_runtime {
                 allow_power_control: Arc::new(AtomicBool::new(false)),
                 lock_on_disconnect: false,
                 peer_permissions: PeerPermissions::default(),
+                live_permissions: None,
                 audit_logger: None,
                 view_only_flag: Arc::new(AtomicBool::new(false)),
                 shortcut_dispatcher: None,
@@ -1269,7 +1296,7 @@ mod host_runtime {
         } = session;
         let peer_supports_host_notice =
             (negotiated_features & aether_protocol::control::features::HOST_NOTICE) != 0;
-        if !policy.peer_permissions.input_control {
+        if !policy.permissions().input_control {
             policy.view_only_flag.store(true, Ordering::Relaxed);
         }
         let observed_loss_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -2007,14 +2034,14 @@ mod host_runtime {
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let peer_id_str = conn.remote_id().to_string();
-            let peer_short = crate::app_config::short_id(&peer_id_str);
             // Auto-activate Host privacy curtain on connect if configured.
             if let Some(auto_cfg) = policy.auto_privacy_config.clone() {
                 if auto_cfg.enabled {
                     let status = policy.privacy.apply(auto_cfg);
                     if let Some(logger) = &policy.audit_logger {
-                        logger.record(
-                            &peer_short,
+                        record_desktop_session_audit(
+                            logger,
+                            &peer_id_str,
                             "privacy_auto_enable",
                             format!("active={} mode={}", status.active, status.mode_summary),
                             status.error.is_none(),
@@ -2549,7 +2576,7 @@ mod host_runtime {
                         }
                     }
                     ControlMessage::ClipboardText(_) | ControlMessage::ClipboardImage(_) => {
-                        if policy.peer_permissions.clipboard {
+                        if policy.permissions().clipboard {
                             clipboard_sync.apply_remote(msg);
                         }
                     }
@@ -2557,7 +2584,7 @@ mod host_runtime {
                         let _ = ctrl_tx.send(&ControlMessage::Heartbeat { unix_ms }).await;
                     }
                     ControlMessage::SetPrivacyScreen(mut cfg) => {
-                        let status = if !policy.peer_permissions.privacy_screen {
+                        let status = if !policy.permissions().privacy_screen {
                             PrivacyScreenStatus {
                                 active: policy.privacy.is_active(),
                                 blocking_local_input: false,
@@ -2569,8 +2596,9 @@ mod host_runtime {
                             policy.privacy.apply(cfg)
                         };
                         if let Some(logger) = &policy.audit_logger {
-                            logger.record(
-                                &peer_short,
+                            record_desktop_session_audit(
+                                logger,
+                                &peer_id_str,
                                 "desktop_privacy_screen",
                                 format!("active={} mode={}", status.active, status.mode_summary),
                                 status.error.is_none(),
@@ -2586,8 +2614,9 @@ mod host_runtime {
                                 Ok(msg) => {
                                     info!(?action, %msg, "executed remote power action");
                                     if let Some(logger) = &policy.audit_logger {
-                                        logger.record(
-                                            &peer_short,
+                                        record_desktop_session_audit(
+                                            logger,
+                                            &peer_id_str,
                                             "desktop_power_action",
                                             format!("{action:?}: {msg}"),
                                             true,
@@ -2597,8 +2626,9 @@ mod host_runtime {
                                 Err(e) => {
                                     warn!(?action, error = %e, "remote power action failed");
                                     if let Some(logger) = &policy.audit_logger {
-                                        logger.record(
-                                            &peer_short,
+                                        record_desktop_session_audit(
+                                            logger,
+                                            &peer_id_str,
                                             "desktop_power_action",
                                             format!("{action:?} err: {e}"),
                                             false,
@@ -2607,8 +2637,9 @@ mod host_runtime {
                                 }
                             }
                         } else if let Some(logger) = &policy.audit_logger {
-                            logger.record(
-                                &peer_short,
+                            record_desktop_session_audit(
+                                logger,
+                                &peer_id_str,
                                 "desktop_power_action",
                                 format!("{action:?} denied"),
                                 false,
@@ -2826,6 +2857,7 @@ pub fn spawn_viewer_direct_upgrade(
 
 #[cfg(all(test, feature = "host-platform"))]
 mod tests {
+    use super::host_runtime::record_desktop_session_audit;
     use super::*;
     use aether_protocol::control::ClientCapabilities;
     use aether_protocol::media::{BitDepth, ChromaSubsampling, VideoCodec};
@@ -2914,6 +2946,111 @@ mod tests {
         state.request_keyframe_throttled(None, 1_000_000);
         assert_eq!(state.last_keyframe_request_us.load(Ordering::Relaxed), 0);
         assert!(state.claim_keyframe_request_slot(1_000_000));
+    }
+
+    #[test]
+    fn desktop_session_audit_uses_peer_tag_and_sanitizes_details() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-desktop-audit-test-{}-{}",
+            std::process::id(),
+            now_us()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = AuditLogger::new(dir.join("audit.jsonl"));
+        let peer_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let peer_short = crate::app_config::short_id(peer_id);
+        let long_secret = format!(
+            "mode=CustomColor bearer sk-secret-token-value\n{}\n{}",
+            "line-two",
+            "x".repeat(300)
+        );
+        record_desktop_session_audit(
+            &logger,
+            peer_id,
+            "desktop_privacy_screen",
+            long_secret,
+            true,
+        );
+        record_desktop_session_audit(
+            &logger,
+            peer_id,
+            "desktop_power_action",
+            "LockScreen: denied",
+            false,
+        );
+
+        let entries = logger.read_recent(10);
+        assert_eq!(entries.len(), 2);
+        let expected_tag = crate::tunnel::audit_peer_tag(peer_id);
+        assert!(expected_tag.starts_with("peer#"));
+        for entry in &entries {
+            assert_eq!(entry.peer_id, expected_tag);
+            assert!(!entry.peer_id.contains(&peer_id[..8]));
+            assert!(!entry.peer_id.contains(&peer_short));
+            assert!(!entry.detail.contains(&peer_short));
+            assert!(!entry.detail.contains(peer_id));
+            assert!(!entry.detail.contains('\n'));
+            assert!(entry.detail.chars().count() <= 160);
+        }
+        let privacy = entries
+            .iter()
+            .find(|e| e.action == "desktop_privacy_screen")
+            .unwrap();
+        assert!(privacy.allowed);
+        assert!(!privacy.detail.contains("sk-secret-token-value"));
+        assert!(privacy.detail.ends_with('…'));
+        let power = entries
+            .iter()
+            .find(|e| e.action == "desktop_power_action")
+            .unwrap();
+        assert!(!power.allowed);
+        assert_eq!(power.detail, "LockScreen: denied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_permission_updates_apply_to_existing_session_policy() {
+        let live = Arc::new(std::sync::RwLock::new(PeerPermissions::default()));
+        let policy = HostSessionPolicy {
+            live_permissions: Some(Arc::clone(&live)),
+            ..Default::default()
+        };
+        let mut pref = ViewerConfig::default().default_preference;
+        pref.enable_clipboard_sync = true;
+        pref.enable_audio = true;
+        policy.restrict_preference(&mut pref);
+        assert!(pref.enable_clipboard_sync);
+        assert!(pref.enable_audio);
+
+        // Narrow clipboard/audio/input/power in the shared live snapshot; the same policy
+        // instance must observe the new values without rebuilding the session.
+        {
+            let mut guard = live.write().unwrap();
+            guard.clipboard = false;
+            guard.audio = false;
+            guard.input_control = false;
+            guard.power_control = false;
+        }
+        let mut pref = ViewerConfig::default().default_preference;
+        pref.enable_clipboard_sync = true;
+        pref.enable_audio = true;
+        policy.restrict_preference(&mut pref);
+        assert!(!pref.enable_clipboard_sync);
+        assert!(!pref.enable_audio);
+        assert!(!policy.permissions().input_control);
+        assert!(!policy.power_allowed());
+        assert!(!policy.shortcut_allowed(SystemShortcut::ShowDesktop));
+        policy.set_view_only(false);
+        assert!(!policy.shortcut_allowed(SystemShortcut::ShowDesktop));
+
+        // Widening back is observed by the same policy instance; an explicit view-only toggle
+        // can then re-enable input shortcuts.
+        *live.write().unwrap() = PeerPermissions::default();
+        assert!(policy.permissions().input_control);
+        assert!(policy.permissions().clipboard);
+        assert!(policy.permissions().audio);
+        policy.set_view_only(false);
+        assert!(policy.shortcut_allowed(SystemShortcut::ShowDesktop));
     }
 
     #[test]
