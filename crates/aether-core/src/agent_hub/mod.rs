@@ -3652,6 +3652,16 @@ mod tests {
             tmp_root.join("host-art"),
             Some(host_audit.clone()),
         );
+        // HUB-05 fail-closed default: explicitly grant the three remote peers the dispatch tier
+        // over ["echo"] so this fixture reaches the task-ownership/authorization checks instead
+        // of the default read-only denial. Assertions on those denials are unchanged.
+        for peer in [&peer_a, &peer_b, &peer_c] {
+            host_hub.grant_access(
+                peer,
+                crate::agent_hub::access::AccessTier::Dispatch,
+                &["echo"],
+            );
+        }
 
         // ── Peer A (owner) dispatches a task (T2 HITL ticket consumed). ───────────────
         let task_id = "task-sdk04-owned";

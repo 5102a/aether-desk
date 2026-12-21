@@ -87,7 +87,7 @@ Derived dispatch task/request/trace ids use an ASCII-only 16-hex hash helper (`a
 | Default permissions fail-closed for remote peers (F2) | `caller_access`: without an explicit grant, trusted local caller (`"local"` or own endpoint id) keeps legacy `Approve` over all selected agents; any remote/unrecognized peer defaults to `ReadOnly` over all selected agents. Explicit grants override; `revoke_access` denies all methods/agents. `ALL_AGENTS` is the named empty-slice constant meaning all selected agents. | `hub05_default_remote_is_read_only_and_local_legacy`: asserts local default `Approve` and remote default `ReadOnly`; unauthorized remote `message/send` → `-32006` mentioning `read_only` with 0 executions; unauthorized remote approval decision → `-32006`; unauthorized remote dispatch receipt `Denied` with 0 executions; audits `agent_hub_access_denied` / `agent_hub_approval_decision_denied`; fresh hub after restart preserves local legacy flow and remote default denial; `ALL_AGENTS` allows arbitrary agent ids |
 | Unauthorized denied with peer execution count 0 | tier/scope/revocation decisions in `access.rs`; denial audits in `mod.rs` | `hub05_three_tiers_enforced_with_zero_peer_execution`: `read_only` `tasks/get` allowed; a real approval ticket cannot bypass a downgrade to `read_only` → `-32006`, alpha log unchanged; `dispatch` out-of-scope `beta` denied, beta log unchanged; approval decisions denied for `read_only`/`dispatch` via `on_approval_decision_for_peer` |
 | Approval decision/status respect agent scope and selection (F7) | `check_approval_decision_access` and `check_approval_status_access` look up the challenge's agent (`challenge_agents` recorded when a challenge is emitted) and enforce the caller's allowlist and current Host selection; empty allowlist = all selected agents | `hub05_approval_decision_and_status_enforce_scope_and_selection`: challenge for `beta`; narrowing allowlist to `alpha` denies both decision and status with "outside the caller authorized scope"; restoring allowlist but deselecting `beta` denies both with "not selected"; restoring selection makes status `Pending` and allows the owner's decision to reach the gate; audits `agent_hub_approval_decision_denied` / `agent_hub_approval_status_denied` |
-| Atomic task claim + owner validation (F5) | `claim_managed_task` under the tasks write lock rejects a concurrent non-terminal duplicate `taskId` (`already in progress`); remote caller cannot set `ownerPeerId` to `"local"` or another peer (must match caller); local caller may set owner; task is inserted before artifact materialization/execution | `hub05_task_claim_atomic_concurrency_and_owner_spoof`: two separately approved requests for the same `taskId` run concurrently with a slow fake CLI → exactly one succeeds, the other `-32006` "already in progress", 1 execution; remote spoof `ownerPeerId=local` and `ownerPeerId=other-peer` → `-32006`, no task persisted, 0 executions; `ownerPeerId` equal to caller peer executes |
+| Atomic task claim + owner validation (F5) | `claim_managed_task` under the tasks write lock performs owner validation, equivalent-duplicate dedupe and non-terminal conflict rejection atomically before artifact materialization/execution (see unified duplicate-taskId semantics below); remote caller cannot set `ownerPeerId` to `"local"` or another peer (must match caller); local caller may set owner; task is inserted with `authorizations: []` before artifact materialization/execution | `hub05_task_claim_atomic_concurrency_and_owner_spoof`: two separately approved non-equivalent requests for the same `taskId` run concurrently with a slow fake CLI → exactly one succeeds, the other `-32006` "already in progress", 1 execution; two concurrently approved equivalent requests converge on the same task id with 1 execution and an `agent_hub_task_deduplicated` audit; remote spoof `ownerPeerId=local` and `ownerPeerId=other-peer` → `-32006`, no task persisted, 0 executions, audited `agent_hub_task_denied`; `ownerPeerId` equal to caller peer executes |
 | Revocation effective on existing connection at next request | `revoke_access`, per-request checks in `mod.rs` | `hub05_three_tiers...`: `revoked` response `-32006` "revoked", status query denied; `hub02_hub05_revocation_on_existing_tunnel_connection_next_request`: revoke over open QUIC tunnel → next request denied, status query denied, re-grant works on the same still-open connection |
 
 Default policy summary: a peer with no explicit grant entry gets `Approve` + all selected agents
@@ -95,6 +95,52 @@ only when it is the trusted local caller; every remote/unrecognized peer gets `R
 selected agents. Once `grant_access` is called for a peer, only that grant (tier + agent allowlist;
 empty = all selected agents via `ALL_AGENTS`) applies; `revoke_access` writes `Revoked` and denies
 every method/agent until `clear_access` or re-grant.
+
+### Unified duplicate-taskId semantics (PR7 integration with SDK-04 task authorization)
+
+When `message/send` supplies a `taskId` that already exists in the managed task store, the atomic
+claim under the tasks write lock applies this order:
+
+1. **Owner check first.** A non-local caller that is neither the recorded owner nor the owner of the
+   existing task is rejected with `ApprovalDenied` (`caller peer is not the owner of this task`) and
+   an `agent_hub_task_denied` audit record (`record_task_access_denied`). Remote `ownerPeerId` that
+   does not match the caller is also rejected and audited. The local trusted caller (`"local"` or
+   own endpoint id) is always treated as owner.
+2. **Equivalent duplicate → idempotent snapshot.** Same owner + equivalent request (same target
+   agent, same `taskId`, same message role/parts/context/metadata; per-request `message_id` and
+   JSON-RPC `id` are ignored) returns the existing `A2aTask` snapshot (`ok`, including the current
+   `authorizations` list) and records an allowed `agent_hub_task_deduplicated` audit. No artifact
+   re-materialization and no second agent launch occur; this also holds for equivalent submissions
+   that are still in flight.
+3. **Non-equivalent non-terminal conflict → reject.** Same owner but different request content/params
+   against a non-terminal task is rejected with `ApprovalDenied` (`task is already in progress;
+   concurrent update rejected`) and does not overwrite the existing task.
+4. A non-equivalent request against an existing terminal task supersedes it (the previous terminal
+   entry is replaced by the new claim) so a completed task id can be resumed explicitly.
+
+The SDK-04 three-peer task authorization / cancel / denial / idempotent-launch test
+(`sdk04_three_peer_task_authorization_cancel_denial_and_idempotent_launch`) exercises case 2 for a
+completed owned task (duplicate `message/send` with the same content must return the same completed
+task with its revoked authorization intact and launch the agent exactly once) and keeps all its
+original ownership/authorization assertions unchanged.
+
+### Two-layer permission model (PR7 integration with PeerAcl)
+
+Remote requests must pass **both** independent layers; the strictest effective decision wins and
+neither layer relaxes the other:
+
+- **Hub layer (`CallerAccess`, fail-closed):** `check_caller_access` in
+  `crates/aether-core/src/agent_hub/access.rs` enforces the per-caller tier and agent allowlist on
+  every v2/v1 RPC entry and approval decision/status. Without an explicit `grant_access`, remote or
+  unrecognized peers default to `ReadOnly` (so `message/send`, `tasks/authorize`, `tasks/cancel`,
+  `tasks/resubscribe` need at least `Dispatch`; approval decisions need `Approve`), while the trusted
+  local caller keeps the legacy `Approve` default. Production defaults are unchanged.
+- **Tunnel layer (`PeerAcl`):** tunnel-host connections still require the peer's `PeerAcl`
+  `PeerPermissions` grant (for example `agent_hub: true`) before a request reaches the Hub at all.
+- Test fixtures that intentionally drive remote peers through Hub flows (for example the SDK-04
+  test and the tunnel HITL ownership test) carry explicit, minimal `grant_access` calls alongside
+  their `PeerAcl` fixture; only fixtures were adapted, never the ownership/tier/revocation
+  assertions or production defaults.
 
 ## Commands and Exit Codes (executed after final edits)
 

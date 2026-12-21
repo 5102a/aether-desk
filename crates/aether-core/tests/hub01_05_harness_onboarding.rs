@@ -2637,9 +2637,7 @@ async fn hub05_task_claim_atomic_concurrency_and_owner_spoof() {
     let equiv_audit = read_recent_audit_entries(&audit_path, 400);
     assert!(
         equiv_audit.iter().any(|e| {
-            e.action == "agent_hub_task_deduplicated"
-                && e.allowed
-                && e.detail.contains(equiv_task)
+            e.action == "agent_hub_task_deduplicated" && e.allowed && e.detail.contains(equiv_task)
         }),
         "equivalent duplicate must be audited: {equiv_audit:?}"
     );
