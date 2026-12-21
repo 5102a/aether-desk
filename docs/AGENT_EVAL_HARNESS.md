@@ -121,6 +121,38 @@ live 模式明确区分“Harness 实测”“receipt/任务声明”与“Orca 
 - 该模式与 `--orchestration-receipt` 互斥（回执来自实时派发本身），并拒绝 manifest 中的 `executor_command` 覆盖；每个任务结束后 release worker、移除 worktree 并删除临时分支，清理失败只记录为 `cleanup_issues`。
 - 独立验证命令仍在 worker 结算之后由 runner 执行；`changed_files` 以主工作树为基线计算，因此正式轮执行期间主工作树必须保持与 `--orca-base-ref` 一致且无未跟踪文件。
 
+#### 交付耗时口径与低风险 harness 优化
+
+- 单任务交付耗时 `duration_seconds = executor.delivery_seconds`（Orca `worker-show --json` 终态等待实测，含轮询量化延迟）+ 该任务全部独立验证命令耗时；`metrics.total_task_seconds` 为已执行任务求和，轮均值 = `total_task_seconds / executed_tasks`，中位数/P95 按每任务 `duration_seconds` 最近秩计算。worktree 创建、worker-start 返回前开销、release/清理与报告写入不计入该指标，只计入 round wall-clock；冻结阈值、评分权重、任务集与验证强度均未改变。
+- `--orca-poll-seconds` 默认 1.0（原 2.0）。`wait_for_worker` 以每轮快照开始时间计算剩余 sleep，使实际轮询周期贴近配置值而非叠加 CLI 延迟；更小的值会增加 `orca worker-show` 调用频率，正式轮不建议低于 1.0。
+- `_snapshot_files` 在 `os.walk` 遍历时剪枝忽略目录（`target`、`node_modules` 等），不再进入构建/缓存树逐文件 stat；`run_baseline` 复用轮次开始时的主工作树快照作为每任务 `changed_files` 基线，避免逐个任务重复扫描主工作树。
+- 临时分支删除重试保留 8 次尝试，但等待改为有界指数退避（0.25s → 0.5s → 1.0s 上限），瞬态占用可更快消除，持久失败最坏等待从 7.0s 降到 5.75s。
+- 上述改动只减少 harness 侧等待与重复扫描，不改变执行者工作内容；其收益需在同一冻结 manifest 下按下方复测方案实测，不能用离线微基准代替正式轮结论。
+
+#### KR 3.1 交付耗时冻结基线复测方案
+
+当前冻结目标文件 `harness/suites/okr-kr-targets-v1.json` 不包含「交付耗时相对基线下降 ≥50%」目标；该目标若需裁决，必须在主机安静窗口、主工作树干净且无并发重型 worker 的条件下，对同一 `okr-g2-blind-manifest-v1.json` 连续执行两个正式轮（`--variant-index 0/1`，16 个 family 全量），再按冻结 verifier 复算。原始证据目录保持仓库外、只读：
+
+```powershell
+python -I -B harness/run_blind_baseline.py `
+  --manifest <repository-external-manifest.json> `
+  --families <all-16-family-ids> `
+  --round <new-round-A> --variant-index 0 `
+  --execution-mode orca-dispatch `
+  --orca-repo id:<repo-id> --orca-base-ref <candidate-commit> `
+  --orca-agent codex --orca-model deepseek-v4.1-flash --orca-effort high `
+  --orca-poll-seconds 1.0 `
+  --max-executor-seconds 3600 --verification-timeout-seconds 900 `
+  --output-dir <repository-external-evidence-dir-A>
+
+python -I -B harness/verify_formal_rounds.py `
+  --targets harness/suites/okr-kr-targets-v1.json `
+  --report <round-A-report.json> --report <round-B-report.json> `
+  --json-out <verdict.json>
+```
+
+复测前置条件：`~/.cargo/registry` 等离线构建缓存完整（正式轮 A3/A4 曾因缓存被清空中断）；Orca 仓库 selector 与 `--orca-base-ref` 指向包含本优化的提交；两轮之间不修改 harness、manifest、提示词或 verifier；序列化执行以避免主机负载污染。期望值仅为 harness 侧秒级到十秒级收益，不足以单独实现 ≥50% 降幅；未重跑前不得宣称目标达成。
+
 ### 2026-12-19 真实盲测切片基线
 
 执行命令：

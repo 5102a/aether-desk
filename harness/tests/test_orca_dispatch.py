@@ -68,6 +68,17 @@ class OrcaClientValidationTests(unittest.TestCase):
                     effort="high",
                 )
 
+    def test_default_poll_interval_is_one_second(self) -> None:
+        self.assertEqual(orca_dispatch.DEFAULT_POLL_SECONDS, 1.0)
+        client = orca_dispatch.OrcaClient(
+            repo_selector="id:fake",
+            base_ref="main",
+            model="m",
+            effort="high",
+            orca_binary="orca",
+        )
+        self.assertEqual(client._poll_seconds, 1.0)
+
     def test_human_wait_detection_requires_affirmative_signal(self) -> None:
         self.assertFalse(orca_dispatch._waits_on_human(_snapshot()))
         self.assertFalse(orca_dispatch._waits_on_human(_snapshot(waitingOnHuman="unknown")))
@@ -135,6 +146,36 @@ class OrcaClientWaitTests(unittest.TestCase):
         ):
             with self.assertRaises(orca_dispatch.OrcaDispatchError):
                 client.wait_for_worker(dispatch_id="ctx_test", timeout_seconds=30)
+
+    def test_poll_cycle_subtracts_snapshot_latency(self) -> None:
+        client = _client(poll_seconds=1.0)
+        clock = {"now": 0.0}
+        sleeps: list[float] = []
+        snapshots = [_snapshot(), _snapshot("succeeded")]
+
+        def fake_monotonic() -> float:
+            return clock["now"]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        def fake_snapshot(dispatch_id: str) -> dict[str, Any]:
+            clock["now"] += 0.2
+            return snapshots.pop(0)
+
+        with mock.patch.object(
+            client, "worker_snapshot", side_effect=fake_snapshot
+        ), mock.patch.object(
+            orca_dispatch.time, "monotonic", side_effect=fake_monotonic
+        ), mock.patch.object(
+            orca_dispatch.time, "sleep", side_effect=fake_sleep
+        ):
+            result = client.wait_for_worker(dispatch_id="ctx_test", timeout_seconds=30)
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.8, places=6)
+        self.assertAlmostEqual(result["duration_seconds"], 1.2, places=3)
 
     def test_start_worker_requires_dispatch_and_task_ids(self) -> None:
         client = _client()
@@ -235,6 +276,34 @@ class OrcaClientWaitTests(unittest.TestCase):
         self.assertEqual(len(issues), 1)
         self.assertIn("did not delete the temporary branch", issues[0])
         self.assertIn("cannot delete branch", issues[0])
+
+    def test_remove_worktree_uses_bounded_exponential_backoff(self) -> None:
+        client = _client()
+        sleeps: list[float] = []
+
+        def fake_run(argv: list[str], **kwargs: Any) -> Any:
+            command = list(argv)
+            if "show-ref" in command:
+                return self._completed(command, 0)
+            if "branch" in command:
+                return self._completed(command, 1, "error: locked")
+            return self._completed(command, 0)
+
+        with mock.patch.object(client, "_run", return_value={}), mock.patch.object(
+            orca_dispatch.shutil, "which", return_value="git"
+        ), mock.patch.object(
+            orca_dispatch.subprocess, "run", side_effect=fake_run
+        ), mock.patch.object(
+            orca_dispatch.time, "sleep", side_effect=sleeps.append
+        ):
+            issues = client.remove_worktree(
+                worktree_path="C:/tmp/wt",
+                branch="blind/example",
+                repo_root=pathlib.Path("C:/tmp/repo"),
+            )
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(sleeps, [0.25, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0])
+        self.assertLess(sum(sleeps), 7.0)
 
 
 if __name__ == "__main__":

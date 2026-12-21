@@ -412,6 +412,49 @@ class RunBlindBaselineTests(unittest.TestCase):
             snapshot = run_blind_baseline._snapshot_files(root)
             self.assertEqual(snapshot["lf.txt"], snapshot["crlf.txt"])
 
+    def test_snapshot_files_prunes_ignored_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            (root / "keep" / "nested.txt").parent.mkdir(parents=True)
+            (root / "keep" / "nested.txt").write_text("kept", encoding="utf-8")
+            for ignored in ("target", "node_modules", "dist", "coverage"):
+                path = root / ignored / "deep" / "cached.bin"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"ignored")
+            (root / "keep" / "target").write_text("file named target", encoding="utf-8")
+            snapshot = run_blind_baseline._snapshot_files(root)
+            self.assertEqual(sorted(snapshot), ["keep/nested.txt"])
+
+    def test_workspace_changed_files_reuses_cached_repo_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            repo = root / "repo"
+            workspace = root / "workspace"
+            repo.mkdir()
+            workspace.mkdir()
+            (repo / "same.txt").write_text("same\n", encoding="utf-8")
+            (workspace / "same.txt").write_text("same\n", encoding="utf-8")
+            (workspace / "added.txt").write_text("added\n", encoding="utf-8")
+            snapshot = run_blind_baseline._snapshot_files(repo)
+            with mock.patch.object(
+                run_blind_baseline,
+                "_snapshot_repo_files",
+                side_effect=AssertionError("pristine repo must not be rescanned"),
+            ):
+                changed = run_blind_baseline.workspace_changed_files(
+                    workspace, repo_snapshot=snapshot
+                )
+            self.assertEqual(changed, ["added.txt"])
+            with mock.patch.object(
+                run_blind_baseline,
+                "_snapshot_repo_files",
+                return_value=snapshot,
+            ):
+                self.assertEqual(
+                    run_blind_baseline.workspace_changed_files(workspace),
+                    ["added.txt"],
+                )
+
     def test_report_is_redacted_and_fail_closed_on_all_policy_failures(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = pathlib.Path(temp_dir)
