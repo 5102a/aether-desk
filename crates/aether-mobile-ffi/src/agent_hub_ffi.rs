@@ -1136,8 +1136,7 @@ impl MobileAgentHostSession {
         }
         for peer in &peer_ids {
             if !peer.trim().is_empty() {
-                self.hub
-                    .grant_access(peer, AccessTier::Approve, ALL_AGENTS);
+                self.hub.grant_access(peer, AccessTier::Approve, ALL_AGENTS);
             }
         }
         if let Ok(mut acl) = self.peer_acl.write() {
