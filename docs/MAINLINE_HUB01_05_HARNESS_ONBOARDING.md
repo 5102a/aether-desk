@@ -123,7 +123,7 @@ The exact commands, exit codes, and failing assertions for this remediation roun
 the fix receipt `ad-mainline-hub01-receipt-fix1.md` (repo-external) and summarized here:
 
 1. **F1 capability matrix / local dialogue flag.** Mutating local CLI `dialogue_only_detection` back
-   to `true`/`Native` fails `hub03_interop_native_vs_http_bridge_unsupported_and_chat_only`
+   to `true` fails `hub03_interop_native_vs_http_bridge_unsupported_and_chat_only`
    (`assert!(!codex_matrix.dialogue_only_detection)` at `tests/hub01_05_harness_onboarding.rs:1163`), exit `101`; reverted.
 2. **F2 remote default fail-closed.** Changing the default remote tier back to `Approve` fails
    `hub05_default_remote_is_read_only_and_local_legacy` (default tier assertion and remote denial
