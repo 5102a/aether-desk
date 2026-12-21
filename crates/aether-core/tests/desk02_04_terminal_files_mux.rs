@@ -251,7 +251,7 @@ fn exec_script(marker: &str, lines: usize, exit_code: i32) -> String {
     #[cfg(not(target_os = "windows"))]
     {
         format!(
-            "i=0; while [ $i -lt {lines} ]; do echo \"{marker}-$i-\"; i=$((i+1)); done; exit {exit_code}"
+            "i=1; while [ $i -le {lines} ]; do echo \"{marker}-$i-\"; i=$((i+1)); done; exit {exit_code}"
         )
     }
 }
