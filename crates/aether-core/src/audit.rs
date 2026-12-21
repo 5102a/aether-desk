@@ -1484,6 +1484,24 @@ impl AssistCodeManager {
 
     /// Consume the one-time assist code and grant `peer_id` temporary access for `session_ttl`.
     pub fn redeem(&self, code: &str, peer_id: &str, session_ttl: Duration) -> Result<bool, String> {
+        self.redeem_at(
+            code,
+            peer_id,
+            session_ttl,
+            crate::app_config::now_unix_secs(),
+        )
+        .map(|(view_only, _)| view_only)
+    }
+
+    /// Redeem a one-time assist code using an explicit clock (seconds since Unix epoch). Returns
+    /// `(view_only, expires_at_unix)` so callers can persist the same TTL into the peer ACL.
+    pub fn redeem_at(
+        &self,
+        code: &str,
+        peer_id: &str,
+        session_ttl: Duration,
+        now_unix: u64,
+    ) -> Result<(bool, u64), String> {
         let mut g = self
             .inner
             .lock()
@@ -1504,7 +1522,7 @@ impl AssistCodeManager {
         g.active_code = None;
         g.ephemeral_peers
             .insert(peer_id.to_ascii_lowercase(), Instant::now() + session_ttl);
-        Ok(view_only)
+        Ok((view_only, now_unix.saturating_add(session_ttl.as_secs())))
     }
 
     pub fn is_ephemerally_authorized(&self, peer_id: &str) -> bool {

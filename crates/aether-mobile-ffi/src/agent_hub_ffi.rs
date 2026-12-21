@@ -15,6 +15,7 @@ use std::time::Duration;
 use aether_core::agent_hub::{AgentHubService, ApprovalObserver};
 use aether_core::app_config::{DeskAppConfig, LocalAgentAdapter, LocalAgentConfig};
 use aether_core::audit::AuditLogger;
+use aether_core::peer_acl::PeerAcl;
 use aether_core::protocol::agent::{
     AgentCardWire, AgentCatalogRequest, AgentCatalogResponse, AgentRpcRequest, AgentRpcResponse,
     AgentStreamFrame,
@@ -25,7 +26,7 @@ use aether_core::protocol::approval::{
     AuditChainAnchor, CallerKind, ConfirmationChannel, HitlErrorCode, RiskTier,
     AGENT_RPC_V2_VERSION, APPROVAL_GRANT_TTL_MS,
 };
-use aether_core::protocol::tunnel::TunnelCapabilities;
+use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_core::transport::iroh_backend::AetherEndpoint;
 use aether_core::transport::SecretKey;
 use aether_core::tunnel::{serve_tunnel_connection, TunnelClient, TunnelHostContext};
@@ -1093,7 +1094,19 @@ pub struct MobileAgentHostSession {
     hub: Arc<AgentHubService>,
     shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
     desired_allowed_peers: Arc<Mutex<Vec<String>>>,
+    peer_acl: Arc<RwLock<PeerAcl>>,
     local_addrs: Arc<Mutex<Vec<String>>>,
+}
+
+fn default_peer_acl(peer_ids: &[String]) -> PeerAcl {
+    let mut acl = PeerAcl::default();
+    for id in peer_ids {
+        let key = id.trim();
+        if !key.is_empty() {
+            acl.insert(key, PeerPermissions::default(), None);
+        }
+    }
+    acl
 }
 
 #[uniffi::export]
@@ -1114,6 +1127,9 @@ impl MobileAgentHostSession {
     pub fn set_allowed_peers(&self, peer_ids: Vec<String>) {
         if let Ok(mut desired) = self.desired_allowed_peers.lock() {
             *desired = peer_ids.clone();
+        }
+        if let Ok(mut acl) = self.peer_acl.write() {
+            *acl = default_peer_acl(&peer_ids);
         }
         if let Ok(guard) = self.shared_endpoint.lock() {
             if let Some(ep) = guard.as_ref() {
@@ -1445,6 +1461,7 @@ fn start_agent_hub_host_internal(
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>> = Arc::new(Mutex::new(None));
+    let peer_acl: Arc<RwLock<PeerAcl>> = Arc::new(RwLock::new(default_peer_acl(&allowed_peer_ids)));
     let desired_allowed_peers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(allowed_peer_ids));
     let local_addrs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let bridge_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_RPCS));
@@ -1482,6 +1499,7 @@ fn start_agent_hub_host_internal(
     let desired_slot = Arc::clone(&desired_allowed_peers);
     let addrs_slot = Arc::clone(&local_addrs);
     let hub_loop = Arc::clone(&hub);
+    let peer_acl_loop = Arc::clone(&peer_acl);
     let cb_loop = cb;
     let rt_loop = Arc::clone(&rt);
     let ep_id_loop = endpoint_id.clone();
@@ -1568,6 +1586,7 @@ fn start_agent_hub_host_internal(
             allow_file_transfer: false,
         };
         let tunnel_ctx = TunnelHostContext::new(dev_loop, Arc::new(RwLock::new(caps)), None)
+            .with_peer_acl(Arc::clone(&peer_acl_loop))
             .with_agent_hub(Arc::clone(&hub_loop));
 
         let mut inbound = tokio::task::JoinSet::new();
@@ -1630,6 +1649,7 @@ fn start_agent_hub_host_internal(
         hub,
         shared_endpoint,
         desired_allowed_peers,
+        peer_acl,
         local_addrs,
     }))
 }
