@@ -12,8 +12,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aether_core::audit::{read_recent_audit_entries, AuditLogger};
 use aether_core::config::{HostConfig, ViewerConfig};
 use aether_core::negotiation::HostMediaCapabilities;
+use aether_core::peer_acl::PeerAcl;
 use aether_core::session::{host_perform_handshake, viewer_perform_handshake};
-use aether_core::tunnel::{serve_tunnel_connection, TunnelClient, TunnelHostContext};
+use aether_core::tunnel::{
+    audit_peer_tag, serve_tunnel_connection, TunnelClient, TunnelHostContext,
+};
 use aether_core::CoreError;
 use aether_protocol::control::{
     features, ClientCapabilities, ControlMessage, DisplayDescriptor, OsKind,
@@ -135,6 +138,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex_lower(&Sha256::digest(bytes))
 }
 
+fn audit_path_summary(path: &str) -> String {
+    let digest = sha256_hex(path.as_bytes());
+    format!("path=len={} sha256={}", path.chars().count(), &digest[..12])
+}
+
+fn audit_command_summary(command: &str) -> String {
+    let digest = sha256_hex(command.as_bytes());
+    format!(
+        "command=len={} sha256={}",
+        command.chars().count(),
+        &digest[..12]
+    )
+}
+
 fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
@@ -193,6 +210,28 @@ fn assert_no_part_files(dir: &Path) {
     );
 }
 
+fn assert_audit_all(
+    entries: &[AuditLogEntry],
+    peer_id: &str,
+    action: &str,
+    allowed: bool,
+    detail_needles: &[&str],
+) {
+    let peer_tag = audit_peer_tag(peer_id);
+    let found = entries.iter().any(|entry| {
+        entry.peer_id == peer_tag
+            && entry.action == action
+            && entry.allowed == allowed
+            && detail_needles
+                .iter()
+                .all(|needle| entry.detail.contains(needle))
+    });
+    assert!(
+        found,
+        "missing audit entry peer={peer_id} (tag={peer_tag}) action={action} allowed={allowed} detail~={detail_needles:?}; entries={entries:#?}"
+    );
+}
+
 fn assert_audit(
     entries: &[AuditLogEntry],
     peer_id: &str,
@@ -200,16 +239,8 @@ fn assert_audit(
     allowed: bool,
     detail_contains: Option<&str>,
 ) {
-    let found = entries.iter().any(|entry| {
-        entry.peer_id == peer_id
-            && entry.action == action
-            && entry.allowed == allowed
-            && detail_contains.is_none_or(|needle| entry.detail.contains(needle))
-    });
-    assert!(
-        found,
-        "missing audit entry peer={peer_id} action={action} allowed={allowed} detail~={detail_contains:?}; entries={entries:#?}"
-    );
+    let needles: Vec<&str> = detail_contains.into_iter().collect();
+    assert_audit_all(entries, peer_id, action, allowed, &needles);
 }
 
 fn exec_script(marker: &str, lines: usize, exit_code: i32) -> String {
@@ -386,7 +417,7 @@ struct TunnelHarness {
     client_conn: AetherConnection,
     client_id: String,
     caps: Arc<RwLock<TunnelCapabilities>>,
-    perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    acl: Arc<RwLock<PeerAcl>>,
     audit_path: PathBuf,
     audit_rx: mpsc::UnboundedReceiver<String>,
     host_task: tokio::task::JoinHandle<()>,
@@ -394,10 +425,23 @@ struct TunnelHarness {
 
 impl TunnelHarness {
     async fn start(tag: &str, permissions: PeerPermissions) -> Self {
+        Self::start_with_acl(tag, move |client_id| {
+            let mut acl = PeerAcl::default();
+            acl.insert(client_id, permissions, None);
+            acl
+        })
+        .await
+    }
+
+    async fn start_with_acl<F>(tag: &str, build_acl: F) -> Self
+    where
+        F: FnOnce(&str) -> PeerAcl,
+    {
         let temp = TempDir::new(tag);
         let audit_path = temp.join("audit.jsonl");
         let client_key = SecretKey::generate();
         let client_id = client_key.public();
+        let client_id_text = client_id.to_string();
 
         let mut host_transport = TransportConfig::loopback();
         host_transport.allowed_peer_ids.push(client_id.to_string());
@@ -407,14 +451,12 @@ impl TunnelHarness {
             .unwrap();
 
         let caps = Arc::new(RwLock::new(TunnelCapabilities::default()));
-        let mut map = HashMap::new();
-        map.insert(client_id.to_string().to_ascii_lowercase(), permissions);
-        let perms = Arc::new(RwLock::new(map));
+        let acl = Arc::new(RwLock::new(build_acl(&client_id_text)));
 
         let (audit_tx, audit_rx) = mpsc::unbounded_channel();
         let ctx = TunnelHostContext::new("desk-host", Arc::clone(&caps), Some(audit_tx))
             .with_audit_logger(AuditLogger::new(audit_path.clone()))
-            .with_peer_permissions(Arc::clone(&perms));
+            .with_peer_acl(Arc::clone(&acl));
 
         let host_ep_bg = host_ep.clone();
         let host_task = tokio::spawn(async move {
@@ -438,9 +480,9 @@ impl TunnelHarness {
             client_ep,
             client,
             client_conn,
-            client_id: client_id.to_string(),
+            client_id: client_id_text,
             caps,
-            perms,
+            acl,
             audit_path,
             audit_rx,
             host_task,
@@ -448,26 +490,36 @@ impl TunnelHarness {
     }
 
     fn set_permissions(&self, permissions: PeerPermissions) {
-        self.perms
+        let updated = self
+            .acl
             .write()
-            .unwrap()
-            .insert(self.client_id.to_ascii_lowercase(), permissions);
+            .unwrap_or_else(|e| e.into_inner())
+            .update_permissions(&self.client_id, permissions);
+        assert!(
+            updated,
+            "peer must be pre-registered before updating permissions via PeerAcl"
+        );
     }
 
     fn audit_entries(&self) -> Vec<AuditLogEntry> {
         read_recent_audit_entries(&self.audit_path, 500)
     }
 
-    async fn wait_for_audit(&self, action: &str, allowed: bool, detail: &str) {
+    async fn wait_for_audit_all(&self, action: &str, allowed: bool, details: &[&str]) {
+        let peer_tag = audit_peer_tag(&self.client_id);
         wait_until(5_000, || {
             self.audit_entries().iter().any(|entry| {
-                entry.peer_id == self.client_id
+                entry.peer_id == peer_tag
                     && entry.action == action
                     && entry.allowed == allowed
-                    && entry.detail.contains(detail)
+                    && details.iter().all(|detail| entry.detail.contains(detail))
             })
         })
         .await;
+    }
+
+    async fn wait_for_audit(&self, action: &str, allowed: bool, detail: &str) {
+        self.wait_for_audit_all(action, allowed, &[detail]).await;
     }
 
     fn drain_audit_messages(&mut self) -> Vec<String> {
@@ -652,8 +704,18 @@ async fn desk02_exec_pty_and_peer_terminal_permissions_are_enforced() {
     assert_eq!(fail_out.exit_code, 7);
     assert_marker_lines(&fail_out.stdout, "TERM_FAIL", 3);
 
-    h.wait_for_audit("remote_exec", true, "TERM_OK").await;
-    h.wait_for_audit("remote_exec", true, "TERM_FAIL").await;
+    h.wait_for_audit(
+        "exec",
+        true,
+        &audit_command_summary(&exec_script("TERM_OK", 8, 0)),
+    )
+    .await;
+    h.wait_for_audit(
+        "exec",
+        true,
+        &audit_command_summary(&exec_script("TERM_FAIL", 3, 7)),
+    )
+    .await;
 
     // 3. Interactive PTY: run a command whose expanded output proves execution, then exit 4.
     #[cfg(all(
@@ -672,7 +734,7 @@ async fn desk02_exec_pty_and_peer_terminal_permissions_are_enforced() {
             Some(4),
             "unexpected PTY exit status: {pty_exit:?}"
         );
-        h.wait_for_audit("pty_open", true, "100x30").await;
+        h.wait_for_audit("pty", true, "100x30").await;
     }
 
     let messages = h.drain_audit_messages();
@@ -693,6 +755,7 @@ async fn desk02_exec_pty_and_peer_terminal_permissions_are_enforced() {
     );
     #[cfg(not(target_os = "windows"))]
     let denied_cmd = format!("echo denied > '{}'", denied_marker.display());
+    let denied_audit = audit_command_summary(&denied_cmd);
 
     let denied_msg = expect_permission_denied(
         h.client
@@ -733,13 +796,28 @@ async fn desk02_exec_pty_and_peer_terminal_permissions_are_enforced() {
             pty_denied.contains("权限"),
             "unexpected error: {pty_denied}"
         );
-        h.wait_for_audit("pty_open", false, "权限").await;
+        h.wait_for_audit("pty", false, "权限").await;
     }
 
-    h.wait_for_audit("remote_exec", false, "denied-exec-marker")
+    h.wait_for_audit_all("exec", false, &[&denied_audit, "权限"])
         .await;
     let entries = h.audit_entries();
-    assert_audit(&entries, &h.client_id, "remote_exec", false, Some("权限"));
+    assert_audit_all(
+        &entries,
+        &h.client_id,
+        "exec",
+        false,
+        &[&denied_audit, "权限"],
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| !entry.detail.contains(&denied_cmd)
+                && !entry
+                    .detail
+                    .contains(&denied_marker.to_string_lossy().to_string())),
+        "structured audit must not persist raw denied command or path: {entries:#?}"
+    );
 
     // 5. Re-granting the peer restores exec and actually runs the command.
     h.set_permissions(PeerPermissions::default());
@@ -768,6 +846,7 @@ async fn desk02_exec_pty_and_peer_terminal_permissions_are_enforced() {
     );
     #[cfg(not(target_os = "windows"))]
     let cap_cmd = format!("echo denied > '{}'", cap_marker.display());
+    let cap_audit = audit_command_summary(&cap_cmd);
     let cap_msg = expect_permission_denied(
         h.client
             .exec_capture(ExecRequest {
@@ -779,22 +858,22 @@ async fn desk02_exec_pty_and_peer_terminal_permissions_are_enforced() {
     );
     assert!(cap_msg.contains("权限"), "unexpected error: {cap_msg}");
     assert!(!cap_marker.exists());
-    h.wait_for_audit("remote_exec", false, "caps-denied-marker")
+    h.wait_for_audit_all("exec", false, &[&cap_audit, "权限"])
         .await;
     let entries = h.audit_entries();
+    assert_audit_all(&entries, &h.client_id, "exec", false, &[&cap_audit, "权限"]);
     assert_audit(
         &entries,
         &h.client_id,
-        "remote_exec",
-        false,
-        Some("caps-denied-marker"),
+        "exec",
+        true,
+        Some(&audit_command_summary(&exec_script("TERM_OK", 8, 0))),
     );
-    assert_audit(&entries, &h.client_id, "remote_exec", true, Some("TERM_OK"));
     let messages = h.drain_audit_messages();
     assert!(
         messages
             .iter()
-            .any(|m| m.contains("DENY") && m.contains("remote_exec")),
+            .any(|m| m.contains("DENY") && m.contains("exec")),
         "expected denied audit message, got: {messages:?}"
     );
 
@@ -881,18 +960,20 @@ async fn desk02_concurrent_exec_and_pty_streams_are_isolated() {
         assert_marker_lines(&b.stdout, "CONC_B", 5);
     }
 
-    h.wait_for_audit("remote_exec", true, "CONC_A").await;
-    h.wait_for_audit("remote_exec", true, "CONC_B").await;
+    let conc_a = audit_command_summary(&exec_script_interleaved("CONC_A", 6, 0));
+    let conc_b = audit_command_summary(&exec_script_interleaved("CONC_B", 5, 5));
+    h.wait_for_audit("exec", true, &conc_a).await;
+    h.wait_for_audit("exec", true, &conc_b).await;
     #[cfg(all(
         feature = "desktop-io",
         not(any(target_os = "android", target_os = "ios"))
     ))]
     {
-        h.wait_for_audit("pty_open", true, "100x30").await;
+        h.wait_for_audit("pty", true, "100x30").await;
     }
     let entries = h.audit_entries();
-    assert_audit(&entries, &h.client_id, "remote_exec", true, Some("CONC_A"));
-    assert_audit(&entries, &h.client_id, "remote_exec", true, Some("CONC_B"));
+    assert_audit(&entries, &h.client_id, "exec", true, Some(&conc_a));
+    assert_audit(&entries, &h.client_id, "exec", true, Some(&conc_b));
 
     h.shutdown().await;
 }
@@ -931,10 +1012,9 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
         .unwrap();
     assert_eq!(pulled_digest, payload_b3);
     assert_eq!(pulled_raw, payload);
-    h.wait_for_audit("file_push_raw", true, "接收 文件 名称.bin")
-        .await;
-    h.wait_for_audit("file_pull_raw", true, "接收 文件 名称.bin")
-        .await;
+    let remote_raw_audit = audit_path_summary(&remote_raw.to_string_lossy());
+    h.wait_for_audit("file_push", true, &remote_raw_audit).await;
+    h.wait_for_audit("file_pull", true, &remote_raw_audit).await;
 
     // 2. Legacy SHA-256 push/pull with CJK + space paths.
     let src_file = root.join("本地 源 文件 数据.bin");
@@ -963,9 +1043,10 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
         .unwrap();
     assert_eq!(legacy_pull_sha, payload_sha);
     assert_eq!(std::fs::read(&legacy_local).unwrap(), payload);
-    h.wait_for_audit("file_push", true, "传统 文件 名称.bin")
+    let legacy_remote_audit = audit_path_summary(&legacy_remote.to_string_lossy());
+    h.wait_for_audit("file_push", true, &legacy_remote_audit)
         .await;
-    h.wait_for_audit("file_pull", true, "传统 文件 名称.bin")
+    h.wait_for_audit("file_pull", true, &legacy_remote_audit)
         .await;
 
     // 3. Conflict policy: overwrite=false keeps existing bytes; overwrite=true replaces files.
@@ -979,7 +1060,12 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
         "unexpected conflict error: {conflict}"
     );
     assert_eq!(std::fs::read(&existing).unwrap(), b"OLD-REMOTE");
-    h.wait_for_audit("file_push_raw", false, "已存在").await;
+    h.wait_for_audit_all(
+        "file_push",
+        false,
+        &["已存在", &audit_path_summary(&existing.to_string_lossy())],
+    )
+    .await;
 
     let legacy_conflict = h
         .client
@@ -1058,7 +1144,15 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
     );
     assert_eq!(std::fs::read(&readonly_remote).unwrap(), b"RO-REMOTE");
     set_readonly(&readonly_remote, false);
-    h.wait_for_audit("file_push_raw", false, "只读").await;
+    h.wait_for_audit_all(
+        "file_push",
+        false,
+        &[
+            "只读",
+            &audit_path_summary(&readonly_remote.to_string_lossy()),
+        ],
+    )
+    .await;
 
     // 6. Unwritable parent path (parent is a regular file) fails cleanly.
     let blocker = root.join("blocker-file");
@@ -1230,8 +1324,15 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
         dir_pull_err.contains("不是普通文件"),
         "unexpected remote dir pull error: {dir_pull_err}"
     );
-    h.wait_for_audit("file_pull_raw", false, "不是普通文件")
-        .await;
+    h.wait_for_audit_all(
+        "file_pull",
+        false,
+        &[
+            "不是普通文件",
+            &audit_path_summary(&remote_dir_conflict.to_string_lossy()),
+        ],
+    )
+    .await;
     assert_no_part_files(root);
 
     // 9. Interrupted raw push (early EOF) cleans .part and preserves existing target; retry works.
@@ -1415,40 +1516,67 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
     assert_audit(
         &entries,
         &h.client_id,
-        "file_push_raw",
-        true,
-        Some("接收 文件 名称.bin"),
-    );
-    assert_audit(
-        &entries,
-        &h.client_id,
-        "file_pull_raw",
-        true,
-        Some("接收 文件 名称.bin"),
-    );
-    assert_audit(
-        &entries,
-        &h.client_id,
         "file_push",
         true,
-        Some("传统 文件 名称.bin"),
+        Some(&remote_raw_audit),
     );
     assert_audit(
         &entries,
         &h.client_id,
         "file_pull",
         true,
-        Some("传统 文件 名称.bin"),
+        Some(&remote_raw_audit),
     );
     assert_audit(
         &entries,
         &h.client_id,
-        "file_push_raw",
-        false,
-        Some("已存在"),
+        "file_push",
+        true,
+        Some(&legacy_remote_audit),
     );
-    assert_audit(&entries, &h.client_id, "file_push_raw", false, Some("目录"));
-    assert_audit(&entries, &h.client_id, "file_push_raw", false, Some("只读"));
+    assert_audit(
+        &entries,
+        &h.client_id,
+        "file_pull",
+        true,
+        Some(&legacy_remote_audit),
+    );
+    assert_audit_all(
+        &entries,
+        &h.client_id,
+        "file_push",
+        false,
+        &["已存在", &audit_path_summary(&existing.to_string_lossy())],
+    );
+    assert_audit_all(
+        &entries,
+        &h.client_id,
+        "file_push",
+        false,
+        &[
+            "目录",
+            &audit_path_summary(&remote_dir_conflict.to_string_lossy()),
+        ],
+    );
+    assert_audit_all(
+        &entries,
+        &h.client_id,
+        "file_push",
+        false,
+        &[
+            "只读",
+            &audit_path_summary(&readonly_remote.to_string_lossy()),
+        ],
+    );
+    assert!(
+        entries.iter().all(|entry| {
+            let detail = &entry.detail;
+            !detail.contains("接收 文件 名称.bin")
+                && !detail.contains("传统 文件 名称.bin")
+                && !detail.contains("readonly-remote.bin")
+        }),
+        "structured file audit details must stay path-redacted: {entries:#?}"
+    );
 
     h.shutdown().await;
 }
@@ -1465,6 +1593,7 @@ async fn desk03_peer_file_permissions_block_all_file_paths_and_audit_denials() {
     std::fs::write(&src_file, b"PERMISSION-SOURCE-BYTES").unwrap();
     let remote_existing = root.join("remote-existing.bin");
     std::fs::write(&remote_existing, b"REMOTE-EXISTING").unwrap();
+    let remote_existing_str = remote_existing.to_string_lossy().to_string();
 
     // 1. Exec still works when only file transfer is denied? view_only denies both; first prove
     //    all file paths are refused without creating destinations.
@@ -1531,7 +1660,7 @@ async fn desk03_peer_file_permissions_block_all_file_paths_and_audit_denials() {
     assert!(!local_high.exists());
 
     // 2. Direct bulk negotiation for both directions is refused before any hub is initialized.
-    for (purpose, action) in [
+    for (purpose, action, audit_path) in [
         (
             BulkChannelPurpose::FilePush {
                 remote_path: push_dest_str.clone(),
@@ -1539,14 +1668,16 @@ async fn desk03_peer_file_permissions_block_all_file_paths_and_audit_denials() {
                 overwrite: false,
                 hash_alg: FileHashAlg::Blake3,
             },
-            "bulk_file_push",
+            "file_push",
+            push_dest_str.clone(),
         ),
         (
             BulkChannelPurpose::FilePull {
-                remote_path: remote_existing.to_string_lossy().to_string(),
+                remote_path: remote_existing_str.clone(),
                 preferred_hash: FileHashAlg::Blake3,
             },
-            "bulk_file_pull",
+            "file_pull",
+            remote_existing_str.clone(),
         ),
     ] {
         let (mut send, mut recv) = h.client_conn.open_raw_bi().await.unwrap();
@@ -1566,29 +1697,61 @@ async fn desk03_peer_file_permissions_block_all_file_paths_and_audit_denials() {
             offer.error.unwrap_or_default().contains("权限"),
             "bulk denial must carry permission error"
         );
-        h.wait_for_audit(action, false, "权限").await;
+        h.wait_for_audit_all(
+            action,
+            false,
+            &["channel=bulk", "权限", &audit_path_summary(&audit_path)],
+        )
+        .await;
     }
     assert!(!push_dest.exists());
     assert_no_part_files(root);
 
     let entries = h.audit_entries();
-    assert_audit(&entries, &h.client_id, "file_push_raw", false, Some("权限"));
-    assert_audit(&entries, &h.client_id, "file_push", false, Some("权限"));
-    assert_audit(&entries, &h.client_id, "file_pull_raw", false, Some("权限"));
-    assert_audit(&entries, &h.client_id, "file_pull", false, Some("权限"));
-    assert_audit(
-        &entries,
-        &h.client_id,
-        "bulk_file_push",
-        false,
-        Some("权限"),
+    let client_tag = audit_peer_tag(&h.client_id);
+    let push_audit = audit_path_summary(&push_dest_str);
+    let pull_audit = audit_path_summary(&remote_existing_str);
+    let push_denials = entries
+        .iter()
+        .filter(|entry| {
+            entry.peer_id == client_tag
+                && entry.action == "file_push"
+                && !entry.allowed
+                && entry.detail.contains(&push_audit)
+                && entry.detail.contains("权限")
+        })
+        .count();
+    let pull_denials = entries
+        .iter()
+        .filter(|entry| {
+            entry.peer_id == client_tag
+                && entry.action == "file_pull"
+                && !entry.allowed
+                && entry.detail.contains(&pull_audit)
+                && entry.detail.contains("权限")
+        })
+        .count();
+    assert!(
+        push_denials >= 4,
+        "expected raw/legacy/high/bulk push denials audited, got {push_denials}: {entries:#?}"
     );
-    assert_audit(
+    assert!(
+        pull_denials >= 4,
+        "expected raw/legacy/high/bulk pull denials audited, got {pull_denials}: {entries:#?}"
+    );
+    assert_audit_all(
         &entries,
         &h.client_id,
-        "bulk_file_pull",
+        "file_push",
         false,
-        Some("权限"),
+        &[&push_audit, "channel=bulk", "权限"],
+    );
+    assert_audit_all(
+        &entries,
+        &h.client_id,
+        "file_pull",
+        false,
+        &[&pull_audit, "channel=bulk", "权限"],
     );
 
     // 3. Granting file_transfer alone restores file paths (terminal remains denied), and revoking
@@ -1632,10 +1795,63 @@ async fn desk03_peer_file_permissions_block_all_file_paths_and_audit_denials() {
         "unexpected revoke error: {revoke_err}"
     );
     assert_eq!(std::fs::read(&push_dest).unwrap(), b"DATA");
-    h.wait_for_audit("file_push_raw", false, "denied-push.bin")
+    h.wait_for_audit_all("file_push", false, &[&push_audit, "权限"])
         .await;
 
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn desk03_stream_gate_denies_unregistered_and_expired_peers_with_audit() {
+    for (tag, expected_detail, expired) in [
+        (
+            "desk-gate-unregistered",
+            "exec: peer is not in the authorized peer list",
+            false,
+        ),
+        (
+            "desk-gate-expired",
+            "exec: peer authorization has expired",
+            true,
+        ),
+    ] {
+        let h = if expired {
+            TunnelHarness::start_with_acl(tag, |client_id| {
+                let mut acl = PeerAcl::default();
+                acl.insert(client_id, PeerPermissions::default(), Some(1));
+                acl
+            })
+            .await
+        } else {
+            TunnelHarness::start_with_acl(tag, |_| PeerAcl::default()).await
+        };
+
+        let (mut send, mut recv) = h.client_conn.open_raw_bi().await.unwrap();
+        send.write_all(&[TunnelStreamKind::Exec as u8])
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        match tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(&mut buf)).await {
+            Ok(Ok(_)) => assert!(
+                buf.is_empty(),
+                "denied stream must carry no payload: {buf:?}"
+            ),
+            Ok(Err(_)) => {}
+            Err(_) => panic!("denied stream was not closed by the host"),
+        }
+
+        h.wait_for_audit("stream_access_denied", false, expected_detail)
+            .await;
+        let entries = h.audit_entries();
+        assert_audit(
+            &entries,
+            &h.client_id,
+            "stream_access_denied",
+            false,
+            Some(expected_detail),
+        );
+        h.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -1670,7 +1886,7 @@ async fn desk03_bulk_tcp_forward_permissions_are_independent_of_file_transfer() 
         offer.error
     );
 
-    // 2. Peer port_forward=false denies bulk TcpForward with a distinct audit action.
+    // 2. Peer port_forward=false denies bulk TcpForward with a bulk-channel audit detail.
     h.set_permissions(PeerPermissions {
         port_forward: false,
         ..Default::default()
@@ -1687,7 +1903,8 @@ async fn desk03_bulk_tcp_forward_permissions_are_independent_of_file_transfer() 
     assert!(!offer.ok, "peer port_forward=false must deny TcpForward");
     let err = offer.error.unwrap_or_default();
     assert!(err.contains("权限"), "unexpected TcpForward denial: {err}");
-    h.wait_for_audit("bulk_port_forward", false, "权限").await;
+    h.wait_for_audit_all("port_forward", false, &["channel=bulk", "权限"])
+        .await;
 
     // 2b. Direct TcpForward stream also enforces peer port_forward=false.
     let (mut direct_send, mut direct_recv) = h.client_conn.open_raw_bi().await.unwrap();
@@ -1714,7 +1931,12 @@ async fn desk03_bulk_tcp_forward_permissions_are_independent_of_file_transfer() 
         direct_resp.error.unwrap_or_default().contains("权限"),
         "direct TcpForward denial must carry permission error"
     );
-    h.wait_for_audit("tcp_forward", false, "权限").await;
+    h.wait_for_audit(
+        "port_forward",
+        false,
+        "denied by host policy or peer ACL: 权限不足",
+    )
+    .await;
 
     // 3. Host allow_port_forward=false also denies TcpForward with default peer permissions.
     h.set_permissions(PeerPermissions::default());
@@ -1733,11 +1955,12 @@ async fn desk03_bulk_tcp_forward_permissions_are_independent_of_file_transfer() 
         offer.error.unwrap_or_default().contains("端口"),
         "host port-forward denial must mention port forwarding"
     );
-    h.wait_for_audit("bulk_port_forward", false, "端口").await;
+    h.wait_for_audit_all("port_forward", false, &["channel=bulk", "端口"])
+        .await;
 
     // 4. FilePush/FilePull remain blocked when allow_file_transfer=false, without side effects.
     h.caps.write().unwrap().allow_port_forward = true;
-    for (purpose, action, target) in [
+    for (purpose, action, audit_path) in [
         (
             BulkChannelPurpose::FilePush {
                 remote_path: denied_push.to_string_lossy().to_string(),
@@ -1745,16 +1968,16 @@ async fn desk03_bulk_tcp_forward_permissions_are_independent_of_file_transfer() 
                 overwrite: false,
                 hash_alg: FileHashAlg::Blake3,
             },
-            "bulk_file_push",
-            "denied-bulk-push.bin",
+            "file_push",
+            denied_push.to_string_lossy().to_string(),
         ),
         (
             BulkChannelPurpose::FilePull {
                 remote_path: src_file.to_string_lossy().to_string(),
                 preferred_hash: FileHashAlg::Blake3,
             },
-            "bulk_file_pull",
-            "src.bin",
+            "file_pull",
+            src_file.to_string_lossy().to_string(),
         ),
     ] {
         let offer = bulk_negotiate(&h.client_conn, purpose).await.unwrap();
@@ -1767,7 +1990,12 @@ async fn desk03_bulk_tcp_forward_permissions_are_independent_of_file_transfer() 
             err.contains("文件传输"),
             "unexpected {action} denial: {err}"
         );
-        h.wait_for_audit(action, false, target).await;
+        h.wait_for_audit_all(
+            action,
+            false,
+            &["channel=bulk", "文件传输", &audit_path_summary(&audit_path)],
+        )
+        .await;
     }
     assert!(!denied_push.exists());
     assert_no_part_files(root);
@@ -2079,21 +2307,19 @@ async fn desk04_dual_sessions_frames_control_input_and_tunnel_are_isolated() {
 
     // Tunnel host context: viewer A denied file transfer, viewer B allowed by default.
     let tunnel_caps = Arc::new(RwLock::new(TunnelCapabilities::default()));
-    let mut peer_perms = HashMap::new();
-    peer_perms.insert(
-        viewer_a_id.to_string().to_ascii_lowercase(),
+    let mut peer_acl = PeerAcl::default();
+    peer_acl.insert(
+        &viewer_a_id.to_string(),
         PeerPermissions {
             file_transfer: false,
             ..Default::default()
         },
+        None,
     );
-    peer_perms.insert(
-        viewer_b_id.to_string().to_ascii_lowercase(),
-        PeerPermissions::default(),
-    );
+    peer_acl.insert(&viewer_b_id.to_string(), PeerPermissions::default(), None);
     let tunnel_ctx = TunnelHostContext::new("desk04-host", Arc::clone(&tunnel_caps), None)
         .with_audit_logger(AuditLogger::new(audit_path.clone()))
-        .with_peer_permissions(Arc::new(RwLock::new(peer_perms)));
+        .with_peer_acl(Arc::new(RwLock::new(peer_acl)));
 
     let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
     let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel();
@@ -2464,8 +2690,9 @@ async fn desk04_dual_sessions_frames_control_input_and_tunnel_are_isolated() {
     assert_eq!(std::fs::read(&legacy_pulled_b).unwrap(), payload_b);
 
     // An unknown stream tag on B's tunnel closes only that stream; B's tunnel keeps working.
+    // 0xFF stays unassigned after NET-03/05 appends OperationSubmit=0x1E and OperationQuery=0x1F.
     let (mut probe_send, mut probe_recv) = b_tunnel_raw.open_raw_bi().await.unwrap();
-    probe_send.write_all(&[0x1E]).await.unwrap();
+    probe_send.write_all(&[0xFF]).await.unwrap();
     let _ = probe_send.finish();
     let mut probe_buf = Vec::new();
     tokio::time::timeout(
@@ -2576,53 +2803,77 @@ async fn desk04_dual_sessions_frames_control_input_and_tunnel_are_isolated() {
     // 8. Audit log records per-peer tunnel actions for both viewers.
     let viewer_a = viewer_a_id.to_string();
     let viewer_b = viewer_b_id.to_string();
+    let viewer_a_tag = audit_peer_tag(&viewer_a);
+    let viewer_b_tag = audit_peer_tag(&viewer_b);
+    let raw_dest_b_audit = audit_path_summary(&raw_dest_b_str);
+    let legacy_dest_b_audit = audit_path_summary(&legacy_dest_b.to_string_lossy());
+    let a_exec_audit = audit_command_summary(&exec_script("A_EXEC", 3, 0));
     wait_until(5_000, || {
         let entries = read_recent_audit_entries(&audit_path, 500);
         entries.iter().any(|entry| {
-            entry.peer_id == viewer_b
+            entry.peer_id == viewer_b_tag
                 && entry.action == "file_pull"
                 && entry.allowed
-                && entry.detail.contains("b-legacy.bin")
+                && entry.detail.contains(&legacy_dest_b_audit)
         }) && entries.iter().any(|entry| {
-            entry.peer_id == viewer_a && !entry.allowed && entry.detail.contains("权限")
+            entry.peer_id == viewer_a_tag && !entry.allowed && entry.detail.contains("权限")
         })
     })
     .await;
     let entries = read_recent_audit_entries(&audit_path, 500);
-    assert_audit(&entries, &viewer_a, "remote_exec", true, Some("A_EXEC"));
+    assert_audit(&entries, &viewer_a, "exec", true, Some(&a_exec_audit));
     assert_audit(
         &entries,
         &viewer_b,
-        "file_push_raw",
+        "file_push",
         true,
-        Some("b-raw.bin"),
+        Some(&raw_dest_b_audit),
     );
     assert_audit(
         &entries,
         &viewer_b,
-        "file_pull_raw",
+        "file_pull",
         true,
-        Some("b-raw.bin"),
+        Some(&raw_dest_b_audit),
     );
-    assert_audit(&entries, &viewer_b, "file_push", true, Some("b-legacy.bin"));
-    assert_audit(&entries, &viewer_b, "file_pull", true, Some("b-legacy.bin"));
+    assert_audit(
+        &entries,
+        &viewer_b,
+        "file_push",
+        true,
+        Some(&legacy_dest_b_audit),
+    );
+    assert_audit(
+        &entries,
+        &viewer_b,
+        "file_pull",
+        true,
+        Some(&legacy_dest_b_audit),
+    );
     assert!(
         entries.iter().any(|entry| {
-            entry.peer_id == viewer_a
+            entry.peer_id == viewer_a_tag
                 && !entry.allowed
-                && matches!(entry.action.as_str(), "bulk_file_push" | "file_push_raw")
+                && entry.action == "file_push"
                 && entry.detail.contains("权限")
         }),
         "missing viewer A denied push audit entry: {entries:#?}"
     );
     assert!(
         entries.iter().any(|entry| {
-            entry.peer_id == viewer_a
+            entry.peer_id == viewer_a_tag
                 && !entry.allowed
-                && matches!(entry.action.as_str(), "bulk_file_pull" | "file_pull_raw")
+                && entry.action == "file_pull"
                 && entry.detail.contains("权限")
         }),
         "missing viewer A denied pull audit entry: {entries:#?}"
+    );
+    assert!(
+        entries.iter().all(|entry| entry.peer_id != viewer_a
+            && entry.peer_id != viewer_b
+            && !entry.detail.contains("b-legacy.bin")
+            && !entry.detail.contains("b-raw.bin")),
+        "audit entries must keep hashed peer tags and path-redacted details: {entries:#?}"
     );
 
     // Cleanup: close all connections/endpoints and abort background loops.

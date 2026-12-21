@@ -2495,7 +2495,7 @@ async fn handle_host_pty(
     mut send: SendStream,
     _recv: RecvStream,
     _ctx: &TunnelHostContext,
-    _peer_short: &str,
+    _peer_tag: &str,
     _peer_perms: PeerPermissions,
 ) -> Result<(), CoreError> {
     write_framed_message(
