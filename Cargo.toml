@@ -10,6 +10,7 @@ members = [
     "crates/aether-desk-runtime",
     "crates/aether-mobile-ffi",
     "crates/aether-c-abi",
+    "examples/sdk01-thirdparty",
     "apps/aether-desk",
     "apps/aether-host",
     "apps/aether-viewer",

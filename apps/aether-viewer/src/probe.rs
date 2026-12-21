@@ -50,6 +50,7 @@ pub struct ProbeOpts {
     pub test_pointer: bool,
     pub test_clipboard: Option<String>,
     pub test_display_switch: bool,
+    pub display_target_id: Option<u32>,
     pub test_audio: bool,
     pub test_reconnect: bool,
 }
@@ -657,7 +658,13 @@ async fn run_single_desktop_probe(
     let mut frames_at_switch = 0u32;
     let mut frames_after_switch = 0u32;
     let primary_disp_id = displays.first().map(|d| d.display_id).unwrap_or(0);
-    let secondary_disp_id = displays.get(1).map(|d| d.display_id);
+    let secondary_disp_id = match opts.display_target_id {
+        Some(requested) => displays
+            .iter()
+            .find(|d| d.display_id == requested)
+            .map(|d| d.display_id),
+        None => displays.get(1).map(|d| d.display_id),
+    };
 
     let loop_start = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(duration_secs.max(2));
@@ -950,6 +957,16 @@ async fn run_single_desktop_probe(
     })
 }
 
+fn display_target_failure(requested: u32, advertised: &[u32]) -> Option<String> {
+    if advertised.contains(&requested) {
+        None
+    } else {
+        Some(format!(
+            "requested display {requested} is not advertised by host (available: {advertised:?})"
+        ))
+    }
+}
+
 pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
     let run1 = run_single_desktop_probe(&opts, opts.duration_secs).await?;
 
@@ -975,6 +992,12 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
     let total_rx = run1.dgram_frames + run1.uni_frames;
     if total_rx == 0 {
         failures.push("received 0 video frames".to_string());
+    }
+    if let Some(requested) = opts.display_target_id {
+        let advertised: Vec<u32> = run1.displays.iter().map(|d| d.display_id).collect();
+        if let Some(failure) = display_target_failure(requested, &advertised) {
+            failures.push(failure);
+        }
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if run1.decoded_frames == 0 {
@@ -1202,5 +1225,13 @@ mod tests {
         assert_eq!(report.owd_samples, 0);
         assert_eq!(report.frame_age_ms_p50, None);
         assert_eq!(report.frame_age_over_budget_ratio, None);
+    }
+
+    #[test]
+    fn display_target_failure_flags_unadvertised_display_only() {
+        assert!(display_target_failure(1, &[0, 1]).is_none());
+        let failure = display_target_failure(3, &[0, 1]).expect("unadvertised display must fail");
+        assert!(failure.contains("requested display 3"));
+        assert!(failure.contains("available: [0, 1]"));
     }
 }
