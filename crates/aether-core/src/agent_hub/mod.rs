@@ -19,6 +19,7 @@ pub mod gateway;
 pub mod harness_discovery;
 pub mod interop;
 pub mod sessions;
+pub mod tasks;
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
