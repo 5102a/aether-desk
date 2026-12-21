@@ -593,6 +593,24 @@ async fn open_raw_push_ack(
     (send, recv)
 }
 
+async fn bulk_negotiate(
+    conn: &AetherConnection,
+    purpose: BulkChannelPurpose,
+) -> Result<BulkChannelOffer, String> {
+    let (mut send, mut recv) = conn.open_raw_bi().await.map_err(|e| e.to_string())?;
+    send.write_all(&[TunnelStreamKind::BulkChannelNegotiate as u8])
+        .await
+        .map_err(|e| e.to_string())?;
+    write_framed_message(&mut send, &BulkChannelRequest { purpose })
+        .await
+        .map_err(|e| e.to_string())?;
+    let offer: Option<BulkChannelOffer> = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = send.finish();
+    offer.ok_or_else(|| "host closed stream before bulk offer".to_string())
+}
+
 // ---------------------------------------------------------------------------
 // DESK-02: remote terminal (exec + PTY) and per-peer permission enforcement
 // ---------------------------------------------------------------------------
@@ -1617,6 +1635,143 @@ async fn desk03_peer_file_permissions_block_all_file_paths_and_audit_denials() {
     h.wait_for_audit("file_push_raw", false, "denied-push.bin")
         .await;
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn desk03_bulk_tcp_forward_permissions_are_independent_of_file_transfer() {
+    let h = TunnelHarness::start("desk03-bulk-forward", PeerPermissions::default()).await;
+    let root = h.temp.path();
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let src_file = root.join("src.bin");
+    std::fs::write(&src_file, b"BULK-FILE-PAYLOAD").unwrap();
+    let denied_push = root.join("denied-bulk-push.bin");
+
+    // 1. allow_file_transfer=false + allow_port_forward=true: TcpForward must pass the
+    //    file-transfer gate and proceed to connect the target.
+    {
+        let mut caps = h.caps.write().unwrap();
+        caps.allow_file_transfer = false;
+        caps.allow_port_forward = true;
+    }
+    let offer = bulk_negotiate(
+        &h.client_conn,
+        BulkChannelPurpose::TcpForward {
+            target_host: "127.0.0.1".into(),
+            target_port,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        offer.ok,
+        "TcpForward must not be blocked by allow_file_transfer=false; error={:?}",
+        offer.error
+    );
+
+    // 2. Peer port_forward=false denies bulk TcpForward with a distinct audit action.
+    h.set_permissions(PeerPermissions {
+        port_forward: false,
+        ..Default::default()
+    });
+    let offer = bulk_negotiate(
+        &h.client_conn,
+        BulkChannelPurpose::TcpForward {
+            target_host: "127.0.0.1".into(),
+            target_port,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!offer.ok, "peer port_forward=false must deny TcpForward");
+    let err = offer.error.unwrap_or_default();
+    assert!(err.contains("权限"), "unexpected TcpForward denial: {err}");
+    h.wait_for_audit("bulk_port_forward", false, "权限").await;
+
+    // 2b. Direct TcpForward stream also enforces peer port_forward=false.
+    let (mut direct_send, mut direct_recv) = h.client_conn.open_raw_bi().await.unwrap();
+    direct_send
+        .write_all(&[TunnelStreamKind::TcpForward as u8])
+        .await
+        .unwrap();
+    write_framed_message(
+        &mut direct_send,
+        &TcpForwardRequest {
+            target_host: "127.0.0.1".into(),
+            target_port,
+        },
+    )
+    .await
+    .unwrap();
+    let direct_resp: Option<TunnelStatusResponse> =
+        read_framed_message(&mut direct_recv, MAX_TUNNEL_FRAME_BYTES)
+            .await
+            .unwrap();
+    let direct_resp = direct_resp.expect("missing direct TcpForward response");
+    assert!(!direct_resp.ok, "direct TcpForward must be denied");
+    assert!(
+        direct_resp.error.unwrap_or_default().contains("权限"),
+        "direct TcpForward denial must carry permission error"
+    );
+    h.wait_for_audit("tcp_forward", false, "权限").await;
+
+    // 3. Host allow_port_forward=false also denies TcpForward with default peer permissions.
+    h.set_permissions(PeerPermissions::default());
+    h.caps.write().unwrap().allow_port_forward = false;
+    let offer = bulk_negotiate(
+        &h.client_conn,
+        BulkChannelPurpose::TcpForward {
+            target_host: "127.0.0.1".into(),
+            target_port,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!offer.ok, "allow_port_forward=false must deny TcpForward");
+    assert!(
+        offer.error.unwrap_or_default().contains("端口"),
+        "host port-forward denial must mention port forwarding"
+    );
+    h.wait_for_audit("bulk_port_forward", false, "端口").await;
+
+    // 4. FilePush/FilePull remain blocked when allow_file_transfer=false, without side effects.
+    h.caps.write().unwrap().allow_port_forward = true;
+    for (purpose, action, target) in [
+        (
+            BulkChannelPurpose::FilePush {
+                remote_path: denied_push.to_string_lossy().to_string(),
+                size_bytes: 4,
+                overwrite: false,
+                hash_alg: FileHashAlg::Blake3,
+            },
+            "bulk_file_push",
+            "denied-bulk-push.bin",
+        ),
+        (
+            BulkChannelPurpose::FilePull {
+                remote_path: src_file.to_string_lossy().to_string(),
+                preferred_hash: FileHashAlg::Blake3,
+            },
+            "bulk_file_pull",
+            "src.bin",
+        ),
+    ] {
+        let offer = bulk_negotiate(&h.client_conn, purpose).await.unwrap();
+        assert!(
+            !offer.ok,
+            "{action} must be denied when file transfer is off"
+        );
+        let err = offer.error.unwrap_or_default();
+        assert!(
+            err.contains("文件传输"),
+            "unexpected {action} denial: {err}"
+        );
+        h.wait_for_audit(action, false, target).await;
+    }
+    assert!(!denied_push.exists());
+    assert_no_part_files(root);
+    drop(target_listener);
     h.shutdown().await;
 }
 
