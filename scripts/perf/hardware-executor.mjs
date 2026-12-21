@@ -8,6 +8,7 @@ import {
   REPO_ROOT,
   evaluateReleaseGate,
   metric,
+  missingBinaryStatus,
   sanitizeArtifactPath,
   summarizeSamples,
 } from "./lib.mjs";
@@ -701,7 +702,7 @@ export async function runHardwareProfile({
 
   if (!prereq.ready) {
     const reasons = prereq.blockers.map((blocker) => blocker.detail);
-    baseResult.status = prereq.viewerMissing ? "unavailable" : "blocked";
+    baseResult.status = prereq.viewerMissing ? missingBinaryStatus(profile) : "blocked";
     baseResult.status_reason = reasons.join("; ");
     baseResult.checks.release_gate_reasons = reasons;
     baseResult.measurements = {

@@ -25,6 +25,7 @@ import {
   loadProfiles,
   loadSchema,
   metric,
+  missingBinaryStatus,
   normalizeCodec,
   normalizeNetwork,
   safeJson,
@@ -306,7 +307,8 @@ async function runSmoke({ profileName, profile, args, baseResult, artifactsDir }
   if (blockedReason) {
     writeFileSync(hostLogPath, "", "utf8");
     writeFileSync(probeLogPath, "", "utf8");
-    baseResult.status = !viewerInfo.exists || !hostInfo.exists ? "unavailable" : "blocked";
+    baseResult.status =
+      !viewerInfo.exists || !hostInfo.exists ? missingBinaryStatus(profile) : "blocked";
     baseResult.status_reason = blockedReason;
     baseResult.checks.release_gate_reasons = [blockedReason];
     baseResult.timestamp.monotonic_start_ns = Math.round(wallStart * 1_000_000);
