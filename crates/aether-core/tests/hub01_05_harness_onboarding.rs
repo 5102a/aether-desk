@@ -87,6 +87,15 @@ fn exec_count(path: &Path) -> usize {
     log_lines(path).len()
 }
 
+/// Expected on-disk path for a fake CLI script: `.cmd` on Windows, extensionless on Unix.
+fn cli_path(dir: &Path, base: &str) -> PathBuf {
+    if cfg!(windows) {
+        dir.join(format!("{base}.cmd"))
+    } else {
+        dir.join(base)
+    }
+}
+
 /// Create a fake CLI harness that logs every invocation argv into `invoked.log` and prints a
 /// deterministic version string. Only ever expected to be invoked with `--version`.
 fn write_fake_version_cli(dir: &Path, base: &str, version: &str) -> PathBuf {
@@ -483,7 +492,7 @@ fn hub01_discovery_multi_path_status_uninstall_readonly() {
     assert_eq!(codex.candidate_paths.len(), 2, "multi-path candidates");
     assert_eq!(
         codex.resolved_path.as_deref(),
-        Some(d_codex_a.join("codex.cmd").to_string_lossy().as_ref())
+        Some(cli_path(&d_codex_a, "codex").to_string_lossy().as_ref())
     );
 
     // Claude Code: file login marker.
@@ -549,11 +558,7 @@ fn hub01_discovery_multi_path_status_uninstall_readonly() {
     );
 
     // Uninstall handling: removing a binary flips the status to NotInstalled.
-    let agy_bin = if cfg!(windows) {
-        d_agy.join("agy.cmd")
-    } else {
-        d_agy.join("agy")
-    };
+    let agy_bin = cli_path(&d_agy, "agy");
     std::fs::remove_file(&agy_bin).unwrap();
     let agy_after = discover_harness(HarnessKind::Antigravity, &opts);
     assert_eq!(agy_after.status, HarnessProbeStatus::NotInstalled);
@@ -561,18 +566,14 @@ fn hub01_discovery_multi_path_status_uninstall_readonly() {
     assert!(agy_after.candidate_paths.is_empty());
 
     // Multi-path fallback: removing the first Codex candidate resolves the second.
-    let codex_a_bin = if cfg!(windows) {
-        d_codex_a.join("codex.cmd")
-    } else {
-        d_codex_a.join("codex")
-    };
+    let codex_a_bin = cli_path(&d_codex_a, "codex");
     std::fs::remove_file(&codex_a_bin).unwrap();
     let codex_after = discover_harness(HarnessKind::Codex, &opts);
     assert_eq!(codex_after.status, HarnessProbeStatus::Available);
     assert_eq!(codex_after.candidate_paths.len(), 1);
     assert_eq!(
         codex_after.resolved_path.as_deref(),
-        Some(d_codex_b.join("codex.cmd").to_string_lossy().as_ref())
+        Some(cli_path(&d_codex_b, "codex").to_string_lossy().as_ref())
     );
 }
 
@@ -658,7 +659,7 @@ fn hub01_probe_failures_fallback_and_child_env_isolation() {
     assert_eq!(fallback.version.as_deref(), Some("fake-codex 9.9.9"));
     assert_eq!(
         fallback.resolved_path.as_deref(),
-        Some(d_second.join("codex.cmd").to_string_lossy().as_ref())
+        Some(cli_path(&d_second, "codex").to_string_lossy().as_ref())
     );
     assert_eq!(
         fallback.probed_commands.len(),
