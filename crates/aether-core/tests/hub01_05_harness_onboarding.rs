@@ -87,6 +87,10 @@ fn exec_count(path: &Path) -> usize {
     log_lines(path).len()
 }
 
+/// POSIX-sh snippet that resolves the script directory into `$d` without external commands.
+/// Harness probes run with an isolated PATH that may contain only the fake CLI directories.
+const SHELL_SCRIPT_DIR: &str = "d=${0%/*}; if [ \"$d\" = \"$0\" ]; then d=.; fi";
+
 /// Expected on-disk path for a fake CLI script: `.cmd` on Windows, extensionless on Unix.
 fn cli_path(dir: &Path, base: &str) -> PathBuf {
     if cfg!(windows) {
@@ -109,7 +113,7 @@ fn write_fake_version_cli(dir: &Path, base: &str, version: &str) -> PathBuf {
     } else {
         let p = dir.join(base);
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/invoked.log\"\necho \"fake-{base} {version}\"\n"
+            "#!/bin/sh\n{SHELL_SCRIPT_DIR}\necho \"$@\" >> \"$d/invoked.log\"\necho \"fake-{base} {version}\"\n"
         );
         std::fs::write(&p, script).unwrap();
         #[cfg(unix)]
@@ -145,7 +149,7 @@ fn write_fake_env_version_cli(dir: &Path, base: &str, version: &str) -> PathBuf 
         "@echo off\r\n>>\"%~dp0invoked.log\" echo %*\r\n>>\"%~dp0env.log\" echo HOME=%HOME%\r\n>>\"%~dp0env.log\" echo USERPROFILE=%USERPROFILE%\r\n>>\"%~dp0env.log\" echo APPDATA=%APPDATA%\r\n>>\"%~dp0env.log\" echo LOCALAPPDATA=%LOCALAPPDATA%\r\n>>\"%~dp0env.log\" echo XDG_CONFIG_HOME=%XDG_CONFIG_HOME%\r\n>>\"%~dp0env.log\" echo XDG_DATA_HOME=%XDG_DATA_HOME%\r\n>>\"%~dp0env.log\" echo TEMP=%TEMP%\r\n>>\"%~dp0env.log\" echo LEAK=%AETHER_PROBE_LEAK_SENTINEL%\r\necho fake-{base} {version}\r\n"
     );
     let unix = format!(
-        "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/invoked.log\"\n{{\necho \"HOME=$HOME\"\necho \"USERPROFILE=$USERPROFILE\"\necho \"APPDATA=$APPDATA\"\necho \"LOCALAPPDATA=$LOCALAPPDATA\"\necho \"XDG_CONFIG_HOME=$XDG_CONFIG_HOME\"\necho \"XDG_DATA_HOME=$XDG_DATA_HOME\"\necho \"TEMP=$TEMP\"\necho \"LEAK=$AETHER_PROBE_LEAK_SENTINEL\"\n}} >> \"$(dirname \"$0\")/env.log\"\necho \"fake-{base} {version}\"\n"
+        "#!/bin/sh\n{SHELL_SCRIPT_DIR}\necho \"$@\" >> \"$d/invoked.log\"\n{{\necho \"HOME=$HOME\"\necho \"USERPROFILE=$USERPROFILE\"\necho \"APPDATA=$APPDATA\"\necho \"LOCALAPPDATA=$LOCALAPPDATA\"\necho \"XDG_CONFIG_HOME=$XDG_CONFIG_HOME\"\necho \"XDG_DATA_HOME=$XDG_DATA_HOME\"\necho \"TEMP=$TEMP\"\necho \"LEAK=$AETHER_PROBE_LEAK_SENTINEL\"\n}} >> \"$d/env.log\"\necho \"fake-{base} {version}\"\n"
     );
     write_exec_script(dir, base, &win, &unix)
 }
@@ -179,7 +183,7 @@ fn write_fake_slow_exec_cli(scripts_dir: &Path, id: &str) -> (LocalAgentConfig, 
         "@echo off\r\n>>\"%~dp0{id}.log\" echo %*\r\nping -n 2 127.0.0.1 >nul\r\necho ECHO:%~1\r\n"
     );
     let unix = format!(
-        "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/{id}.log\"\nsleep 1\necho \"ECHO:$1\"\n"
+        "#!/bin/sh\n{SHELL_SCRIPT_DIR}\necho \"$@\" >> \"$d/{id}.log\"\nsleep 1\necho \"ECHO:$1\"\n"
     );
     let script_path = write_exec_script(scripts_dir, id, &win, &unix);
     let cfg = LocalAgentConfig {
@@ -229,8 +233,9 @@ fn write_fake_exec_cli(scripts_dir: &Path, id: &str) -> (LocalAgentConfig, PathB
         p
     } else {
         let p = scripts_dir.join(id);
-        let script =
-            format!("#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/{id}.log\"\necho \"ECHO:$1\"\n");
+        let script = format!(
+            "#!/bin/sh\n{SHELL_SCRIPT_DIR}\necho \"$@\" >> \"$d/{id}.log\"\necho \"ECHO:$1\"\n"
+        );
         std::fs::write(&p, script).unwrap();
         #[cfg(unix)]
         {
@@ -614,11 +619,14 @@ fn hub01_probe_failures_fallback_and_child_env_isolation() {
     );
 
     let d_timeout = env.dir("bin/timeout");
+    let timeout_unix = format!(
+        "#!/bin/sh\n{SHELL_SCRIPT_DIR}\nwhile [ ! -f \"$d/stop\" ]; do :; done\necho done\n"
+    );
     write_exec_script(
         &d_timeout,
         "codex",
         "@echo off\r\n:loop\r\nif exist \"%~dp0stop\" goto done\r\ngoto loop\r\n:done\r\necho done\r\n",
-        "#!/bin/sh\nwhile [ ! -f \"$(dirname \"$0\")/stop\" ]; do :; done\necho done\n",
+        &timeout_unix,
     );
     let mut timeout_opts =
         DiscoveryOptions::isolated(&home).with_env("PATH", d_timeout.to_string_lossy().to_string());
@@ -640,11 +648,14 @@ fn hub01_probe_failures_fallback_and_child_env_isolation() {
 
     let d_first = env.dir("bin/first");
     let d_second = env.dir("bin/second");
+    let first_unix = format!(
+        "#!/bin/sh\n{SHELL_SCRIPT_DIR}\necho \"$@\" >> \"$d/invoked.log\"\necho first-broken >&2\nexit 3\n"
+    );
     write_exec_script(
         &d_first,
         "codex",
         "@echo off\r\n>>\"%~dp0invoked.log\" echo %*\r\necho first-broken 1>&2\r\nexit /b 3\r\n",
-        "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/invoked.log\"\necho first-broken >&2\nexit 3\n",
+        &first_unix,
     );
     write_fake_version_cli(&d_second, "codex", "9.9.9");
     let path_var = std::env::join_paths([&d_first, &d_second])
