@@ -41,7 +41,7 @@
 | --- | --- | --- |
 | 两个 Viewer 并发桌面会话握手与身份隔离 | `host_perform_handshake` / `viewer_perform_handshake`（`crates/aether-core/src/session.rs`）；`TunnelHostContext` per-peer 权限映射（`tunnel.rs:156`） | `crates/aether-core/tests/desk02_04_terminal_files_mux.rs:1653`：`viewer-alpha` / `viewer-beta` 并发握手、独立 `host_id` / features / 名称 |
 | 合成视频帧不串会话 | `DualTrackVideoSender`（`RelayCancellableStream`，`aether-transport/src/iroh_backend.rs:2081`） | 同测试：两会话并发 keyframe + 非 keyframe（101/102 与 201/202），各自只收到自己的帧；B 的 301/302 不泄漏给 A |
-| 控制消息 ack 携带本会话标签与完整 peer id | 测试侧合成 host（`run_synthetic_desktop_host`，测试文件 `:1428`）响应 `Heartbeat` 为 `HostNotice` | 同测试：`ack:viewer-alpha:<peer_id>:1111`、`ack:viewer-beta:<peer_id>:2222`，并核对 host 侧事件按标签归属 |
+| 控制消息 ack 携带本会话标签与完整 peer id | 测试侧合成 host（`run_synthetic_desktop_host`，测试文件 `:1434`）响应 `Heartbeat` 为 `HostNotice` | 同测试：`ack:viewer-alpha:<peer_id>:1111`、`ack:viewer-beta:<peer_id>:2222`，并核对 host 侧事件按标签归属 |
 | 假可靠输入 / 指针 datagram / ping probe 不串会话 | 测试侧 `open_reliable_input_stream`、`send_pointer_move`、`send_ping_probe` 与 host 接收循环 | 同测试：A/B 各自 Key `0x04` / `0x05`、pointer 坐标、ping probe id 777/888 与 reply 一一对应 |
 | 同一 Host 上桌面会话与 Tunnel 并发、权限独立 | `dispatch_host_stream`（`tunnel.rs:225`）；同一 host endpoint 同时接受 desktop 与 tunnel | 同测试：A tunnel 文件被拒但 Exec 成功（仅 `file_transfer=false`）；B raw/legacy 文件双向成功；未知 tag `0x1E` 只关闭单流后 B 仍可 Exec |
 | 跨层并发与断连隔离 | 同测试 `tokio::join!` 并发帧 + 控制 + tunnel raw push | 同测试：B 并发突发成功；A 断开后 B 的帧/控制/tunnel 仍正常，A 收不到 B 的后续帧，审计逐 peer 核对 |
