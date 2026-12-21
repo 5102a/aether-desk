@@ -48,6 +48,9 @@ ORCA_NON_TERMINAL_STATES = frozenset(
 HUMAN_WAIT_TOKENS = frozenset({"yes", "true", "waiting", "human", "prompt", "awaiting_human"})
 MAX_CONSECUTIVE_POLL_ERRORS = 3
 HUMAN_WAIT_POLLS_BEFORE_FENCE = 3
+DEFAULT_POLL_SECONDS = 1.0
+CLEANUP_RETRY_INITIAL_SECONDS = 0.25
+CLEANUP_RETRY_MAX_SECONDS = 1.0
 
 
 def _git_branch_exists(
@@ -118,7 +121,7 @@ class OrcaClient:
         model: str,
         effort: str,
         agent: str = "codex",
-        poll_seconds: float = 2.0,
+        poll_seconds: float = DEFAULT_POLL_SECONDS,
         orca_binary: str | None = None,
         cli_timeout: int = 300,
     ) -> None:
@@ -322,7 +325,11 @@ class OrcaClient:
                             )
                         except (OSError, subprocess.TimeoutExpired):
                             pass
-                        time.sleep(1.0)
+                        delay = min(
+                            CLEANUP_RETRY_MAX_SECONDS,
+                            CLEANUP_RETRY_INITIAL_SECONDS * (2**attempt),
+                        )
+                        time.sleep(delay)
                 if not deleted:
                     detail = f": {last_error}" if last_error else ""
                     issues.append(
@@ -387,6 +394,7 @@ class OrcaClient:
         consecutive_errors = 0
         human_wait_polls = 0
         while True:
+            cycle_started = time.monotonic()
             snapshot: dict[str, Any] | None = None
             try:
                 snapshot = self.worker_snapshot(dispatch_id)
@@ -414,7 +422,11 @@ class OrcaClient:
                     return self._fence(dispatch_id, started, reason="human_wait")
             if time.monotonic() - started >= timeout_seconds:
                 return self._fence(dispatch_id, started, reason="timeout")
-            time.sleep(self._poll_seconds)
+            # Keep the effective poll period close to ``poll_seconds`` instead of
+            # adding the snapshot CLI latency on top of the sleep interval.
+            remaining = self._poll_seconds - (time.monotonic() - cycle_started)
+            if remaining > 0:
+                time.sleep(remaining)
 
     def _fence(self, dispatch_id: str, started: float, *, reason: str) -> dict[str, Any]:
         self.stop_worker(dispatch_id)
