@@ -1660,11 +1660,18 @@ mod tests {
         let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(client_key))
             .await
             .unwrap();
+        let mut acl = crate::peer_acl::PeerAcl::default();
+        acl.insert(
+            &client_ep.endpoint_id().to_string().to_ascii_lowercase(),
+            crate::protocol::tunnel::PeerPermissions::default(),
+            None,
+        );
         let ctx = TunnelHostContext::new(
             "mux-bg-host",
             Arc::new(RwLock::new(TunnelCapabilities::default())),
             None,
-        );
+        )
+        .with_peer_acl(Arc::new(RwLock::new(acl)));
         let host_bg = host_ep.clone();
         tokio::spawn(async move {
             while let Ok(conn) = host_bg.accept_authorized().await {

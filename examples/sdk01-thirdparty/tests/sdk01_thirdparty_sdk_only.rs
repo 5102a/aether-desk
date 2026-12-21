@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aether_core::agent_hub::AgentHubService;
 use aether_core::app_config::{DeskAppConfig, LocalAgentAdapter, LocalAgentConfig};
 use aether_core::audit::{read_recent_audit_entries, AuditLogger, PairInvite};
+use aether_core::peer_acl::PeerAcl;
 use aether_core::protocol::approval::{
     ApprovalDecisionPayload, ApprovalMode, ApprovalState, ApprovalStatusEvent, ConfirmationChannel,
 };
@@ -280,14 +281,15 @@ async fn sdk01_thirdparty_sample_roundtrip_with_loopback_peer() {
     );
     host_hub.set_shared_endpoint(Some(host_ep.clone()));
 
-    let mut peer_permissions = HashMap::new();
-    peer_permissions.insert(
-        client_id.to_ascii_lowercase(),
+    let mut peer_acl = PeerAcl::default();
+    peer_acl.insert(
+        &client_id.to_ascii_lowercase(),
         PeerPermissions {
             file_transfer: true,
             agent_hub: true,
             ..Default::default()
         },
+        None,
     );
     let (audit_tx, mut audit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let tunnel_audit_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -305,7 +307,7 @@ async fn sdk01_thirdparty_sample_roundtrip_with_loopback_peer() {
         Some(audit_tx),
     )
     .with_audit_logger(audit_logger.clone())
-    .with_peer_permissions(Arc::new(RwLock::new(peer_permissions)))
+    .with_peer_acl(Arc::new(RwLock::new(peer_acl)))
     .with_agent_hub(Arc::clone(&host_hub));
     let host_accept_ep = host_ep.clone();
     let host_task = tokio::spawn(async move {

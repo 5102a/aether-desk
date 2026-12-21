@@ -12,7 +12,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_core::mux::{mux_lock_path, mux_tasks_path};
-use aether_core::protocol::tunnel::TunnelCapabilities;
+use aether_core::peer_acl::PeerAcl;
+use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_core::transport::iroh_backend::AetherEndpoint;
 use aether_core::transport::session::TransportConfig;
 use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
@@ -287,11 +288,18 @@ async fn sdk03_background_push_exits_cross_entry_query_dedupes_and_survives_stop
         .expect("host loopback socket addr")
         .to_string();
 
+    let mut peer_acl = PeerAcl::default();
+    peer_acl.insert(
+        &client_id.to_ascii_lowercase(),
+        PeerPermissions::default(),
+        None,
+    );
     let host_ctx = TunnelHostContext::new(
         "SDK03-Loopback-Host",
         Arc::new(RwLock::new(TunnelCapabilities::default())),
         None,
-    );
+    )
+    .with_peer_acl(Arc::new(RwLock::new(peer_acl)));
     let host_ep_accept = host_ep.clone();
     let host_task = tokio::spawn(async move {
         while let Ok(conn) = host_ep_accept.accept_authorized().await {
