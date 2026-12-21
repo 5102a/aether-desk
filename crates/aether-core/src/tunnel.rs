@@ -234,6 +234,7 @@ async fn dispatch_host_stream(
         .await
         .map_err(|e| CoreError::Tunnel(format!("failed reading tunnel stream tag: {e}")))?;
 
+    let peer_full = conn.remote_id().to_string();
     let kind = match TunnelStreamKind::try_from(tag[0]) {
         Ok(k) => k,
         Err(err) => {
@@ -257,15 +258,21 @@ async fn dispatch_host_stream(
         TunnelStreamKind::ReverseForwardAccept => Err(CoreError::Tunnel(
             "unexpected client-initiated ReverseForwardAccept".into(),
         )),
-        TunnelStreamKind::Exec => handle_host_exec(send, recv, &ctx, peer_short).await,
-        TunnelStreamKind::PtyShell => handle_host_pty(send, recv, &ctx, peer_short).await,
-        TunnelStreamKind::FilePush => handle_host_file_push(send, recv, &ctx, peer_short).await,
-        TunnelStreamKind::FilePull => handle_host_file_pull(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::Exec => handle_host_exec(send, recv, &ctx, peer_short, &peer_full).await,
+        TunnelStreamKind::PtyShell => {
+            handle_host_pty(send, recv, &ctx, peer_short, &peer_full).await
+        }
+        TunnelStreamKind::FilePush => {
+            handle_host_file_push(send, recv, &ctx, peer_short, &peer_full).await
+        }
+        TunnelStreamKind::FilePull => {
+            handle_host_file_pull(send, recv, &ctx, peer_short, &peer_full).await
+        }
         TunnelStreamKind::FilePushRaw => {
-            handle_host_file_push_raw(send, recv, &ctx, peer_short).await
+            handle_host_file_push_raw(send, recv, &ctx, peer_short, &peer_full).await
         }
         TunnelStreamKind::FilePullRaw => {
-            handle_host_file_pull_raw(send, recv, &ctx, peer_short).await
+            handle_host_file_pull_raw(send, recv, &ctx, peer_short, &peer_full).await
         }
         TunnelStreamKind::BulkChannelNegotiate => {
             handle_host_bulk_negotiate(conn, send, recv, &ctx, peer_short).await
@@ -1607,18 +1614,24 @@ async fn handle_host_exec(
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
     peer_short: &str,
+    peer_full: &str,
 ) -> Result<(), CoreError> {
     let req: ExecRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
         .ok_or_else(|| CoreError::Tunnel("EOF before ExecRequest".into()))?;
 
+    let summary = if req.args.is_empty() {
+        req.command.clone()
+    } else {
+        format!("{} {}", req.command, req.args.join(" "))
+    };
     let caps = ctx.current_capabilities();
     if !caps.allow_remote_terminal {
         write_framed_message(
             &mut send,
             &ExecEvent::Exit {
                 code: -1,
-                error: Some("被控端未开启「允许远程终端与命令执行」权限".into()),
+                error: Some(reason.into()),
             },
         )
         .await?;
@@ -1626,11 +1639,6 @@ async fn handle_host_exec(
         return Ok(());
     }
 
-    let summary = if req.args.is_empty() {
-        req.command.clone()
-    } else {
-        format!("{} {}", req.command, req.args.join(" "))
-    };
     ctx.log_audit(format!("远端命令 [{peer_short}]: {summary}"));
 
     let mut cmd = build_exec_command(&req);
@@ -1647,6 +1655,12 @@ async fn handle_host_exec(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            ctx.record_structured_audit(
+                peer_full,
+                "remote_exec",
+                format!("{summary}: spawn failed: {e}"),
+                false,
+            );
             write_framed_message(
                 &mut send,
                 &ExecEvent::Exit {
@@ -1659,6 +1673,7 @@ async fn handle_host_exec(
             return Ok(());
         }
     };
+    ctx.record_structured_audit(peer_full, "remote_exec", &summary, true);
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<ExecEvent>(64);
 
@@ -1791,6 +1806,7 @@ async fn handle_host_pty(
     _recv: RecvStream,
     _ctx: &TunnelHostContext,
     _peer_short: &str,
+    _peer_full: &str,
 ) -> Result<(), CoreError> {
     write_framed_message(
         &mut send,
@@ -1810,18 +1826,24 @@ async fn handle_host_pty(
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
     peer_short: &str,
+    peer_full: &str,
 ) -> Result<(), CoreError> {
     let req: PtyOpenRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
         .ok_or_else(|| CoreError::Tunnel("EOF before PtyOpenRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_remote_terminal {
-        write_framed_message(
-            &mut send,
-            &TunnelStatusResponse::err("被控端未开启「允许远程终端与命令执行」权限"),
-        )
-        .await?;
+    let peer_perms = ctx.peer_permissions_for(peer_full);
+    let denied = if !caps.allow_remote_terminal {
+        Some("被控端未开启「允许远程终端与命令执行」权限")
+    } else if !peer_perms.remote_terminal {
+        Some("权限不足：当前授权设备未开启「允许远程终端与命令执行」权限")
+    } else {
+        None
+    };
+    if let Some(reason) = denied {
+        ctx.record_structured_audit(peer_full, "pty_open", reason, false);
+        write_framed_message(&mut send, &TunnelStatusResponse::err(reason)).await?;
         let _ = send.finish();
         return Ok(());
     }
@@ -1895,6 +1917,12 @@ async fn handle_host_pty(
         "交互式 PTY 终端已启动 [{peer_short}] ({}x{})",
         pty_size.cols, pty_size.rows
     ));
+    ctx.record_structured_audit(
+        peer_full,
+        "pty_open",
+        format!("{}x{}", pty_size.cols, pty_size.rows),
+        true,
+    );
 
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(64);
@@ -2070,32 +2098,42 @@ async fn handle_host_file_push(
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
     peer_short: &str,
+    peer_full: &str,
 ) -> Result<(), CoreError> {
     let req: FilePushRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
         .ok_or_else(|| CoreError::Tunnel("EOF before FilePushRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_file_transfer {
-        write_framed_message(
-            &mut send,
-            &TunnelStatusResponse::err("被控端未开启「允许双向文件传输」权限"),
-        )
-        .await?;
+    let peer_perms = ctx.peer_permissions_for(peer_full);
+    let denied = if !caps.allow_file_transfer {
+        Some("被控端未开启「允许双向文件传输」权限")
+    } else if !peer_perms.file_transfer {
+        Some("权限不足：当前授权设备未开启「允许双向文件传输」权限")
+    } else {
+        None
+    };
+    if let Some(reason) = denied {
+        ctx.record_structured_audit(
+            peer_full,
+            "file_push",
+            format!("{}: {reason}", req.remote_path),
+            false,
+        );
+        write_framed_message(&mut send, &TunnelStatusResponse::err(reason)).await?;
         let _ = send.finish();
         return Ok(());
     }
 
     let dest_path = expand_tilde(req.remote_path.trim());
-    if dest_path.exists() && !req.overwrite {
-        write_framed_message(
-            &mut send,
-            &TunnelStatusResponse::err(format!(
-                "目标文件已存在且未允许覆盖：{}",
-                dest_path.display()
-            )),
-        )
-        .await?;
+    if let Some(reason) = check_push_destination(&dest_path, req.overwrite) {
+        ctx.record_structured_audit(
+            peer_full,
+            "file_push",
+            format!("{}: {reason}", req.remote_path),
+            false,
+        );
+        write_framed_message(&mut send, &TunnelStatusResponse::err(reason)).await?;
         let _ = send.finish();
         return Ok(());
     }
@@ -2167,6 +2205,16 @@ async fn handle_host_file_push(
                     dest_path.display(),
                     &actual_hex[..12]
                 ));
+                ctx.record_structured_audit(
+                    peer_full,
+                    "file_push",
+                    format!(
+                        "{} ({received_bytes} bytes, sha256={})",
+                        dest_path.display(),
+                        &actual_hex[..12]
+                    ),
+                    true,
+                );
                 break TunnelStatusResponse::ok();
             }
             Some(FileStreamFrame::Abort { error }) => {
@@ -2190,19 +2238,34 @@ async fn handle_host_file_pull(
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
     peer_short: &str,
+    peer_full: &str,
 ) -> Result<(), CoreError> {
     let req: FilePullRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
         .ok_or_else(|| CoreError::Tunnel("EOF before FilePullRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_file_transfer {
+    let peer_perms = ctx.peer_permissions_for(peer_full);
+    let denied = if !caps.allow_file_transfer {
+        Some("被控端未开启「允许双向文件传输」权限")
+    } else if !peer_perms.file_transfer {
+        Some("权限不足：当前授权设备未开启「允许双向文件传输」权限")
+    } else {
+        None
+    };
+    if let Some(reason) = denied {
+        ctx.record_structured_audit(
+            peer_full,
+            "file_pull",
+            format!("{}: {reason}", req.remote_path),
+            false,
+        );
         write_framed_message(
             &mut send,
             &FilePullHeader {
                 ok: false,
                 size_bytes: 0,
-                error: Some("被控端未开启「允许双向文件传输」权限".into()),
+                error: Some(reason.into()),
             },
         )
         .await?;
@@ -2211,6 +2274,41 @@ async fn handle_host_file_pull(
     }
 
     let src_path = expand_tilde(req.remote_path.trim());
+    let meta = match tokio::fs::metadata(&src_path).await {
+        Ok(m) => m,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &FilePullHeader {
+                    ok: false,
+                    size_bytes: 0,
+                    error: Some(format!("打开远端文件 {} 失败: {e}", src_path.display())),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    if !meta.is_file() {
+        ctx.record_structured_audit(
+            peer_full,
+            "file_pull",
+            format!("{}: 路径不是普通文件", req.remote_path),
+            false,
+        );
+        write_framed_message(
+            &mut send,
+            &FilePullHeader {
+                ok: false,
+                size_bytes: 0,
+                error: Some(format!("路径不是普通文件：{}", src_path.display())),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
     let mut file = match tokio::fs::File::open(&src_path).await {
         Ok(f) => f,
         Err(e) => {
@@ -2227,20 +2325,6 @@ async fn handle_host_file_pull(
             return Ok(());
         }
     };
-    let meta = file.metadata().await?;
-    if !meta.is_file() {
-        write_framed_message(
-            &mut send,
-            &FilePullHeader {
-                ok: false,
-                size_bytes: 0,
-                error: Some(format!("路径不是普通文件：{}", src_path.display())),
-            },
-        )
-        .await?;
-        let _ = send.finish();
-        return Ok(());
-    }
 
     let size_bytes = meta.len();
     write_framed_message(
@@ -2290,6 +2374,16 @@ async fn handle_host_file_pull(
         src_path.display(),
         &sha256_hex[..12]
     ));
+    ctx.record_structured_audit(
+        peer_full,
+        "file_pull",
+        format!(
+            "{} ({size_bytes} bytes, sha256={})",
+            src_path.display(),
+            &sha256_hex[..12]
+        ),
+        true,
+    );
     Ok(())
 }
 
@@ -2508,32 +2602,42 @@ async fn handle_host_file_push_raw(
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
     peer_short: &str,
+    peer_full: &str,
 ) -> Result<(), CoreError> {
     let req: FileRawPushRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
         .ok_or_else(|| CoreError::Tunnel("EOF before FileRawPushRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_file_transfer {
-        write_framed_message(
-            &mut send,
-            &TunnelStatusResponse::err("被控端未开启「允许双向文件传输」权限"),
-        )
-        .await?;
+    let peer_perms = ctx.peer_permissions_for(peer_full);
+    let denied = if !caps.allow_file_transfer {
+        Some("被控端未开启「允许双向文件传输」权限")
+    } else if !peer_perms.file_transfer {
+        Some("权限不足：当前授权设备未开启「允许双向文件传输」权限")
+    } else {
+        None
+    };
+    if let Some(reason) = denied {
+        ctx.record_structured_audit(
+            peer_full,
+            "file_push_raw",
+            format!("{}: {reason}", req.remote_path),
+            false,
+        );
+        write_framed_message(&mut send, &TunnelStatusResponse::err(reason)).await?;
         let _ = send.finish();
         return Ok(());
     }
 
     let dest_path = expand_tilde(req.remote_path.trim());
-    if dest_path.exists() && !req.overwrite {
-        write_framed_message(
-            &mut send,
-            &TunnelStatusResponse::err(format!(
-                "目标文件已存在且未允许覆盖：{}",
-                dest_path.display()
-            )),
-        )
-        .await?;
+    if let Some(reason) = check_push_destination(&dest_path, req.overwrite) {
+        ctx.record_structured_audit(
+            peer_full,
+            "file_push_raw",
+            format!("{}: {reason}", req.remote_path),
+            false,
+        );
+        write_framed_message(&mut send, &TunnelStatusResponse::err(reason)).await?;
         let _ = send.finish();
         return Ok(());
     }
@@ -2586,6 +2690,18 @@ async fn handle_host_file_push_raw(
                             req.hash_alg,
                             &digest_hex[..12]
                         ));
+                        ctx.record_structured_audit(
+                            peer_full,
+                            "file_push_raw",
+                            format!(
+                                "{} ({} bytes, {:?}={})",
+                                dest_path.display(),
+                                req.size_bytes,
+                                req.hash_alg,
+                                &digest_hex[..12]
+                            ),
+                            true,
+                        );
                         TunnelStatusResponse::ok()
                     }
                     Err(e) => {
@@ -2610,20 +2726,35 @@ async fn handle_host_file_pull_raw(
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
     peer_short: &str,
+    peer_full: &str,
 ) -> Result<(), CoreError> {
     let req: FileRawPullRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
         .ok_or_else(|| CoreError::Tunnel("EOF before FileRawPullRequest".into()))?;
 
     let caps = ctx.current_capabilities();
-    if !caps.allow_file_transfer {
+    let peer_perms = ctx.peer_permissions_for(peer_full);
+    let denied = if !caps.allow_file_transfer {
+        Some("被控端未开启「允许双向文件传输」权限")
+    } else if !peer_perms.file_transfer {
+        Some("权限不足：当前授权设备未开启「允许双向文件传输」权限")
+    } else {
+        None
+    };
+    if let Some(reason) = denied {
+        ctx.record_structured_audit(
+            peer_full,
+            "file_pull_raw",
+            format!("{}: {reason}", req.remote_path),
+            false,
+        );
         write_framed_message(
             &mut send,
             &FileRawPullHeader {
                 ok: false,
                 size_bytes: 0,
                 hash_alg: req.preferred_hash,
-                error: Some("被控端未开启「允许双向文件传输」权限".into()),
+                error: Some(reason.into()),
             },
         )
         .await?;
@@ -2632,6 +2763,43 @@ async fn handle_host_file_pull_raw(
     }
 
     let src_path = expand_tilde(req.remote_path.trim());
+    let meta = match std::fs::metadata(&src_path) {
+        Ok(m) => m,
+        Err(e) => {
+            write_framed_message(
+                &mut send,
+                &FileRawPullHeader {
+                    ok: false,
+                    size_bytes: 0,
+                    hash_alg: req.preferred_hash,
+                    error: Some(format!("打开远端文件 {} 失败: {e}", src_path.display())),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+    if !meta.is_file() {
+        ctx.record_structured_audit(
+            peer_full,
+            "file_pull_raw",
+            format!("{}: 路径不是普通文件", req.remote_path),
+            false,
+        );
+        write_framed_message(
+            &mut send,
+            &FileRawPullHeader {
+                ok: false,
+                size_bytes: 0,
+                hash_alg: req.preferred_hash,
+                error: Some(format!("路径不是普通文件：{}", src_path.display())),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        return Ok(());
+    }
     let file = match std::fs::File::open(&src_path) {
         Ok(f) => f,
         Err(e) => {
@@ -2649,21 +2817,6 @@ async fn handle_host_file_pull_raw(
             return Ok(());
         }
     };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        write_framed_message(
-            &mut send,
-            &FileRawPullHeader {
-                ok: false,
-                size_bytes: 0,
-                hash_alg: req.preferred_hash,
-                error: Some(format!("路径不是普通文件：{}", src_path.display())),
-            },
-        )
-        .await?;
-        let _ = send.finish();
-        return Ok(());
-    }
 
     let size_bytes = meta.len();
     write_framed_message(
@@ -2687,6 +2840,17 @@ async fn handle_host_file_pull_raw(
         req.preferred_hash,
         &digest_hex[..12]
     ));
+    ctx.record_structured_audit(
+        peer_full,
+        "file_pull_raw",
+        format!(
+            "{} ({size_bytes} bytes, {:?}={})",
+            src_path.display(),
+            req.preferred_hash,
+            &digest_hex[..12]
+        ),
+        true,
+    );
     Ok(())
 }
 
@@ -2728,6 +2892,28 @@ async fn handle_host_bulk_negotiate(
         .ok_or_else(|| CoreError::Tunnel("EOF before BulkChannelRequest".into()))?;
 
     let caps = ctx.current_capabilities();
+    let peer_full = conn.remote_id().to_string();
+    let peer_perms = ctx.peer_permissions_for(&peer_full);
+    if !caps.allow_file_transfer || !peer_perms.file_transfer {
+        let reason = if !caps.allow_file_transfer {
+            "被控端未开启「允许双向文件传输」权限"
+        } else {
+            "权限不足：当前授权设备未开启「允许双向文件传输」权限"
+        };
+        let (action, target): (&str, &str) = match &req.purpose {
+            BulkChannelPurpose::FilePush { remote_path, .. } => {
+                ("bulk_file_push", remote_path.as_str())
+            }
+            BulkChannelPurpose::FilePull { remote_path, .. } => {
+                ("bulk_file_pull", remote_path.as_str())
+            }
+            BulkChannelPurpose::TcpForward { .. } => ("bulk_file_transfer", ""),
+        };
+        ctx.record_structured_audit(&peer_full, action, format!("{target}: {reason}"), false);
+        write_framed_message(&mut send, &bulk_offer_error(reason)).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
     let hub = match ctx.ensure_bulk_hub().await {
         Ok(h) => h,
         Err(e) => {
@@ -2748,25 +2934,15 @@ async fn handle_host_bulk_negotiate(
             overwrite,
             hash_alg,
         } => {
-            if !caps.allow_file_transfer {
-                write_framed_message(
-                    &mut send,
-                    &bulk_offer_error("被控端未开启「允许双向文件传输」权限"),
-                )
-                .await?;
-                let _ = send.finish();
-                return Ok(());
-            }
             let dest_path = expand_tilde(remote_path.trim());
-            if dest_path.exists() && !overwrite {
-                write_framed_message(
-                    &mut send,
-                    &bulk_offer_error(format!(
-                        "目标文件已存在且未允许覆盖：{}",
-                        dest_path.display()
-                    )),
-                )
-                .await?;
+            if let Some(reason) = check_push_destination(&dest_path, overwrite) {
+                ctx.record_structured_audit(
+                    &peer_full,
+                    "bulk_file_push",
+                    format!("{}: {reason}", remote_path),
+                    false,
+                );
+                write_framed_message(&mut send, &bulk_offer_error(reason)).await?;
                 let _ = send.finish();
                 return Ok(());
             }
@@ -2860,6 +3036,17 @@ async fn handle_host_bulk_negotiate(
                                     hash_alg,
                                     &digest_hex[..12]
                                 ));
+                            ctx.record_structured_audit(
+                                &peer_full,
+                                "bulk_file_push",
+                                format!(
+                                    "{} ({size_bytes} bytes, {:?}={})",
+                                    dest_path.display(),
+                                    hash_alg,
+                                    &digest_hex[..12]
+                                ),
+                                true,
+                            );
                             TunnelStatusResponse::ok()
                         }
                         Err(e) => {
@@ -2882,16 +3069,34 @@ async fn handle_host_bulk_negotiate(
             remote_path,
             preferred_hash,
         } => {
-            if !caps.allow_file_transfer {
+            let src_path = expand_tilde(remote_path.trim());
+            let meta = match std::fs::metadata(&src_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    write_framed_message(
+                        &mut send,
+                        &bulk_offer_error(format!("打开远端文件 {} 失败: {e}", src_path.display())),
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+            };
+            if !meta.is_file() {
+                ctx.record_structured_audit(
+                    &peer_full,
+                    "bulk_file_pull",
+                    format!("{remote_path}: 路径不是普通文件"),
+                    false,
+                );
                 write_framed_message(
                     &mut send,
-                    &bulk_offer_error("被控端未开启「允许双向文件传输」权限"),
+                    &bulk_offer_error(format!("路径不是普通文件：{}", src_path.display())),
                 )
                 .await?;
                 let _ = send.finish();
                 return Ok(());
             }
-            let src_path = expand_tilde(remote_path.trim());
             let file = match std::fs::File::open(&src_path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -2904,16 +3109,6 @@ async fn handle_host_bulk_negotiate(
                     return Ok(());
                 }
             };
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                write_framed_message(
-                    &mut send,
-                    &bulk_offer_error(format!("路径不是普通文件：{}", src_path.display())),
-                )
-                .await?;
-                let _ = send.finish();
-                return Ok(());
-            }
             let size_bytes = meta.len();
 
             let crypto = generate_bulk_crypto()?;
@@ -2965,6 +3160,17 @@ async fn handle_host_bulk_negotiate(
                 preferred_hash,
                 &digest_hex[..12]
             ));
+            ctx.record_structured_audit(
+                &peer_full,
+                "bulk_file_pull",
+                format!(
+                    "{} ({size_bytes} bytes, {:?}={})",
+                    src_path.display(),
+                    preferred_hash,
+                    &digest_hex[..12]
+                ),
+                true,
+            );
             let _ = send.finish();
             Ok(())
         }
@@ -4420,6 +4626,23 @@ impl TunnelClient {
         Ok(sha256_hex)
     }
 
+    /// Pull a remote file after enforcing the local destination conflict policy.
+    ///
+    /// `overwrite == false` refuses to replace an existing local file; directories and
+    /// read-only files are never replaced even when `overwrite == true`.
+    pub async fn pull_file_checked(
+        &self,
+        remote_path: String,
+        local_path: &Path,
+        overwrite: bool,
+        on_progress: impl FnMut(u64, u64),
+    ) -> Result<String, CoreError> {
+        if let Some(reason) = check_pull_destination(local_path, overwrite) {
+            return Err(CoreError::Tunnel(reason));
+        }
+        self.pull_file(remote_path, local_path, on_progress).await
+    }
+
     /// Download `remote_path` from the remote Host to `local_path`.
     ///
     /// Automatically uses the fastest available authenticated transport:
@@ -4432,6 +4655,9 @@ impl TunnelClient {
         local_path: &Path,
         mut on_progress: impl FnMut(u64, u64),
     ) -> Result<String, CoreError> {
+        if let Some(reason) = check_pull_destination(local_path, true) {
+            return Err(CoreError::Tunnel(reason));
+        }
         if self.should_try_bulk_tcp() {
             if let Some(res) = self
                 .try_pull_file_bulk_tcp(&remote_path, local_path, &mut on_progress)
@@ -4499,7 +4725,10 @@ impl TunnelClient {
         if local_path.exists() {
             let _ = tokio::fs::remove_file(local_path).await;
         }
-        tokio::fs::rename(&part_path, local_path).await?;
+        if let Err(e) = tokio::fs::rename(&part_path, local_path).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(e.into());
+        }
         Ok(hex_lower(&digest))
     }
 
@@ -4609,6 +4838,9 @@ impl TunnelClient {
         local_path: &Path,
         mut on_progress: impl FnMut(u64, u64),
     ) -> Result<String, CoreError> {
+        if let Some(reason) = check_pull_destination(local_path, true) {
+            return Err(CoreError::Tunnel(reason));
+        }
         let (mut send, mut recv) = self.open_tagged_stream(TunnelStreamKind::FilePull).await?;
         write_framed_message(&mut send, &FilePullRequest { remote_path }).await?;
         let _ = send.finish();
@@ -4674,7 +4906,10 @@ impl TunnelClient {
         if local_path.exists() {
             let _ = tokio::fs::remove_file(local_path).await;
         }
-        tokio::fs::rename(&part_path, local_path).await?;
+        if let Err(e) = tokio::fs::rename(&part_path, local_path).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(e.into());
+        }
         Ok(actual_sha)
     }
 }
@@ -4682,6 +4917,31 @@ impl TunnelClient {
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// Returns a human-readable conflict reason when a pull target must not be replaced.
+fn check_pull_destination(local_path: &Path, overwrite: bool) -> Option<String> {
+    if local_path.is_dir() {
+        return Some(format!(
+            "本地目标路径是目录，拒绝覆盖：{}",
+            local_path.display()
+        ));
+    }
+    if let Ok(meta) = std::fs::metadata(local_path) {
+        if meta.is_file() && meta.permissions().readonly() {
+            return Some(format!(
+                "本地目标文件为只读，拒绝覆盖：{}",
+                local_path.display()
+            ));
+        }
+        if !overwrite {
+            return Some(format!(
+                "本地目标文件已存在且未允许覆盖：{}",
+                local_path.display()
+            ));
+        }
+    }
+    None
+}
 
 async fn pipe_tcp_and_quic(
     tcp: TcpStream,
