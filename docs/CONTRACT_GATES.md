@@ -20,8 +20,8 @@
 ### 覆盖范围
 
 1. **多端版本一致性**：根 `package.json`、`Cargo.toml`（`[workspace.package]`）、`packages/{contracts,core,tokens,ui-shared}/package.json`、`sdk/js/aether-agent-sdk/package.json`、`sdk/python/aether-client/pyproject.toml`、`sdk/linux/aether-client.pc.in`、`apps/android/app/build.gradle.kts`（`versionName`）及 `apps/android/aether-client-sdk/build.gradle.kts`（`sdkGroup`、`sdkArtifactId`、`sdkVersion`、`compileSdk`、`minSdk`、`jvmTarget`、`abiFilters`）。
-2. **协议常量与线序兼容性**：`crates/aether-protocol/src/{lib,wire,control,tunnel}.rs` 中的 `ALPN_AETHER_V1` / `ALPN_AETHER_V2` / `ALPN_AETHER_TUNNEL_V1`、`PROTOCOL_VERSION_*`、帧上限与魔数、`DatagramKind`、`StreamKind`、`features` 位掩码、`ControlMessage` **声明顺序**（保护 postcard v1 discriminant）与 `wire_kind_id` 映射、以及 `TunnelStreamKind`（`0x01..=0x1A`）。
-3. **HITL T+0 预留位防碰撞**：快照内 `planned_reservations` 区块显式标记 `"status": "planned_not_implemented"`（详见 [HITL_CONTRACT_T0.md](HITL_CONTRACT_T0.md)），**不代表相关功能已实现**；校验器仅确保当前已实现的 `TunnelStreamKind` 不会意外占用 `0x1B` / `0x1C` / `0x1D`。
+2. **协议常量与线序兼容性**：`crates/aether-protocol/src/{lib,wire,control,tunnel}.rs` 中的 `ALPN_AETHER_V1` / `ALPN_AETHER_V2` / `ALPN_AETHER_TUNNEL_V1`、`PROTOCOL_VERSION_*`、帧上限与魔数、`DatagramKind`、`StreamKind`、`features` 位掩码、`ControlMessage` **声明顺序**（保护 postcard v1 discriminant）与 `wire_kind_id` 映射、以及 `TunnelStreamKind`（`0x01..=0x1F`，其中 `0x1E OperationSubmit` / `0x1F OperationQuery` 为新增）。
+3. **HITL T+0 预留位防碰撞**：快照内 `planned_reservations` 区块保留 T+0 预留声明（详见 [HITL_CONTRACT_T0.md](HITL_CONTRACT_T0.md)）；当前源码中 `0x1B`–`0x1D` 已实现 HITL 审批流，校验器仍确保其他 `TunnelStreamKind` 变体不会意外占用 `0x1B` / `0x1C` / `0x1D`。
 4. **Android SDK 公共 API 与零 Compose 红线**：扫描 `apps/android/aether-client-sdk/src/main/java/com/aetherdesk/{sdk,video}/*.kt` 的公开类型、方法（含 arity）与属性，并强制拒绝 `build.gradle.kts` 与源码中的任何 `androidx.compose.*` 依赖或引用。
 5. **Rust UniFFI 与 C99 ABI 符号**：`crates/aether-mobile-ffi/uniffi.toml`、`crates/aether-mobile-ffi/src/{lib,agent_hub_ffi}.rs` 的 `Record` / `Error` / `Object` / `callback_interface` / 顶层函数 / 对象方法，以及 `crates/aether-c-abi/src/lib.rs` 全部 `pub (unsafe )?extern "C" fn` 导出符号。
 

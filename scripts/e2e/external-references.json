@@ -26,9 +26,9 @@
       "id": "m2-contract-gates",
       "owner": "M2",
       "title": "AetherDesk 契约门禁规范（SDK / FFI / C ABI / Design System）",
-      "merged_commit_sha": "4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2",
+      "merged_commit_sha": "ddd91e0d283206bbf58da61c82923ad67b5ce635",
       "path": "docs/CONTRACT_GATES.md",
-      "expected_sha256": "4e53574d012017492401bc846079590d651b3d971c7f7fdef338cb941806d922",
+      "expected_sha256": "3b00015830af2fc6ea91b63943730555940bf8736f3626889ed6d5bbd354ffda",
       "required_fields": [
         "meta_gate.py",
         "contracts/design-system.lock.json",

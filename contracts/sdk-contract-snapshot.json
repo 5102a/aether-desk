@@ -152,7 +152,9 @@
       "AgentArtifactFetch": "0x1A",
       "ApprovalRequest": "0x1B",
       "ApprovalDecision": "0x1C",
-      "ApprovalStatus": "0x1D"
+      "ApprovalStatus": "0x1D",
+      "OperationSubmit": "0x1E",
+      "OperationQuery": "0x1F"
     }
   },
   "android_sdk": {
