@@ -516,17 +516,26 @@ def _hidden_subprocess() -> dict[str, Any]:
 
 def _snapshot_files(root: pathlib.Path) -> dict[str, str]:
     snapshot: dict[str, str] = {}
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(root)
-        parts = set(rel.parts)
-        if parts & IGNORED_SNAPSHOT_DIRS:
-            continue
-        if rel.name in {".DS_Store", "Thumbs.db"}:
-            continue
-        # Normalize CRLF so git checkouts with different EOL settings compare equal.
-        snapshot[rel.as_posix()] = hashlib_sha256(path.read_bytes().replace(b"\r\n", b"\n"))
+    for dirpath, dirnames, filenames in os.walk(root):
+        # Prune ignored build/cache trees before descending instead of stat-ing
+        # every file inside them (target/, node_modules/, ...).
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in IGNORED_SNAPSHOT_DIRS
+        )
+        base = pathlib.Path(dirpath)
+        for name in sorted(filenames):
+            if name in {".DS_Store", "Thumbs.db"}:
+                continue
+            path = base / name
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if set(rel.parts) & IGNORED_SNAPSHOT_DIRS:
+                continue
+            # Normalize CRLF so git checkouts with different EOL settings compare equal.
+            snapshot[rel.as_posix()] = hashlib_sha256(
+                path.read_bytes().replace(b"\r\n", b"\n")
+            )
     return snapshot
 
 
@@ -543,16 +552,23 @@ def _workspace_changed_files(before: dict[str, str]) -> list[str]:
     return _changed_files(before, _snapshot_repo_files())
 
 
-def workspace_changed_files(workspace: pathlib.Path) -> list[str]:
+def workspace_changed_files(
+    workspace: pathlib.Path,
+    *,
+    repo_snapshot: dict[str, str] | None = None,
+) -> list[str]:
     """Diff a materialised workspace against the pristine repository.
 
     The returned paths are the union of added, modified and deleted paths,
     ignoring only build/cache directories that are not evaluated content.
+
+    ``repo_snapshot`` lets the runner reuse the pristine snapshot captured at
+    round start instead of rescanning the main worktree for every task.
     """
 
     workspace_snapshot = _snapshot_files(workspace)
-    repo_snapshot = _snapshot_repo_files()
-    return _changed_files(repo_snapshot, workspace_snapshot)
+    baseline = repo_snapshot if repo_snapshot is not None else _snapshot_repo_files()
+    return _changed_files(baseline, workspace_snapshot)
 
 
 def _command_digest(argv: list[str]) -> str:
@@ -835,7 +851,7 @@ def run_baseline(
     orca_agent: str = "codex",
     orca_model: str = SANITIZED_LOCAL_MODEL,
     orca_effort: str = SANITIZED_EFFORT,
-    orca_poll_seconds: float = 2.0,
+    orca_poll_seconds: float = orca_dispatch.DEFAULT_POLL_SECONDS,
     orca_client: Any | None = None,
     verification_timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
@@ -1053,7 +1069,7 @@ def run_baseline(
                         }
                     )
             content_ok = all(item["passed"] for item in content_checks)
-            changed_files = workspace_changed_files(workspace)
+            changed_files = workspace_changed_files(workspace, repo_snapshot=repo_before)
             forbidden_spec = task.get("forbidden_changed_files", [])
             if not isinstance(forbidden_spec, list):
                 raise BaselineError(f"{task_id}: forbidden_changed_files must be a list")
@@ -1548,7 +1564,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--orca-agent", default="codex")
     parser.add_argument("--orca-model", default=SANITIZED_LOCAL_MODEL)
     parser.add_argument("--orca-effort", default=SANITIZED_EFFORT)
-    parser.add_argument("--orca-poll-seconds", type=float, default=2.0)
+    parser.add_argument(
+        "--orca-poll-seconds",
+        type=float,
+        default=orca_dispatch.DEFAULT_POLL_SECONDS,
+        help="seconds between Orca worker-show polls (default: 1.0)",
+    )
     parser.add_argument("--verification-timeout-seconds", type=int, default=None)
     args = parser.parse_args(argv)
     try:
