@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aether_core::agent_hub::gateway::AgentHubGatewayHandle;
 use aether_core::agent_hub::AgentHubService;
-use aether_core::app_config::{now_unix_secs, short_id, DeskAppConfig, PeerEntry};
+use aether_core::app_config::{now_unix_secs, short_id, DeskAppConfig};
 use aether_core::audit::{AssistCodeManager, AuditLogger};
 use aether_core::config::HostConfig;
 use aether_core::daemon_ipc::{
@@ -1304,6 +1304,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aether_core::app_config::PeerEntry;
     use aether_core::transport::iroh_backend::DesktopSessionState;
     use aether_core::transport::session::TransportConfig;
     use aether_core::transport::SecretKey;
