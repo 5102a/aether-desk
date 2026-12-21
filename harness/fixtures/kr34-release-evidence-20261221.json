@@ -1,0 +1,915 @@
+{
+  "schema": "aetherdesk.kr34-release-evidence/v1",
+  "repo": "5102a/aether-desk",
+  "collected_at": "2026-12-21T01:30:00Z",
+  "collection": {
+    "mode": "read-only",
+    "commands": [
+      "gh run list --repo 5102a/aether-desk --limit 100 --json ...",
+      "gh run view <run-id> --repo 5102a/aether-desk --json ...",
+      "gh release view <tag> --repo 5102a/aether-desk --json ...",
+      "gh api repos/5102a/aether-desk/attestations/sha256:<digest>",
+      "gh attestation verify latest.json --repo 5102a/aether-desk --format json",
+      "gh release download v0.8.5 --repo 5102a/aether-desk --pattern SHA256SUMS.txt --pattern latest.json"
+    ]
+  },
+  "targets": {
+    "app_release_p50_minutes_lte": 30,
+    "app_release_p95_minutes_lte": 60,
+    "duplicate_build_saving_pct_gte": 50,
+    "min_samples_for_freeze": 20
+  },
+  "duration_definition": "published_at minus caller run created_at, UTC, minutes; caller run conclusion may be failure if only an unrelated npm publish job failed after the GitHub Release was published",
+  "app_releases": [
+    {
+      "tag": "v0.8.0",
+      "run_id": 50231988133,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "failure",
+      "run_created_at": "2026-12-18T05:24:24Z",
+      "published_at": "2026-12-18T05:50:02Z",
+      "publish_job_completed_at": "2026-12-18T05:50:06Z",
+      "head_sha": "c15f9e3b",
+      "attempt": 1,
+      "publish_job_conclusion": "success",
+      "note": "app release published; legacy npm job failed"
+    },
+    {
+      "tag": "v0.8.1",
+      "run_id": 50295670510,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "failure",
+      "run_created_at": "2026-12-18T12:30:41Z",
+      "published_at": "2026-12-18T12:57:54Z",
+      "publish_job_completed_at": "2026-12-18T12:57:56Z",
+      "head_sha": "7a6c4802",
+      "attempt": 1,
+      "publish_job_conclusion": "success",
+      "note": "app release published; legacy npm job failed"
+    },
+    {
+      "tag": "v0.8.2",
+      "run_id": 50303600154,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "success",
+      "run_created_at": "2026-12-18T13:19:20Z",
+      "published_at": "2026-12-18T13:43:46Z",
+      "publish_job_completed_at": "2026-12-18T13:43:49Z",
+      "head_sha": "39c6a1fb",
+      "attempt": 3,
+      "publish_job_conclusion": "success",
+      "note": "attempt 1 App Publish succeeded (13:43:49) but legacy npm job failed; attempt 2 npm failed; attempt 3 npm succeeded (final run_attempt=3)"
+    },
+    {
+      "tag": "v0.8.3",
+      "run_id": 50327843922,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "success",
+      "run_created_at": "2026-12-18T15:33:42Z",
+      "published_at": "2026-12-18T16:01:56Z",
+      "publish_job_completed_at": "2026-12-18T16:01:58Z",
+      "head_sha": "5acef99f",
+      "attempt": 2,
+      "publish_job_conclusion": "success",
+      "note": "attempt 1 App Publish succeeded (16:01:58) but Apple XCFramework job was cancelled; attempt 2 Apple XCFramework and SDK publish succeeded (16:11:42) (final run_attempt=2)"
+    },
+    {
+      "tag": "v0.8.4",
+      "run_id": 50344357732,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "success",
+      "run_created_at": "2026-12-18T17:00:21Z",
+      "published_at": "2026-12-18T17:31:07Z",
+      "publish_job_completed_at": "2026-12-18T17:31:09Z",
+      "head_sha": "8393dbb6",
+      "attempt": 2,
+      "publish_job_conclusion": "success",
+      "note": "attempt 1 App Publish succeeded (17:31:09) but Apple XCFramework job was cancelled; attempt 2 Apple XCFramework and SDK publish succeeded (17:47:14) (final run_attempt=2)"
+    },
+    {
+      "tag": "v0.8.5",
+      "run_id": 50582374805,
+      "workflow": "auto-release.yml",
+      "event": "workflow_dispatch",
+      "conclusion": "success",
+      "run_created_at": "2026-12-20T04:45:30Z",
+      "published_at": "2026-12-20T05:10:33Z",
+      "publish_job_completed_at": "2026-12-20T05:10:37Z",
+      "head_sha": "4c0081b5",
+      "attempt": 1,
+      "publish_job_conclusion": "success",
+      "note": "manual workflow_dispatch after auto run 50568352908 failed app source gate (app.json 0.8.4 vs tag 0.8.5)"
+    }
+  ],
+  "failed_app_release_runs": [
+    {
+      "tag": "v0.8.5",
+      "run_id": 50568352908,
+      "event": "workflow_run",
+      "conclusion": "failure",
+      "run_created_at": "2026-12-20T02:05:06Z",
+      "run_updated_at": "2026-12-20T02:14:03Z",
+      "head_sha": "4db11e58",
+      "failed_job": "Auto-Publish App Release (v0.8.5) / source",
+      "note": "Mobile RN app.json version 0.8.4 != tag 0.8.5; fixed by PR #79 at 4c0081b5; sdk-v0.8.5 and npm 0.8.5 still published in this run"
+    }
+  ],
+  "historical_direct_release_runs": [
+    {
+      "tag": "v0.5.1",
+      "run_id": 48875331893,
+      "event": "workflow_dispatch",
+      "conclusion": "success",
+      "run_created_at": "2026-12-11T21:04:07Z",
+      "run_updated_at": "2026-12-11T21:29:08Z",
+      "published_at": "2026-12-11T21:29:04Z",
+      "head_sha": "ebd1ffc1",
+      "attempt": 2
+    },
+    {
+      "tag": "v0.6.0",
+      "run_id": 49094781009,
+      "event": "workflow_dispatch",
+      "conclusion": "success",
+      "run_created_at": "2026-12-13T09:49:33Z",
+      "run_updated_at": "2026-12-13T10:07:50Z",
+      "published_at": "2026-12-13T10:07:45Z",
+      "head_sha": "431fea3e",
+      "attempt": 1
+    },
+    {
+      "tag": "v0.6.1",
+      "run_id": 49105857269,
+      "event": "workflow_dispatch",
+      "conclusion": "success",
+      "run_created_at": "2026-12-13T11:49:12Z",
+      "run_updated_at": "2026-12-13T12:07:01Z",
+      "published_at": "2026-12-13T12:06:58Z",
+      "head_sha": "2230262a",
+      "attempt": 1
+    },
+    {
+      "tag": "v0.7.0",
+      "run_id": 49126719353,
+      "event": "workflow_dispatch",
+      "conclusion": "success",
+      "run_created_at": "2026-12-13T15:17:14Z",
+      "run_updated_at": "2026-12-13T15:35:01Z",
+      "published_at": "2026-12-13T15:34:58Z",
+      "head_sha": "20bfd392",
+      "attempt": 1
+    }
+  ],
+  "sdk_releases": [
+    {
+      "tag": "sdk-v0.6.1",
+      "run_id": 49099959786,
+      "workflow": "sdk-release.yml",
+      "event": "push",
+      "conclusion": "success",
+      "attempt": 1,
+      "run_created_at": "2026-12-13T10:45:25Z",
+      "run_updated_at": "2026-12-13T11:10:29Z",
+      "published_at": "2026-12-13T11:10:27Z",
+      "head_sha": "92ce4616"
+    },
+    {
+      "tag": "sdk-v0.7.0",
+      "run_id": 49126619413,
+      "workflow": "sdk-release.yml",
+      "event": "push",
+      "conclusion": "success",
+      "attempt": 1,
+      "run_created_at": "2026-12-13T15:16:18Z",
+      "run_updated_at": "2026-12-13T15:52:43Z",
+      "published_at": "2026-12-13T15:52:41Z",
+      "head_sha": "20bfd392"
+    },
+    {
+      "tag": "sdk-v0.8.0",
+      "run_id": 50231988133,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "failure",
+      "attempt": 1,
+      "run_created_at": "2026-12-18T05:24:24Z",
+      "run_updated_at": "2026-12-18T05:50:06Z",
+      "published_at": "2026-12-18T05:39:38Z",
+      "head_sha": "c15f9e3b"
+    },
+    {
+      "tag": "sdk-v0.8.1",
+      "run_id": 50295670510,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "failure",
+      "attempt": 1,
+      "run_created_at": "2026-12-18T12:30:41Z",
+      "run_updated_at": "2026-12-18T12:57:57Z",
+      "published_at": "2026-12-18T12:43:11Z",
+      "head_sha": "7a6c4802"
+    },
+    {
+      "tag": "sdk-v0.8.2",
+      "run_id": 50303600154,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "success",
+      "attempt": 3,
+      "attempt_note": "SDK published during attempt 1 at 13:32:46; final run_attempt=3 caused by later npm job reruns",
+      "run_created_at": "2026-12-18T13:19:20Z",
+      "run_updated_at": "2026-12-18T14:10:16Z",
+      "published_at": "2026-12-18T13:32:46Z",
+      "head_sha": "39c6a1fb"
+    },
+    {
+      "tag": "sdk-v0.8.3",
+      "run_id": 50327843922,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "success",
+      "attempt": 2,
+      "attempt_note": "attempt 1 Apple XCFramework job cancelled; SDK published only in attempt 2 at 16:11:42",
+      "run_created_at": "2026-12-18T15:33:42Z",
+      "run_updated_at": "2026-12-18T16:11:43Z",
+      "published_at": "2026-12-18T16:11:40Z",
+      "head_sha": "5acef99f"
+    },
+    {
+      "tag": "sdk-v0.8.4",
+      "run_id": 50344357732,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "success",
+      "attempt": 2,
+      "attempt_note": "attempt 1 Apple XCFramework job cancelled; SDK published only in attempt 2 at 17:47:14",
+      "run_created_at": "2026-12-18T17:00:21Z",
+      "run_updated_at": "2026-12-18T17:47:14Z",
+      "published_at": "2026-12-18T17:47:12Z",
+      "head_sha": "8393dbb6"
+    },
+    {
+      "tag": "sdk-v0.8.5",
+      "run_id": 50568352908,
+      "workflow": "auto-release.yml",
+      "event": "workflow_run",
+      "conclusion": "failure",
+      "attempt": 1,
+      "run_created_at": "2026-12-20T02:05:06Z",
+      "run_updated_at": "2026-12-20T02:14:03Z",
+      "published_at": "2026-12-20T02:14:00Z",
+      "head_sha": "4db11e58"
+    }
+  ],
+  "sdk_canary_releases": [
+    {
+      "tag": "sdk-v0.8.4-canary.26",
+      "run_id": 50482778269,
+      "run_created_at": "2026-12-19T11:39:01Z",
+      "published_at": "2026-12-19T11:52:00Z",
+      "head_sha": "7fdbe5a9"
+    },
+    {
+      "tag": "sdk-v0.8.4-canary.31",
+      "run_id": 50503976268,
+      "run_created_at": "2026-12-19T15:18:27Z",
+      "published_at": "2026-12-19T15:27:13Z",
+      "head_sha": "0afa95a4"
+    },
+    {
+      "tag": "sdk-v0.8.4-canary.34",
+      "run_id": 50555793331,
+      "run_created_at": "2026-12-19T23:49:18Z",
+      "published_at": "2026-12-19T23:57:14Z",
+      "head_sha": "7b575e19"
+    },
+    {
+      "tag": "sdk-v0.8.4-canary.36",
+      "run_id": 50567181696,
+      "run_created_at": "2026-12-20T01:51:51Z",
+      "published_at": "2026-12-20T02:05:32Z",
+      "head_sha": "32db8ffe"
+    },
+    {
+      "tag": "sdk-v0.8.5-canary.39",
+      "run_id": 50573110845,
+      "run_created_at": "2026-12-20T02:58:48Z",
+      "published_at": "2026-12-20T03:09:43Z",
+      "head_sha": "0f34af3a"
+    }
+  ],
+  "noop_runs": [
+    {
+      "run_id": 49129739268,
+      "conclusion": "skipped",
+      "created_at": "2026-12-13T15:46:01Z",
+      "updated_at": "2026-12-13T15:46:08Z",
+      "head_sha": "78ff4a3cf0e1e62e1f80aa0f840336def64d49f4"
+    },
+    {
+      "run_id": 50126237018,
+      "conclusion": "skipped",
+      "created_at": "2026-12-17T18:27:34Z",
+      "updated_at": "2026-12-17T18:27:36Z",
+      "head_sha": "34a2544ad8fb5a799c6e5ebf9d2be9fe382720d2"
+    },
+    {
+      "run_id": 50133251221,
+      "conclusion": "skipped",
+      "created_at": "2026-12-17T19:02:38Z",
+      "updated_at": "2026-12-17T19:02:45Z",
+      "head_sha": "808f2ead8edf23d2c1ebd454a4e80b0e557ae039"
+    },
+    {
+      "run_id": 50138148299,
+      "conclusion": "skipped",
+      "created_at": "2026-12-17T19:26:48Z",
+      "updated_at": "2026-12-17T19:26:54Z",
+      "head_sha": "a677cc3038fc3f2c54832c5851e06963dec562b6"
+    },
+    {
+      "run_id": 50141399396,
+      "conclusion": "skipped",
+      "created_at": "2026-12-17T19:43:07Z",
+      "updated_at": "2026-12-17T19:43:14Z",
+      "head_sha": "284cc9650d689f6b5c24d6ee1ce473a32c80c156"
+    },
+    {
+      "run_id": 50318106628,
+      "conclusion": "skipped",
+      "created_at": "2026-12-18T14:42:00Z",
+      "updated_at": "2026-12-18T14:42:10Z",
+      "head_sha": "6b021c86c69f6fb64d7a3ddf6929559c8645274f"
+    },
+    {
+      "run_id": 50327277965,
+      "conclusion": "skipped",
+      "created_at": "2026-12-18T15:30:48Z",
+      "updated_at": "2026-12-18T15:30:55Z",
+      "head_sha": "5acef99f52aa6416ec4d225f919cfd11ae557a94"
+    },
+    {
+      "run_id": 50458675933,
+      "conclusion": "success",
+      "created_at": "2026-12-19T07:14:27Z",
+      "updated_at": "2026-12-19T07:14:39Z",
+      "head_sha": "1b5734ec87bc820f2216d40f36cb4f1a395292f9"
+    },
+    {
+      "run_id": 50479389484,
+      "conclusion": "success",
+      "created_at": "2026-12-19T11:02:17Z",
+      "updated_at": "2026-12-19T11:02:33Z",
+      "head_sha": "9d420a0071d0032813cc974b627983ecbe20b533"
+    },
+    {
+      "run_id": 50480645177,
+      "conclusion": "success",
+      "created_at": "2026-12-19T11:15:43Z",
+      "updated_at": "2026-12-19T11:15:59Z",
+      "head_sha": "6a11eea08a5a2d058eeaac4372905148575f502e"
+    },
+    {
+      "run_id": 50495609134,
+      "conclusion": "success",
+      "created_at": "2026-12-19T13:54:36Z",
+      "updated_at": "2026-12-19T13:54:45Z",
+      "head_sha": "d08e1fda633a8ad3d09674634bfd5a9e56290613"
+    },
+    {
+      "run_id": 50499961034,
+      "conclusion": "success",
+      "created_at": "2026-12-19T14:38:22Z",
+      "updated_at": "2026-12-19T14:38:37Z",
+      "head_sha": "a2f273fd28d712aa8085a4eaf1ac3853f4f4e129"
+    },
+    {
+      "run_id": 50507775774,
+      "conclusion": "success",
+      "created_at": "2026-12-19T15:55:48Z",
+      "updated_at": "2026-12-19T15:55:59Z",
+      "head_sha": "eb476afe16e75a2d4e812fc78b181d8ab4d4e2e0"
+    },
+    {
+      "run_id": 50558919138,
+      "conclusion": "success",
+      "created_at": "2026-12-20T00:22:40Z",
+      "updated_at": "2026-12-20T00:22:55Z",
+      "head_sha": "aee85b473c89a5bdc16f3236f4845121db338f4d"
+    },
+    {
+      "run_id": 50570885230,
+      "conclusion": "success",
+      "created_at": "2026-12-20T02:32:30Z",
+      "updated_at": "2026-12-20T02:32:46Z",
+      "head_sha": "1b7a0c0a001cd658511ab8abf0dd2655a453679e"
+    },
+    {
+      "run_id": 50582031954,
+      "conclusion": "success",
+      "created_at": "2026-12-20T04:41:27Z",
+      "updated_at": "2026-12-20T04:41:36Z",
+      "head_sha": "4c0081b57b72d590644b8e5d2095c147bc41d62b"
+    },
+    {
+      "run_id": 50584746103,
+      "conclusion": "success",
+      "created_at": "2026-12-20T05:13:01Z",
+      "updated_at": "2026-12-20T05:13:12Z",
+      "head_sha": "8732c4354b31742307a58b5c9228aea2c5a6a195"
+    },
+    {
+      "run_id": 50585802151,
+      "conclusion": "success",
+      "created_at": "2026-12-20T05:25:03Z",
+      "updated_at": "2026-12-20T05:25:12Z",
+      "head_sha": "e824fbdd87caf201b729a1e958e445243588d8de"
+    },
+    {
+      "run_id": 50587200854,
+      "conclusion": "success",
+      "created_at": "2026-12-20T05:41:25Z",
+      "updated_at": "2026-12-20T05:41:40Z",
+      "head_sha": "4b75991e87cdf6fcdb5df0b62dbd5425c594a7c2"
+    },
+    {
+      "run_id": 50588148748,
+      "conclusion": "success",
+      "created_at": "2026-12-20T05:52:47Z",
+      "updated_at": "2026-12-20T05:52:57Z",
+      "head_sha": "c888152baf857c106a8202bcf805baa43b2ea392"
+    },
+    {
+      "run_id": 50590177229,
+      "conclusion": "success",
+      "created_at": "2026-12-20T06:16:11Z",
+      "updated_at": "2026-12-20T06:16:25Z",
+      "head_sha": "c3fab4603372022d567557169a9c8afb18012845"
+    },
+    {
+      "run_id": 50593883901,
+      "conclusion": "success",
+      "created_at": "2026-12-20T06:58:35Z",
+      "updated_at": "2026-12-20T06:58:49Z",
+      "head_sha": "e9af74c69614ba9217869a7cb9534557dabc42b3"
+    },
+    {
+      "run_id": 50666404155,
+      "conclusion": "success",
+      "created_at": "2026-12-20T18:58:05Z",
+      "updated_at": "2026-12-20T18:58:16Z",
+      "head_sha": "c96305f511eda423a467516a2505fe6fd3c1c787"
+    }
+  ],
+  "releases_verified": [
+    {
+      "tag": "v0.8.5",
+      "kind": "app",
+      "tag_commit": "4c0081b57b72d590644b8e5d2095c147bc41d62b",
+      "published_at": "2026-12-20T05:10:33Z",
+      "sums_file_sha256": "5c18a44b5ea4111f2aaa15436ad0e810aee59ed72374133caadd7a3cd2dbc6e9",
+      "sums_entries": {
+        "AetherDesk-v0.8.5-android-arm64-third-party-notices.txt": "17eb3b5321c6ea7895e7ccd29c00fa79c1a2d017c9b23b696697908f6288e547",
+        "AetherDesk-v0.8.5-android-arm64.apk": "8bed6fc9c7f8fe2bbe8e948cbd7de965b2041f77e578e0d6741baf8a50e74a56",
+        "AetherDesk-v0.8.5-linux-x86_64-third-party-notices.txt": "68d98c97bc2e0c4949300a904a16d7db0c2a4b0d990d49cbe3cf248b1ba91608",
+        "AetherDesk-v0.8.5-linux-x86_64.tar.gz": "12b2c8649817a53165719bb93ceeca46f2a6a4eb148b194a77143a97d5c68a59",
+        "AetherDesk-v0.8.5-macos-arm64-third-party-notices.txt": "89aaeadfe3139e153c7b0455927592b07f027fbb84996a5b3121518e8cf0568e",
+        "AetherDesk-v0.8.5-macos-arm64.dmg": "d5cc1c34a989bad456ec77f83421960ede2147184570ab6cc6b6a307dc9b5154",
+        "AetherDesk-v0.8.5-macos-arm64.tar.gz": "0769dc947b4782350abd623f309677ecb1bd6735c052ca39483be0cbb3dd84fd",
+        "AetherDesk-v0.8.5-macos-x86_64-third-party-notices.txt": "3411300e1f1c4c8f34f1686409fee98c6c65db1a024c6066cb617bf64b1b453b",
+        "AetherDesk-v0.8.5-macos-x86_64.dmg": "d20b146e431f449a2f357dea02ad6ab5d1b151ee9f81e8818026f967cb113e4f",
+        "AetherDesk-v0.8.5-macos-x86_64.tar.gz": "8bf86aecf4fb8c74d9e23b0eff95007ade4e27059c64315c52a92068231e87e4",
+        "AetherDesk-v0.8.5-windows-x86_64-setup.exe": "b1fe5817651829fc11ad52bbb015eee619b824568d4f7818d60b475f4032f560",
+        "AetherDesk-v0.8.5-windows-x86_64-third-party-notices.txt": "2330b59dd1ca341e27d311551b43ba9a21abb43793f0ca019ce8b91ece862f6c",
+        "AetherDesk-v0.8.5-windows-x86_64.tar.gz": "1d7300206f258d5e6b54e788ba78180c928cc5ec192afdebbcdce70882b96fe4",
+        "LICENSE-APACHE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "LICENSE-MIT": "e54b53e9c0188044b1dda8955502beea02cac45718e881c75ce2e78c0c5c1ca6",
+        "THIRD_PARTY_NOTICES.txt": "72834b588f4f94fbe6a6ebafbc8fd58625838b8683597032be012e6d99c171fd",
+        "latest.json": "338edf54931b889c5f53d9877484f56248c592ed09ca993cab8b21c691a928dd"
+      },
+      "assets": [
+        {
+          "name": "AetherDesk-v0.8.5-android-arm64-third-party-notices.txt",
+          "size": 689267,
+          "sha256": "17eb3b5321c6ea7895e7ccd29c00fa79c1a2d017c9b23b696697908f6288e547",
+          "attestations": 23
+        },
+        {
+          "name": "AetherDesk-v0.8.5-android-arm64.apk",
+          "size": 80732242,
+          "sha256": "8bed6fc9c7f8fe2bbe8e948cbd7de965b2041f77e578e0d6741baf8a50e74a56",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.5-linux-x86_64-third-party-notices.txt",
+          "size": 772110,
+          "sha256": "68d98c97bc2e0c4949300a904a16d7db0c2a4b0d990d49cbe3cf248b1ba91608",
+          "attestations": 26
+        },
+        {
+          "name": "AetherDesk-v0.8.5-linux-x86_64.tar.gz",
+          "size": 37652627,
+          "sha256": "12b2c8649817a53165719bb93ceeca46f2a6a4eb148b194a77143a97d5c68a59",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.5-macos-arm64-third-party-notices.txt",
+          "size": 672613,
+          "sha256": "89aaeadfe3139e153c7b0455927592b07f027fbb84996a5b3121518e8cf0568e",
+          "attestations": 26
+        },
+        {
+          "name": "AetherDesk-v0.8.5-macos-arm64.dmg",
+          "size": 38356140,
+          "sha256": "d5cc1c34a989bad456ec77f83421960ede2147184570ab6cc6b6a307dc9b5154",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.5-macos-arm64.tar.gz",
+          "size": 33606645,
+          "sha256": "0769dc947b4782350abd623f309677ecb1bd6735c052ca39483be0cbb3dd84fd",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.5-macos-x86_64-third-party-notices.txt",
+          "size": 672657,
+          "sha256": "3411300e1f1c4c8f34f1686409fee98c6c65db1a024c6066cb617bf64b1b453b",
+          "attestations": 9
+        },
+        {
+          "name": "AetherDesk-v0.8.5-macos-x86_64.dmg",
+          "size": 41197465,
+          "sha256": "d20b146e431f449a2f357dea02ad6ab5d1b151ee9f81e8818026f967cb113e4f",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.5-macos-x86_64.tar.gz",
+          "size": 35356423,
+          "sha256": "8bf86aecf4fb8c74d9e23b0eff95007ade4e27059c64315c52a92068231e87e4",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.5-windows-x86_64-setup.exe",
+          "size": 22685494,
+          "sha256": "b1fe5817651829fc11ad52bbb015eee619b824568d4f7818d60b475f4032f560",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.5-windows-x86_64-third-party-notices.txt",
+          "size": 728706,
+          "sha256": "2330b59dd1ca341e27d311551b43ba9a21abb43793f0ca019ce8b91ece862f6c",
+          "attestations": 26
+        },
+        {
+          "name": "AetherDesk-v0.8.5-windows-x86_64.tar.gz",
+          "size": 33121955,
+          "sha256": "1d7300206f258d5e6b54e788ba78180c928cc5ec192afdebbcdce70882b96fe4",
+          "attestations": 1
+        },
+        {
+          "name": "latest.json",
+          "size": 3187,
+          "sha256": "338edf54931b889c5f53d9877484f56248c592ed09ca993cab8b21c691a928dd",
+          "attestations": 1
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "size": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "attestations": 26
+        },
+        {
+          "name": "LICENSE-MIT",
+          "size": 1085,
+          "sha256": "e54b53e9c0188044b1dda8955502beea02cac45718e881c75ce2e78c0c5c1ca6",
+          "attestations": 26
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 1763,
+          "sha256": "5c18a44b5ea4111f2aaa15436ad0e810aee59ed72374133caadd7a3cd2dbc6e9",
+          "attestations": 1
+        },
+        {
+          "name": "THIRD_PARTY_NOTICES.txt",
+          "size": 6334,
+          "sha256": "72834b588f4f94fbe6a6ebafbc8fd58625838b8683597032be012e6d99c171fd",
+          "attestations": 9
+        }
+      ]
+    },
+    {
+      "tag": "sdk-v0.8.5",
+      "kind": "sdk",
+      "tag_commit": "4c0081b57b72d590644b8e5d2095c147bc41d62b",
+      "published_at": "2026-12-20T02:14:00Z",
+      "sums_file_sha256": "c50a8253a3089fd0755db9a29e4ef1a4b607e533f528cd4bb2a4d277cc253793",
+      "sums_entries": {
+        "AetherClientSDK-sdk-v0.8.5-android-arm64-third-party-notices.txt": "17eb3b5321c6ea7895e7ccd29c00fa79c1a2d017c9b23b696697908f6288e547",
+        "AetherClientSDK-sdk-v0.8.5-android-arm64.aar": "03864d453c81dc7914e9ea279221633572f408e2fc95a013b49a669f1317f0b0",
+        "AetherClientSDK-sdk-v0.8.5-apple-third-party-notices.txt": "89aaeadfe3139e153c7b0455927592b07f027fbb84996a5b3121518e8cf0568e",
+        "AetherClientSDK-sdk-v0.8.5-apple-xcframework.zip": "ff4e17e08d967595bf77d1513914c84371cd892b5de4c4ff9437e72ae029c823",
+        "AetherClientSDK-sdk-v0.8.5-linux-x86_64-third-party-notices.txt": "68d98c97bc2e0c4949300a904a16d7db0c2a4b0d990d49cbe3cf248b1ba91608",
+        "AetherClientSDK-sdk-v0.8.5-linux-x86_64.tar.gz": "b0bfd9e7162042fe963d2c722f0dbda6c4dbb5badc4f67f3e33a5baf8c680e5b",
+        "AetherClientSDK-sdk-v0.8.5-npm.tgz": "51d2e67c7d1e4e50902716f1b881378f9b59b0ef32bf114a9b9da028371e507a",
+        "AetherClientSDK-sdk-v0.8.5-npm.tgz.sha256": "4a622539b3bfe0b67baf40e8f2fafd5cc6ad71a18ce926f80c4903c6d08bb69b",
+        "AetherClientSDK-sdk-v0.8.5-windows-x86_64-third-party-notices.txt": "2330b59dd1ca341e27d311551b43ba9a21abb43793f0ca019ce8b91ece862f6c",
+        "AetherClientSDK-sdk-v0.8.5-windows-x86_64.zip": "6ff02e6ba3a7a3a75c358771babf613884ea37f52fb62c73a5b6a1d8ab92a166",
+        "LICENSE-APACHE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "LICENSE-MIT": "e54b53e9c0188044b1dda8955502beea02cac45718e881c75ce2e78c0c5c1ca6"
+      },
+      "assets": [
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-android-arm64-third-party-notices.txt",
+          "size": 689267,
+          "sha256": "17eb3b5321c6ea7895e7ccd29c00fa79c1a2d017c9b23b696697908f6288e547",
+          "attestations": 23
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-android-arm64.aar",
+          "size": 9404596,
+          "sha256": "03864d453c81dc7914e9ea279221633572f408e2fc95a013b49a669f1317f0b0",
+          "attestations": 1
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-apple-third-party-notices.txt",
+          "size": 672613,
+          "sha256": "89aaeadfe3139e153c7b0455927592b07f027fbb84996a5b3121518e8cf0568e",
+          "attestations": 26
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-apple-xcframework.zip",
+          "size": 69997240,
+          "sha256": "ff4e17e08d967595bf77d1513914c84371cd892b5de4c4ff9437e72ae029c823",
+          "attestations": 1
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-linux-x86_64-third-party-notices.txt",
+          "size": 772110,
+          "sha256": "68d98c97bc2e0c4949300a904a16d7db0c2a4b0d990d49cbe3cf248b1ba91608",
+          "attestations": 26
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-linux-x86_64.tar.gz",
+          "size": 29452361,
+          "sha256": "b0bfd9e7162042fe963d2c722f0dbda6c4dbb5badc4f67f3e33a5baf8c680e5b",
+          "attestations": 1
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-npm.tgz",
+          "size": 24588,
+          "sha256": "51d2e67c7d1e4e50902716f1b881378f9b59b0ef32bf114a9b9da028371e507a",
+          "attestations": 1
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-npm.tgz.sha256",
+          "size": 101,
+          "sha256": "4a622539b3bfe0b67baf40e8f2fafd5cc6ad71a18ce926f80c4903c6d08bb69b",
+          "attestations": 1
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-windows-x86_64-third-party-notices.txt",
+          "size": 728706,
+          "sha256": "2330b59dd1ca341e27d311551b43ba9a21abb43793f0ca019ce8b91ece862f6c",
+          "attestations": 26
+        },
+        {
+          "name": "AetherClientSDK-sdk-v0.8.5-windows-x86_64.zip",
+          "size": 28576790,
+          "sha256": "6ff02e6ba3a7a3a75c358771babf613884ea37f52fb62c73a5b6a1d8ab92a166",
+          "attestations": 1
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "size": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "attestations": 26
+        },
+        {
+          "name": "LICENSE-MIT",
+          "size": 1085,
+          "sha256": "e54b53e9c0188044b1dda8955502beea02cac45718e881c75ce2e78c0c5c1ca6",
+          "attestations": 26
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 1335,
+          "sha256": "c50a8253a3089fd0755db9a29e4ef1a4b607e533f528cd4bb2a4d277cc253793",
+          "attestations": 1
+        }
+      ]
+    },
+    {
+      "tag": "v0.8.4",
+      "kind": "app",
+      "tag_commit": "8393dbb6f35efb5f6af06cc5bd245b595ea975ed",
+      "published_at": "2026-12-18T17:31:07Z",
+      "sums_file_sha256": "07d307ff3c9ac7a1793c9458b600643a4c316a1f0a0b8b2f7a69f39c22b9c06b",
+      "sums_entries": {
+        "AetherDesk-v0.8.4-android-arm64-third-party-notices.txt": "17eb3b5321c6ea7895e7ccd29c00fa79c1a2d017c9b23b696697908f6288e547",
+        "AetherDesk-v0.8.4-android-arm64.apk": "69c7fd3f4426320208d377ad9609c56fa6f30515c7a8f737191d6294bcaee1c6",
+        "AetherDesk-v0.8.4-linux-x86_64-third-party-notices.txt": "68d98c97bc2e0c4949300a904a16d7db0c2a4b0d990d49cbe3cf248b1ba91608",
+        "AetherDesk-v0.8.4-linux-x86_64.tar.gz": "02c297b7cac2083e4f2b5edd24728f364216643b2d8aec653575c85dc9e6b2d2",
+        "AetherDesk-v0.8.4-macos-arm64-third-party-notices.txt": "89aaeadfe3139e153c7b0455927592b07f027fbb84996a5b3121518e8cf0568e",
+        "AetherDesk-v0.8.4-macos-arm64.dmg": "d729a166bafebf9505d738ee31c3297e546a0fa9d6c0d262703979976ebe47f8",
+        "AetherDesk-v0.8.4-macos-arm64.tar.gz": "7adfffef231fa03af928a25c70227946edbd7679bac49c48de38c89a59c76741",
+        "AetherDesk-v0.8.4-macos-x86_64-third-party-notices.txt": "3411300e1f1c4c8f34f1686409fee98c6c65db1a024c6066cb617bf64b1b453b",
+        "AetherDesk-v0.8.4-macos-x86_64.dmg": "c39f681cd12084f8f20598e1ad5549d593e67723d2a66743a450c9918e4e38de",
+        "AetherDesk-v0.8.4-macos-x86_64.tar.gz": "215645b58fd0adeb08aa4f14e4fda81429f9eef0b225f1eb30088af4cba06265",
+        "AetherDesk-v0.8.4-windows-x86_64-setup.exe": "055fca9dfd27b6a13d63868a002cd541bcf9b28d80e1cf0a17a040bc07474e02",
+        "AetherDesk-v0.8.4-windows-x86_64-third-party-notices.txt": "2330b59dd1ca341e27d311551b43ba9a21abb43793f0ca019ce8b91ece862f6c",
+        "AetherDesk-v0.8.4-windows-x86_64.tar.gz": "a7f77cd7f2dc523ba8664f4b102f3eb0e90c0ff13aa1de2b44942e267d949ff1",
+        "LICENSE-APACHE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "LICENSE-MIT": "e54b53e9c0188044b1dda8955502beea02cac45718e881c75ce2e78c0c5c1ca6",
+        "THIRD_PARTY_NOTICES.txt": "72834b588f4f94fbe6a6ebafbc8fd58625838b8683597032be012e6d99c171fd",
+        "latest.json": "2ab49184404cb83ab6e4428b4a443c545d7148bebb05fd5f7fc01b93c123b0c4"
+      },
+      "assets": [
+        {
+          "name": "AetherDesk-v0.8.4-android-arm64-third-party-notices.txt",
+          "size": 689267,
+          "sha256": "17eb3b5321c6ea7895e7ccd29c00fa79c1a2d017c9b23b696697908f6288e547",
+          "attestations": 23
+        },
+        {
+          "name": "AetherDesk-v0.8.4-android-arm64.apk",
+          "size": 79962198,
+          "sha256": "69c7fd3f4426320208d377ad9609c56fa6f30515c7a8f737191d6294bcaee1c6",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.4-linux-x86_64-third-party-notices.txt",
+          "size": 772110,
+          "sha256": "68d98c97bc2e0c4949300a904a16d7db0c2a4b0d990d49cbe3cf248b1ba91608",
+          "attestations": 26
+        },
+        {
+          "name": "AetherDesk-v0.8.4-linux-x86_64.tar.gz",
+          "size": 37060292,
+          "sha256": "02c297b7cac2083e4f2b5edd24728f364216643b2d8aec653575c85dc9e6b2d2",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.4-macos-arm64-third-party-notices.txt",
+          "size": 672613,
+          "sha256": "89aaeadfe3139e153c7b0455927592b07f027fbb84996a5b3121518e8cf0568e",
+          "attestations": 26
+        },
+        {
+          "name": "AetherDesk-v0.8.4-macos-arm64.dmg",
+          "size": 37737301,
+          "sha256": "d729a166bafebf9505d738ee31c3297e546a0fa9d6c0d262703979976ebe47f8",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.4-macos-arm64.tar.gz",
+          "size": 33016558,
+          "sha256": "7adfffef231fa03af928a25c70227946edbd7679bac49c48de38c89a59c76741",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.4-macos-x86_64-third-party-notices.txt",
+          "size": 672657,
+          "sha256": "3411300e1f1c4c8f34f1686409fee98c6c65db1a024c6066cb617bf64b1b453b",
+          "attestations": 9
+        },
+        {
+          "name": "AetherDesk-v0.8.4-macos-x86_64.dmg",
+          "size": 40618627,
+          "sha256": "c39f681cd12084f8f20598e1ad5549d593e67723d2a66743a450c9918e4e38de",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.4-macos-x86_64.tar.gz",
+          "size": 34745304,
+          "sha256": "215645b58fd0adeb08aa4f14e4fda81429f9eef0b225f1eb30088af4cba06265",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.4-windows-x86_64-setup.exe",
+          "size": 22273489,
+          "sha256": "055fca9dfd27b6a13d63868a002cd541bcf9b28d80e1cf0a17a040bc07474e02",
+          "attestations": 1
+        },
+        {
+          "name": "AetherDesk-v0.8.4-windows-x86_64-third-party-notices.txt",
+          "size": 728706,
+          "sha256": "2330b59dd1ca341e27d311551b43ba9a21abb43793f0ca019ce8b91ece862f6c",
+          "attestations": 26
+        },
+        {
+          "name": "AetherDesk-v0.8.4-windows-x86_64.tar.gz",
+          "size": 32639762,
+          "sha256": "a7f77cd7f2dc523ba8664f4b102f3eb0e90c0ff13aa1de2b44942e267d949ff1",
+          "attestations": 1
+        },
+        {
+          "name": "latest.json",
+          "size": 3187,
+          "sha256": "2ab49184404cb83ab6e4428b4a443c545d7148bebb05fd5f7fc01b93c123b0c4",
+          "attestations": 1
+        },
+        {
+          "name": "LICENSE-APACHE",
+          "size": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "attestations": 26
+        },
+        {
+          "name": "LICENSE-MIT",
+          "size": 1085,
+          "sha256": "e54b53e9c0188044b1dda8955502beea02cac45718e881c75ce2e78c0c5c1ca6",
+          "attestations": 26
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 1763,
+          "sha256": "07d307ff3c9ac7a1793c9458b600643a4c316a1f0a0b8b2f7a69f39c22b9c06b",
+          "attestations": 1
+        },
+        {
+          "name": "THIRD_PARTY_NOTICES.txt",
+          "size": 6334,
+          "sha256": "72834b588f4f94fbe6a6ebafbc8fd58625838b8683597032be012e6d99c171fd",
+          "attestations": 9
+        }
+      ]
+    }
+  ],
+  "latest_manifests": {
+    "v0.8.5": {
+      "sha256": "338edf54931b889c5f53d9877484f56248c592ed09ca993cab8b21c691a928dd",
+      "tag": "v0.8.5",
+      "version": "0.8.5",
+      "commit": "4c0081b57b72d590644b8e5d2095c147bc41d62b",
+      "published_at": "2026-12-20T05:10:17Z",
+      "asset_digests": {
+        "AetherDesk-v0.8.5-windows-x86_64.tar.gz": "1d7300206f258d5e6b54e788ba78180c928cc5ec192afdebbcdce70882b96fe4",
+        "AetherDesk-v0.8.5-windows-x86_64-setup.exe": "b1fe5817651829fc11ad52bbb015eee619b824568d4f7818d60b475f4032f560",
+        "AetherDesk-v0.8.5-macos-arm64.tar.gz": "0769dc947b4782350abd623f309677ecb1bd6735c052ca39483be0cbb3dd84fd",
+        "AetherDesk-v0.8.5-macos-arm64.dmg": "d5cc1c34a989bad456ec77f83421960ede2147184570ab6cc6b6a307dc9b5154",
+        "AetherDesk-v0.8.5-macos-x86_64.tar.gz": "8bf86aecf4fb8c74d9e23b0eff95007ade4e27059c64315c52a92068231e87e4",
+        "AetherDesk-v0.8.5-macos-x86_64.dmg": "d20b146e431f449a2f357dea02ad6ab5d1b151ee9f81e8818026f967cb113e4f",
+        "AetherDesk-v0.8.5-linux-x86_64.tar.gz": "12b2c8649817a53165719bb93ceeca46f2a6a4eb148b194a77143a97d5c68a59",
+        "AetherDesk-v0.8.5-android-arm64.apk": "8bed6fc9c7f8fe2bbe8e948cbd7de965b2041f77e578e0d6741baf8a50e74a56"
+      }
+    },
+    "v0.8.4": {
+      "sha256": "2ab49184404cb83ab6e4428b4a443c545d7148bebb05fd5f7fc01b93c123b0c4",
+      "tag": "v0.8.4",
+      "version": "0.8.4",
+      "commit": "8393dbb6f35efb5f6af06cc5bd245b595ea975ed",
+      "published_at": "2026-12-18T17:30:53Z",
+      "asset_digests": {
+        "AetherDesk-v0.8.4-windows-x86_64.tar.gz": "a7f77cd7f2dc523ba8664f4b102f3eb0e90c0ff13aa1de2b44942e267d949ff1",
+        "AetherDesk-v0.8.4-windows-x86_64-setup.exe": "055fca9dfd27b6a13d63868a002cd541bcf9b28d80e1cf0a17a040bc07474e02",
+        "AetherDesk-v0.8.4-macos-arm64.tar.gz": "7adfffef231fa03af928a25c70227946edbd7679bac49c48de38c89a59c76741",
+        "AetherDesk-v0.8.4-macos-arm64.dmg": "d729a166bafebf9505d738ee31c3297e546a0fa9d6c0d262703979976ebe47f8",
+        "AetherDesk-v0.8.4-macos-x86_64.tar.gz": "215645b58fd0adeb08aa4f14e4fda81429f9eef0b225f1eb30088af4cba06265",
+        "AetherDesk-v0.8.4-macos-x86_64.dmg": "c39f681cd12084f8f20598e1ad5549d593e67723d2a66743a450c9918e4e38de",
+        "AetherDesk-v0.8.4-linux-x86_64.tar.gz": "02c297b7cac2083e4f2b5edd24728f364216643b2d8aec653575c85dc9e6b2d2",
+        "AetherDesk-v0.8.4-android-arm64.apk": "69c7fd3f4426320208d377ad9609c56fa6f30515c7a8f737191d6294bcaee1c6"
+      }
+    }
+  },
+  "attestation_verify": {
+    "asset": "latest.json",
+    "release_tag": "v0.8.5",
+    "exit_code": 0,
+    "signer": "https://github.com/5102a/aether-desk/.github/workflows/release.yml@refs/heads/main",
+    "workflow_name": "Auto Release on Main",
+    "workflow_sha": "4c0081b57b72d590644b8e5d2095c147bc41d62b",
+    "runner_environment": "github-hosted",
+    "trigger": "workflow_dispatch"
+  },
+  "signing_surfaces": {
+    "git_tag_v0.8.5": {
+      "annotated": true,
+      "gpg_signed": false,
+      "tagger": "github-actions[bot]",
+      "object_sha": "b81e9d081700fe3af1f7b1c0f96df12e247d601b",
+      "peeled_commit": "4c0081b57b72d590644b8e5d2095c147bc41d62b"
+    },
+    "github_attest_build_provenance": "release.yml publish job; all 49/49 verified release assets (v0.8.5 18 + sdk-v0.8.5 13 + v0.8.4 18) have >=1 attestation (recomputed by scripts/kr34_release_metrics.py, see docs §4)",
+    "macos": "ad-hoc codesign (SIGN_IDENTITY=-), no notarization",
+    "windows": "no Authenticode signing configured",
+    "android_apk": "keystore-signed, cert pin ANDROID_CERT_SHA256 checked by gate.py verify_android (published APK bytes not re-verified locally)",
+    "ios": "unsigned build",
+    "sbom": "not generated by release workflow",
+    "npm_provenance": "auto-release.yml npm publish --provenance configured; npm registry attestation not queried in this slice"
+  },
+  "rollback_compatibility": {
+    "from_tag": "v0.8.5",
+    "to_tag": "v0.8.4",
+    "config_schema_version": 2,
+    "applied_fields_v085": [
+      "disable_os_input (serde default false)"
+    ],
+    "rollback_notes": "v0.8.4 ignores unknown disable_os_input when loading (no deny_unknown_fields); v0.8.4 LocalAgentConfig preset defaults auto_approve=true vs false in v0.8.5 (security behavior change); rollback forward/backward config load works but drops disable_os_input on re-save and restores auto_approve defaults"
+  }
+}
