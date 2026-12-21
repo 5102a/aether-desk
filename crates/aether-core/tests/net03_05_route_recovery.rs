@@ -4,12 +4,12 @@
 //! network, relay server, OS service, or GUI is touched. Temp directories are unique per test
 //! and removed on completion.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use aether_core::peer_acl::PeerAcl;
 use aether_core::route_recovery::RouteRecoveryClient;
 use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
 use aether_core::CoreError;
@@ -48,6 +48,13 @@ fn host_context(name: &str) -> TunnelHostContext {
         Arc::new(RwLock::new(TunnelCapabilities::default())),
         None,
     )
+}
+
+fn register_peer(ctx: &TunnelHostContext, peer_id: &EndpointId, permissions: PeerPermissions) {
+    ctx.peer_acl
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(&peer_id.to_string(), permissions, None);
 }
 
 async fn spawn_host_with_key(
@@ -146,6 +153,7 @@ async fn net03_direct_preferred_relay_fallback_and_failback_preserve_session_and
         let client_secret = SecretKey::generate();
         let client_id = client_secret.public();
         let ctx = host_context("net03-host");
+        register_peer(&ctx, &client_id, PeerPermissions::default());
         let host = spawn_host_with_key(host_secret, client_id, ctx.clone()).await;
         let client_ep = bind_client(client_secret).await;
         let recovery = RouteRecoveryClient::connect(client_ep, host.addr(), test_policy())
@@ -313,6 +321,7 @@ async fn net05_network_switch_rebinds_same_identity_and_recovers_session() {
         let client_secret = SecretKey::generate();
         let client_id = client_secret.public();
         let ctx = host_context("net05-switch-host");
+        register_peer(&ctx, &client_id, PeerPermissions::default());
         let host = spawn_host_with_key(host_secret, client_id, ctx.clone()).await;
         let old_endpoint = bind_client(client_secret.clone()).await;
         assert_eq!(old_endpoint.endpoint_id(), client_id);
@@ -400,6 +409,7 @@ async fn net05_no_backup_path_enters_reconnecting_then_unavailable_and_recovers(
         let client_secret = SecretKey::generate();
         let client_id = client_secret.public();
         let ctx = host_context("net05-outage-host");
+        register_peer(&ctx, &client_id, PeerPermissions::default());
         let host = spawn_host_with_key(host_secret.clone(), client_id, ctx.clone()).await;
         let client_ep = bind_client(client_secret).await;
         let recovery =
@@ -497,6 +507,7 @@ async fn net05_cancel_is_bounded_and_resume_allows_recovery() {
         let client_secret = SecretKey::generate();
         let client_id = client_secret.public();
         let ctx = host_context("net05-cancel-host");
+        register_peer(&ctx, &client_id, PeerPermissions::default());
         let host = spawn_host_with_key(host_secret.clone(), client_id, ctx.clone()).await;
         let client_ep = bind_client(client_secret).await;
         let mut policy = test_policy();
@@ -563,6 +574,7 @@ async fn net05_operation_query_prevents_duplicate_side_effects_after_receipt_los
         let client_secret = SecretKey::generate();
         let client_id = client_secret.public();
         let ctx = host_context("net05-idempotent-host");
+        register_peer(&ctx, &client_id, PeerPermissions::default());
         let host = spawn_host_with_key(host_secret, client_id, ctx.clone()).await;
         let client_ep = bind_client(client_secret).await;
         let recovery = RouteRecoveryClient::connect(client_ep, host.addr(), test_policy())
@@ -689,6 +701,7 @@ async fn net03_supervisor_promotes_recovered_direct_path_and_stops_cleanly() {
         let client_secret = SecretKey::generate();
         let client_id = client_secret.public();
         let ctx = host_context("net03-supervisor-host");
+        register_peer(&ctx, &client_id, PeerPermissions::default());
         let host = spawn_host_with_key(host_secret, client_id, ctx).await;
         let client_ep = bind_client(client_secret).await;
         let recovery = Arc::new(
@@ -736,9 +749,9 @@ fn host_context_with(
     name: &str,
     caps: Arc<RwLock<TunnelCapabilities>>,
     audit_tx: Option<mpsc::UnboundedSender<String>>,
-    perms: Arc<RwLock<HashMap<String, PeerPermissions>>>,
+    acl: Arc<RwLock<PeerAcl>>,
 ) -> TunnelHostContext {
-    TunnelHostContext::new(name, caps, audit_tx).with_peer_permissions(perms)
+    TunnelHostContext::new(name, caps, audit_tx).with_peer_acl(acl)
 }
 
 async fn spawn_host_with_peers(
@@ -823,8 +836,13 @@ async fn net05_operation_submit_exec_denied_without_remote_terminal_permission()
             allow_remote_terminal: false,
             ..Default::default()
         }));
-        let perms = Arc::new(RwLock::new(HashMap::new()));
-        let ctx = host_context_with("net05-deny-exec-host", caps, Some(audit_tx), perms);
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        acl.write().unwrap_or_else(|e| e.into_inner()).insert(
+            &client_id.to_string(),
+            PeerPermissions::default(),
+            None,
+        );
+        let ctx = host_context_with("net05-deny-exec-host", caps, Some(audit_tx), acl);
         let host = spawn_host_with_peers(host_secret, &[client_id], ctx.clone()).await;
         let client_ep = bind_client(client_secret).await;
         let recovery =
@@ -885,6 +903,75 @@ async fn net05_operation_submit_exec_denied_without_remote_terminal_permission()
 }
 
 #[tokio::test]
+async fn net05_unregistered_peer_denied_at_stream_gate_with_audit() {
+    let run = async {
+        let host_secret = SecretKey::generate();
+        let client_secret = SecretKey::generate();
+        let client_id = client_secret.public();
+        let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
+        let caps = Arc::new(RwLock::new(TunnelCapabilities::default()));
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        let ctx = host_context_with("net05-unregistered-peer-host", caps, Some(audit_tx), acl);
+        let host = spawn_host_with_peers(host_secret, &[client_id], ctx.clone()).await;
+        let client_ep = bind_client(client_secret).await;
+        let recovery =
+            RouteRecoveryClient::connect_with_direct(client_ep, host.addr(), test_policy(), false)
+                .await
+                .expect("connect route recovery client");
+        let dir = unique_temp_dir("net05-unregistered-peer");
+        let file = dir.join("must-not-exist.log");
+        let peer = client_id.to_string();
+        let err = recovery
+            .client()
+            .expect("session client")
+            .submit_operation(OperationSubmitRequest {
+                operation_id: "op-unregistered".to_string(),
+                action: OperationAction::AppendFile {
+                    path: file.to_string_lossy().into_owned(),
+                    contents: "must-not-write\n".into(),
+                },
+            })
+            .await
+            .expect_err("unregistered peer must be denied at stream gate");
+        assert!(
+            matches!(err, CoreError::Tunnel(_)),
+            "unexpected error: {err}"
+        );
+        assert!(!file.exists(), "denied stream must not write a file");
+        assert!(ctx
+            .operation_ledger()
+            .query(&peer, "op-unregistered")
+            .is_none());
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&peer, "op-unregistered"),
+            0
+        );
+        let seen = wait_for_audit_line(
+            &mut audit_rx,
+            "stream_access_denied",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            seen.iter().any(|line| {
+                line.contains("[DENY]")
+                    && line.contains("stream_access_denied")
+                    && line.contains("operation_submit: peer is not in the authorized peer list")
+            }),
+            "missing stream gate denial audit record: {seen:?}"
+        );
+
+        recovery.shutdown().await;
+        host.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    timeout(Duration::from_secs(30), run)
+        .await
+        .expect("NET-05 unregistered peer gate test timed out");
+}
+
+#[tokio::test]
 async fn net05_operation_submit_append_file_denied_by_capability_or_peer_permission() {
     let run = async {
         let host_secret = SecretKey::generate();
@@ -892,12 +979,18 @@ async fn net05_operation_submit_append_file_denied_by_capability_or_peer_permiss
         let client_id = client_secret.public();
         let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
         let caps = Arc::new(RwLock::new(TunnelCapabilities::default()));
-        let perms = Arc::new(RwLock::new(HashMap::new()));
+        let peer = client_id.to_string();
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        acl.write().unwrap_or_else(|e| e.into_inner()).insert(
+            &peer,
+            PeerPermissions::default(),
+            None,
+        );
         let ctx = host_context_with(
             "net05-deny-append-host",
             Arc::clone(&caps),
             Some(audit_tx),
-            Arc::clone(&perms),
+            Arc::clone(&acl),
         );
         let host = spawn_host_with_peers(host_secret, &[client_id], ctx.clone()).await;
         let client_ep = bind_client(client_secret).await;
@@ -912,7 +1005,6 @@ async fn net05_operation_submit_append_file_denied_by_capability_or_peer_permiss
             path: file.to_string_lossy().into_owned(),
             contents: "must-not-write\n".into(),
         };
-        let peer = client_id.to_string();
 
         // (a) Host capability allow_file_transfer=false rejects AppendFile.
         caps.write()
@@ -955,13 +1047,16 @@ async fn net05_operation_submit_append_file_denied_by_capability_or_peer_permiss
         caps.write()
             .unwrap_or_else(|e| e.into_inner())
             .allow_file_transfer = true;
-        perms.write().unwrap_or_else(|e| e.into_inner()).insert(
-            peer.clone(),
-            PeerPermissions {
-                file_transfer: false,
-                ..Default::default()
-            },
-        );
+        assert!(acl
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_permissions(
+                &peer,
+                PeerPermissions {
+                    file_transfer: false,
+                    ..Default::default()
+                },
+            ));
         let err = recovery
             .run_operation("op-denied-append-perms", action.clone())
             .await
@@ -996,12 +1091,10 @@ async fn net05_operation_submit_append_file_denied_by_capability_or_peer_permiss
         );
 
         // (c) Positive control: restoring peer permission allows AppendFile exactly once.
-        perms
+        assert!(acl
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&peer)
-            .expect("peer permission entry")
-            .file_transfer = true;
+            .update_permissions(&peer, PeerPermissions::default()));
         let record = recovery
             .run_operation("op-allowed-append", action)
             .await
@@ -1033,6 +1126,8 @@ async fn net05_operation_ledger_is_scoped_per_peer_for_query_and_replay() {
         let id_a = secret_a.public();
         let id_b = secret_b.public();
         let ctx = host_context("net05-peer-isolation-host");
+        register_peer(&ctx, &id_a, PeerPermissions::default());
+        register_peer(&ctx, &id_b, PeerPermissions::default());
         let host = spawn_host_with_peers(host_secret, &[id_a, id_b], ctx.clone()).await;
         let ep_a = bind_client(secret_a).await;
         let ep_b = bind_client(secret_b).await;

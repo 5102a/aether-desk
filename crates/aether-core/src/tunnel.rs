@@ -336,6 +336,8 @@ fn tunnel_stream_kind_label(kind: TunnelStreamKind) -> &'static str {
         TunnelStreamKind::ApprovalRequest => "approval_request",
         TunnelStreamKind::ApprovalDecision => "approval_decision",
         TunnelStreamKind::ApprovalStatus => "approval_status",
+        TunnelStreamKind::OperationSubmit => "operation_submit",
+        TunnelStreamKind::OperationQuery => "operation_query",
     }
 }
 
@@ -501,7 +503,7 @@ async fn dispatch_host_stream(
             handle_host_agent_artifact_fetch(send, recv, &ctx, peer_tag, peer_perms).await
         }
         TunnelStreamKind::OperationSubmit => {
-            handle_host_operation_submit(conn, send, recv, &ctx, peer_short).await
+            handle_host_operation_submit(conn, send, recv, &ctx, peer_tag, peer_perms).await
         }
         TunnelStreamKind::OperationQuery => {
             handle_host_operation_query(conn, send, recv, &ctx).await
@@ -2186,13 +2188,14 @@ async fn handle_host_operation_submit(
     mut send: SendStream,
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
-    peer_short: &str,
+    peer_tag: &str,
+    peer_perms: PeerPermissions,
 ) -> Result<(), CoreError> {
     let req: OperationSubmitRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
         .ok_or_else(|| CoreError::Tunnel("EOF before OperationSubmitRequest".into()))?;
     let peer_full = conn.remote_id().to_string();
-    let resp = submit_host_operation(ctx, &peer_full, peer_short, req).await;
+    let resp = submit_host_operation(ctx, &peer_full, peer_tag, peer_perms, req).await;
     write_framed_message(&mut send, &resp).await?;
     let _ = send.finish();
     Ok(())
@@ -2201,19 +2204,19 @@ async fn handle_host_operation_submit(
 async fn submit_host_operation(
     ctx: &TunnelHostContext,
     peer_full: &str,
-    peer_short: &str,
+    peer_tag: &str,
+    perms: PeerPermissions,
     req: OperationSubmitRequest,
 ) -> OperationResponse {
     if !is_valid_operation_id(&req.operation_id) {
         return operation_error_response("无效的 operation_id");
     }
     let caps = ctx.current_capabilities();
-    let perms = ctx.peer_permissions_for(peer_full);
     match &req.action {
         OperationAction::Exec { command, .. } => {
             if !caps.allow_remote_terminal {
                 ctx.record_structured_audit(
-                    peer_full,
+                    peer_tag,
                     "operation_submit",
                     format!("{} exec denied", req.operation_id),
                     false,
@@ -2227,7 +2230,7 @@ async fn submit_host_operation(
         OperationAction::AppendFile { path, .. } => {
             if !caps.allow_file_transfer || !perms.file_transfer {
                 ctx.record_structured_audit(
-                    peer_full,
+                    peer_tag,
                     "operation_submit",
                     format!("{} append_file denied", req.operation_id),
                     false,
@@ -2248,13 +2251,13 @@ async fn submit_host_operation(
             let action = req.action.clone();
             let label = operation_action_label(&action);
             ctx.record_structured_audit(
-                peer_full,
+                peer_tag,
                 "operation_submit",
                 format!("{} {label}", req.operation_id),
                 true,
             );
             ctx.log_audit(format!(
-                "幂等操作 [{peer_short}] {}: {label}",
+                "幂等操作 [{peer_tag}] {}: {label}",
                 req.operation_id
             ));
             let ledger_task = ledger.clone();
