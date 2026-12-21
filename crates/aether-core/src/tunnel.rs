@@ -1626,7 +1626,21 @@ async fn handle_host_exec(
         format!("{} {}", req.command, req.args.join(" "))
     };
     let caps = ctx.current_capabilities();
-    if !caps.allow_remote_terminal {
+    let peer_perms = ctx.peer_permissions_for(peer_full);
+    let denied = if !caps.allow_remote_terminal {
+        Some("被控端未开启「允许远程终端与命令执行」权限")
+    } else if !peer_perms.remote_terminal {
+        Some("权限不足：当前授权设备未开启「允许远程终端与命令执行」权限")
+    } else {
+        None
+    };
+    if let Some(reason) = denied {
+        ctx.record_structured_audit(
+            peer_full,
+            "remote_exec",
+            format!("{summary}: {reason}"),
+            false,
+        );
         write_framed_message(
             &mut send,
             &ExecEvent::Exit {
@@ -2091,6 +2105,25 @@ fn build_pty_command(req: &PtyOpenRequest) -> CommandBuilder {
         cmd.cwd(host_home_dir());
     }
     cmd
+}
+
+/// Returns a human-readable conflict reason when a push target must not be replaced.
+fn check_push_destination(dest_path: &Path, overwrite: bool) -> Option<String> {
+    if dest_path.is_dir() {
+        return Some(format!("目标路径是目录，拒绝覆盖：{}", dest_path.display()));
+    }
+    if let Ok(meta) = std::fs::metadata(dest_path) {
+        if meta.is_file() && meta.permissions().readonly() {
+            return Some(format!("目标文件为只读，拒绝覆盖：{}", dest_path.display()));
+        }
+    }
+    if dest_path.exists() && !overwrite {
+        return Some(format!(
+            "目标文件已存在且未允许覆盖：{}",
+            dest_path.display()
+        ));
+    }
+    None
 }
 
 async fn handle_host_file_push(
