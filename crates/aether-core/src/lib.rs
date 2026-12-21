@@ -17,7 +17,9 @@ pub mod desktop_registry;
 pub mod desktop_session;
 pub mod mux;
 pub mod negotiation;
+pub mod operation_ledger;
 pub mod peer_acl;
+pub mod route_recovery;
 #[cfg(feature = "host-platform")]
 pub mod service_install;
 pub mod session;

@@ -13,7 +13,7 @@
 | `audit_logger` 注入 | `crates/aether-mobile-ffi/src/agent_hub_ffi.rs:651` | 当前向 `AgentHubService::new(...)` 传入 `None`（**T+1 计划接入持久化审计与 T2/T3 fail-closed**） |
 | Rust 审批模块 | `crates/aether-core/src/agent_hub/` | 当前仅有 `a2a.rs`、`adapters.rs`、`artifacts.rs`、`gateway.rs`、`mod.rs`；**无 `approval.rs`** |
 | 现有 JSON-RPC 错误码 | `crates/aether-core/src/agent_hub/mod.rs` | 已使用 `-32001`（Hub 禁用）、`-32002`（Agent/Task 不存在）、`-32003`（未对远端暴露）、`-32004`（超出最大 hop）、`-32010`（当前提示 `upstream A2A proxy failed`） |
-| `TunnelStreamKind` 最大标签 | `crates/aether-protocol/src/tunnel.rs` | 当前已定义 `0x01`–`0x1A`（`AgentArtifactFetch = 0x1A`）；**无 `0x1B`–`0x1D`** |
+| `TunnelStreamKind` 最大标签 | `crates/aether-protocol/src/tunnel.rs` | 当前已定义 `0x01`–`0x1F`：`0x1B`–`0x1D` 已实现 HITL 审批流（`ApprovalRequest` / `ApprovalDecision` / `ApprovalStatus`），`0x1E OperationSubmit` / `0x1F OperationQuery` 为 NET-03/05 新增；`AgentArtifactFetch = 0x1A` |
 
 ---
 

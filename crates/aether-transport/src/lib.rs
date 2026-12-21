@@ -8,6 +8,7 @@ pub mod iroh_backend;
 pub mod p2p_boost;
 pub mod relay_dialer;
 pub mod relay_failover;
+pub mod route_failover;
 pub mod session;
 pub mod stun;
 
