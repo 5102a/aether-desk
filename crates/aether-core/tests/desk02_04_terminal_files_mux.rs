@@ -23,8 +23,8 @@ use aether_protocol::media::{BitDepth, ChromaSubsampling, VideoCodec, VideoDeliv
 use aether_protocol::tunnel::{
     AuditLogEntry, BulkChannelOffer, BulkChannelPurpose, BulkChannelRequest, ExecRequest,
     FileHashAlg, FilePushRequest, FileRawPullHeader, FileRawPullRequest, FileRawPushRequest,
-    FileStreamFrame, PeerPermissions, TunnelCapabilities, TunnelStatusResponse, TunnelStreamKind,
-    MAX_TUNNEL_FRAME_BYTES,
+    FileStreamFrame, PeerPermissions, TcpForwardRequest, TunnelCapabilities, TunnelStatusResponse,
+    TunnelStreamKind, MAX_TUNNEL_FRAME_BYTES,
 };
 use aether_protocol::wire::{
     decode_datagram_payload, DatagramHeader, DatagramKind, PingProbePayload,
@@ -221,6 +221,22 @@ fn exec_script(marker: &str, lines: usize, exit_code: i32) -> String {
     {
         format!(
             "i=0; while [ $i -lt {lines} ]; do echo \"{marker}-$i-\"; i=$((i+1)); done; exit {exit_code}"
+        )
+    }
+}
+
+/// Emits marker lines with a small pause between them so concurrent terminal streams overlap.
+fn exec_script_interleaved(marker: &str, lines: usize, exit_code: i32) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!(
+            "1..{lines} | ForEach-Object {{ \"{marker}-$($_)-\"; Start-Sleep -Milliseconds 20 }}; exit {exit_code}"
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!(
+            "i=1; while [ $i -le {lines} ]; do echo \"{marker}-$i-\"; sleep 0.02; i=$((i+1)); done; exit {exit_code}"
         )
     }
 }
@@ -584,6 +600,8 @@ async fn open_raw_push_ack(
 #[tokio::test]
 async fn desk02_exec_pty_and_peer_terminal_permissions_are_enforced() {
     let mut h = TunnelHarness::start("desk02", PeerPermissions::default()).await;
+    let info = h.client.info().await.unwrap();
+    assert_eq!(info.device_name, "desk-host");
 
     // 1. Normal streaming exec: stdout ordering + zero exit code.
     let ok_out = h
@@ -761,6 +779,102 @@ async fn desk02_exec_pty_and_peer_terminal_permissions_are_enforced() {
             .any(|m| m.contains("DENY") && m.contains("remote_exec")),
         "expected denied audit message, got: {messages:?}"
     );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn desk02_concurrent_exec_and_pty_streams_are_isolated() {
+    let h = TunnelHarness::start("desk02-concurrent", PeerPermissions::default()).await;
+
+    #[cfg(all(
+        feature = "desktop-io",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    {
+        let exec_a = h.client.exec_capture(ExecRequest {
+            command: exec_script_interleaved("CONC_A", 6, 0),
+            args: vec![],
+            cwd: None,
+        });
+        let exec_b = h.client.exec_capture(ExecRequest {
+            command: exec_script_interleaved("CONC_B", 5, 5),
+            args: vec![],
+            cwd: None,
+        });
+        let pty_fut = run_pty_command(&h.client, "CONC_PTY", 3);
+        let (a, b, (pty_raw, pty_exit)) = tokio::join!(exec_a, exec_b, pty_fut);
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.exit_code, 0, "CONC_A exit code");
+        assert_eq!(b.exit_code, 5, "CONC_B exit code");
+        assert_marker_lines(&a.stdout, "CONC_A", 6);
+        assert_marker_lines(&b.stdout, "CONC_B", 5);
+        assert!(
+            a.stderr.is_empty(),
+            "unexpected CONC_A stderr: {:?}",
+            a.stderr
+        );
+        assert!(
+            b.stderr.is_empty(),
+            "unexpected CONC_B stderr: {:?}",
+            b.stderr
+        );
+
+        let a_text = String::from_utf8_lossy(&a.stdout);
+        let b_text = String::from_utf8_lossy(&b.stdout);
+        let pty_clean = strip_ansi(&pty_raw);
+        assert!(!a_text.contains("CONC_B") && !a_text.contains("CONC_PTY"));
+        assert!(!b_text.contains("CONC_A") && !b_text.contains("CONC_PTY"));
+        assert!(
+            pty_clean.contains("CONC_PTY_5"),
+            "expected concurrent PTY marker in output, got: {pty_raw}"
+        );
+        assert_eq!(
+            pty_exit,
+            Some(3),
+            "unexpected concurrent PTY exit status: {pty_exit:?}"
+        );
+        assert!(!pty_clean.contains("CONC_A") && !pty_clean.contains("CONC_B"));
+    }
+
+    #[cfg(not(all(
+        feature = "desktop-io",
+        not(any(target_os = "android", target_os = "ios"))
+    )))]
+    {
+        let (a, b) = tokio::join!(
+            h.client.exec_capture(ExecRequest {
+                command: exec_script_interleaved("CONC_A", 6, 0),
+                args: vec![],
+                cwd: None,
+            }),
+            h.client.exec_capture(ExecRequest {
+                command: exec_script_interleaved("CONC_B", 5, 5),
+                args: vec![],
+                cwd: None,
+            }),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.exit_code, 0);
+        assert_eq!(b.exit_code, 5);
+        assert_marker_lines(&a.stdout, "CONC_A", 6);
+        assert_marker_lines(&b.stdout, "CONC_B", 5);
+    }
+
+    h.wait_for_audit("remote_exec", true, "CONC_A").await;
+    h.wait_for_audit("remote_exec", true, "CONC_B").await;
+    #[cfg(all(
+        feature = "desktop-io",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    {
+        h.wait_for_audit("pty_open", true, "100x30").await;
+    }
+    let entries = h.audit_entries();
+    assert_audit(&entries, &h.client_id, "remote_exec", true, Some("CONC_A"));
+    assert_audit(&entries, &h.client_id, "remote_exec", true, Some("CONC_B"));
 
     h.shutdown().await;
 }
@@ -961,6 +1075,21 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
     );
     assert_eq!(std::fs::read(&local_existing).unwrap(), b"OLD-LOCAL");
 
+    let local_overwrite = root.join("local-overwrite.bin");
+    std::fs::write(&local_overwrite, b"OLD-OVERWRITE").unwrap();
+    let overwrite_digest = h
+        .client
+        .pull_file_checked(
+            remote_raw.to_string_lossy().to_string(),
+            &local_overwrite,
+            true,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(overwrite_digest, payload_b3);
+    assert_eq!(std::fs::read(&local_overwrite).unwrap(), payload);
+
     let local_dir = root.join("local-dir-target");
     std::fs::create_dir_all(&local_dir).unwrap();
     let local_dir_err = expect_tunnel_error(
@@ -976,6 +1105,33 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
     assert!(
         local_dir_err.contains("目录"),
         "unexpected local dir error: {local_dir_err}"
+    );
+    assert!(local_dir.is_dir());
+    let direct_dir_err = expect_tunnel_error(
+        h.client
+            .pull_file(
+                remote_raw.to_string_lossy().to_string(),
+                &local_dir,
+                |_, _| {},
+            )
+            .await,
+    );
+    assert!(
+        direct_dir_err.contains("目录"),
+        "unexpected direct pull_file dir error: {direct_dir_err}"
+    );
+    let direct_legacy_dir_err = expect_tunnel_error(
+        h.client
+            .pull_file_legacy(
+                remote_raw.to_string_lossy().to_string(),
+                &local_dir,
+                |_, _| {},
+            )
+            .await,
+    );
+    assert!(
+        direct_legacy_dir_err.contains("目录"),
+        "unexpected direct pull_file_legacy dir error: {direct_legacy_dir_err}"
     );
     assert!(local_dir.is_dir());
 
@@ -995,6 +1151,32 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
     assert!(
         local_ro_err.contains("只读"),
         "unexpected local readonly error: {local_ro_err}"
+    );
+    let direct_ro_err = expect_tunnel_error(
+        h.client
+            .pull_file(
+                remote_raw.to_string_lossy().to_string(),
+                &local_readonly,
+                |_, _| {},
+            )
+            .await,
+    );
+    assert!(
+        direct_ro_err.contains("只读"),
+        "unexpected direct pull_file readonly error: {direct_ro_err}"
+    );
+    let direct_legacy_ro_err = expect_tunnel_error(
+        h.client
+            .pull_file_legacy(
+                remote_raw.to_string_lossy().to_string(),
+                &local_readonly,
+                |_, _| {},
+            )
+            .await,
+    );
+    assert!(
+        direct_legacy_ro_err.contains("只读"),
+        "unexpected direct pull_file_legacy readonly error: {direct_legacy_ro_err}"
     );
     assert_eq!(std::fs::read(&local_readonly).unwrap(), b"RO-LOCAL");
     set_readonly(&local_readonly, false);
@@ -1152,6 +1334,63 @@ async fn desk03_file_transfer_unicode_conflicts_readonly_and_interrupt_recovery(
         sha256_hex(&std::fs::read(&drop_target).unwrap()),
         payload_sha
     );
+    assert_no_part_files(root);
+
+    // Legacy 0x07 abrupt connection drop also cleans .part, preserves the existing target,
+    // and allows a later retry to succeed.
+    let legacy_drop_target = root.join("legacy-drop-target.bin");
+    std::fs::write(&legacy_drop_target, b"OLD-LEGACY").unwrap();
+    let legacy_drop_conn = h
+        .client_ep
+        .connect_tunnel(h.host_ep.endpoint_addr())
+        .await
+        .unwrap();
+    let (mut legacy_send, mut legacy_recv) = legacy_drop_conn.open_raw_bi().await.unwrap();
+    legacy_send
+        .write_all(&[TunnelStreamKind::FilePush as u8])
+        .await
+        .unwrap();
+    write_framed_message(
+        &mut legacy_send,
+        &FilePushRequest {
+            remote_path: legacy_drop_target.to_string_lossy().to_string(),
+            size_bytes: 1024 * 1024,
+            overwrite: true,
+        },
+    )
+    .await
+    .unwrap();
+    let legacy_ack: Option<TunnelStatusResponse> =
+        read_framed_message(&mut legacy_recv, MAX_TUNNEL_FRAME_BYTES)
+            .await
+            .unwrap();
+    assert!(
+        legacy_ack.expect("missing legacy push ack").ok,
+        "legacy push ack must be ok"
+    );
+    write_framed_message(
+        &mut legacy_send,
+        &FileStreamFrame::Chunk(vec![0x6Bu8; 4096]),
+    )
+    .await
+    .unwrap();
+    legacy_drop_conn.close(0, b"simulated legacy network drop");
+    drop(legacy_send);
+    drop(legacy_recv);
+    wait_until(5_000, || !has_part_files(root)).await;
+    assert_eq!(std::fs::read(&legacy_drop_target).unwrap(), b"OLD-LEGACY");
+    let legacy_retry_sha = h
+        .client
+        .push_file_legacy(
+            &src_file,
+            legacy_drop_target.to_string_lossy().to_string(),
+            true,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_retry_sha, payload_sha);
+    assert_eq!(std::fs::read(&legacy_drop_target).unwrap(), payload);
     assert_no_part_files(root);
 
     let entries = h.audit_entries();

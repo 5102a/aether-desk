@@ -251,7 +251,9 @@ async fn dispatch_host_stream(
     };
     match kind {
         TunnelStreamKind::Info => handle_host_info(&mut send, &ctx).await,
-        TunnelStreamKind::TcpForward => handle_host_tcp_forward(send, recv, &ctx, peer_short).await,
+        TunnelStreamKind::TcpForward => {
+            handle_host_tcp_forward(send, recv, &ctx, peer_short, &peer_full).await
+        }
         TunnelStreamKind::ReverseForwardBind => {
             handle_host_reverse_bind(conn, send, recv, &ctx, peer_short).await
         }
@@ -1409,6 +1411,7 @@ async fn handle_host_tcp_forward(
     mut recv: RecvStream,
     ctx: &TunnelHostContext,
     peer_short: &str,
+    peer_full: &str,
 ) -> Result<(), CoreError> {
     let req: TcpForwardRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
         .await?
@@ -1417,6 +1420,19 @@ async fn handle_host_tcp_forward(
     let caps = ctx.current_capabilities();
     if !caps.allow_port_forward {
         let resp = TunnelStatusResponse::err("被控端未开启「允许端口共享/转发」权限");
+        write_framed_message(&mut send, &resp).await?;
+        let _ = send.finish();
+        return Ok(());
+    }
+    if !ctx.peer_permissions_for(peer_full).port_forward {
+        let reason = "权限不足：当前授权设备未开启「允许端口共享/转发」权限";
+        ctx.record_structured_audit(
+            peer_full,
+            "tcp_forward",
+            format!("{}:{}: {reason}", req.target_host, req.target_port),
+            false,
+        );
+        let resp = TunnelStatusResponse::err(reason);
         write_framed_message(&mut send, &resp).await?;
         let _ = send.finish();
         return Ok(());
@@ -2186,6 +2202,7 @@ async fn handle_host_file_push(
     }
 
     let part_path = temp_part_path(&dest_path);
+    let mut part_guard = PartFileGuard::new(part_path.clone());
     let mut file = match tokio::fs::File::create(&part_path).await {
         Ok(f) => f,
         Err(e) => {
@@ -2207,7 +2224,6 @@ async fn handle_host_file_push(
         match read_framed_message::<FileStreamFrame>(&mut recv, MAX_TUNNEL_FRAME_BYTES).await? {
             Some(FileStreamFrame::Chunk(data)) => {
                 if let Err(e) = file.write_all(&data).await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     break TunnelStatusResponse::err(format!("写入文件失败: {e}"));
                 }
                 hasher.update(&data);
@@ -2215,13 +2231,11 @@ async fn handle_host_file_push(
             }
             Some(FileStreamFrame::Finish { sha256_hex }) => {
                 if let Err(e) = file.flush().await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     break TunnelStatusResponse::err(format!("刷新文件缓冲失败: {e}"));
                 }
                 drop(file);
                 let actual_hex = hex_lower(&hasher.finalize());
                 if !actual_hex.eq_ignore_ascii_case(sha256_hex.trim()) {
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     break TunnelStatusResponse::err(format!(
                         "SHA-256 校验不一致：期望 {sha256_hex}，实际 {actual_hex}"
                     ));
@@ -2230,9 +2244,9 @@ async fn handle_host_file_push(
                     let _ = tokio::fs::remove_file(&dest_path).await;
                 }
                 if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     break TunnelStatusResponse::err(format!("落盘重命名失败: {e}"));
                 }
+                part_guard.disarm();
                 ctx.log_audit(format!(
                     "已接收文件 [{peer_short}] → {} ({received_bytes} bytes, sha256={})",
                     dest_path.display(),
@@ -2251,11 +2265,9 @@ async fn handle_host_file_push(
                 break TunnelStatusResponse::ok();
             }
             Some(FileStreamFrame::Abort { error }) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 break TunnelStatusResponse::err(format!("客户端中止传输: {error}"));
             }
             None => {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 break TunnelStatusResponse::err("传输提前断开（未收到 Finish 校验帧）");
             }
         }
@@ -2690,6 +2702,7 @@ async fn handle_host_file_push_raw(
     }
 
     let part_path = temp_part_path(&dest_path);
+    let mut part_guard = PartFileGuard::new(part_path.clone());
     let file = match std::fs::File::create(&part_path) {
         Ok(f) => f,
         Err(e) => {
@@ -2715,6 +2728,7 @@ async fn handle_host_file_push_raw(
                 }
                 match tokio::fs::rename(&part_path, &dest_path).await {
                     Ok(()) => {
+                        part_guard.disarm();
                         let digest_hex = hex_lower(&digest);
                         ctx.log_audit(format!(
                             "已接收文件(raw) [{peer_short}] → {} ({} bytes, {:?}={})",
@@ -2927,12 +2941,27 @@ async fn handle_host_bulk_negotiate(
     let caps = ctx.current_capabilities();
     let peer_full = conn.remote_id().to_string();
     let peer_perms = ctx.peer_permissions_for(&peer_full);
-    if !caps.allow_file_transfer || !peer_perms.file_transfer {
-        let reason = if !caps.allow_file_transfer {
-            "被控端未开启「允许双向文件传输」权限"
-        } else {
-            "权限不足：当前授权设备未开启「允许双向文件传输」权限"
-        };
+    let denied = match &req.purpose {
+        BulkChannelPurpose::FilePush { .. } | BulkChannelPurpose::FilePull { .. } => {
+            if !caps.allow_file_transfer {
+                Some("被控端未开启「允许双向文件传输」权限")
+            } else if !peer_perms.file_transfer {
+                Some("权限不足：当前授权设备未开启「允许双向文件传输」权限")
+            } else {
+                None
+            }
+        }
+        BulkChannelPurpose::TcpForward { .. } => {
+            if !caps.allow_port_forward {
+                Some("被控端未开启「允许端口共享/转发」权限")
+            } else if !peer_perms.port_forward {
+                Some("权限不足：当前授权设备未开启「允许端口共享/转发」权限")
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(reason) = denied {
         let (action, target): (&str, &str) = match &req.purpose {
             BulkChannelPurpose::FilePush { remote_path, .. } => {
                 ("bulk_file_push", remote_path.as_str())
@@ -2940,7 +2969,7 @@ async fn handle_host_bulk_negotiate(
             BulkChannelPurpose::FilePull { remote_path, .. } => {
                 ("bulk_file_pull", remote_path.as_str())
             }
-            BulkChannelPurpose::TcpForward { .. } => ("bulk_file_transfer", ""),
+            BulkChannelPurpose::TcpForward { .. } => ("bulk_port_forward", ""),
         };
         ctx.record_structured_audit(&peer_full, action, format!("{target}: {reason}"), false);
         write_framed_message(&mut send, &bulk_offer_error(reason)).await?;
@@ -2993,6 +3022,7 @@ async fn handle_host_bulk_negotiate(
                 }
             }
             let part_path = temp_part_path(&dest_path);
+            let mut part_guard = PartFileGuard::new(part_path.clone());
             let file = match std::fs::File::create(&part_path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -3062,6 +3092,7 @@ async fn handle_host_bulk_negotiate(
                     }
                     match tokio::fs::rename(&part_path, &dest_path).await {
                         Ok(()) => {
+                            part_guard.disarm();
                             let digest_hex = hex_lower(&digest);
                             ctx.log_audit(format!(
                                     "已接收文件(direct-tcp) [{peer_short}] → {} ({size_bytes} bytes, {:?}={})",
@@ -3211,15 +3242,6 @@ async fn handle_host_bulk_negotiate(
             target_host,
             target_port,
         } => {
-            if !caps.allow_port_forward {
-                write_framed_message(
-                    &mut send,
-                    &bulk_offer_error("被控端未开启「允许端口共享/转发」权限"),
-                )
-                .await?;
-                let _ = send.finish();
-                return Ok(());
-            }
             let target_host = target_host.trim();
             if target_host.is_empty() || target_port == 0 {
                 write_framed_message(&mut send, &bulk_offer_error("无效的转发目标地址或端口"))
@@ -4895,6 +4917,7 @@ impl TunnelClient {
             }
         }
         let part_path = temp_part_path(local_path);
+        let mut part_guard = PartFileGuard::new(part_path.clone());
         let mut file = tokio::fs::File::create(&part_path).await?;
         let mut hasher = Sha256::new();
         let mut received = 0u64;
@@ -4915,12 +4938,10 @@ impl TunnelClient {
                 }
                 Some(FileStreamFrame::Abort { error }) => {
                     drop(file);
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(CoreError::Tunnel(error));
                 }
                 None => {
                     drop(file);
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(CoreError::Tunnel(
                         "file pull stream closed before Finish checksum".into(),
                     ));
@@ -4930,7 +4951,6 @@ impl TunnelClient {
 
         let actual_sha = hex_lower(&hasher.finalize());
         if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
-            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(CoreError::Tunnel(format!(
                 "SHA-256 校验不一致：期望 {expected_sha}，实际 {actual_sha}"
             )));
@@ -4940,9 +4960,9 @@ impl TunnelClient {
             let _ = tokio::fs::remove_file(local_path).await;
         }
         if let Err(e) = tokio::fs::rename(&part_path, local_path).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(e.into());
         }
+        part_guard.disarm();
         Ok(actual_sha)
     }
 }
@@ -5103,6 +5123,33 @@ fn temp_part_path(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
     os.push(format!(".aether.{}.part", std::process::id()));
     PathBuf::from(os)
+}
+
+/// Removes an in-progress `.part` file on every early return, I/O error, or peer disconnect.
+///
+/// Declare this before the open file handle so Rust drops the handle first (required on Windows
+/// where an open file cannot be removed) and then removes the temporary file.
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
