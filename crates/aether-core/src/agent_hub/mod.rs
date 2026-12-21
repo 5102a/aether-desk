@@ -10,12 +10,16 @@
 //!   can transparently address both local and remote agents.
 
 pub mod a2a;
+pub mod access;
 pub mod adapters;
 pub mod approval;
 pub mod artifacts;
+pub mod dispatch;
 pub mod gateway;
+pub mod harness_discovery;
+pub mod interop;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -41,6 +45,7 @@ use crate::agent_hub::a2a::{
     JsonRpcRequest, JsonRpcResponse, TaskAuthorization, TaskState, TaskStatus,
     TaskStatusUpdateEvent,
 };
+use crate::agent_hub::access::CallerAccess;
 use crate::agent_hub::adapters::{
     execute_cli_agent_approved, probe_local_agent, probe_local_agents, proxy_http_a2a_with_context,
     AgentExecOverrides, LocalAgentProbe,
@@ -49,6 +54,7 @@ use crate::agent_hub::approval::{
     ApprovalGate, GateError, GatePermit, GateRequest, RiskClassifier,
 };
 use crate::agent_hub::artifacts::{ArtifactStore, StagedArtifact};
+use crate::agent_hub::dispatch::DispatchState;
 use crate::app_config::{
     now_unix_secs, short_id, AgentHubConfig, DeskAppConfig, LocalAgentAdapter, LocalAgentConfig,
     SavedHost,
@@ -64,6 +70,34 @@ use aether_protocol::approval::{
 
 const MAX_RETAINED_TASKS: usize = 200;
 
+/// Outcome of the atomic task claim performed before artifact materialization/execution.
+enum TaskClaimOutcome {
+    /// The task id was free (or an existing terminal task was superseded); the task is claimed.
+    Claimed,
+    /// An equivalent duplicate request found the existing task; return this snapshot as-is.
+    Duplicate(A2aTask),
+}
+
+/// Failure modes of the atomic task claim.
+enum TaskClaimError {
+    /// The caller is neither local nor the recorded owner of the existing task.
+    NotOwner(String),
+    /// A non-equivalent request targeted an existing non-terminal task id.
+    Conflict(String),
+    /// The task store lock was poisoned.
+    Unavailable(String),
+}
+
+/// Whether two inbound task requests carry the same content/params for duplicate-taskId
+/// idempotency. Per-request identifiers (`message_id` and the JSON-RPC `id`) are ignored.
+fn message_requests_equivalent(existing: &A2aMessage, incoming: &A2aMessage) -> bool {
+    existing.role.eq_ignore_ascii_case(&incoming.role)
+        && existing.parts == incoming.parts
+        && existing.context_id == incoming.context_id
+        && existing.task_id == incoming.task_id
+        && existing.metadata == incoming.metadata
+}
+
 fn owner_peer_from_metadata(meta: &Value) -> Option<String> {
     for key in ["ownerPeerId", "owner_peer_id", "ownerPeer", "owner_peer"] {
         if let Some(s) = meta.get(key).and_then(Value::as_str) {
@@ -73,10 +107,6 @@ fn owner_peer_from_metadata(meta: &Value) -> Option<String> {
         }
     }
     None
-}
-
-fn is_remote_peer(peer: &str) -> bool {
-    !peer.is_empty() && !peer.eq_ignore_ascii_case("local")
 }
 
 fn extract_task_id_for_method(method: &str, params: &Value) -> Option<String> {
@@ -253,6 +283,14 @@ pub struct AgentHubService {
     approval_observer: RwLock<Option<Arc<dyn ApprovalObserver>>>,
     tasks: RwLock<HashMap<String, ManagedTask>>,
     remote_catalogs: RwLock<HashMap<String, RemotePeerCatalog>>,
+    /// Explicit selected agent ids (`None` = legacy default: all enabled agents selected).
+    agent_selection: RwLock<Option<BTreeSet<String>>>,
+    /// Explicit per-caller access grants / revocations (HUB-05).
+    caller_access: RwLock<HashMap<String, CallerAccess>>,
+    /// Idempotent dispatch cache + in-flight keys under one mutex (HUB-04).
+    dispatch_state: Mutex<DispatchState>,
+    /// Challenge id -> agent id mapping for approval scope/selection checks (HUB-05).
+    challenge_agents: RwLock<HashMap<String, String>>,
 }
 
 impl AgentHubService {
@@ -283,6 +321,10 @@ impl AgentHubService {
                     approval_observer: RwLock::new(None),
                     tasks: RwLock::new(HashMap::new()),
                     remote_catalogs: RwLock::new(HashMap::new()),
+                    agent_selection: RwLock::new(None),
+                    caller_access: RwLock::new(HashMap::new()),
+                    dispatch_state: Mutex::new(DispatchState::default()),
+                    challenge_agents: RwLock::new(HashMap::new()),
                 });
             }
         };
@@ -301,6 +343,10 @@ impl AgentHubService {
             approval_observer: RwLock::new(None),
             tasks: RwLock::new(HashMap::new()),
             remote_catalogs: RwLock::new(HashMap::new()),
+            agent_selection: RwLock::new(None),
+            caller_access: RwLock::new(HashMap::new()),
+            dispatch_state: Mutex::new(DispatchState::default()),
+            challenge_agents: RwLock::new(HashMap::new()),
         })
     }
 
@@ -405,6 +451,157 @@ impl AgentHubService {
         false
     }
 
+    /// HUB-02: replace the explicit selected harness/agent set with canonical configured ids.
+    /// Unknown or disabled ids are rejected. An empty slice is valid (explicitly nothing selected).
+    pub fn set_agent_selection(&self, agent_ids: &[&str]) -> Result<Vec<String>, String> {
+        let cfg = self.hub_config();
+        let mut canonical = BTreeSet::new();
+        let mut normalized = Vec::new();
+        let mut unknown = Vec::new();
+        for raw in agent_ids {
+            let id = raw.trim();
+            if id.is_empty() {
+                continue;
+            }
+            match cfg
+                .agents
+                .iter()
+                .find(|a| a.enabled && a.id.eq_ignore_ascii_case(id))
+            {
+                Some(agent) => {
+                    canonical.insert(agent.id.clone());
+                    normalized.push(agent.id.clone());
+                }
+                None => unknown.push(id.to_string()),
+            }
+        }
+        if !unknown.is_empty() {
+            return Err(format!(
+                "unknown or disabled agent id(s): {}",
+                unknown.join(", ")
+            ));
+        }
+        if let Ok(mut g) = self.agent_selection.write() {
+            *g = Some(canonical);
+            normalized.sort();
+            normalized.dedup();
+            Ok(normalized)
+        } else {
+            Err("agent selection lock poisoned".to_string())
+        }
+    }
+
+    /// HUB-02: select one configured agent (materializes the current enabled set if unset).
+    pub fn select_agent(&self, agent_id: &str) -> bool {
+        let cfg = self.hub_config();
+        let Some(agent) = cfg
+            .agents
+            .iter()
+            .find(|a| a.enabled && a.id.eq_ignore_ascii_case(agent_id.trim()))
+        else {
+            return false;
+        };
+        if let Ok(mut g) = self.agent_selection.write() {
+            let set = g.get_or_insert_with(|| {
+                cfg.agents
+                    .iter()
+                    .filter(|a| a.enabled)
+                    .map(|a| a.id.clone())
+                    .collect()
+            });
+            set.insert(agent.id.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// HUB-02 revocation: deselect one agent; returns true if it was selected before.
+    pub fn deselect_agent(&self, agent_id: &str) -> bool {
+        let cfg = self.hub_config();
+        let target = cfg
+            .agents
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(agent_id.trim()))
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| agent_id.trim().to_string());
+        if let Ok(mut g) = self.agent_selection.write() {
+            let set = g.get_or_insert_with(|| {
+                cfg.agents
+                    .iter()
+                    .filter(|a| a.enabled)
+                    .map(|a| a.id.clone())
+                    .collect()
+            });
+            let existing = set
+                .iter()
+                .find(|s| s.eq_ignore_ascii_case(&target))
+                .cloned();
+            match existing {
+                Some(id) => {
+                    set.remove(&id);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Reset selection to the legacy default (all enabled agents selected).
+    pub fn reset_agent_selection(&self) {
+        if let Ok(mut g) = self.agent_selection.write() {
+            *g = None;
+        }
+    }
+
+    /// Whether `agent_id` is an enabled, selected agent. Fail-closed on unknown agents/locks.
+    pub fn is_agent_selected(&self, agent_id: &str) -> bool {
+        let cfg = self.hub_config();
+        let Some(agent) = cfg
+            .agents
+            .iter()
+            .find(|a| a.enabled && a.id.eq_ignore_ascii_case(agent_id.trim()))
+        else {
+            return false;
+        };
+        match self.agent_selection.read() {
+            Ok(g) => match g.as_ref() {
+                None => true,
+                Some(set) => set.iter().any(|s| s.eq_ignore_ascii_case(&agent.id)),
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// Canonical list of currently selected enabled agent ids.
+    pub fn selected_agent_ids(&self) -> Vec<String> {
+        let cfg = self.hub_config();
+        let mut ids: Vec<String> = cfg
+            .agents
+            .iter()
+            .filter(|a| a.enabled && self.is_agent_selected(&a.id))
+            .map(|a| a.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Denial reason if `agent_id` resolves to a configured but unselected agent.
+    fn selection_denial(&self, agent_id: &str) -> Option<String> {
+        let cfg = self.hub_config();
+        let agent = cfg
+            .agents
+            .iter()
+            .find(|a| a.enabled && a.id.eq_ignore_ascii_case(agent_id.trim()))?;
+        if self.is_agent_selected(&agent.id) {
+            None
+        } else {
+            Some(format!("agent '{}' is not selected on this Host", agent.id))
+        }
+    }
+
     /// Build the catalog returned to authorized remote peers over `TunnelStreamKind::AgentCatalog`.
     pub fn build_exposed_catalog(&self, skill_filter: Option<&str>) -> AgentCatalogResponse {
         let cfg = self.hub_config();
@@ -427,7 +624,7 @@ impl AgentHubService {
 
         let mut agents = Vec::new();
         for agent in &cfg.agents {
-            if !agent.enabled || !agent.expose_to_peers {
+            if !agent.enabled || !agent.expose_to_peers || !self.is_agent_selected(&agent.id) {
                 continue;
             }
             if let Some(ref f) = filter_low {
@@ -471,6 +668,9 @@ impl AgentHubService {
             .agents
             .iter()
             .find(|a| a.enabled && a.id.eq_ignore_ascii_case(agent_id))?;
+        if !self.is_agent_selected(&agent.id) {
+            return None;
+        }
         let probe = probe_local_agent(agent);
         let rpc_url = format!(
             "{}/a2a/local/{}/rpc",
@@ -661,8 +861,31 @@ impl AgentHubService {
             })
     }
 
+    pub(crate) fn record_challenge_agent(&self, challenge_id: &str, agent_id: &str) {
+        let challenge_id = challenge_id.trim();
+        let agent_id = agent_id.trim();
+        if challenge_id.is_empty() || agent_id.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.challenge_agents.write() {
+            if g.len() >= 1024 {
+                if let Some(oldest) = g.keys().next().cloned() {
+                    g.remove(&oldest);
+                }
+            }
+            g.insert(challenge_id.to_string(), agent_id.to_string());
+        }
+    }
+
+    pub(crate) fn challenge_agent_id(&self, challenge_id: &str) -> Option<String> {
+        self.challenge_agents
+            .read()
+            .ok()
+            .and_then(|g| g.get(challenge_id.trim()).cloned())
+    }
+
     fn caller_owns_task(&self, task_id: &str, caller_peer: &str) -> bool {
-        if caller_peer == "local" || caller_peer.eq_ignore_ascii_case(&self.endpoint_id) {
+        if self.caller_is_local_peer(caller_peer) {
             return true;
         }
         match self.task_owner(task_id) {
@@ -753,6 +976,27 @@ impl AgentHubService {
             error: Some(err.message),
             challenge: err.challenge.map(|c| *c),
             audit_anchor_hash: err.audit_anchor.map(|a| a.tail_hash),
+        }
+    }
+
+    fn v2_error_reply(
+        &self,
+        req: &AgentRpcRequestV2,
+        rpc_id: Value,
+        message: String,
+        error_code: i64,
+        data: Option<Value>,
+    ) -> AgentRpcResponseV2 {
+        AgentRpcResponseV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id: req.request_id.clone(),
+            trace_id: req.trace_id.clone(),
+            ok: false,
+            jsonrpc_body: jsonrpc_error_with_data(rpc_id, error_code, message.clone(), data),
+            error_code: Some(error_code),
+            error: Some(message),
+            challenge: None,
+            audit_anchor_hash: None,
         }
     }
 
@@ -863,6 +1107,77 @@ impl AgentHubService {
             };
         }
 
+        // HUB-05: per-request permission tier, caller agent scope, and revocation check. This runs
+        // before any HITL challenge, task mutation, or agent execution.
+        if let Err(denial) = self.check_caller_access(&req.caller_peer, &method, &req.agent_id) {
+            let reason = denial.message();
+            self.record_audit(
+                &req.caller_peer,
+                "agent_hub_access_denied",
+                format!("agent={} method={method} reason={reason}", req.agent_id),
+                false,
+            );
+            return self.v2_error_reply(
+                &req,
+                rpc_id,
+                format!("access denied: {reason}"),
+                HitlErrorCode::ApprovalDenied.code(),
+                None,
+            );
+        }
+        // HUB-02: only selected agents are callable; even a known unselected agent id is denied
+        // before the approval gate or any execution side effect.
+        if let Some(reason) = self.selection_denial(&req.agent_id) {
+            self.record_audit(
+                &req.caller_peer,
+                "agent_hub_selection_denied",
+                format!("agent={} method={method} reason={reason}", req.agent_id),
+                false,
+            );
+            return self.v2_error_reply(
+                &req,
+                rpc_id,
+                format!("agent selection denied: {reason}"),
+                HitlErrorCode::ApprovalDenied.code(),
+                None,
+            );
+        }
+        // HUB-03: reject explicitly unsupported capabilities instead of faking success.
+        if let Some(agent_cfg) = hub_cfg
+            .agents
+            .iter()
+            .find(|a| a.enabled && a.id.eq_ignore_ascii_case(req.agent_id.trim()))
+        {
+            if let Some(cap) = crate::agent_hub::interop::unsupported_capability(
+                agent_cfg.adapter,
+                &method,
+                &params,
+            ) {
+                let msg = format!(
+                    "unsupported capability '{cap}' for adapter '{}'",
+                    agent_cfg.adapter.as_str()
+                );
+                self.record_audit(
+                    &req.caller_peer,
+                    "agent_hub_unsupported_capability",
+                    format!("agent={} method={method} capability={cap}", agent_cfg.id),
+                    false,
+                );
+                let data = Some(serde_json::json!({
+                    "unsupported": cap,
+                    "adapter": agent_cfg.adapter.as_str(),
+                    "framework": crate::agent_hub::interop::InteropFramework::for_adapter(agent_cfg.adapter).as_str(),
+                }));
+                return self.v2_error_reply(
+                    &req,
+                    rpc_id,
+                    msg,
+                    crate::agent_hub::interop::UNSUPPORTED_CAPABILITY_CODE,
+                    data,
+                );
+            }
+        }
+
         let explicit_task_id = extract_task_id_for_method(&method, &params);
         let is_message_method = matches!(method.as_str(), "message/send" | "message/stream");
         let task_id = explicit_task_id
@@ -889,6 +1204,9 @@ impl AgentHubService {
         let permit = match self.approval_gate.authorize_or_challenge(gate_req) {
             Ok(p) => p,
             Err(e) => {
+                if let Some(ch) = &e.challenge {
+                    self.record_challenge_agent(&ch.challenge_id, &req.agent_id);
+                }
                 if let Some(task_state) = TaskState::from_hitl_error_code(e.code) {
                     if let Some(ch) = &e.challenge {
                         // A pending approval must not resurrect a terminal task, must not
@@ -1005,6 +1323,28 @@ impl AgentHubService {
     ) -> ApprovalStatusEvent {
         let challenge_id = decision.challenge_id.clone();
         let request_id = decision.request_id.clone();
+        // HUB-05: approval decisions require the `approve` tier plus challenge agent scope and
+        // current selection.
+        if let Err(denial) = self.check_approval_decision_access(caller_peer, &challenge_id) {
+            let reason = denial.message();
+            self.record_audit(
+                caller_peer,
+                "agent_hub_approval_decision_denied",
+                format!("challenge={challenge_id} request={request_id} reason={reason}"),
+                false,
+            );
+            return ApprovalStatusEvent {
+                challenge_id,
+                request_id,
+                task_id: String::new(),
+                trace_id: String::new(),
+                state: ApprovalState::Denied,
+                ticket: None,
+                error_code: Some(HitlErrorCode::ApprovalDenied.code()),
+                message: Some(format!("approval denied: {reason}")),
+                updated_at_unix_ms: self.approval_gate.now_ms(),
+            };
+        }
         match self.approval_gate.decide_for_peer(decision, caller_peer) {
             Ok(ev) => {
                 if ev.state == ApprovalState::Canceled {
@@ -1053,6 +1393,28 @@ impl AgentHubService {
     ) -> ApprovalStatusEvent {
         let challenge_id = query.challenge_id;
         let request_id = query.request_id;
+        // HUB-05: status queries require at least the read-only tier, a non-revoked caller, and
+        // challenge agent scope/selection.
+        if let Err(denial) = self.check_approval_status_access(caller_peer, &challenge_id) {
+            let reason = denial.message();
+            self.record_audit(
+                caller_peer,
+                "agent_hub_approval_status_denied",
+                format!("challenge={challenge_id} request={request_id} reason={reason}"),
+                false,
+            );
+            return ApprovalStatusEvent {
+                challenge_id,
+                request_id,
+                task_id: String::new(),
+                trace_id: String::new(),
+                state: ApprovalState::Denied,
+                ticket: None,
+                error_code: Some(HitlErrorCode::ApprovalDenied.code()),
+                message: Some(format!("approval status denied: {reason}")),
+                updated_at_unix_ms: self.approval_gate.now_ms(),
+            };
+        }
         match self
             .approval_gate
             .query_status_for_peer(&challenge_id, &request_id, caller_peer)
@@ -1301,6 +1663,39 @@ impl AgentHubService {
             .unwrap_or_default();
         }
 
+        // HUB-05: re-check per-request access tier/scope/revocation immediately before execution
+        // (covers v1 callers and any revocation racing an in-flight gate check).
+        if let Err(denial) = self.check_caller_access(caller_peer, &req.method, agent_id) {
+            let reason = denial.message();
+            self.record_audit(
+                caller_peer,
+                "agent_hub_access_denied",
+                format!("agent={agent_id} method={} reason={reason}", req.method),
+                false,
+            );
+            return serde_json::to_string(&JsonRpcResponse::err(
+                req.id,
+                HitlErrorCode::ApprovalDenied.code(),
+                format!("access denied: {reason}"),
+            ))
+            .unwrap_or_default();
+        }
+        // HUB-02: only selected agents are callable.
+        if let Some(reason) = self.selection_denial(agent_id) {
+            self.record_audit(
+                caller_peer,
+                "agent_hub_selection_denied",
+                format!("agent={agent_id} method={} reason={reason}", req.method),
+                false,
+            );
+            return serde_json::to_string(&JsonRpcResponse::err(
+                req.id,
+                HitlErrorCode::ApprovalDenied.code(),
+                format!("agent selection denied: {reason}"),
+            ))
+            .unwrap_or_default();
+        }
+
         let Some(agent_cfg) = hub_cfg
             .agents
             .iter()
@@ -1330,7 +1725,40 @@ impl AgentHubService {
             .unwrap_or_default();
         }
 
-        // Upstream HTTP A2A proxy forwards the JSON-RPC payload verbatim.
+        // HUB-03: adapters declare missing capabilities explicitly; never fake success.
+        if let Some(cap) = crate::agent_hub::interop::unsupported_capability(
+            agent_cfg.adapter,
+            &req.method,
+            &req.params,
+        ) {
+            let msg = format!(
+                "unsupported capability '{cap}' for adapter '{}'",
+                agent_cfg.adapter.as_str()
+            );
+            self.record_audit(
+                caller_peer,
+                "agent_hub_unsupported_capability",
+                format!(
+                    "agent={} method={} capability={cap}",
+                    agent_cfg.id, req.method
+                ),
+                false,
+            );
+            let data = Some(serde_json::json!({
+                "unsupported": cap,
+                "adapter": agent_cfg.adapter.as_str(),
+                "framework": crate::agent_hub::interop::InteropFramework::for_adapter(agent_cfg.adapter).as_str(),
+            }));
+            return jsonrpc_error_with_data(
+                req.id,
+                crate::agent_hub::interop::UNSUPPORTED_CAPABILITY_CODE,
+                msg,
+                data,
+            );
+        }
+
+        // Upstream HTTP A2A proxy forwards the JSON-RPC payload; dialogue-only replies are
+        // normalized into an explicit non-takeover failure task (HUB-03).
         if agent_cfg.adapter == LocalAgentAdapter::A2aHttp {
             self.record_audit(
                 caller_peer,
@@ -1355,10 +1783,19 @@ impl AgentHubService {
                 canonical_args_sha256: meta_args_sha256.to_string(),
                 audit_anchor_hash: meta_audit_anchor.unwrap_or("").to_string(),
             };
+            let fallback_task_id = extract_task_id_for_method(&req.method, &req.params)
+                .or_else(|| v2_request_id.map(ToString::to_string))
+                .unwrap_or_else(|| approval_task_id.clone());
+            let norm_rpc_id = req.id.clone();
             return match proxy_http_a2a_with_context(&agent_cfg, rpc_body, timeout, stream_tx, &ctx)
                 .await
             {
-                Ok(body) => body,
+                Ok(body) => crate::agent_hub::interop::normalize_bridge_response(
+                    &req.method,
+                    &norm_rpc_id,
+                    &body,
+                    &fallback_task_id,
+                ),
                 Err(e) => serde_json::to_string(&JsonRpcResponse::err(
                     req.id,
                     -32010,
@@ -1684,31 +2121,99 @@ impl AgentHubService {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| approval_task_id_override.map(ToString::to_string))
             .unwrap_or_else(generate_task_id);
-        // If the caller is resuming/updating an existing task, enforce ownerPeerId binding.
-        // A brand-new client-supplied task id has no owner yet; it is claimed by the first caller.
-        if msg.task_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-            && self.get_task(&task_id).is_some()
-            && !self.caller_owns_task(&task_id, caller_peer)
-        {
-            self.record_task_access_denied(
-                caller_peer,
-                req.method.as_str(),
-                &task_id,
-                &agent_cfg.id,
-                "caller peer is not the owner of this task",
-            );
-            return serde_json::to_string(&JsonRpcResponse::err(
-                req.id,
-                HitlErrorCode::ApprovalDenied.code(),
-                "caller peer is not the owner of this task",
-            ))
-            .unwrap_or_default();
-        }
-        // Idempotent re-submission: a duplicate message for an existing task id (for example an
-        // updated UI view refreshing) returns the existing task snapshot and never spawns a second
-        // agent process or overwrites task state.
-        if msg.task_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            if let Some(existing) = self.get_task(&task_id) {
+        let requested_owner = msg
+            .metadata
+            .as_ref()
+            .and_then(owner_peer_from_metadata)
+            .or_else(|| {
+                req.params
+                    .get("ownerPeerId")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            });
+        let owner_peer = match requested_owner {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim().to_string();
+                if self.caller_is_local_peer(caller_peer)
+                    || trimmed.eq_ignore_ascii_case(caller_peer)
+                {
+                    trimmed
+                } else {
+                    // Reject remote callers claiming another peer (including "local") as owner.
+                    let reason = "ownerPeerId does not match caller peer";
+                    self.record_task_access_denied(
+                        caller_peer,
+                        req.method.as_str(),
+                        &task_id,
+                        &agent_cfg.id,
+                        reason,
+                    );
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        HitlErrorCode::ApprovalDenied.code(),
+                        reason,
+                    ))
+                    .unwrap_or_default();
+                }
+            }
+            _ => caller_peer.to_string(),
+        };
+        let context_id = msg
+            .context_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("ctx-{}", short_id(&task_id)));
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (events_tx, _) = broadcast::channel::<String>(128);
+        let initial_task = A2aTask {
+            id: task_id.clone(),
+            context_id: context_id.clone(),
+            status: TaskStatus {
+                state: TaskState::Working,
+                message: Some(A2aMessage::agent_text(format!(
+                    "Waking {} on {}...\n",
+                    agent_cfg.name,
+                    self.device_name()
+                ))),
+                timestamp: iso8601_now(),
+            },
+            artifacts: Vec::new(),
+            history: vec![msg.clone()],
+            metadata: Some(serde_json::json!({
+                "agentId": agent_cfg.id,
+                "deviceName": self.device_name(),
+                "endpointId": self.endpoint_id,
+                "callerPeer": caller_peer,
+                "callerAgent": caller_agent.unwrap_or("unknown"),
+                "traceId": trace_id.unwrap_or(""),
+                "ownerPeerId": owner_peer,
+            })),
+            authorizations: Vec::new(),
+        };
+
+        // Atomically claim/insert the task under the tasks write lock before any artifact
+        // materialization or agent execution. Owner mismatch is rejected (and audited); an
+        // equivalent duplicate submission is idempotent; a non-equivalent update of a
+        // non-terminal task is rejected without overwriting it.
+        match self.claim_managed_task(
+            ManagedTask {
+                task: initial_task.clone(),
+                target_peer: "local".to_string(),
+                target_agent: agent_cfg.id.clone(),
+                caller_peer: caller_peer.to_string(),
+                caller_agent: caller_agent.unwrap_or("client").to_string(),
+                prompt_preview: truncate_preview(&msg.text_body(), 160),
+                updated_at_unix: now_unix_secs(),
+                cancel_tx,
+                events_tx: events_tx.clone(),
+                owner_peer: Some(owner_peer.clone()),
+            },
+            caller_peer,
+            &msg,
+        ) {
+            Ok(TaskClaimOutcome::Claimed) => {}
+            Ok(TaskClaimOutcome::Duplicate(existing)) => {
                 self.record_audit(
                     caller_peer,
                     "agent_hub_task_deduplicated",
@@ -1726,41 +2231,30 @@ impl AgentHubService {
                 ))
                 .unwrap_or_default();
             }
+            Err(TaskClaimError::NotOwner(reason)) => {
+                self.record_task_access_denied(
+                    caller_peer,
+                    req.method.as_str(),
+                    &task_id,
+                    &agent_cfg.id,
+                    &reason,
+                );
+                return serde_json::to_string(&JsonRpcResponse::err(
+                    req.id,
+                    HitlErrorCode::ApprovalDenied.code(),
+                    reason,
+                ))
+                .unwrap_or_default();
+            }
+            Err(TaskClaimError::Conflict(reason)) | Err(TaskClaimError::Unavailable(reason)) => {
+                return serde_json::to_string(&JsonRpcResponse::err(
+                    req.id,
+                    HitlErrorCode::ApprovalDenied.code(),
+                    reason,
+                ))
+                .unwrap_or_default();
+            }
         }
-        let owner_peer = msg
-            .metadata
-            .as_ref()
-            .and_then(owner_peer_from_metadata)
-            .or_else(|| {
-                req.params
-                    .get("ownerPeerId")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-            })
-            .unwrap_or_else(|| caller_peer.to_string());
-        if is_remote_peer(owner_peer.as_str())
-            && !owner_peer.eq_ignore_ascii_case(caller_peer)
-            && caller_peer != "local"
-        {
-            self.record_task_access_denied(
-                caller_peer,
-                req.method.as_str(),
-                &task_id,
-                &agent_cfg.id,
-                "ownerPeerId does not match caller peer",
-            );
-            return serde_json::to_string(&JsonRpcResponse::err(
-                req.id,
-                HitlErrorCode::ApprovalDenied.code(),
-                "ownerPeerId does not match caller peer",
-            ))
-            .unwrap_or_default();
-        }
-        let context_id = msg
-            .context_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("ctx-{}", short_id(&task_id)));
 
         // Materialize any attached `aether://artifact/...` files from the caller peer into a
         // task-local sandbox directory so the woken CLI agent can read them directly!
@@ -1803,47 +2297,11 @@ impl AgentHubService {
         }
 
         let prompt_preview = truncate_preview(&prompt, 160);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (events_tx, _) = broadcast::channel::<String>(128);
-
-        let initial_task = A2aTask {
-            id: task_id.clone(),
-            context_id: context_id.clone(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: Some(A2aMessage::agent_text(format!(
-                    "Waking {} on {}...\n",
-                    agent_cfg.name,
-                    self.device_name()
-                ))),
-                timestamp: iso8601_now(),
-            },
-            artifacts: Vec::new(),
-            history: vec![msg.clone()],
-            metadata: Some(serde_json::json!({
-                "agentId": agent_cfg.id,
-                "deviceName": self.device_name(),
-                "endpointId": self.endpoint_id,
-                "callerPeer": caller_peer,
-                "callerAgent": caller_agent.unwrap_or("unknown"),
-                "traceId": trace_id.unwrap_or(""),
-                "ownerPeerId": owner_peer,
-            })),
-            authorizations: Vec::new(),
-        };
-
-        self.insert_managed_task(ManagedTask {
-            task: initial_task.clone(),
-            target_peer: "local".to_string(),
-            target_agent: agent_cfg.id.clone(),
-            caller_peer: caller_peer.to_string(),
-            caller_agent: caller_agent.unwrap_or("client").to_string(),
-            prompt_preview: prompt_preview.clone(),
-            updated_at_unix: now_unix_secs(),
-            cancel_tx,
-            events_tx: events_tx.clone(),
-            owner_peer: Some(owner_peer.clone()),
-        });
+        if let Ok(mut g) = self.tasks.write() {
+            if let Some(m) = g.get_mut(&task_id) {
+                m.prompt_preview = prompt_preview;
+            }
+        }
 
         self.record_audit(
             caller_peer,
@@ -1981,6 +2439,76 @@ impl AgentHubService {
             let _ = tx.send(final_rpc.clone());
         }
         final_rpc
+    }
+
+    fn claim_managed_task(
+        &self,
+        managed: ManagedTask,
+        caller_peer: &str,
+        request_msg: &A2aMessage,
+    ) -> Result<TaskClaimOutcome, TaskClaimError> {
+        let mut g = self
+            .tasks
+            .write()
+            .map_err(|_| TaskClaimError::Unavailable("task store lock poisoned".to_string()))?;
+        let task_id = managed.task.id.clone();
+        if let Some(existing) = g.get(&task_id) {
+            let owner = existing
+                .owner_peer
+                .clone()
+                .or_else(|| {
+                    existing
+                        .task
+                        .metadata
+                        .as_ref()
+                        .and_then(owner_peer_from_metadata)
+                })
+                .or_else(|| {
+                    if existing.caller_peer.is_empty() {
+                        None
+                    } else {
+                        Some(existing.caller_peer.clone())
+                    }
+                });
+            let owned_by_caller = owner
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(caller_peer));
+            if !self.caller_is_local_peer(caller_peer) && !owned_by_caller {
+                return Err(TaskClaimError::NotOwner(
+                    "caller peer is not the owner of this task".to_string(),
+                ));
+            }
+            // Equivalent duplicate submission (same agent, same taskId, same request content /
+            // params; per-request message/rpc ids are ignored) is idempotent: return the existing
+            // task snapshot without re-materializing or re-executing.
+            let equivalent = existing
+                .target_agent
+                .eq_ignore_ascii_case(&managed.target_agent)
+                && existing
+                    .task
+                    .history
+                    .first()
+                    .is_some_and(|original| message_requests_equivalent(original, request_msg));
+            if equivalent {
+                return Ok(TaskClaimOutcome::Duplicate(existing.task.clone()));
+            }
+            if !existing.task.status.state.is_terminal() {
+                return Err(TaskClaimError::Conflict(
+                    "task is already in progress; concurrent update rejected".to_string(),
+                ));
+            }
+        } else if g.len() >= MAX_RETAINED_TASKS {
+            if let Some(oldest_key) = g
+                .iter()
+                .filter(|(_, m)| m.task.status.state.is_terminal())
+                .min_by_key(|(_, m)| m.updated_at_unix)
+                .map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest_key);
+            }
+        }
+        g.insert(task_id, managed);
+        Ok(TaskClaimOutcome::Claimed)
     }
 
     fn insert_managed_task(&self, managed: ManagedTask) {
@@ -2726,6 +3254,13 @@ mod tests {
             Some(host_audit),
         );
         host_hub.set_shared_endpoint(Some(host_ep.clone()));
+        // F2 fail-closed default: explicitly grant the remote client the approve tier over the
+        // echo agent so this test still exercises the remote HITL approval flow.
+        host_hub.grant_access(
+            &client_id,
+            crate::agent_hub::access::AccessTier::Approve,
+            &["echo"],
+        );
 
         let mut acl = crate::peer_acl::PeerAcl::default();
         acl.insert(
