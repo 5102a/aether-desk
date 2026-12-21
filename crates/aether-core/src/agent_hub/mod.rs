@@ -78,7 +78,7 @@ enum TaskClaimOutcome {
     /// The task id was free (or an existing terminal task was superseded); the task is claimed.
     Claimed,
     /// An equivalent duplicate request found the existing task; return this snapshot as-is.
-    Duplicate(A2aTask),
+    Duplicate(Box<A2aTask>),
 }
 
 /// Failure modes of the atomic task claim.
@@ -2509,7 +2509,7 @@ impl AgentHubService {
                     .first()
                     .is_some_and(|original| message_requests_equivalent(original, request_msg));
             if equivalent {
-                return Ok(TaskClaimOutcome::Duplicate(existing.task.clone()));
+                return Ok(TaskClaimOutcome::Duplicate(Box::new(existing.task.clone())));
             }
             if !existing.task.status.state.is_terminal() {
                 return Err(TaskClaimError::Conflict(
