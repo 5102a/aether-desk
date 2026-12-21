@@ -170,6 +170,8 @@ mod tests {
             expires_at_unix: None,
             bound_nic_mac: None,
             granted_at_unix: None,
+            extra_fields: Default::default(),
+            permissions_extra_fields: Default::default(),
         }
     }
 

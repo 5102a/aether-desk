@@ -2276,6 +2276,8 @@ mod tests {
             expires_at_unix: None,
             bound_nic_mac: None,
             granted_at_unix: None,
+            extra_fields: Default::default(),
+            permissions_extra_fields: Default::default(),
         }]);
         assert!(handle.desktop_sessions.active_session_id().is_none());
         assert!(handle.desktop_sessions.active_view_only_flag().is_none());

@@ -1430,6 +1430,8 @@ mod tests {
             expires_at_unix: None,
             bound_nic_mac: None,
             granted_at_unix: None,
+            extra_fields: Default::default(),
+            permissions_extra_fields: Default::default(),
         });
         let peer_acl = Arc::new(RwLock::new(PeerAcl::from_entries(&cfg.allowed_peers)));
         let desktop_sessions = Arc::new(DesktopSessionRegistry::new());
