@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use aether_core::peer_acl::PeerAcl;
 use aether_core::route_recovery::RouteRecoveryClient;
-use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
+use aether_core::tunnel::{audit_peer_tag, serve_tunnel_connection, TunnelHostContext};
 use aether_core::CoreError;
 use aether_protocol::tunnel::{
     OperationAction, OperationStatus, OperationSubmitRequest, PeerPermissions, TunnelCapabilities,
@@ -831,6 +831,8 @@ async fn net05_operation_submit_exec_denied_without_remote_terminal_permission()
         let host_secret = SecretKey::generate();
         let client_secret = SecretKey::generate();
         let client_id = client_secret.public();
+        let peer = client_id.to_string();
+        let peer_tag = audit_peer_tag(&peer);
         let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
         let caps = Arc::new(RwLock::new(TunnelCapabilities {
             allow_remote_terminal: false,
@@ -838,7 +840,7 @@ async fn net05_operation_submit_exec_denied_without_remote_terminal_permission()
         }));
         let acl = Arc::new(RwLock::new(PeerAcl::default()));
         acl.write().unwrap_or_else(|e| e.into_inner()).insert(
-            &client_id.to_string(),
+            &peer,
             PeerPermissions::default(),
             None,
         );
@@ -852,11 +854,12 @@ async fn net05_operation_submit_exec_denied_without_remote_terminal_permission()
 
         let dir = unique_temp_dir("net05-deny-exec");
         let marker = dir.join("exec-marker.txt");
+        let command = format!("echo executed > \"{}\"", marker.display());
         let err = recovery
             .run_operation(
                 "op-denied-exec",
                 OperationAction::Exec {
-                    command: format!("echo executed > \"{}\"", marker.display()),
+                    command: command.clone(),
                     args: Vec::new(),
                     cwd: None,
                 },
@@ -864,11 +867,15 @@ async fn net05_operation_submit_exec_denied_without_remote_terminal_permission()
             .await
             .expect_err("Exec must be denied when allow_remote_terminal=false");
         assert!(
-            matches!(err, CoreError::PermissionDenied(_)),
+            matches!(&err, CoreError::PermissionDenied(_)),
             "unexpected error: {err}"
         );
+        assert!(
+            err.to_string()
+                .contains("被控端未开启「允许远程终端与命令执行」权限"),
+            "host capability denial reason must be reported: {err}"
+        );
         assert!(!marker.exists(), "denied Exec must not run the command");
-        let peer = client_id.to_string();
         assert!(ctx
             .operation_ledger()
             .query(&peer, "op-denied-exec")
@@ -888,9 +895,18 @@ async fn net05_operation_submit_exec_denied_without_remote_terminal_permission()
             seen.iter().any(|line| {
                 line.contains("[DENY]")
                     && line.contains("operation_submit")
-                    && line.contains("op-denied-exec exec denied")
+                    && line.contains(&format!("({peer_tag})"))
+                    && line.contains(
+                        "op-denied-exec exec denied reason=被控端未开启「允许远程终端与命令执行」权限",
+                    )
+                    && line.contains("command=len=")
+                    && line.contains("sha256=")
             }),
             "missing DENY audit record: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|line| !line.contains(&command)),
+            "structured audit must not leak the raw command: {seen:?}"
         );
 
         recovery.shutdown().await;
@@ -900,6 +916,137 @@ async fn net05_operation_submit_exec_denied_without_remote_terminal_permission()
     timeout(Duration::from_secs(30), run)
         .await
         .expect("NET-05 denied Exec test timed out");
+}
+
+#[tokio::test]
+async fn net05_operation_submit_exec_denied_for_view_only_peer_with_audit() {
+    let run = async {
+        let host_secret = SecretKey::generate();
+        let client_secret = SecretKey::generate();
+        let client_id = client_secret.public();
+        let peer = client_id.to_string();
+        let peer_tag = audit_peer_tag(&peer);
+        let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
+        let caps = Arc::new(RwLock::new(TunnelCapabilities {
+            allow_remote_terminal: true,
+            ..Default::default()
+        }));
+        let permissions = PeerPermissions::view_only();
+        assert!(
+            !permissions.remote_terminal,
+            "view_only must lack remote_terminal for this test"
+        );
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        acl.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(&peer, permissions, None);
+        let ctx = host_context_with(
+            "net05-deny-exec-peer-host",
+            caps,
+            Some(audit_tx),
+            Arc::clone(&acl),
+        );
+        let host = spawn_host_with_peers(host_secret, &[client_id], ctx.clone()).await;
+        let client_ep = bind_client(client_secret).await;
+        let recovery =
+            RouteRecoveryClient::connect_with_direct(client_ep, host.addr(), test_policy(), false)
+                .await
+                .expect("connect route recovery client");
+
+        let dir = unique_temp_dir("net05-deny-exec-peer");
+        let denied_marker = dir.join("denied-exec-marker.txt");
+        let denied_command = format!("echo executed > \"{}\"", denied_marker.display());
+        let err = recovery
+            .run_operation(
+                "op-denied-exec-peer-acl",
+                OperationAction::Exec {
+                    command: denied_command.clone(),
+                    args: Vec::new(),
+                    cwd: None,
+                },
+            )
+            .await
+            .expect_err(
+                "Exec must be denied when the peer's ACL lacks remote_terminal even if host allows it",
+            );
+        assert!(
+            matches!(&err, CoreError::PermissionDenied(_)),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("当前授权设备"),
+            "peer ACL denial reason must be distinguished from host capability denial: {err}"
+        );
+        assert!(
+            !denied_marker.exists(),
+            "denied Exec must not run the command"
+        );
+        assert!(ctx
+            .operation_ledger()
+            .query(&peer, "op-denied-exec-peer-acl")
+            .is_none());
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&peer, "op-denied-exec-peer-acl"),
+            0
+        );
+        let seen = wait_for_audit_line(
+            &mut audit_rx,
+            "op-denied-exec-peer-acl exec denied",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            seen.iter().any(|line| {
+                line.contains("[DENY]")
+                    && line.contains("operation_submit")
+                    && line.contains(&format!("({peer_tag})"))
+                    && line.contains("op-denied-exec-peer-acl exec denied reason=权限不足")
+                    && line.contains("command=len=")
+                    && line.contains("sha256=")
+                    && !line.contains("被控端未开启")
+            }),
+            "missing peer ACL DENY audit record: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|line| !line.contains(&denied_command)),
+            "structured audit must not leak the raw command: {seen:?}"
+        );
+
+        // Positive control: once the peer has remote_terminal permission, Exec succeeds and the
+        // same ACL-backed gate no longer blocks it.
+        assert!(acl
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_permissions(&peer, PeerPermissions::default()));
+        let allowed_marker = dir.join("allowed-exec-marker.txt");
+        let record = recovery
+            .run_operation(
+                "op-allowed-exec-peer-acl",
+                OperationAction::Exec {
+                    command: format!("echo executed > \"{}\"", allowed_marker.display()),
+                    args: Vec::new(),
+                    cwd: None,
+                },
+            )
+            .await
+            .expect("Exec must succeed after granting peer remote_terminal");
+        assert_eq!(record.status, OperationStatus::Succeeded);
+        assert_eq!(record.execution_count, 1);
+        assert!(allowed_marker.exists(), "allowed Exec must run the command");
+        assert_eq!(
+            ctx.operation_ledger()
+                .submit_attempts(&peer, "op-allowed-exec-peer-acl"),
+            1
+        );
+
+        recovery.shutdown().await;
+        host.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    timeout(Duration::from_secs(30), run)
+        .await
+        .expect("NET-05 peer ACL denied Exec test timed out");
 }
 
 #[tokio::test]

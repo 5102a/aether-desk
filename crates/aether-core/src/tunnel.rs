@@ -2317,14 +2317,26 @@ async fn submit_host_operation(
     let caps = ctx.current_capabilities();
     match &req.action {
         OperationAction::Exec { command, .. } => {
-            if !caps.allow_remote_terminal {
+            let denied = if !caps.allow_remote_terminal {
+                Some("被控端未开启「允许远程终端与命令执行」权限")
+            } else if !perms.remote_terminal {
+                Some("权限不足：当前授权设备未开启「允许远程终端与命令执行」权限")
+            } else {
+                None
+            };
+            if let Some(reason) = denied {
                 ctx.record_structured_audit(
                     peer_tag,
                     "operation_submit",
-                    format!("{} exec denied", req.operation_id),
+                    format!(
+                        "{} exec denied reason={} command={}",
+                        req.operation_id,
+                        audit_reason_head(reason),
+                        audit_command_summary(command)
+                    ),
                     false,
                 );
-                return operation_error_response("被控端未开启「允许远程终端与命令执行」权限");
+                return operation_error_response(reason);
             }
             if command.trim().is_empty() {
                 return operation_error_response("命令不能为空");
