@@ -2,7 +2,7 @@
 
 **出差只带一部手机，也能使用自己的设备和 Agent。** 在任一已授权终端，选择设备或任务。需要操作时打开桌面、终端或文件，需要派活时直接联系 Agent。离开画面、切换网络或换一台控制设备，仍能接回原任务。
 
-AD-MAINLINE-20261220　·　2026 年 12 月 20 日　·　目标和验收设计，执行进度另按原任务跟踪。
+AD-MAINLINE-20261220　·　2026 年 12 月 20 日　·　目标和验收设计，执行进度另按原任务跟踪。阶段执行状态与收口清单见文末《阶段执行状态与收口清单（2026-12-22）》。
 
 ## 目标与优先级
 
@@ -245,3 +245,123 @@ Windows、macOS、Android、iOS 和 PICO 均作为控制端与被控端候选。
 ---
 
 根据本次 AD 产品讨论整理。入口层级与步数参考项目现有《用户路径全景与分层简化规范》。测试顺序、样例和取证方式为建议。实际能力以对应版本的真机结果为准。
+
+---
+
+## 阶段执行状态与收口清单（2026-12-22）
+
+本节记录 2026-12-20 至 2026-12-22 阶段收口的真实状态、合入清单、18 条 KR 与 38 项验收的当前判定、未验证 / `pending_user` 事项、残余风险与遗留清点。以上正文的 Objective、18 条 KR、38 项验收、场景与量化门槛保持不变；本节只补充执行状态，不修改任何验收标准或门槛。
+
+### 1. 阶段目标与收口口径
+
+- **本阶段目标**：完成本轮可实现的主线代码、协议、核心层与离线文档切片，并全部合入 `main`；把对应 OKR 执行文档提交进仓库，如实登记阶段状态、验收证据、未验证 / `pending_user` 事项、残余风险与遗留清点。
+- **阶段收口不等于 GOAL 验收完成**：离线 / 协议 / 核心层测试通过或 PR 合入，只代表开发与离线证据就位，不能替代真实设备、真实用户、真实网络与真实服务器的端到端验收。
+- 18 条 KR 与 38 项验收按真实证据如实标注；`partial` / `blocked` 不因切片合入改写为 `pass`，不宣称未达标 KR 通过。
+- 不创建 `OKR-GOAL-COMPLETE.md`，不关闭 GOAL 收口条件；下一阶段需用户 / 首席恢复指令后再启动。
+
+### 2. 已完成合入清单
+
+| PR | 合入提交（`main`） | 内容 |
+| --- | --- | --- |
+| #88 | `506f049a7f44ee8e555fb9f5bf69cc4d4a2bbd3d` | perf harness 硬件 profile 缺二进制由误报 `unavailable` 改为 `blocked` 的根因修复（G-C / M1），补回归与红检查。 |
+| #89 | `13f2d0e75ee500aea982e3a1b093bb5aeb67d5b7` | AD 主线文档基线 + KR3.4 发版效率证据与 4 Minor 整改（G-F）：`docs/AD-MAINLINE-20261220.md`、`docs/MAINLINE_KR34_RELEASE_EVIDENCE.md`、只读复算脚本 / fixture / 契约测试。 |
+| #90 | `78787f0ae2bdcd05d066aeb296e011ef3dd04279` | NET-01 / NET-02 逐端配对与无画面通信 + UX-03 旧配置保留（含主线文档与 net0102 切片 rebase 适配）。 |
+| #91 | `6cdfda82b06991636f184a15c9eafa644158feb4` | G-D KR3.1 交付耗时优化：harness 轮询延迟与快照遍历剪枝、交付耗时口径与冻结基线复测方案文档。 |
+| #92 | `e07e21bcbec8fa43b6f0cb2ab4ad2d3dadde2dfb` | NET-03 / NET-05 直连与中继切换、网络恢复状态机 + POWER 状态机 + DESK-02/04 终端、文件传输与多路并行不串控（`docs/MAINLINE_NET03_NET05_ROUTE_RECOVERY.md`、`docs/MAINLINE_POWER_STATE_MACHINE.md`、`docs/MAINLINE_POWER_CHECKLIST.md`、`docs/MAINLINE_DESK02_04_TERMINAL_FILES_MUX.md`）。 |
+| #93 | `67f448fb406647a14e70b88f59130122135c9112` | SDK-01 第三方 SDK-only 最小样例 + SDK-02/03/04 服务独立与 CLI 覆盖（`docs/MAINLINE_SDK01_THIRDPARTY_SAMPLE.md`、`docs/MAINLINE_SDK_CLI_COVERAGE.md`）。 |
+| #94 | `1656a1fd58f96a3fe8658d3a5eaf878d5e6e848f` | NET-04 一条命令自建中继离线部署脚本、健康检查、离线契约测试与 `deploy/relay/README.md`（该 PR 以 squash 单父提交形态合入 `main`，内容与 PR 差异一致）。 |
+| #95 | `aedefd519c17e970904730295d40e3593b9a894b` | HUB-01..05 + SESSION-01..05 + TASK-01..05，含 Hub01 入网适配（`docs/MAINLINE_HUB01_05_HARNESS_ONBOARDING.md`、`docs/MAINLINE_SESSION01_05_HUB_INSTANCES.md`、`docs/MAINLINE_TASK01_05_HUB_TASKS.md`）。 |
+
+支撑性已合入提交（按 `git log origin/main` 核实）：
+
+| PR | 合入提交（`main`） | 内容 |
+| --- | --- | --- |
+| #87 | `c96305f511eda423a467516a2505fe6fd3c1c787` | KR3.1 正式盲测轮、Orca-dispatch 盲评模式与正式轮次校验工具。 |
+| #80 | `e824fbdd87caf201b729a1e958e445243588d8de` | perf-nightly 定时与未配置硬件的 manual-only 拆分、CI 效率账本。 |
+| #79 | `4c0081b57b72d590644b8e5d2095c147bc41d62b` | 应用版本面统一对齐 v0.8.5。 |
+| #81 / #84 / #85 / #86 | `8732c43` / `4b75991` / `c888152` / `e9af74c` | KR1.4 契约收口、SDK 兼容与下游契约 / e2e external references 门禁接入 Fast Gate。 |
+| #83 | `c3fab46` | 无人值守 Pixel harness、设备入网清单与模拟弱网方案。 |
+
+阶段收口时点 `main` HEAD 为 `aedefd519c17e970904730295d40e3593b9a894b`（PR #95 合入提交）；`main` 的 CI run `50832438785` 结论 `success`，Auto Release on Main run `50832541224` 结论 `success`。
+
+### 3. 18 条 KR 当前状态
+
+总体口径沿用 2026-12-21 M6 复审（基线 `c96305f511eda423a467516a2505fe6fd3c1c787`）：**pass 1（KR3.3）、partial 11（KR1.1、1.2、1.4、1.5、1.6、1.7、1.8、1.9、1.10、3.1、3.4）、blocked 6（KR1.3、2.1、2.2、2.3、2.4、3.2）**。PR #88–#95 合入后尚未重跑 M6 全量复核，不得把 `partial` / `blocked` 写成 `pass`。
+
+| KR | 状态 | 已有证据或合入物 | 未达标或未验证项 |
+| --- | --- | --- | --- |
+| KR1.1 一端使用多台设备 | partial | DESK-02/03/04 离线协议 / 核心层证据（PR #92，`docs/MAINLINE_DESK02_04_TERMINAL_FILES_MUX.md`）。 | DESK-01 / DESK-05 真实多端与 GUI 未验证。 |
+| KR1.2 桌面高频操作简明 | partial | UX-03 升级保留旧配置（PR #90）。 | UX-01 / UX-02 真实用户可用性测试与连接中位耗时 ≤60s 未验证。 |
+| KR1.3 手机与头显离场到接手 | blocked / `pending_user` | 无独立证据。 | 需真实手机 / PICO 双端与真实用户走查（item #108）。 |
+| KR1.4 跨端设计和 SDK 兼容 | partial | SDK-01 第三方 SDK-only 样例（PR #93，`docs/MAINLINE_SDK01_THIRDPARTY_SAMPLE.md`）；契约门禁 PR #81 / #84 / #85 / #86。 | 真实制品 / 下游验收待复核。 |
+| KR1.5 服务独立与 CLI 覆盖 | partial | SDK-02 / SDK-03 / SDK-04 服务独立与 CLI 覆盖（PR #93，`docs/MAINLINE_SDK_CLI_COVERAGE.md`）。 | 真实 host / 系统服务未跑。 |
+| KR1.6 可信设备网与自建中继 | partial | NET-01 / NET-02（PR #90）、NET-03 / NET-05 直连中继切换与恢复（PR #92，`docs/MAINLINE_NET03_NET05_ROUTE_RECOVERY.md`）、NET-04 离线部署与健康检查（PR #94，`deploy/relay/README.md`）。 | 真实干净 Linux 服务器、Docker、Let's Encrypt、真实两端传输与弱网未验证。 |
+| KR1.7 锁屏、电源和无人值守恢复 | partial | POWER 状态机与隔离单测（PR #92，`docs/MAINLINE_POWER_STATE_MACHINE.md`、`docs/MAINLINE_POWER_CHECKLIST.md`）。 | 真实锁屏、休眠、重启、关机恢复未验证。 |
+| KR1.8 五种 Harness 可选入网与互通 | partial | HUB-01..05 协议 / 核心层证据（PR #95，`docs/MAINLINE_HUB01_05_HARNESS_ONBOARDING.md`）。 | 5 种真实 Harness CLI 安装、登录与互通未验证。 |
+| KR1.9 主入口常驻与多会话并行 | partial | SESSION-01..05（PR #95，`docs/MAINLINE_SESSION01_05_HUB_INSTANCES.md`）。 | 真实常驻与多会话场景未验证。 |
+| KR1.10 全网任务可见、可操作、可审批 | partial | TASK-01..05（PR #95，`docs/MAINLINE_TASK01_05_HUB_TASKS.md`）。 | 多端真实任务与审批链路未验证。 |
+| KR2.1 直连与中继时延 | blocked / `pending_user` | 仅有性能 harness 与硬件 profile 修复（PR #83、PR #88）；无真实时延数据。 | 真实硬件测量待真机与注入器（item #108）。 |
+| KR2.2 弱网与自动恢复 | blocked / `pending_user` | 仅模拟弱网方案；无动态弱网 8h soak。 | 真实弱网 8h soak 未验证（item #108）。 |
+| KR2.3 编解码和资源占用 | blocked / `pending_user` | 无实测证据。 | 真实 4K30 / 高刷、移动端温升与掉帧、8h 泄漏测量未验证（item #108）。 |
+| KR2.4 输入响应与隔离 | blocked / `pending_user` | 无实测证据。 | 真实端到端输入延迟、卡键 / 重复 / 乱序与输入注入器未验证（item #108）。 |
+| KR3.1 Agent 开发交付与盲测 | partial | 正式盲测轮 PR #87（2026-12-21 M6 复审记录：32/32 verified、盲评 P0=0、score 0.975 ≥0.90）；交付耗时优化 PR #91 已合入。 | 交付耗时下降 ≥50% 未达：阶段记录引用 580.89s → 397.54s（-31.56%），且 G-D 复核指出 580.89s 基线在仓库证据中无可复现来源、可复算正式轮均值 397.536s（A5+B 合并 389.962s）；无论口径均未达门槛。不降门槛、不宣称达标。 |
+| KR3.2 实机压测与回归 | blocked / `pending_user` | 无人值守 harness / 设备清单 / 模拟弱网方案（PR #83）、perf-nightly 拆分（PR #80）。 | 真实 8h soak 与跨端性能回归未验证。 |
+| KR3.3 跨端及下游接口兼容 | pass | 跨端及下游契约兼容门禁与证据（PR #81 / #84 / #86，基线 `c96305f` M6 复审 pass）。 | 按既有 M6 / 仓库证据保留；不因本轮切片改写状态。 |
+| KR3.4 构建与发版效率 | partial | CI 效率账本 / 构建发版证据（PR #80 / #89、`docs/MAINLINE_KR34_RELEASE_EVIDENCE.md`、`docs/CI_METRICS.md`）。 | 重复构建耗时下降 ≥50% 等真实验收 / 复核未全部完成；发版耗时样本不足、平台代码签名与 SBOM 未达 100%，保持 partial。 |
+
+### 4. 38 项当前验收状态
+
+**当前 0/38 真实独立验收通过（0 通过 / 0 失败 / 38 未验证或平台受限）**。离线测试、协议 / 核心层测试、PR 合入均不构成验收通过；分组与未验证原因如下（验收内容见正文「逐项验收」与 `docs/E2E_MATRIX.md`）：
+
+| 分组 | 编号 | 当前状态 | 未验证原因 |
+| --- | --- | --- | --- |
+| 远程桌面（5） | DESK-01..DESK-05 | 未验证（5） | 缺真实控制端 / 被控端双机实测、真实画面与输入注入、副屏与共享键鼠环境；离线终端 / 文件 / 多路证据不等同于真机验收。 |
+| 打开就能用（5） | UX-01..UX-05 | 未验证（5） | 缺真实新用户 / 已有用户 GUI 走查、首页连接耗时实测与同名设备辨认测试；UX-03 仅有配置层离线测试。 |
+| 服务独立（4） | SDK-01..SDK-04 | 未验证（4） | 缺无 GUI / CLI 环境下的真实第三方程序制品与下游验收、真实系统服务、真实多端共享进度验收。 |
+| 设备配对与网络恢复（5） | NET-01..NET-05 | 未验证（5） | 缺真实两台 / 多台设备配对、真实网络切换与弱网、真实干净 Linux 服务器 / Docker / Let's Encrypt 部署与真实两端传输。 |
+| 离开现场仍能接手（4） | POWER-01..POWER-04 | 未验证（4） | 缺真实手机锁屏退后台、真实远端锁屏认证、真实重启 / 关机 / 睡眠唤醒设备；仅有隔离状态机单测。 |
+| Agent Hub 入网（5） | HUB-01..HUB-05 | 未验证（5） | 缺 5 种真实 Harness CLI 的安装、登录态、选择 / 撤销与权限实测；仅有假 CLI 与离线协议测试。 |
+| Agent Hub 会话（5） | SESSION-01..SESSION-05 | 未验证（5） | 缺真实常驻主入口、多会话并行、异常退出重启与历史续接场景。 |
+| Agent Hub 任务（5） | TASK-01..TASK-05 | 未验证（5） | 缺手机 / 电脑 / PICO 多端真实任务派发、审批并发与卡点直达现场链路。 |
+
+合计：5 + 5 + 4 + 5 + 4 + 5 + 5 + 5 = 38 项，全部未验证；平台受限 0 项、通过 0 项、失败 0 项。
+
+### 5. `pending_user` / 未验证项清单
+
+- **item #108（用户真机 / 环境）**：Pixel 第二端；动态弱网 8h soak；锁屏 / 睡眠 / 重启 / 关机恢复；5 种真实 Harness CLI 安装与登录；输入注入器及真实 iOS / Android / PICO 真机。这是 38 项验收与 KR1.3 / KR2.1–2.4 / KR3.2 的主要闭合路径。
+- **NET-04 实跑授权**：真实干净服务器 / Docker / Let's Encrypt 部署与真实两端传输需授权后实跑；当前仅离线契约测试与本地隔离验证。
+- **真实 GUI 可用性测试**：需真实用户完成 UX-01 / UX-02 / UX-04 / UX-05 走查与连接耗时测量。
+- **KR3.1 进一步优化正式轮复测**：PR #91 已合入，需在安静窗口按冻结 manifest 重跑正式轮并复算交付耗时；580.89s 基线的原始来源需补充或以可复算口径重新裁定，不得降门槛。
+- **合入后 M6 全量独立复核**：12 个切片合入后尚未以零回落运行时重跑 M6 全量独立复核。
+
+### 6. 残余风险与非阻塞遗留
+
+- 离线 / 协议 / 核心层证据不等同于产品级端到端能力；真实设备、真实网络与真实服务器未验证前，不宣称任何 KR 或验收项达标。
+- 多项独立复核结论为 `PASS_WITH_NOTES`，仍保留非阻塞 Minor，例如：PR #94（NET-04）6 项 Minor；PR #95（PR7）3 项新增 + 11 项既有 Minor；PR #93 既有 SDK-01 / SDK-CLI Minor；PR #91（G-D）1 项 Minor；PR #89（KR3.4）1 项 Minor 等。以上均为文档 / 测试覆盖 / 仓库外证据卫生类非阻断项，具体以各 PR 复核记录与对应文档为准。
+- 2026-12-21 上一轮 M6 复审因个别调用出现静默模型回落，被裁定为无效独立复核并保守判 FAIL；后续必须使用零回落运行时重跑 M6，并核对运行时模型与配置模型一致。
+- KR3.1 交付耗时基线（580.89s）原始来源在仓库证据中不可复现，需补证或按 A5 / B 可复算口径重新裁定；在此之前保持 partial。
+- 真实设备 / 网络 / 服务器项目完成前，不创建完成声明，不关闭 GOAL。
+
+### 7. 计划列表 G1–G8 状态
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| G1 v0.8.5 版本对齐 | 完成 | PR #79 已合入，应用版本面与 v0.8.5 发布资产对齐。 |
+| G2 KR3.1 正式盲测轮 | 完成 | PR #87 已合入（正式轮证据：32/32 verified、P0=0、score 0.975）。 |
+| G3 真机 / E2E 阻塞解锁 | `pending_user` | item #108，需真实设备与环境。 |
+| G4 契约收口 / CI 效率 / 门禁接入 | 完成 | PR #80 / #81 / #84 / #85 / #86 等已合入。 |
+| G5 perf-nightly 根因修复 | 完成（后续观察） | PR #88 已修并合入；2026-12-22 00:29 CST 对 `main` `aedefd51` 的 `workflow_dispatch` 实跑成功（run `50846381795`），下一次 scheduled 运行待定时观察，不阻塞阶段收口。 |
+| G6 KR3.1 保持 partial 与优化切片 | 完成（优化已合入） | PR #91 已合入，不降门槛，KR3.1 保持 partial。 |
+| G7 12 个主线切片合并入 main | 完成 | PR #88–#95 全部合入，`main` HEAD `aedefd51`。 |
+| G8 NET-04 离线部署 / 健康检查 | 离线部分完成 | PR #94 已合入；真实服务器实跑 `pending_user` / 待授权。 |
+
+下一阶段需用户 / 首席恢复指令后再启动。
+
+### 8. 阶段收口遗留清点
+
+- **已合入 PR / 无 open PR**：PR #88–#95 均已合入；当前 0 个 open PR；本轮 12 个主线切片无未合入 `main` 的成果、无未提交的阶段性改动；本地保留的 PR / 切片历史分支见下条，均非未合并成果；本轮主线 worktree 均无未提交改动。
+- **历史 squash / 合并分支**：以下本地或远端分支 tip 因 squash 合入或基于整合前提交而非 `main` 祖先，但其内容已随对应 PR 合入，不属于未合并成果：`chore/ux-docs-ci-gate`→#77、`fix/post-t2-cleanups`→#78、`feat/hitl-t2-ffi-sdk`→#76、`feat/kr14-contract-closure`→#81、`feat/okr-perf-harness`→#71、`feat/blind-formal-round` / `pr-87-review`→#87、`feat/agent-eval-harness`→#64、`feat/stream-reconnect`→#63、`ci/supply-chain-hardening`→#75；远端 stale 分支 `origin/feat/mainline-net04-relay-deploy`→#94、`origin/ci/wire-e2e-external-refs-gate`→#86、`origin/feat/okr-g3-unattended-harness`→#83、`origin/fix/e2e-external-refs-repin`→#85 等。
+- **明确不合入的历史 WIP / 备份分支**（2026-12-10 以前，非本轮主线、无 open PR、保留不合并）：`5102a/ad-fix-governance`（`1780c6f`）、`5102a/ad-fix-privacy-security`（`b7a82d5`）、`5102a/ad-fix-supply-chain`（`b7a82d5`）、`5102a/ad-open-source-audit`（`b7a82d5`）、`5102a/ad-open-source-review`（`b7a82d5`）、`backup/main-before-remote-rewrite-20261210T135613Z`（`70bc48c`）、远端 `origin/ci/independent-review`（`78c306d`）。原因：历史快照 / 备份或已被后续 PR / 工作覆盖，不属本轮阶段成果，不合入以避免无关改动。
+- **本地主检出**：存在既有未跟踪 `.agents/` 目录（非源码、既有环境元数据，未触碰、未纳入提交）；其余本轮 worktree clean。
+- **在制 worker**：0 个 live 执行 worker；所有本轮 worker 已结束，评审报告已归档于各自 PR 与文档记录。
+- **后续观察项**：G5 的 scheduled perf-nightly 后续运行、item #108 `pending_user` 项、18 条 KR 未验证项如上列明；阶段收口不改变未验证状态。
