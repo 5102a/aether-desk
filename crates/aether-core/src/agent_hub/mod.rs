@@ -14,6 +14,7 @@ pub mod adapters;
 pub mod approval;
 pub mod artifacts;
 pub mod gateway;
+pub mod tasks;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
