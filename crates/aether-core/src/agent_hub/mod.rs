@@ -18,6 +18,7 @@ pub mod dispatch;
 pub mod gateway;
 pub mod harness_discovery;
 pub mod interop;
+pub mod sessions;
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -55,6 +56,7 @@ use crate::agent_hub::approval::{
 };
 use crate::agent_hub::artifacts::{ArtifactStore, StagedArtifact};
 use crate::agent_hub::dispatch::DispatchState;
+use crate::agent_hub::sessions::HubSessionRegistry;
 use crate::app_config::{
     now_unix_secs, short_id, AgentHubConfig, DeskAppConfig, LocalAgentAdapter, LocalAgentConfig,
     SavedHost,
@@ -291,6 +293,7 @@ pub struct AgentHubService {
     dispatch_state: Mutex<DispatchState>,
     /// Challenge id -> agent id mapping for approval scope/selection checks (HUB-05).
     challenge_agents: RwLock<HashMap<String, String>>,
+    hub_sessions: Arc<Mutex<HubSessionRegistry>>,
 }
 
 impl AgentHubService {
@@ -301,6 +304,13 @@ impl AgentHubService {
         artifacts_dir: PathBuf,
         audit_logger: Option<AuditLogger>,
     ) -> Arc<Self> {
+        let hub_sessions = {
+            let mut registry = HubSessionRegistry::new();
+            if let Some(logger) = &audit_logger {
+                registry.set_audit_logger(logger.clone());
+            }
+            Arc::new(Mutex::new(registry))
+        };
         let sink = match &audit_logger {
             Some(logger) => ResilientAuditSink::new(Arc::new(logger.clone())),
             None => {
@@ -325,6 +335,7 @@ impl AgentHubService {
                     caller_access: RwLock::new(HashMap::new()),
                     dispatch_state: Mutex::new(DispatchState::default()),
                     challenge_agents: RwLock::new(HashMap::new()),
+                    hub_sessions,
                 });
             }
         };
@@ -347,6 +358,7 @@ impl AgentHubService {
             caller_access: RwLock::new(HashMap::new()),
             dispatch_state: Mutex::new(DispatchState::default()),
             challenge_agents: RwLock::new(HashMap::new()),
+            hub_sessions,
         })
     }
 
@@ -367,6 +379,12 @@ impl AgentHubService {
 
     pub fn artifacts(&self) -> &ArtifactStore {
         &self.artifacts
+    }
+
+    /// Shared offline session/instance registry (KR1.9 SESSION-01..05). Callers persist it
+    /// explicitly via `save_snapshot` / `load_snapshot`; it is not yet wired into tunnel RPC.
+    pub fn hub_sessions(&self) -> Arc<Mutex<HubSessionRegistry>> {
+        Arc::clone(&self.hub_sessions)
     }
 
     /// Synchronize live settings when `DeskAppConfig` changes (e.g. GUI toggle or `UpdateConfig` IPC).
