@@ -77,6 +77,16 @@ export function loadSchema(file = SCHEMA_PATH) {
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
+/**
+ * Status to report when a required local binary is missing.
+ * `profiles.json` declares `blocked_when_unavailable`: hardware profiles set it to
+ * `true` so a missing binary is a structured, actionable prerequisite blocker;
+ * `smoke` keeps `false` so a missing local binary stays `unavailable`.
+ */
+export function missingBinaryStatus(profile) {
+  return profile?.blocked_when_unavailable === true ? "blocked" : "unavailable";
+}
+
 export function parseArgs(argv) {
   const args = {
     profile: null,

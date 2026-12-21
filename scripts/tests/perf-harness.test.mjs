@@ -236,6 +236,7 @@ test("profiles.json defines all expected profiles cleanly", () => {
   const { profiles } = loadProfiles();
   assert.deepEqual(Object.keys(profiles).sort(), [...PERFORMANCE_PROFILES].sort());
   assert.equal(profiles.smoke.requires_hardware_runner, false);
+  assert.equal(profiles.smoke.blocked_when_unavailable, false);
   for (const name of PERFORMANCE_PROFILES.filter((p) => p !== "smoke")) {
     assert.equal(profiles[name].requires_hardware_runner, true, `${name} must require hardware`);
     assert.equal(profiles[name].requires_dual_host, true, `${name} must require dual host`);
@@ -603,6 +604,8 @@ test("CLI reports structured blocked exit=2 for hardware profiles and never leak
   const secretValue = "synthetic-test-token-do-not-leak";
   const beforeEntries = repoPerfEntries();
   try {
+    const missingViewer = path.join(tmp, "missing-viewer");
+    const missingHost = path.join(tmp, "missing-host");
     for (const name of PERFORMANCE_PROFILES.filter((p) => p !== "smoke")) {
       const outPath = path.join(tmp, `${name}.json`);
       const res = makeCli(
@@ -610,6 +613,10 @@ test("CLI reports structured blocked exit=2 for hardware profiles and never leak
         [
           "--profile",
           name,
+          "--viewer",
+          missingViewer,
+          "--host",
+          missingHost,
           "--output",
           outPath,
           "--relay-token-env",
@@ -624,7 +631,14 @@ test("CLI reports structured blocked exit=2 for hardware profiles and never leak
       const raw = readFileSync(outPath, "utf8");
       assert.equal(raw.includes(secretValue), false);
       const parsed = JSON.parse(raw);
-      assert.equal(parsed.status, "blocked");
+      assert.equal(parsed.status, "blocked", `${name} must stay blocked when its binaries are missing`);
+      assert.match(parsed.status_reason, /aether-viewer binary not found/);
+      assert.ok(
+        parsed.measurements.prerequisite_blockers.some(
+          (blocker) => blocker.code === "viewer_binary_missing",
+        ),
+        `${name} must record the missing viewer binary blocker`,
+      );
       assert.equal(parsed.checks.release_gate_eligible, false);
       assert.deepEqual(validateAgainstSchema(parsed, loadSchema()), []);
 
@@ -657,6 +671,48 @@ test("CLI reports structured blocked exit=2 for hardware profiles and never leak
     );
     assert.deepEqual(validateAgainstSchema(hwParsed, loadSchema()), []);
     assert.deepEqual(repoPerfEntries(), beforeEntries, "blocked CLI runs must not write repo artifacts");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("hardware profile with only a missing viewer binary reports blocked, not unavailable", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "aether-perf-hardware-missing-"));
+  const beforeEntries = repoPerfEntries();
+  try {
+    const outPath = path.join(tmp, "lan-missing-viewer.json");
+    const res = makeCli(RUN_BENCH, [
+      "--profile",
+      "lan-p2p-1080p60",
+      "--viewer",
+      path.join(tmp, "missing-viewer"),
+      "--host",
+      path.join(tmp, "missing-host"),
+      "--hardware-runner",
+      "--host-isolation",
+      "isolated",
+      "--target",
+      "endpoint-fixture-1",
+      "--output",
+      outPath,
+      "--json",
+    ]);
+    assert.equal(res.status, 2, res.stderr);
+    const parsed = JSON.parse(readFileSync(outPath, "utf8"));
+    assert.equal(parsed.status, "blocked");
+    assert.match(parsed.status_reason, /aether-viewer binary not found/);
+    assert.equal(parsed.checks.release_gate_eligible, false);
+    assert.deepEqual(
+      parsed.measurements.prerequisite_blockers.map((blocker) => blocker.code),
+      ["viewer_binary_missing"],
+    );
+    assert.ok(
+      parsed.measurements.blocked_resources.some(
+        (resource) => resource.resource === "aether_viewer_binary",
+      ),
+    );
+    assert.deepEqual(validateAgainstSchema(parsed, loadSchema()), []);
+    assert.deepEqual(repoPerfEntries(), beforeEntries, "blocked hardware runs must not write repo artifacts");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

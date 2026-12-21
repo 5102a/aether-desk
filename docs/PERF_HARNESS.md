@@ -88,8 +88,8 @@ Harness 复用仓库现有入口，并在 OKR-M5-GAPS 中对核心探测做了�
 
 - `measured`：真实硬件、非回环、非 mock、非 synthetic、隔离环境、完整校准与样本数达标。
 - `smoke`：本机回环真实二进制冒烟通过（仅作连通与观测，绝不可用于发布门禁）。
-- `blocked`：缺少双端/硬件 runner/中继/弱网接口/输入注入器等前提，或真实 probe 失败（CLI 退出 `2` 或 `1`）。
-- `unavailable`：当前机器缺少可执行二进制或所需平台能力（CLI 退出 `2`）。
+- `blocked`：缺少双端/硬件 runner/中继/弱网接口/输入注入器等前提（含 `blocked_when_unavailable=true` 的硬件 profile 缺少 viewer 二进制），或真实 probe 失败（CLI 退出 `2` 或 `1`）。
+- `unavailable`：`blocked_when_unavailable=false` 的 `smoke` profile 在当前机器缺少可执行二进制（CLI 退出 `2`）。
 
 ## 6. 发布门禁红线（不可放水）
 
@@ -139,7 +139,7 @@ Harness 复用仓库现有入口，并在 OKR-M5-GAPS 中对核心探测做了�
 - **真实执行**：`warmup` 与 `measure` 两阶段均调用真实 `aether-viewer probe <target> --duration N --timeout N [--direct-addr …] [--key-file …] [--test-audio|--test-reconnect|--test-pointer|--test-display-switch] --json`，**永不传 `--loopback`**；产物为 `probe.log`、`probe.json`、`warmup-probe.json`、`trace.json`（`schema: aetherdesk.perf-hardware-trace/v1`，记录每阶段命令、退出码、超时、impairment 与 notes）。资源采样覆盖 viewer 进程，可选 `--adb`/`--second-endpoint-serial` 采样第二端进程（`adb shell pidof` + `top -b -n 1 -p`，口径 `android_top_percent_of_single_core`）。
 - **中继 token 不进 argv**：viewer 只从 `APPDATA`/`HOME`/`XDG_CONFIG_HOME` 解析配置目录，因此执行器写入一次性隔离配置目录（含最小 `app-config.json`），finally 删除；命令行只传 `--relay-url`/`--relay-token-env` 的变量名，token 值不落日志、trace 与 result。
 - **弱网**：`tc qdisc replace dev <iface> root netem delay <rtt/2>ms [<jitter>ms distribution normal] [loss <loss>%]` + `tc qdisc show dev <iface>` 校验，失败即 `blocked`（exit `2`），finally 还原；`burst_pct` 仅记录不模拟。
-- **状态与退出码**：前置缺失 → `blocked`（viewer 缺失为 `unavailable`）+ exit `2`；netem apply/verify 失败 → `blocked` + exit `2`；warmup 失败或 measure probe 失败/超时/无 JSON → `blocked` + exit `1`；probe `pass` 且 `decoded_frames>0` 且 exit `0` 且未超时 → `status="measured"` + exit `0`。
+- **状态与退出码**：前置缺失 → `blocked`（硬件 profile 的 `blocked_when_unavailable=true`，viewer 二进制缺失也归为 `blocked` 并记录 `viewer_binary_missing`）+ exit `2`；`smoke`（`blocked_when_unavailable=false`）缺 viewer/host 二进制仍为 `unavailable`；netem apply/verify 失败 → `blocked` + exit `2`；warmup 失败或 measure probe 失败/超时/无 JSON → `blocked` + exit `1`；probe `pass` 且 `decoded_frames>0` 且 exit `0` 且未超时 → `status="measured"` + exit `0`。
 - **ready ≠ 门禁合格**：真实执行只保证结果来自真实远端 probe；`evaluateReleaseGate()` 仍如实重算，样本数、SSIM、硬件输入延迟、OWD 等缺口会返回 `eligible=false` 并写明原因。协议级 pointer 探针（`protocol_synthetic`）不会被当作硬件输入延迟；`frame_age_ms` 的口径（host 编码时间戳→viewer 解码时间戳，ping offset 校准，非纯排队 OWD、非 capture-to-photon）写入 `notes`。
 - **Pixel 角色边界**：Android 端没有 headless probe/benchmark CLI；执行器让本机 viewer 连接真实远端 host endpoint，Pixel 仅通过 ADB 就绪判定（在线/型号/包已安装）与可选进程采样参与，本仓库不声称已在 Pixel 上实测任何硬件指标。
 
