@@ -3041,6 +3041,7 @@ mod tests {
         std::fs::create_dir_all(&tmp_root).unwrap();
         let counter_path = tmp_root.join("launch-count.log");
         let counter_display = counter_path.to_string_lossy().to_string();
+        #[cfg(target_os = "windows")]
         let counter_arg = counter_display.replace('\'', "''");
 
         #[cfg(target_os = "windows")]
