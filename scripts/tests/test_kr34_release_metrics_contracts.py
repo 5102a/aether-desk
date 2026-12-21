@@ -76,6 +76,37 @@ class Kr34ReleaseMetricsContractTests(unittest.TestCase):
         with self.assertRaises(self.mod["SnapshotError"]):
             nearest_rank([], 50)
 
+    def test_fixture_records_real_attempts_and_current_provenance_summary(self) -> None:
+        app_attempts = {
+            item["run_id"]: item["attempt"] for item in self.snapshot["app_releases"]
+        }
+        self.assertEqual(
+            app_attempts,
+            {
+                50231988133: 1,
+                50295670510: 1,
+                50303600154: 3,
+                50327843922: 2,
+                50344357732: 2,
+                50582374805: 1,
+            },
+        )
+        sdk_attempts = {
+            item["tag"]: item["attempt"] for item in self.snapshot["sdk_releases"]
+        }
+        self.assertEqual(
+            {tag: sdk_attempts[tag] for tag in ("sdk-v0.8.2", "sdk-v0.8.3", "sdk-v0.8.4")},
+            {"sdk-v0.8.2": 3, "sdk-v0.8.3": 2, "sdk-v0.8.4": 2},
+        )
+        report = self.mod["build_report"](self.snapshot)
+        provenance = report["assets"]["provenance_totals"]
+        summary = report["signing_surfaces"]["github_attest_build_provenance"]
+        self.assertIn(
+            f"{provenance['attested_assets']}/{provenance['total_assets']}",
+            summary,
+        )
+        self.assertNotIn("31/31", summary)
+
     def test_tampered_checksum_entry_fails_closed(self) -> None:
         snapshot = copy.deepcopy(self.snapshot)
         snapshot["releases_verified"][0]["sums_entries"]["latest.json"] = "0" * 64

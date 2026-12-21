@@ -7,7 +7,7 @@
 - `harness/fixtures/kr34-release-evidence-20261221.json`：从 GitHub 只读 API 摘录的紧凑证据（发版 run 时间戳、资产 digest、attestation 计数、`SHA256SUMS.txt` / `latest.json` 摘要、tag commit）。
 - `scripts/kr34_release_metrics.py`：Python 标准库只读复算脚本（不访问网络 / git / 子进程），输出耗时 P50/P95、小样本判定与资产完整性校验；默认读取上述快照。
 - `scripts/tests/test_kr34_release_metrics_contracts.py`：离线契约测试（含篡改 digest / 缺失条目 / 缺 attestation / `latest.json` commit 不符等 fail-closed 反例）。
-- 原始只读 JSON/TSV 与回滚演练日志保存在仓库外 `aether-desk-private/kr34-evidence/`（`runs-*.json`、`run-<id>.json`、`releases.json`、`attestation-coverage-v0.8.{4,5}.tsv`、`att-verify-latest.json`、`rollback-drill/drill.log` 等，不进入 Git）。
+- 原始只读 JSON/TSV 与回滚演练日志保存在仓库外 `aether-desk-private/kr34-evidence/`（`runs-*.json`、`run-<id>.json`、`releases.json`、`attestation-coverage-v0.8.{4,5}.tsv`、`att-verify-latest.json`、`rollback-drill/drill.log`、`rollback-drill/cargo-test-{warm,cold}.log`、`rollback-drill/tamper-check.log`、`rollback-drill/README.md` 等，不进入 Git）。
 
 ## 0. 结论摘要
 
@@ -24,20 +24,21 @@
 
 - 数据源：GitHub 只读 API（`gh run list` / `gh run view` / `gh release view`，采集于 2026-12-21），`5102a/aether-desk` 公共仓库。
 - App Release 样本：由 `Auto Release on Main`（`auto-release.yml`，`workflow_run`）创建 tag 后复用 `release.yml` 发布 GitHub Release；v0.8.5 例外，因自动 run 在 app source gate 失败，改由手动 `workflow_dispatch` 触发 `auto-release.yml`（run `50582374805`）完成 app 发布。
-- 时长定义：调用方 run 的 `created_at` → GitHub Release 的 `published_at`（UTC，分钟，nearest-rank P50/P95）。不采用 `updated_at` 是因为 `published_at` 是资产对外可见时刻，且两者仅差 1–5 秒（例：v0.8.5 `published_at=05:10:33Z`、run `updated_at=05:10:38Z`）。
+- 时长定义：调用方 run 的初始 `created_at` → GitHub Release 的 `published_at`（UTC，分钟，nearest-rank P50/P95）。不采用 `updated_at` 是因为 `published_at` 是 release 对外可见时刻：未重跑 run（`attempt=1`）两者仅差 1–5 秒（v0.8.0 4s、v0.8.1 3s、v0.8.5 5s，例：v0.8.5 `published_at=05:10:33Z`、run `updated_at=05:10:38Z`），而重跑 run 的 `updated_at` 反映后续 attempt 完成时刻，比 `published_at` 晚 **26m30s**（v0.8.2 `13:43:46Z`→`14:10:16Z`）、**9m47s**（v0.8.3 `16:01:56Z`→`16:11:43Z`）、**16m07s**（v0.8.4 `17:31:07Z`→`17:47:14Z`），故统一采用 `published_at` 作为对外可见时刻。
 - 纳入条件：`Publish GitHub Release` job 结论为 `success` 且 Release 已发布。v0.8.0 / v0.8.1 的调用方 run 总体 `conclusion=failure` 是因为旧的 `Auto-Publish @5102a/aetherdesk-sdk to npm (0.8.x)` 仓库级 npm 发布 job 失败，App Release 本身已成功发布，因此主口径纳入 6 个样本；另给出仅 `conclusion=success` 的 4 个样本作对照。
 - 小样本规则：`harness/suites/okr-kr-targets-v1.json` 与 `docs/CI_METRICS.md` §4 规定每 workflow 至少 20 个唯一 run 才能冻结长期目标；低于 20 只作观察记录。
+- 重跑与快照更正口径（2026-12-21 复核补正）：原始采集文件 `run-<id>.json`（仓库外 `kr34-evidence/`）用 `gh run view --json` 采集时未包含 `run_attempt` 字段，首版 fixture 因此把 6 条 App Release 的 `attempt` 一律写成 1。本提交用只读 `gh api repos/5102a/aether-desk/actions/runs/<id>` 逐条回查并修正 fixture：v0.8.2 `50303600154`=**3**、v0.8.3 `50327843922`=**2**、v0.8.4 `50344357732`=**2**，v0.8.0 `50231988133`=1、v0.8.1 `50295670510`=1、v0.8.5 `50582374805`=1；SDK 样本补充真实 `attempt`（sdk-v0.8.2=3、sdk-v0.8.3=2、sdk-v0.8.4=2，其余=1）。原始采集文件保留未改；时长仍按初始 `run_created_at` 与 `published_at` 计算，所有耗时与 P50/P95 数值不变。
 
 ### 1.2 App Release 样本（n=6）
 
-| Tag | Run ID | 触发 | 调用方 run 结论 | run created_at (UTC) | Release published_at (UTC) | 耗时 (min) | 备注 |
-| --- | ---: | --- | --- | --- | --- | ---: | --- |
-| v0.8.2 | 50303600154 | workflow_run | success | 2026-12-18T13:19:20Z | 2026-12-18T13:43:46Z | 24.43 | |
-| v0.8.5 | 50582374805 | workflow_dispatch | success | 2026-12-20T04:45:30Z | 2026-12-20T05:10:33Z | 25.05 | 自动 run `50568352908` 失败后手动发布；SDK/npm job 为 skipped |
-| v0.8.0 | 50231988133 | workflow_run | failure | 2026-12-18T05:24:24Z | 2026-12-18T05:50:02Z | 25.63 | App 发布成功；旧 npm job 失败 |
-| v0.8.1 | 50295670510 | workflow_run | failure | 2026-12-18T12:30:41Z | 2026-12-18T12:57:54Z | 27.22 | App 发布成功；旧 npm job 失败 |
-| v0.8.3 | 50327843922 | workflow_run | success | 2026-12-18T15:33:42Z | 2026-12-18T16:01:56Z | 28.23 | |
-| v0.8.4 | 50344357732 | workflow_run | success | 2026-12-18T17:00:21Z | 2026-12-18T17:31:07Z | 30.77 | |
+| Tag | Run ID | attempt | 触发 | 调用方 run 结论 | run created_at (UTC) | Release published_at (UTC) | 耗时 (min) | 备注 |
+| --- | ---: | ---: | --- | --- | --- | --- | ---: | --- |
+| v0.8.2 | 50303600154 | 3 | workflow_run | success | 2026-12-18T13:19:20Z | 2026-12-18T13:43:46Z | 24.43 | App Publish 于 attempt 1 成功（13:43:49）；旧 npm job 在 attempt 1/2 失败，attempt 3 转绿 |
+| v0.8.5 | 50582374805 | 1 | workflow_dispatch | success | 2026-12-20T04:45:30Z | 2026-12-20T05:10:33Z | 25.05 | 自动 run `50568352908` 失败后手动发布；SDK/npm job 为 skipped |
+| v0.8.0 | 50231988133 | 1 | workflow_run | failure | 2026-12-18T05:24:24Z | 2026-12-18T05:50:02Z | 25.63 | App 发布成功；旧 npm job 失败 |
+| v0.8.1 | 50295670510 | 1 | workflow_run | failure | 2026-12-18T12:30:41Z | 2026-12-18T12:57:54Z | 27.22 | App 发布成功；旧 npm job 失败 |
+| v0.8.3 | 50327843922 | 2 | workflow_run | success | 2026-12-18T15:33:42Z | 2026-12-18T16:01:56Z | 28.23 | App Publish 于 attempt 1 成功（16:01:58）；attempt 1 Apple XCFramework job cancelled，attempt 2 补齐 SDK 发布（16:11:42） |
+| v0.8.4 | 50344357732 | 2 | workflow_run | success | 2026-12-18T17:00:21Z | 2026-12-18T17:31:07Z | 30.77 | App Publish 于 attempt 1 成功（17:31:09）；attempt 1 Apple XCFramework job cancelled，attempt 2 补齐 SDK 发布（17:47:14） |
 
 统计（nearest-rank）：
 
@@ -53,6 +54,8 @@ v0.8.5 发布事务内部耗时分解（run `50582374805`，04:45:30Z → 05:10:
 - 自动发布 run `50568352908`（2026-12-20T02:05:06Z→02:14:03Z，约 8.95 min，`conclusion=failure`）：失败 job 为 `Auto-Publish App Release (v0.8.5) / source`，步骤 `Validate release source` 报 `ValueError: Mobile RN app.json version must match the release tag`——commit `4db11e58` 的 `apps/mobile-rn/app.json` 仍是 0.8.4 / versionCode 84，而 Cargo/Gradle 已为 0.8.5。同 run 内 npm 0.8.5 与 `sdk-v0.8.5` 发布成功（`sdk-v0.8.5` published 02:14:00Z）。
 - 修复 PR #79（`4c0081b5`）对齐 `app.json` 到 0.8.5 / 85 后，手动 run `50582374805` 成功发布 App v0.8.5。
 - 同一 commit `4c0081b5` 上另有 `50582031954`（04:41:27→04:41:36，9s，`workflow_run`）：由于 tag 尚未由有效版本创建/发布条件不满足，所有发布 job 为 `skipped`。
+- 重跑 run `50303600154`（v0.8.2，`run_attempt=3`）：attempt 1 的 `Publish GitHub Release` 于 13:43:49 已成功发布 App，但仓库级旧 npm job `Auto-Publish @5102a/aetherdesk-sdk to npm (0.8.2)` 13:19:51 失败；attempt 2 npm 仍失败（14:00:28）；attempt 3 npm 14:10:15 成功，run 于 14:10:16 转绿。`sdk-v0.8.2` 在 attempt 1 13:32:46 已发布，不受后续 npm 重跑影响。
+- 重跑 run `50327843922`（v0.8.3，`run_attempt=2`）与 `50344357732`（v0.8.4，`run_attempt=2`）：attempt 1 的 App Publish 均成功（16:01:58 / 17:31:09），但 `Auto-Publish Native SDKs ... / Assemble & Verify Apple Unified Swift SDK (XCFramework)` job 被 `cancelled`；attempt 2 重跑后 Apple XCFramework 成功，`Publish Independent SDK GitHub Release` 分别于 16:11:42 / 17:47:14 成功（SDK `published_at` 16:11:40 / 17:47:12）。
 
 ### 1.3 历史直接 `release.yml` 样本（v0.8.0 之前，n=4）
 
@@ -82,11 +85,13 @@ v0.8.5 发布事务内部耗时分解（run `50582374805`，04:45:30Z → 05:10:
 
 SDK canary（n=5）：P50 10.92 min、P95 13.68 min（最小 7.93 = canary.34，最大 13.68 = canary.36），`OBSERVED_PASS_SMALL_SAMPLE`。
 
+重跑影响：`sdk-v0.8.3`（37.97 min）与 `sdk-v0.8.4`（46.85 min）的发布发生在 attempt 2，其 `published_at - run_created_at` 时延包含 attempt 1 被 cancelled 的 Apple XCFramework 构建与手动重跑等待，应视为含重跑等待的观测值而非单次干净构建耗时；`sdk-v0.8.2`（13.43 min）在 attempt 1 已发布，后续 npm 重跑不影响其时延；历史直发 v0.5.1 亦为 `attempt=2`。
+
 ### 1.5 判定
 
 - 样本内观测满足 P50 ≤ 30 min、P95 ≤ 60 min（App n=6：25.63 / 30.77 min；strict n=4：25.05 / 30.77 min）。
 - 但 n=6（或 4）远低于 20 个唯一 run 的冻结门槛，按冻结目标与 `docs/CI_METRICS.md` 红线，**不得宣称长期目标已冻结达成**；应标注为「小样本观测达标，仅观察」。
-- 记录失败/重跑：v0.8.5 首次自动发布因版本面漂移失败（修复提交 `4c0081b5`），v0.5.1 直接发布为 `attempt=2`；v0.8.0/v0.8.1 存在旧 npm job 失败（随后由 `Auto-Publish Native SDKs` 发布成功）。
+- 记录失败/重跑：v0.8.5 首次自动发布因版本面漂移失败（修复提交 `4c0081b5`）；v0.8.2（`run_attempt=3`）attempt 1 App Publish 成功但旧 npm job 失败、attempt 1/2 npm 失败后 attempt 3 转绿；v0.8.3/v0.8.4（`run_attempt=2`）attempt 1 App Publish 成功但 Apple XCFramework job 被 cancelled、SDK 仅在 attempt 2 发布；v0.8.0/v0.8.1 存在旧 npm job 失败（随后由 `Auto-Publish Native SDKs` 发布成功）；v0.5.1 直接发布为 `attempt=2`。App 耗时均以 attempt 1 的 App 首次成功发布时刻计，不受上述重跑影响；SDK 稳定版 sdk-v0.8.3/sdk-v0.8.4 时延包含被取消尝试与手动重跑等待。
 
 ## 2. 重复构建降本（≥ 50%）
 
@@ -109,6 +114,30 @@ SDK canary（n=5）：P50 10.92 min、P95 13.68 min（最小 7.93 = canary.34，
 1. 在 `release.yml` 增加仅手动 `workflow_dispatch` 的 `measure_only` 输入（不创建 tag/release、不 push，不上传发布资产），在隔离分支/评审环境对同一 commit 连续执行两次 build matrix。
 2. 记录两次运行的各 job 时长（`completed_at - started_at`）与关键 step 时长；从 job 日志提取 `Swatinem/rust-cache` / `actions/cache` 的 `Cache restored from key` 或 `Cache not found` 行，作为缓存命中代理。
 3. 指标：`duplicate_build_saving_pct = (1 - warm_p50 / cold_p50) * 100`，要求 ≥ 50%，并同时保留 n 与原始日志；若样本不足以 20 次则只观察不冻结。特别注意：不得为提速删减测试/门禁/矩阵平台。
+
+### 2.4 重复构建降本可执行 A/B 测量方案（当前未执行，verdict 仍为 UNVERIFIED）
+
+本节给出下一有界切片可直接执行的冷/热重复构建 A/B 协议；在真实取得达标样本并通过独立复核前，不得把本方案或 §2.2 的 no-op 跳过比例当作 ≥50% 达标证据。
+
+1. **固定输入**
+   - 同一固定 commit（如 `v0.8.5` peeled `4c0081b57b72d590644b8e5d2095c147bc41d62b`），A/B 两臂必须同 commit SHA、同 workflow 文件内容（记录 `release.yml`/`sdk-release.yml` blob SHA）、同 runner 类型与规格（逐 job 记录 `runner_name`/`runner_group`/镜像 `Image`/`Version`）。
+   - 构建范围取完整 `release.yml` build matrix（linux/windows/macos-x86_64/macos-arm64 installer、iOS unsigned、Android APK）及 `sdk-release.yml` 全部目标（Apple XCFramework、Android AAR、Desktop C99+Python、npm SDK），不删减任何 job/step/测试/平台/门禁。
+   - 隔离执行：仅通过手动 `workflow_dispatch` 的 `measure_only` 输入（或等价 fork/独立演练仓）运行，不创建 tag/release、不 push、不上传发布资产、不运行 attest/发布 job；禁止在真实发布窗口对生产发布流程做实验。
+2. **冷/热定义与缓存命中证据**
+   - 冷（cold）：运行前清除相关 GitHub Actions cache（或使用全新 cache key/禁用 restore），使 `Swatinem/rust-cache`、`actions/cache`（cargo registry）与 `setup-node` pnpm cache 全部未命中；以 job 日志 `Cache not found` / 无 restore 记录确认。
+   - 热（warm）：紧接同一 commit、同一 runner 类型、同一 cache key 再跑一次，确认 `Cache restored from key` 等命中日志并记录恢复的 key 与缓存体积。
+   - 命中判定完全以 job 日志为准；热臂未命中或冷臂意外命中则该 pair 作废重测。
+3. **样本量与统计口径**
+   - 配对单位：同一 commit 上「一次冷 + 紧随一次热」为一个 pair；至少 n=10 pairs（20 次运行），目标 n=20 pairs 达到与 §1 相同的冻结门槛；n<20 仅报观测值，不冻结 PASS。
+   - 时长口径：主口径取构建矩阵 wall-clock（`run_started_at` → 最晚构建 job `completed_at`，排除排队等待），同时报告 job/step 级 `completed_at - started_at` 明细；用 nearest-rank 计算冷、热各自的 P50/P95，以及每 pair 节省率 `saving_i=(1-warm_i/cold_i)*100%` 的中位数与分布。
+   - 判定规则：P50 节省 ≥50% 且无系统性反向（例如 P95 下界或最差有效 pair 接近 0）方可判观测达标；若 P50 ≥50% 但离散度跨越阈值，判「未稳定达标」，不得写 PASS。异常 pair（GitHub 排队 >5 分钟、runner 镜像更新、cache service 故障）单列并写明剔除依据，不得静默剔除。
+4. **交替顺序与污染控制**
+   - 顺序交替：pair 间交替 `cold→warm` 与 `warm→cold`（确认后者 warm 命中前一 pair 的缓存），或随机化冷/热先后，以抵消时间段漂移；记录每次 run 的 id、attempt、起止时间与队列延迟。
+   - 污染控制：避开工作日高峰与仓库并发 CI/发布高峰；同一 cache key 在测量窗口内不得有其它 workflow 并发运行；runner 镜像版本变化即作废该 pair；另测至少 2 组同臂重复（cold-cold 或 warm-warm）估计噪声基线。
+   - 噪声预期：GitHub-hosted runner 时长存在分钟级波动（量级需由同臂重复实测确定），只有冷热差值显著大于同臂变异系数时才可归因于缓存复用。
+5. **产物与禁止事项**
+   - 产物：仓库外保存每次运行的 run/job/step 时间 JSON 与关键日志摘录、pair 汇总表（cold_min、warm_min、saving_pct）及复算输入；n 达标并独立复核前，`scripts/kr34_release_metrics.py` 维持 `verdict=UNVERIFIED`。
+   - 禁止：修改 workflow 语义或减少测试/门禁/平台来制造节省；用 no-op 跳过路径（§2.2）冒充重复构建；伪造/手改 GitHub 时间戳；用不同 commit、不同 runner 类型或不同 cache key 拼 pair；在未隔离的真实 release 流程创建 tag/release 或上传产物。
 
 ## 3. 回滚演练与 Runbook
 
@@ -141,7 +170,7 @@ SDK canary（n=5）：P50 10.92 min、P95 13.68 min（最小 7.93 = canary.34，
 
 ### 3.3 隔离演练记录（2026-12-21）
 
-环境：Windows + Git Bash；隔离目录为仓库外 `aether-desk-private/kr34-evidence/rollback-drill/`（临时 clone `repo/`、`v085-assets/`、`v084-assets/`）；Python 全程 `PYTHONDONTWRITEBYTECODE=1 python -I -B`；无 push、无 tag 远端写、无 GUI/服务启动。演练日志：`rollback-drill/drill.log`。
+环境：Windows + Git Bash；隔离目录为仓库外 `aether-desk-private/kr34-evidence/rollback-drill/`（临时 clone `repo/`、`v085-assets/`、`v084-assets/`）；Python 全程 `PYTHONDONTWRITEBYTECODE=1 python -I -B`；无 push、无 tag 远端写、无 GUI/服务启动。演练日志：`rollback-drill/drill.log`；文件索引与更正说明见 `rollback-drill/README.md`、`rollback-drill/INDEX.md`。
 
 | 步骤 | 命令（摘要） | 退出码 | 耗时 |
 | --- | --- | ---: | ---: |
@@ -158,6 +187,8 @@ SDK canary（n=5）：P50 10.92 min、P95 13.68 min（最小 7.93 = canary.34，
 | **合计（第 0–9 步）** | | | **34027 ms（34.03 s）** |
 | 附：首次冷 target dir 同测试 | 同一命令（target dir 为空，依赖首次编译） | 0 | 124660 ms（8 passed; 0 failed; 44 filtered） |
 
+证据落盘（仓库外 `rollback-drill/`，均保留原始文件）：`drill.log` 记录第 0–9 步全过程；`cargo-test-warm.log` 为从 `drill.log` 第 51–72 行原样提取的 warm 输出（`Finished ... in 17.96s`、`test result: ok. 8 passed ... finished in 1.19s`）；`cargo-test-cold.log` 为首次冷 target dir 输出（`Finished ... in 2m 02s`、`finished in 1.31s`）；原 `cargo-test.log` 与 `cargo-test-cold.log` 字节完全相同（md5 `f4df13beae95cde425380f43d6b172b1`），是冷输出的重复副本而非 warm 输出，保留原文件并在 `README.md`/`INDEX.md` 中更正。
+
 核验结果：
 
 - 版本面一致：
@@ -166,7 +197,7 @@ SDK canary（n=5）：P50 10.92 min、P95 13.68 min（最小 7.93 = canary.34，
 - 资产与清单校验：
   - v0.8.5 `SHA256SUMS.txt` sha256 `5c18a44b5ea4111f2aaa15436ad0e810aee59ed72374133caadd7a3cd2dbc6e9`，与 release asset digest 一致；`latest.json` sha256 `338edf54931b889c5f53d9877484f56248c592ed09ca993cab8b21c691a928dd`，`sha256sum -c`（`latest.json: OK`）通过；`latest.json` 指向 `v0.8.5 0.8.5 4c0081b5…`。
   - v0.8.4 `SHA256SUMS.txt` sha256 `07d307ff3c9ac7a1793c9458b600643a4c316a1f0a0b8b2f7a69f39c22b9c06b`，与 release asset digest 一致；`latest.json` sha256 `2ab49184404cb83ab6e4428b4a443c545d7148bebb05fd5f7fc01b93c123b0c4`，`sha256sum -c` 通过；`latest.json` 指向 `v0.8.4 0.8.4 8393dbb6…`。
-  - 负向探针：复制 `latest.json` 追加 1 字节后按 `SHA256SUMS.txt` 校验失败（非零退出，`TAMPER_CHECK=FAILED_AS_EXPECTED`）。
+  - 负向探针：复制 `latest.json` 追加 1 字节后按 `SHA256SUMS.txt` 校验失败（`TAMPER_CHECK=FAILED_AS_EXPECTED`）；原 `drill.log` 仅记 `rc_nonzero` 未记命令与精确 rc，2026-12-21 在隔离临时目录补测 `sha256sum --strict -c SHA256SUMS.txt` 得到 `rc=1`，命令与输出见 `rollback-drill/tamper-check.log`。
 - `test_gate.py`：离线 fixtures 全通过（stdout/stderr 见 `drill.log`）。
 - `verify.py --static-only`：`PASS [static-guards] 0 violations`。
 - `cargo test -p aether-core --lib app_config::tests`：8 passed / 0 failed / 44 filtered，覆盖 v1 配置加载、备份恢复、relay 凭据密封等现有配置兼容测试。
