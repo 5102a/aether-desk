@@ -166,14 +166,20 @@ impl CapabilityMatrix {
     }
 }
 
-/// A2A JSON-RPC methods that the HTTP bridge proxy may forward upstream.
-/// Unknown/administrative methods are rejected before any network I/O.
+/// A2A JSON-RPC methods that the HTTP bridge proxy may forward upstream: task
+/// lifecycle/control methods plus the read-only Hub query methods. Unknown/administrative
+/// methods are rejected before any network I/O.
 pub const A2A_BRIDGE_ALLOWED_METHODS: &[&str] = &[
     "message/send",
     "message/stream",
     "tasks/get",
     "tasks/cancel",
     "tasks/resubscribe",
+    "acp.catalog",
+    "a2a.discover_agents",
+    "skills.list",
+    "workspace.get_state",
+    "workspace.list_capabilities",
 ];
 
 /// Whether `method` is in the HTTP bridge proxy allowlist.
