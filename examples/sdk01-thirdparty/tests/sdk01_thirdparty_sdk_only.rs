@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aether_core::agent_hub::access::AccessTier;
 use aether_core::agent_hub::AgentHubService;
 use aether_core::app_config::{DeskAppConfig, LocalAgentAdapter, LocalAgentConfig};
 use aether_core::audit::{read_recent_audit_entries, AuditLogger, PairInvite};
@@ -279,6 +280,9 @@ async fn sdk01_thirdparty_sample_roundtrip_with_loopback_peer() {
         tmp_root.join("host-artifacts"),
         Some(audit_logger.clone()),
     );
+    // HUB-05 fail-closed default makes remote callers read-only until granted; this paired
+    // loopback client gets the minimal dispatch tier scoped to the sample's single agent.
+    host_hub.grant_access(&client_id, AccessTier::Dispatch, &[AGENT_ID]);
     host_hub.set_shared_endpoint(Some(host_ep.clone()));
 
     let mut peer_acl = PeerAcl::default();

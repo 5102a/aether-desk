@@ -6685,6 +6685,15 @@ mod tests {
             Some(audit_logger.clone()),
         );
         let mut acl = PeerAcl::default();
+        // F2 fail-closed default: explicitly grant the two remote peers the approve tier so this
+        // test can exercise the HITL challenge/ownership flow rather than the default read-only.
+        for pid in [&owner_id, &other_id] {
+            host_hub.grant_access(
+                pid,
+                crate::agent_hub::access::AccessTier::Approve,
+                &["echo"],
+            );
+        }
         for pid in [&owner_id, &other_id] {
             acl.insert(
                 &pid.to_ascii_lowercase(),

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use aether_core::agent_hub::access::{AccessTier, ALL_AGENTS};
 use aether_core::agent_hub::{AgentHubService, ApprovalObserver};
 use aether_core::app_config::{DeskAppConfig, LocalAgentAdapter, LocalAgentConfig};
 use aether_core::audit::AuditLogger;
@@ -1118,8 +1119,25 @@ impl MobileAgentHostSession {
     /// Update allowed peers immediately AND persist in `desired_allowed_peers` so calls made
     /// before `EndpointPool::acquire` finishes are never silently dropped.
     pub fn set_allowed_peers(&self, peer_ids: Vec<String>) {
-        if let Ok(mut desired) = self.desired_allowed_peers.lock() {
-            *desired = peer_ids.clone();
+        let previous = match self.desired_allowed_peers.lock() {
+            Ok(mut desired) => std::mem::replace(&mut *desired, peer_ids.clone()),
+            Err(_) => Vec::new(),
+        };
+        // HUB-05: the explicit allowlist is the paired-peer authorization for this Host; mirror it
+        // into Hub grants so allowlisted peers keep their pre-HUB-05 capability while unknown
+        // peers keep the fail-closed ReadOnly default.
+        for old in &previous {
+            let still_allowed = peer_ids
+                .iter()
+                .any(|p| p.trim().eq_ignore_ascii_case(old.trim()));
+            if !old.trim().is_empty() && !still_allowed {
+                self.hub.revoke_access(old);
+            }
+        }
+        for peer in &peer_ids {
+            if !peer.trim().is_empty() {
+                self.hub.grant_access(peer, AccessTier::Approve, ALL_AGENTS);
+            }
         }
         if let Ok(mut acl) = self.peer_acl.write() {
             *acl = default_peer_acl(&peer_ids);
@@ -1445,6 +1463,13 @@ fn start_agent_hub_host_internal(
             rt: Arc::clone(&rt),
             callback: Arc::clone(cb_v2),
         })));
+    }
+    // HUB-05: explicitly allowlisted mobile peers are authorized paired peers on this Host;
+    // unknown peers still fall back to the fail-closed ReadOnly default.
+    for peer in &allowed_peer_ids {
+        if !peer.trim().is_empty() {
+            hub.grant_access(peer, AccessTier::Approve, ALL_AGENTS);
+        }
     }
 
     let (stop_tx, stop_rx) = watch::channel(false);
