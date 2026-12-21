@@ -693,6 +693,20 @@ impl HubSessionRegistry {
             );
         }
         if let Some(existing) = self.state.endpoints.get(&endpoint).cloned() {
+            if !is_local_actor(actor) {
+                return self.deny(
+                    actor,
+                    Some(&endpoint),
+                    "endpoint.pair",
+                    Some(&endpoint),
+                    SessionError::new(
+                        SessionErrorCode::Unauthorized,
+                        format!(
+                            "actor {actor} cannot re-pair existing endpoint {endpoint}; only local host may restore or re-pair it"
+                        ),
+                    ),
+                );
+            }
             if !self
                 .state
                 .instances
@@ -830,7 +844,7 @@ impl HubSessionRegistry {
                 return self.deny(actor, None, "endpoint.authorize", Some(endpoint_id), err);
             }
         };
-        if !self.state.endpoints.contains_key(&endpoint) {
+        let Some(existing) = self.state.endpoints.get(&endpoint).cloned() else {
             return self.deny(
                 actor,
                 Some(&endpoint),
@@ -839,6 +853,20 @@ impl HubSessionRegistry {
                 SessionError::new(
                     SessionErrorCode::EndpointNotPaired,
                     format!("endpoint {endpoint} is not paired"),
+                ),
+            );
+        };
+        if (existing.revoked || !existing.paired) && !is_local_actor(actor) {
+            return self.deny(
+                actor,
+                Some(&endpoint),
+                "endpoint.authorize",
+                Some(&endpoint),
+                SessionError::new(
+                    SessionErrorCode::Unauthorized,
+                    format!(
+                        "actor {actor} cannot restore revoked/unpaired endpoint {endpoint}; only local host may re-authorize it"
+                    ),
                 ),
             );
         }
@@ -1935,10 +1963,12 @@ impl HubSessionRegistry {
                 );
             }
         }
+        let previous_session_seq = self.state.next_session_seq;
         let session_id = self.allocate_session_id(&endpoint);
         let run_id = format!("{session_id}::run-1");
         if let Some(executor) = &self.executor {
             if let Err(message) = executor.start_run(&endpoint, &session_id, &run_id) {
+                self.state.next_session_seq = previous_session_seq;
                 return self.deny(
                     actor,
                     Some(&endpoint),
@@ -2371,6 +2401,45 @@ impl HubSessionRegistry {
                     format!("session {sid} does not belong to endpoint {endpoint}"),
                 ),
             );
+        }
+        let Some(instance) = self.state.instances.get(&session.instance_id) else {
+            return self.deny(
+                actor,
+                Some(&endpoint),
+                action,
+                Some(sid),
+                SessionError::new(
+                    SessionErrorCode::DefaultContextMissing,
+                    format!("instance for session {sid} is missing"),
+                ),
+            );
+        };
+        match instance.state {
+            InstanceState::Active => {}
+            InstanceState::Stopped => {
+                return self.deny(
+                    actor,
+                    Some(&endpoint),
+                    action,
+                    Some(sid),
+                    SessionError::new(
+                        SessionErrorCode::InstanceStopped,
+                        format!("instance {} is stopped", instance.id),
+                    ),
+                );
+            }
+            InstanceState::Removed => {
+                return self.deny(
+                    actor,
+                    Some(&endpoint),
+                    action,
+                    Some(sid),
+                    SessionError::new(
+                        SessionErrorCode::InstanceRemoved,
+                        format!("instance {} was removed", instance.id),
+                    ),
+                );
+            }
         }
         if session.state == SessionState::Removed {
             return self.deny(
@@ -3681,16 +3750,24 @@ fn atomic_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
 fn validate_state(state: &HubSessionState) -> Result<(), SessionError> {
     let violation =
         |message: String| SessionError::new(SessionErrorCode::SnapshotInvariantViolation, message);
+    let corrupt = |message: String| SessionError::new(SessionErrorCode::SnapshotCorrupt, message);
     if state.schema_version != SESSION_STATE_SCHEMA_VERSION {
         return Err(violation(format!(
             "unsupported state schema version {}",
             state.schema_version
         )));
     }
+    let mut seen_endpoint_ids = HashSet::new();
     for (key, endpoint) in &state.endpoints {
         if *key != endpoint.endpoint_id {
-            return Err(violation(format!(
+            return Err(corrupt(format!(
                 "endpoint map key {key} does not match record endpoint_id {}",
+                endpoint.endpoint_id
+            )));
+        }
+        if !seen_endpoint_ids.insert(endpoint.endpoint_id.as_str()) {
+            return Err(corrupt(format!(
+                "duplicate endpoint record id {}",
                 endpoint.endpoint_id
             )));
         }
@@ -3764,7 +3841,20 @@ fn validate_state(state: &HubSessionState) -> Result<(), SessionError> {
             )));
         }
     }
-    for instance in state.instances.values() {
+    let mut seen_instance_ids = HashSet::new();
+    for (key, instance) in &state.instances {
+        if *key != instance.id {
+            return Err(corrupt(format!(
+                "instance map key {key} does not match record id {}",
+                instance.id
+            )));
+        }
+        if !seen_instance_ids.insert(instance.id.as_str()) {
+            return Err(corrupt(format!(
+                "duplicate instance record id {}",
+                instance.id
+            )));
+        }
         if !state.endpoints.contains_key(&instance.endpoint_id) {
             return Err(violation(format!(
                 "instance {} references unknown endpoint {}",
@@ -3867,7 +3957,20 @@ fn validate_state(state: &HubSessionState) -> Result<(), SessionError> {
             }
         }
     }
-    for session in state.sessions.values() {
+    let mut seen_session_ids = HashSet::new();
+    for (key, session) in &state.sessions {
+        if *key != session.id {
+            return Err(corrupt(format!(
+                "session map key {key} does not match record id {}",
+                session.id
+            )));
+        }
+        if !seen_session_ids.insert(session.id.as_str()) {
+            return Err(corrupt(format!(
+                "duplicate session record id {}",
+                session.id
+            )));
+        }
         if !state.endpoints.contains_key(&session.endpoint_id) {
             return Err(violation(format!(
                 "session {} references unknown endpoint {}",
@@ -3922,7 +4025,17 @@ fn validate_state(state: &HubSessionState) -> Result<(), SessionError> {
             }
         }
     }
-    for task in state.tasks.values() {
+    let mut seen_task_ids = HashSet::new();
+    for (key, task) in &state.tasks {
+        if *key != task.id {
+            return Err(corrupt(format!(
+                "task map key {key} does not match record id {}",
+                task.id
+            )));
+        }
+        if !seen_task_ids.insert(task.id.as_str()) {
+            return Err(corrupt(format!("duplicate task record id {}", task.id)));
+        }
         let Some(session) = state.sessions.get(&task.session_id) else {
             return Err(violation(format!(
                 "task {} references missing session {}",

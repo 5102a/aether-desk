@@ -73,6 +73,29 @@ impl SessionExecutor for CountingExecutor {
     }
 }
 
+#[derive(Default)]
+struct FailingExecutor {
+    calls: Mutex<usize>,
+}
+
+impl FailingExecutor {
+    fn calls(&self) -> usize {
+        *self.calls.lock().expect("executor lock")
+    }
+}
+
+impl SessionExecutor for FailingExecutor {
+    fn start_run(
+        &self,
+        _endpoint_id: &str,
+        _session_id: &str,
+        _run_id: &str,
+    ) -> Result<(), String> {
+        *self.calls.lock().expect("executor lock") += 1;
+        Err("synthetic executor failure".to_string())
+    }
+}
+
 #[test]
 fn session01_unspecified_messages_share_default_context_and_survive_lifecycle_events() {
     let mut reg = HubSessionRegistry::new();
@@ -362,6 +385,138 @@ fn session02_revocation_and_unpairing_block_traffic_and_reauth_restores_default(
     );
 
     reg.pair_endpoint("local", "phone-1", "Phone").unwrap();
+    let receipt = reg
+        .send_message("phone-1", "host-1", None, "after repair")
+        .unwrap();
+    assert_eq!(receipt.history_len, 3);
+}
+
+#[test]
+fn session02_revoked_and_unpaired_endpoints_cannot_self_restore_authorization() {
+    let mut reg = HubSessionRegistry::new();
+    reg.pair_endpoint("local", "host-1", "Host").unwrap();
+    reg.pair_endpoint("local", "phone-1", "Phone").unwrap();
+    reg.pair_endpoint("new-host", "new-host", "New Host")
+        .unwrap();
+    let err = reg
+        .pair_endpoint("new-host", "new-host", "New Host")
+        .unwrap_err();
+    assert_eq!(err.code, SessionErrorCode::Unauthorized);
+
+    reg.send_message("phone-1", "host-1", None, "before revoke")
+        .unwrap();
+    let host_session = default_session_id("host-1");
+
+    reg.revoke_endpoint("local", "host-1", "lost").unwrap();
+    let before = reg.get_endpoint("host-1").unwrap().clone();
+    assert!(before.revoked && before.paired);
+    for (actor, path) in [("host-1", "self"), ("phone-1", "remote")] {
+        let err = reg.authorize_endpoint(actor, "host-1").unwrap_err();
+        assert_eq!(
+            err.code,
+            SessionErrorCode::Unauthorized,
+            "authorize revoked {path}"
+        );
+        let err = reg.pair_endpoint(actor, "host-1", "Host").unwrap_err();
+        assert_eq!(
+            err.code,
+            SessionErrorCode::Unauthorized,
+            "pair revoked {path}"
+        );
+    }
+    let still = reg.get_endpoint("host-1").unwrap().clone();
+    assert!(still.revoked && still.paired);
+    assert_eq!(still.updated_at_unix, before.updated_at_unix);
+    assert_eq!(reg.get_session(&host_session).unwrap().messages.len(), 1);
+    assert_eq!(
+        reg.send_message("phone-1", "host-1", None, "blocked")
+            .unwrap_err()
+            .code,
+        SessionErrorCode::EndpointRevoked
+    );
+    assert_eq!(
+        reg.new_session("local", "host-1", None, Some("blocked"))
+            .unwrap_err()
+            .code,
+        SessionErrorCode::EndpointRevoked
+    );
+    let denied_restore = reg
+        .audit_entries()
+        .iter()
+        .filter(|e| {
+            !e.allowed
+                && (e.action == "endpoint.authorize" || e.action == "endpoint.pair")
+                && e.detail.contains("UNAUTHORIZED")
+        })
+        .count();
+    assert!(
+        denied_restore >= 5,
+        "expected denied restore audits, got {denied_restore}"
+    );
+
+    let restored = reg.authorize_endpoint("local", "host-1").unwrap();
+    assert!(restored.paired && !restored.revoked);
+    let receipt = reg
+        .send_message("phone-1", "host-1", None, "after restore")
+        .unwrap();
+    assert_eq!(receipt.session_id, host_session);
+    assert_eq!(receipt.history_len, 2);
+
+    reg.unpair_endpoint("local", "phone-1", "unpaired").unwrap();
+    let before = reg.get_endpoint("phone-1").unwrap().clone();
+    assert!(!before.paired && !before.revoked);
+    for (actor, path) in [("phone-1", "self"), ("host-1", "remote")] {
+        let err = reg.authorize_endpoint(actor, "phone-1").unwrap_err();
+        assert_eq!(
+            err.code,
+            SessionErrorCode::Unauthorized,
+            "authorize unpaired {path}"
+        );
+        let err = reg.pair_endpoint(actor, "phone-1", "Phone").unwrap_err();
+        assert_eq!(
+            err.code,
+            SessionErrorCode::Unauthorized,
+            "pair unpaired {path}"
+        );
+    }
+    let still = reg.get_endpoint("phone-1").unwrap().clone();
+    assert!(!still.paired && !still.revoked);
+    assert_eq!(still.updated_at_unix, before.updated_at_unix);
+    assert_eq!(
+        reg.send_message("phone-1", "host-1", None, "blocked")
+            .unwrap_err()
+            .code,
+        SessionErrorCode::Unauthorized
+    );
+    assert_eq!(
+        reg.send_message("host-1", "phone-1", None, "blocked")
+            .unwrap_err()
+            .code,
+        SessionErrorCode::EndpointNotPaired
+    );
+    assert_eq!(
+        reg.new_session("local", "phone-1", None, Some("blocked"))
+            .unwrap_err()
+            .code,
+        SessionErrorCode::EndpointNotPaired
+    );
+    let denied_unpaired = reg
+        .audit_entries()
+        .iter()
+        .filter(|e| {
+            !e.allowed
+                && (e.action == "endpoint.authorize" || e.action == "endpoint.pair")
+                && e.detail.contains("UNAUTHORIZED")
+                && e.endpoint_id.as_deref() == Some("phone-1")
+        })
+        .count();
+    assert!(
+        denied_unpaired >= 4,
+        "expected denied unpaired restore audits, got {denied_unpaired}"
+    );
+
+    let repaired = reg.pair_endpoint("local", "phone-1", "Phone").unwrap();
+    assert!(repaired.paired && !repaired.revoked);
     let receipt = reg
         .send_message("phone-1", "host-1", None, "after repair")
         .unwrap();
@@ -761,6 +916,185 @@ fn session04_new_attach_resume_semantics_and_no_duplicate_execution() {
             .filter(|i| i.is_default)
             .count(),
         1
+    );
+}
+
+#[test]
+fn session04_new_session_executor_failure_rolls_back_sequence_and_state() {
+    let executor = Arc::new(FailingExecutor::default());
+    let mut reg = HubSessionRegistry::new();
+    reg.set_executor(Some(executor.clone()));
+    reg.pair_endpoint("local", "host-1", "Host").unwrap();
+    let before = reg.state_snapshot();
+    let err = reg
+        .new_session("local", "host-1", None, Some("will fail"))
+        .unwrap_err();
+    assert_eq!(err.code, SessionErrorCode::ExecutorFailed);
+    let after = reg.state_snapshot();
+    assert_eq!(after.next_session_seq, before.next_session_seq);
+    assert_eq!(after.sessions, before.sessions);
+    assert_eq!(after.instances, before.instances);
+    assert_eq!(after.endpoints, before.endpoints);
+    assert_eq!(after.tasks, before.tasks);
+    assert_eq!(after.audit.len(), before.audit.len() + 1);
+    let denied = after.audit.last().unwrap();
+    assert!(!denied.allowed);
+    assert_eq!(denied.action, "session.new");
+    assert!(denied.detail.contains("EXECUTOR_FAILED"));
+    assert_eq!(executor.calls(), 1);
+
+    reg.set_executor(None);
+    let created = reg
+        .new_session("local", "host-1", None, Some("after failure"))
+        .unwrap();
+    assert_eq!(created.session_id, "host-1::session-0001");
+    assert_eq!(created.execution_count, 1);
+}
+
+#[test]
+fn session04_complete_session_run_checks_instance_state() {
+    let executor = Arc::new(CountingExecutor::default());
+    let mut reg = HubSessionRegistry::new();
+    reg.set_executor(Some(executor.clone()));
+    reg.pair_endpoint("local", "host-1", "Host").unwrap();
+    let child = reg
+        .create_child_instance("local", "host-1", "worker")
+        .unwrap();
+    let created = reg
+        .new_session("local", "host-1", Some(&child.id), Some("prompt"))
+        .unwrap();
+    reg.stop_instance("local", &child.id).unwrap();
+    let err = reg
+        .complete_session_run("local", "host-1", &created.session_id)
+        .unwrap_err();
+    assert_eq!(err.code, SessionErrorCode::InstanceStopped);
+    assert_eq!(
+        reg.get_session(&created.session_id)
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .state,
+        RunState::Running
+    );
+    reg.remove_instance("local", &child.id).unwrap();
+    let err = reg
+        .complete_session_run("local", "host-1", &created.session_id)
+        .unwrap_err();
+    assert_eq!(err.code, SessionErrorCode::InstanceRemoved);
+    assert!(reg.audit_entries().iter().any(|e| {
+        !e.allowed && e.action == "session.run.complete" && e.detail.contains("INSTANCE_STOPPED")
+    }));
+    assert!(reg.audit_entries().iter().any(|e| {
+        !e.allowed && e.action == "session.run.complete" && e.detail.contains("INSTANCE_REMOVED")
+    }));
+}
+
+#[test]
+fn session04_concurrent_attach_and_resume_under_mutex_keep_single_execution() {
+    let executor = Arc::new(CountingExecutor::default());
+    let mut reg = HubSessionRegistry::new();
+    reg.set_executor(Some(executor.clone()));
+    reg.pair_endpoint("local", "host-1", "Host").unwrap();
+    reg.pair_endpoint("local", "phone-1", "Phone").unwrap();
+    let created = reg
+        .new_session("local", "host-1", None, Some("seed"))
+        .unwrap();
+    let sid = created.session_id.clone();
+    let initial_run = created.run_id.clone().unwrap();
+    assert_eq!(created.execution_count, 1);
+    let shared = Arc::new(Mutex::new(reg));
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let shared = Arc::clone(&shared);
+        let sid = sid.clone();
+        let expected_run = initial_run.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut guard = shared.lock().unwrap();
+            let attached = guard.attach_session("phone-1", "host-1", &sid).unwrap();
+            assert_eq!(attached.run_id.as_deref(), Some(expected_run.as_str()));
+            assert_eq!(attached.execution_count, 1);
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(executor.count(), 1);
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let shared = Arc::clone(&shared);
+        let sid = sid.clone();
+        let expected_run = initial_run.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut guard = shared.lock().unwrap();
+            let resumed = guard
+                .resume_session(
+                    "phone-1",
+                    "host-1",
+                    &sid,
+                    Some(&format!("running note {i}")),
+                )
+                .unwrap();
+            assert_eq!(resumed.run_id.as_deref(), Some(expected_run.as_str()));
+            assert_eq!(resumed.execution_count, 1);
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(executor.count(), 1);
+    {
+        let guard = shared.lock().unwrap();
+        let session = guard.get_session(&sid).unwrap();
+        assert_eq!(session.execution_count, 1);
+        assert_eq!(session.messages.len(), 9);
+        assert_eq!(session.run.as_ref().unwrap().run_id, initial_run);
+    }
+
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.complete_session_run("local", "host-1", &sid).unwrap();
+    }
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let shared = Arc::clone(&shared);
+        let sid = sid.clone();
+        let expected_run = format!("{sid}::run-2");
+        handles.push(std::thread::spawn(move || {
+            let mut guard = shared.lock().unwrap();
+            let resumed = guard
+                .resume_session(
+                    "local",
+                    "host-1",
+                    &sid,
+                    Some(&format!("after complete {i}")),
+                )
+                .unwrap();
+            assert_eq!(resumed.run_id.as_deref(), Some(expected_run.as_str()));
+            assert_eq!(resumed.execution_count, 2);
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(executor.count(), 2);
+    let guard = shared.lock().unwrap();
+    let session = guard.get_session(&sid).unwrap();
+    assert_eq!(session.execution_count, 2);
+    assert_eq!(session.messages.len(), 17);
+    assert_eq!(
+        session.run.as_ref().unwrap().run_id,
+        format!("{sid}::run-2")
+    );
+    assert_eq!(
+        guard
+            .get_session(&default_session_id("host-1"))
+            .unwrap()
+            .messages
+            .len(),
+        0
     );
 }
 
@@ -1305,6 +1639,21 @@ fn session05_corrupt_and_invariant_violating_snapshots_fail_closed() {
         .expect("snapshot must fail");
     assert_eq!(err.code, SessionErrorCode::SnapshotInvariantViolation);
 
+    let mut envelope = reg.snapshot_envelope().unwrap();
+    envelope.schema_version = SESSION_STATE_SCHEMA_VERSION + 1;
+    let err = HubSessionRegistry::restore_from_envelope(envelope)
+        .err()
+        .expect("envelope schema mismatch must fail");
+    assert_eq!(err.code, SessionErrorCode::SnapshotCorrupt);
+
+    let mut envelope = reg.snapshot_envelope().unwrap();
+    envelope.state.schema_version = SESSION_STATE_SCHEMA_VERSION + 1;
+    envelope.checksum_sha256 = sha256_hex(&serde_json::to_vec(&envelope.state).unwrap());
+    let err = HubSessionRegistry::restore_from_envelope(envelope)
+        .err()
+        .expect("state schema mismatch must fail");
+    assert_eq!(err.code, SessionErrorCode::SnapshotCorrupt);
+
     assert_eq!(SESSION_STATE_SCHEMA_VERSION, 1);
     assert_eq!(
         HubSessionRegistry::restore_from_envelope(reg.snapshot_envelope().unwrap())
@@ -1314,6 +1663,114 @@ fn session05_corrupt_and_invariant_violating_snapshots_fail_closed() {
             .default_session_id,
         default_session_id("host-1")
     );
+}
+
+#[test]
+fn session05_snapshot_alias_keys_are_rejected_as_corrupt() {
+    let mut reg = HubSessionRegistry::new();
+    reg.pair_endpoint("local", "host-1", "Host").unwrap();
+    let child = reg
+        .create_child_instance("local", "host-1", "worker")
+        .unwrap();
+    let session = reg
+        .new_session("local", "host-1", Some(&child.id), Some("prompt"))
+        .unwrap();
+    let task = reg
+        .create_task(
+            "local",
+            "host-1",
+            &session.session_id,
+            "task",
+            vec![NewTaskAction::new("step")],
+        )
+        .unwrap();
+    let base = reg.snapshot_envelope().unwrap();
+
+    let mut envelope = base.clone();
+    let instance = envelope.state.instances.get(&child.id).unwrap().clone();
+    envelope
+        .state
+        .instances
+        .insert("host-1::ghost-instance".to_string(), instance);
+    envelope.checksum_sha256 = sha256_hex(&serde_json::to_vec(&envelope.state).unwrap());
+    let err = HubSessionRegistry::restore_from_envelope(envelope)
+        .err()
+        .expect("alias instance key must be rejected");
+    assert_eq!(err.code, SessionErrorCode::SnapshotCorrupt);
+
+    let mut envelope = base.clone();
+    let session_copy = envelope
+        .state
+        .sessions
+        .get(&session.session_id)
+        .unwrap()
+        .clone();
+    envelope
+        .state
+        .sessions
+        .insert("host-1::ghost-session".to_string(), session_copy);
+    envelope.checksum_sha256 = sha256_hex(&serde_json::to_vec(&envelope.state).unwrap());
+    let err = HubSessionRegistry::restore_from_envelope(envelope)
+        .err()
+        .expect("alias session key must be rejected");
+    assert_eq!(err.code, SessionErrorCode::SnapshotCorrupt);
+
+    let mut envelope = base.clone();
+    let task_copy = envelope.state.tasks.get(&task.id).unwrap().clone();
+    envelope
+        .state
+        .tasks
+        .insert("host-1::ghost-task".to_string(), task_copy);
+    envelope.checksum_sha256 = sha256_hex(&serde_json::to_vec(&envelope.state).unwrap());
+    let err = HubSessionRegistry::restore_from_envelope(envelope)
+        .err()
+        .expect("alias task key must be rejected");
+    assert_eq!(err.code, SessionErrorCode::SnapshotCorrupt);
+}
+
+#[test]
+fn session05_snapshot_save_failure_cleans_temp_and_restore_reinjects_audit_logger() {
+    let tmp = TempDir::new("snapshot-fail");
+    let mut reg = HubSessionRegistry::new();
+    reg.pair_endpoint("local", "host-1", "Host").unwrap();
+    let dest = tmp.path().join(SESSION_SNAPSHOT_FILE);
+    let backup = dest.with_extension("json.bak");
+    fs::create_dir_all(&dest).unwrap();
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("occupied"), b"x").unwrap();
+    let err = reg
+        .save_snapshot(tmp.path())
+        .expect_err("save must fail when atomic replace cannot complete");
+    assert_eq!(err.code, SessionErrorCode::SnapshotIo);
+    let temp_prefix = format!("{SESSION_SNAPSHOT_FILE}.tmp.");
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&temp_prefix))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "snapshot temp files must be cleaned up: {leftovers:?}"
+    );
+
+    let tmp_restore = TempDir::new("restore-audit");
+    let audit_path = tmp_restore.path().join("audit").join("audit.jsonl");
+    let mut original = HubSessionRegistry::new();
+    original.pair_endpoint("local", "host-1", "Host").unwrap();
+    original.save_snapshot(tmp_restore.path()).unwrap();
+    drop(original);
+    let mut restored = HubSessionRegistry::load_snapshot(tmp_restore.path()).unwrap();
+    assert!(!audit_path.exists());
+    restored.set_audit_logger(AuditLogger::new(audit_path.clone()));
+    let receipt = restored
+        .send_message("local", "host-1", None, "after restore")
+        .unwrap();
+    assert_eq!(receipt.session_id, default_session_id("host-1"));
+    assert_eq!(receipt.history_len, 1);
+    let audit_text = fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_text.contains("message.send"));
+    assert!(audit_text.contains("routed_to_default=true"));
 }
 
 #[test]
