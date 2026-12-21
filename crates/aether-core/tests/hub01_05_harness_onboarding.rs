@@ -5,21 +5,24 @@
 //! `aether-host`/`aether-viewer` binaries, the GUI, or external networks.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use aether_core::agent_hub::access::AccessTier;
+use aether_core::agent_hub::access::{AccessGrant, AccessTier, CallerAccess, ALL_AGENTS};
 use aether_core::agent_hub::dispatch::{
-    DispatchReceipt, DispatchRequest, DispatchTarget, RecipientStatus,
+    DispatchReceipt, DispatchRequest, DispatchTarget, RecipientStatus, MAX_DISPATCH_RECEIPTS,
 };
 use aether_core::agent_hub::harness_discovery::{
     discover_harness, discover_harnesses, DiscoveryOptions, HarnessKind, HarnessProbeStatus,
     FORBIDDEN_HARNESS_COMMANDS, HARNESS_VERSION_FLAG,
 };
 use aether_core::agent_hub::interop::{
-    capability_matrix_for_adapter, capability_matrix_for_harness, classify_jsonrpc_response,
-    InteropFramework, InteropOutcome, UNSUPPORTED_CAPABILITY_CODE,
+    bridge_method_allowed, capability_matrix_for_adapter, capability_matrix_for_harness,
+    classify_jsonrpc_response, CapabilityMatrix, CapabilitySupport, InteropFramework,
+    InteropOutcome, UNSUPPORTED_CAPABILITY_CODE,
 };
 use aether_core::agent_hub::AgentHubService;
 use aether_core::app_config::{now_unix_secs, DeskAppConfig, LocalAgentAdapter, LocalAgentConfig};
@@ -107,6 +110,82 @@ fn write_fake_version_cli(dir: &Path, base: &str, version: &str) -> PathBuf {
         p
     };
     path
+}
+
+fn write_exec_script(dir: &Path, base: &str, win_script: &str, unix_script: &str) -> PathBuf {
+    if cfg!(windows) {
+        let p = dir.join(format!("{base}.cmd"));
+        std::fs::write(&p, win_script).unwrap();
+        p
+    } else {
+        let p = dir.join(base);
+        std::fs::write(&p, unix_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+}
+
+/// Fake CLI that logs its child environment (HOME/AppData/XDG/TEMP + a leak sentinel) and argv.
+fn write_fake_env_version_cli(dir: &Path, base: &str, version: &str) -> PathBuf {
+    let win = format!(
+        "@echo off\r\n>>\"%~dp0invoked.log\" echo %*\r\n>>\"%~dp0env.log\" echo HOME=%HOME%\r\n>>\"%~dp0env.log\" echo USERPROFILE=%USERPROFILE%\r\n>>\"%~dp0env.log\" echo APPDATA=%APPDATA%\r\n>>\"%~dp0env.log\" echo LOCALAPPDATA=%LOCALAPPDATA%\r\n>>\"%~dp0env.log\" echo XDG_CONFIG_HOME=%XDG_CONFIG_HOME%\r\n>>\"%~dp0env.log\" echo XDG_DATA_HOME=%XDG_DATA_HOME%\r\n>>\"%~dp0env.log\" echo TEMP=%TEMP%\r\n>>\"%~dp0env.log\" echo LEAK=%AETHER_PROBE_LEAK_SENTINEL%\r\necho fake-{base} {version}\r\n"
+    );
+    let unix = format!(
+        "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/invoked.log\"\n{{\necho \"HOME=$HOME\"\necho \"USERPROFILE=$USERPROFILE\"\necho \"APPDATA=$APPDATA\"\necho \"LOCALAPPDATA=$LOCALAPPDATA\"\necho \"XDG_CONFIG_HOME=$XDG_CONFIG_HOME\"\necho \"XDG_DATA_HOME=$XDG_DATA_HOME\"\necho \"TEMP=$TEMP\"\necho \"LEAK=$AETHER_PROBE_LEAK_SENTINEL\"\n}} >> \"$(dirname \"$0\")/env.log\"\necho \"fake-{base} {version}\"\n"
+    );
+    write_exec_script(dir, base, &win, &unix)
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    old: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let old = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, old }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.old {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+/// Fake custom CLI that takes about a second before replying, used to hold an in-progress task.
+fn write_fake_slow_exec_cli(scripts_dir: &Path, id: &str) -> (LocalAgentConfig, PathBuf) {
+    let log_path = scripts_dir.join(format!("{id}.log"));
+    let win = format!(
+        "@echo off\r\n>>\"%~dp0{id}.log\" echo %*\r\nping -n 2 127.0.0.1 >nul\r\necho ECHO:%~1\r\n"
+    );
+    let unix = format!(
+        "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/{id}.log\"\nsleep 1\necho \"ECHO:$1\"\n"
+    );
+    let script_path = write_exec_script(scripts_dir, id, &win, &unix);
+    let cfg = LocalAgentConfig {
+        id: id.to_string(),
+        name: format!("Fake slow {id}"),
+        description: format!("Fake slow custom CLI agent {id}"),
+        adapter: LocalAgentAdapter::CustomCli,
+        enabled: true,
+        expose_to_peers: true,
+        executable: script_path.to_string_lossy().to_string(),
+        extra_args: vec!["{prompt}".to_string()],
+        skills: vec!["echo".to_string()],
+        auto_approve: false,
+        ..Default::default()
+    };
+    (cfg, log_path)
 }
 
 fn list_files_recursive(root: &Path) -> Vec<String> {
@@ -496,6 +575,206 @@ fn hub01_discovery_multi_path_status_uninstall_readonly() {
     );
 }
 
+#[test]
+fn hub01_probe_failures_fallback_and_child_env_isolation() {
+    // F7: non-zero exit and timeout produce ProbeFailed, and a failed first candidate falls
+    // through to the next candidate in order.
+    let env = TestEnv::new("hub01-probe");
+    let home = env.dir("home");
+    let d_fail = env.dir("bin/fail");
+    write_exec_script(
+        &d_fail,
+        "codex",
+        "@echo off\r\necho fail-version 1>&2\r\nexit /b 7\r\n",
+        "#!/bin/sh\necho fail-version >&2\nexit 7\n",
+    );
+    let fail_opts =
+        DiscoveryOptions::isolated(&home).with_env("PATH", d_fail.to_string_lossy().to_string());
+    let failed = discover_harness(HarnessKind::Codex, &fail_opts);
+    assert_eq!(failed.status, HarnessProbeStatus::ProbeFailed);
+    assert!(
+        failed.installed,
+        "candidate exists even when version probe fails"
+    );
+    assert!(failed.version.is_none());
+    assert!(
+        failed.detail.to_ascii_lowercase().contains("7")
+            || failed.detail.to_ascii_lowercase().contains("exit"),
+        "ProbeFailed detail should describe non-zero exit: {failed:?}"
+    );
+    assert_eq!(failed.probed_commands.len(), 1);
+    assert!(
+        failed.probed_commands[0]
+            .iter()
+            .any(|a| a == HARNESS_VERSION_FLAG),
+        "probed command should include --version: {:?}",
+        failed.probed_commands
+    );
+
+    let d_timeout = env.dir("bin/timeout");
+    write_exec_script(
+        &d_timeout,
+        "codex",
+        "@echo off\r\n:loop\r\nif exist \"%~dp0stop\" goto done\r\ngoto loop\r\n:done\r\necho done\r\n",
+        "#!/bin/sh\nwhile [ ! -f \"$(dirname \"$0\")/stop\" ]; do :; done\necho done\n",
+    );
+    let mut timeout_opts =
+        DiscoveryOptions::isolated(&home).with_env("PATH", d_timeout.to_string_lossy().to_string());
+    timeout_opts.version_timeout = Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    let timed_out = discover_harness(HarnessKind::Codex, &timeout_opts);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "timeout probe should return promptly, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(timed_out.status, HarnessProbeStatus::ProbeFailed);
+    assert!(timed_out.version.is_none());
+    assert!(
+        timed_out.detail.to_ascii_lowercase().contains("timed out")
+            || timed_out.detail.to_ascii_lowercase().contains("timeout"),
+        "ProbeFailed detail should describe timeout: {timed_out:?}"
+    );
+
+    let d_first = env.dir("bin/first");
+    let d_second = env.dir("bin/second");
+    write_exec_script(
+        &d_first,
+        "codex",
+        "@echo off\r\n>>\"%~dp0invoked.log\" echo %*\r\necho first-broken 1>&2\r\nexit /b 3\r\n",
+        "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/invoked.log\"\necho first-broken >&2\nexit 3\n",
+    );
+    write_fake_version_cli(&d_second, "codex", "9.9.9");
+    let path_var = std::env::join_paths([&d_first, &d_second])
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let fallback_opts = DiscoveryOptions::isolated(&home)
+        .with_env("PATH", path_var)
+        .with_env("OPENAI_API_KEY", "test-isolated-key");
+    let fallback = discover_harness(HarnessKind::Codex, &fallback_opts);
+    assert_eq!(fallback.status, HarnessProbeStatus::Available);
+    assert_eq!(fallback.version.as_deref(), Some("fake-codex 9.9.9"));
+    assert_eq!(
+        fallback.resolved_path.as_deref(),
+        Some(d_second.join("codex.cmd").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        fallback.probed_commands.len(),
+        2,
+        "failed first candidate then successful second candidate should both be recorded"
+    );
+    assert_eq!(log_lines(&d_first.join("invoked.log")), vec!["--version"]);
+    assert_eq!(log_lines(&d_second.join("invoked.log")), vec!["--version"]);
+
+    // F4: from_process_env uses the real HOME only read-only; the probe child gets a temporary
+    // isolated HOME/AppData/XDG/TEMP and does not inherit a sentinel process env var.
+    let bin_dir = env.dir("bin/env");
+    let fake_pi = write_fake_env_version_cli(&bin_dir, "pi", "1.2.3");
+    let temp_home = env.dir("env-home");
+    std::fs::create_dir_all(temp_home.join(".pi")).unwrap();
+    std::fs::write(temp_home.join(".pi/auth.json"), r#"{"token":"test"}"#).unwrap();
+
+    let mut opts = DiscoveryOptions::from_process_env();
+    let real_home = opts.home_dir.clone();
+    let real_home_str = real_home.to_string_lossy().to_string();
+    opts.home_dir = temp_home.clone();
+    opts.extra_search_dirs = vec![bin_dir.clone()];
+    opts.env = None;
+    opts.version_timeout = Duration::from_secs(5);
+
+    let _pi_bin_guard = EnvVarGuard::set("AETHER_HARNESS_PI_BIN", &fake_pi);
+    let _leak_guard = EnvVarGuard::set("AETHER_PROBE_LEAK_SENTINEL", "do-not-leak");
+    let env_home_before = (std::env::var_os("HOME"), std::env::var_os("USERPROFILE"));
+    let temp_home_before = list_files_recursive(&temp_home);
+
+    let pi = discover_harness(HarnessKind::Pi, &opts);
+    assert_eq!(pi.status, HarnessProbeStatus::Available, "pi probe: {pi:?}");
+    assert_eq!(pi.version.as_deref(), Some("fake-pi 1.2.3"));
+    assert_eq!(
+        pi.resolved_path.as_deref(),
+        Some(fake_pi.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        std::env::var_os("HOME"),
+        env_home_before.0,
+        "probe must not mutate process HOME"
+    );
+    assert_eq!(
+        std::env::var_os("USERPROFILE"),
+        env_home_before.1,
+        "probe must not mutate process USERPROFILE"
+    );
+    assert_eq!(
+        list_files_recursive(&temp_home),
+        temp_home_before,
+        "discovery must not write into the real/temp HOME used only read-only"
+    );
+    assert_eq!(log_lines(&bin_dir.join("invoked.log")), vec!["--version"]);
+
+    let env_log = std::fs::read_to_string(bin_dir.join("env.log")).expect("env.log written");
+    let env_map: HashMap<String, String> = env_log
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let temp_root = std::env::temp_dir().to_string_lossy().to_ascii_lowercase();
+    let temp_home_str = temp_home.to_string_lossy().to_string();
+    let probe_home = PathBuf::from(
+        env_map
+            .get("HOME")
+            .unwrap_or_else(|| panic!("missing HOME in probe child env log: {env_map:?}")),
+    );
+    let probe_home_lower = probe_home.to_string_lossy().to_ascii_lowercase();
+    assert!(
+        probe_home_lower.starts_with(&temp_root)
+            && probe_home_lower.contains("aether-harness-probe-"),
+        "probe child HOME should be a dedicated temp dir, got {}",
+        probe_home.display()
+    );
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "TEMP",
+    ] {
+        let val = env_map
+            .get(key)
+            .unwrap_or_else(|| panic!("missing {key} in probe child env log: {env_map:?}"));
+        assert!(
+            !val.is_empty(),
+            "probe child {key} should be pinned to a temp dir, got empty"
+        );
+        let val_lower = val.to_ascii_lowercase();
+        assert!(
+            val_lower.starts_with(&probe_home_lower),
+            "probe child {key}={val} should live under dedicated probe HOME {}",
+            probe_home.display()
+        );
+        assert_ne!(
+            val, &real_home_str,
+            "probe child {key} must not equal real HOME"
+        );
+        assert_ne!(
+            val, &temp_home_str,
+            "probe child {key} must not equal the caller's read-only temp HOME"
+        );
+    }
+    assert_eq!(
+        env_map.get("LEAK").map(String::as_str),
+        Some(""),
+        "probe child must not inherit arbitrary process env variables"
+    );
+    assert!(
+        !probe_home.exists(),
+        "probe temp HOME should be removed after the probe: {}",
+        probe_home.display()
+    );
+}
+
 // ───────────────────────────── HUB-02 ─────────────────────────────
 
 #[tokio::test]
@@ -736,6 +1015,115 @@ async fn spawn_mock_bridge(
     (format!("http://{addr}/rpc"), handle)
 }
 
+/// Mock A2A bridge that holds the first request until `release` is notified, used to prove
+/// in-flight cancellation cleanup deterministically.
+async fn spawn_slow_mock_bridge() -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let first_seen = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let count = Arc::clone(&request_count);
+    let first_seen_task = Arc::clone(&first_seen);
+    let release_task = Arc::clone(&release);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let count = Arc::clone(&count);
+            let first_seen = Arc::clone(&first_seen_task);
+            let release = Arc::clone(&release_task);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                        if expected_total.is_none() {
+                            let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                            expected_total = Some(pos + 4 + content_length(&headers));
+                        }
+                        if buf.len() >= expected_total.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len() > 1_000_000 {
+                        break;
+                    }
+                }
+                let Some(pos) = find_subslice(&buf, b"\r\n\r\n") else {
+                    return;
+                };
+                let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let len = content_length(&headers);
+                let end = (pos + 4 + len).min(buf.len());
+                let req: Value = serde_json::from_slice(&buf[pos + 4..end]).unwrap_or(Value::Null);
+                let seq = count.fetch_add(1, Ordering::SeqCst);
+                if seq == 0 {
+                    first_seen.notify_one();
+                    release.notified().await;
+                }
+                let rpc_id = req.get("id").cloned().unwrap_or(Value::Null);
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                let task_id = params
+                    .get("message")
+                    .and_then(|m| m.get("taskId"))
+                    .and_then(Value::as_str)
+                    .or_else(|| params.get("taskId").and_then(Value::as_str))
+                    .unwrap_or("slow-task")
+                    .to_string();
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "id": task_id,
+                        "contextId": "ctx-slow",
+                        "status": {
+                            "state": "completed",
+                            "message": {
+                                "role": "agent",
+                                "parts": [{ "kind": "text", "text": "SLOW:done" }]
+                            },
+                            "timestamp": "2026-12-21T00:00:00Z"
+                        },
+                        "artifacts": [],
+                        "history": []
+                    }
+                });
+                let payload = serde_json::to_string(&response).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(payload.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (
+        format!("http://{addr}/rpc"),
+        request_count,
+        first_seen,
+        release,
+        handle,
+    )
+}
+
 #[tokio::test]
 async fn hub03_interop_native_vs_http_bridge_unsupported_and_chat_only() {
     let env = TestEnv::new("hub03");
@@ -769,10 +1157,88 @@ async fn hub03_interop_native_vs_http_bridge_unsupported_and_chat_only() {
     assert!(bridge_matrix
         .missing_capabilities()
         .contains(&"model_override"));
-    assert!(capability_matrix_for_adapter(LocalAgentAdapter::CodexCli).all_supported());
+    // F1: local CLI adapters do not claim dialogue-only detection; HTTP bridge normalizes it
+    // natively and exposes task operations only as proxy passthrough.
+    let codex_matrix = capability_matrix_for_adapter(LocalAgentAdapter::CodexCli);
+    assert!(!codex_matrix.dialogue_only_detection);
+    assert_eq!(
+        codex_matrix.support.dialogue_only_detection,
+        CapabilitySupport::Unsupported
+    );
+    assert_eq!(
+        codex_matrix.support.model_override,
+        CapabilitySupport::Native
+    );
+    assert!(codex_matrix.model_override);
+    assert!(!codex_matrix.all_supported());
+    assert!(codex_matrix
+        .missing_capabilities()
+        .contains(&"dialogue_only_detection"));
+    assert!(!native_matrix.dialogue_only_detection);
+    assert_eq!(
+        native_matrix.support.dialogue_only_detection,
+        CapabilitySupport::Unsupported
+    );
+    assert_eq!(
+        bridge_matrix.support.dialogue_only_detection,
+        CapabilitySupport::Native
+    );
+    assert_eq!(
+        bridge_matrix.support.task_submit,
+        CapabilitySupport::ProxyPassthrough
+    );
+    assert_eq!(
+        bridge_matrix.support.model_override,
+        CapabilitySupport::Unsupported
+    );
+    let check_consistency = |m: &CapabilityMatrix| {
+        let supported = |s: CapabilitySupport| s != CapabilitySupport::Unsupported;
+        assert_eq!(m.task_submit, supported(m.support.task_submit));
+        assert_eq!(m.task_query, supported(m.support.task_query));
+        assert_eq!(m.task_cancel, supported(m.support.task_cancel));
+        assert_eq!(m.streaming, supported(m.support.streaming));
+        assert_eq!(m.auto_wake, supported(m.support.auto_wake));
+        assert_eq!(m.model_override, supported(m.support.model_override));
+        assert_eq!(m.file_parts, supported(m.support.file_parts));
+        assert_eq!(m.hitl_approval, supported(m.support.hitl_approval));
+        assert_eq!(m.task_takeover, supported(m.support.task_takeover));
+        assert_eq!(
+            m.dialogue_only_detection,
+            supported(m.support.dialogue_only_detection)
+        );
+    };
+    for adapter in [
+        LocalAgentAdapter::CodexCli,
+        LocalAgentAdapter::ClaudeCli,
+        LocalAgentAdapter::AgyCli,
+        LocalAgentAdapter::CustomCli,
+        LocalAgentAdapter::A2aHttp,
+    ] {
+        check_consistency(&capability_matrix_for_adapter(adapter));
+    }
+    for kind in [
+        HarnessKind::Codex,
+        HarnessKind::ClaudeCode,
+        HarnessKind::Antigravity,
+        HarnessKind::Pi,
+        HarnessKind::Omp,
+    ] {
+        check_consistency(&capability_matrix_for_harness(kind));
+    }
     let pi_matrix = capability_matrix_for_harness(HarnessKind::Pi);
     assert!(!pi_matrix.all_supported());
     assert!(pi_matrix.missing_capabilities().contains(&"task_submit"));
+    assert_eq!(
+        pi_matrix.support.task_submit,
+        CapabilitySupport::Unsupported
+    );
+    assert!(bridge_method_allowed("message/send"));
+    assert!(bridge_method_allowed("message/stream"));
+    assert!(bridge_method_allowed("tasks/get"));
+    assert!(bridge_method_allowed("tasks/cancel"));
+    assert!(bridge_method_allowed("tasks/resubscribe"));
+    assert!(!bridge_method_allowed("admin/delete"));
+    assert!(!bridge_method_allowed("message/sendX"));
     assert_eq!(
         InteropFramework::for_adapter(LocalAgentAdapter::CustomCli),
         InteropFramework::NativeA2aAdapter
@@ -946,11 +1412,232 @@ async fn hub03_interop_native_vs_http_bridge_unsupported_and_chat_only() {
         "unsupported must not call upstream"
     );
 
+    // F9: A2aHttp proxy method whitelist rejects unknown methods before any upstream call.
+    let bridge_unknown_method = hub
+        .on_agent_rpc_v2(local_rpc(
+            "bridge-a",
+            "req-unknown-method",
+            "trace-unknown-method",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": "unknown-1",
+                "method": "admin/delete",
+                "params": {}
+            }))
+            .unwrap(),
+            None,
+        ))
+        .await;
+    assert!(!bridge_unknown_method.ok);
+    assert_eq!(
+        bridge_unknown_method.error_code,
+        Some(UNSUPPORTED_CAPABILITY_CODE)
+    );
+    assert!(bridge_unknown_method
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("unsupported capability 'method'"));
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        3,
+        "non-whitelisted proxy method must not call upstream"
+    );
+
     let audit = read_recent_audit_entries(&audit_path, 200);
     assert!(audit
         .iter()
         .any(|e| e.action == "agent_hub_unsupported_capability" && !e.allowed));
 
+    mock_handle.abort();
+}
+
+#[tokio::test]
+async fn hub03_dispatch_fingerprint_conflict_concurrency_and_cancel_cleanup() {
+    let env = TestEnv::new("hub03-f3");
+    let build_req =
+        |agent_id: &str, request_id: &str, task_id: &str, text: &str| -> DispatchRequest {
+            DispatchRequest {
+                request_id: request_id.to_string(),
+                task_id: Some(task_id.to_string()),
+                caller_peer: "local".to_string(),
+                broadcast: false,
+                method: "message/send".to_string(),
+                rpc_body: message_body(None, text, None),
+                targets: vec![DispatchTarget::local(
+                    format!("inst-{agent_id}"),
+                    agent_id.to_string(),
+                )],
+                approval_tickets: BTreeMap::new(),
+            }
+        };
+
+    // Fast bridge for concurrent identical-key and conflicting-content probes.
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let (bridge_url, mock_handle) = spawn_mock_bridge(Arc::clone(&request_count)).await;
+    let bridge_cfg = LocalAgentConfig {
+        id: "bridge-f3".to_string(),
+        name: "Bridge F3".to_string(),
+        description: "Loopback mock HTTP A2A upstream".to_string(),
+        adapter: LocalAgentAdapter::A2aHttp,
+        enabled: true,
+        expose_to_peers: true,
+        endpoint_url: bridge_url,
+        skills: vec!["echo".to_string()],
+        auto_approve: false,
+        ..Default::default()
+    };
+    let (hub, _audit_path, _) = make_hub(&env, None, vec![bridge_cfg]);
+
+    // F3 concurrency: two identical requests with the same key overlap; exactly one executes and
+    // the other receives a Duplicate receipt with zero additional upstream calls.
+    let mut identical = build_req("bridge-f3", "conc-same-1", "task-conc-same-1", "hello");
+    let ticket = mint_dispatch_ticket(&hub, &identical, "inst-bridge-f3").await;
+    identical
+        .approval_tickets
+        .insert("inst-bridge-f3".to_string(), ticket);
+    let (first, second) = tokio::join!(
+        hub.dispatch_targets(identical.clone()),
+        hub.dispatch_targets(identical.clone())
+    );
+    let delivered = [&first, &second]
+        .iter()
+        .filter(|r| !r.duplicate && !r.conflict && r.executed_count == 1)
+        .count();
+    let duplicates = [&first, &second]
+        .iter()
+        .filter(|r| r.duplicate && !r.conflict && r.executed_count == 0)
+        .count();
+    assert_eq!(
+        delivered, 1,
+        "exactly one concurrent request must execute: first={first:?} second={second:?}"
+    );
+    assert_eq!(
+        duplicates, 1,
+        "the other concurrent request must be Duplicate"
+    );
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        1,
+        "duplicate in-flight request must not call upstream"
+    );
+
+    // F3 conflict: same key with different content while the first is in flight must return an
+    // explicit Conflict, execute nothing, and not return the other request's receipt.
+    let mut first_req = build_req(
+        "bridge-f3",
+        "conc-conflict-1",
+        "task-conc-conflict-1",
+        "one",
+    );
+    let ticket = mint_dispatch_ticket(&hub, &first_req, "inst-bridge-f3").await;
+    first_req
+        .approval_tickets
+        .insert("inst-bridge-f3".to_string(), ticket);
+    let mut conflicting = first_req.clone();
+    conflicting.rpc_body = message_body(None, "two", None);
+    let (executed, rejected) = tokio::join!(
+        hub.dispatch_targets(first_req.clone()),
+        hub.dispatch_targets(conflicting.clone())
+    );
+    assert!(
+        !executed.duplicate && !executed.conflict && executed.executed_count == 1,
+        "first request should execute: {executed:?}"
+    );
+    assert!(
+        rejected.conflict && !rejected.duplicate && rejected.executed_count == 0,
+        "in-flight conflicting request must be Conflict with zero execution: {rejected:?}"
+    );
+    assert!(rejected
+        .results
+        .iter()
+        .all(|r| r.status == RecipientStatus::Conflict && !r.executed && r.task_id.is_none()));
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        2,
+        "conflict must not call upstream"
+    );
+
+    // Same-key/different-content against a cached receipt: explicit conflict, no stale receipt,
+    // and no execution.
+    let cached_conflict = hub.dispatch_targets(conflicting).await;
+    assert!(cached_conflict.conflict && !cached_conflict.duplicate);
+    assert_eq!(cached_conflict.executed_count, 0);
+    assert!(cached_conflict
+        .results
+        .iter()
+        .all(|r| r.status == RecipientStatus::Conflict && r.task_id.is_none()));
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
+
+    // F3 cancellation cleanup: aborting a dispatch future while the upstream request is in flight
+    // must clear the in-flight registration so the same key is not permanently stuck as Duplicate.
+    let (slow_url, slow_count, first_seen, release, slow_handle) = spawn_slow_mock_bridge().await;
+    let slow_cfg = LocalAgentConfig {
+        id: "bridge-slow".to_string(),
+        name: "Bridge Slow".to_string(),
+        description: "Loopback slow mock HTTP A2A upstream".to_string(),
+        adapter: LocalAgentAdapter::A2aHttp,
+        enabled: true,
+        expose_to_peers: true,
+        endpoint_url: slow_url,
+        skills: vec!["echo".to_string()],
+        auto_approve: false,
+        ..Default::default()
+    };
+    let (slow_hub, _slow_audit, _) = make_hub(&env, None, vec![slow_cfg]);
+    let mut cancel_req = build_req("bridge-slow", "cancel-1", "task-cancel-1", "slow");
+    let ticket = mint_dispatch_ticket(&slow_hub, &cancel_req, "inst-bridge-slow").await;
+    cancel_req
+        .approval_tickets
+        .insert("inst-bridge-slow".to_string(), ticket);
+    let slow_hub_task = Arc::clone(&slow_hub);
+    let cancel_req_task = cancel_req.clone();
+    let cancel_task =
+        tokio::spawn(async move { slow_hub_task.dispatch_targets(cancel_req_task).await });
+    tokio::time::timeout(Duration::from_secs(5), first_seen.notified())
+        .await
+        .expect("slow mock bridge did not receive first request");
+    cancel_task.abort();
+    let _ = cancel_task.await;
+
+    let replay_after_cancel = slow_hub.dispatch_targets(cancel_req).await;
+    assert!(
+        !replay_after_cancel.duplicate,
+        "cancelled in-flight key must not remain registered: {replay_after_cancel:?}"
+    );
+    assert!(!replay_after_cancel.conflict);
+    assert_eq!(replay_after_cancel.executed_count, 0);
+    assert_eq!(replay_after_cancel.results.len(), 1);
+    assert!(
+        matches!(
+            replay_after_cancel.results[0].status,
+            RecipientStatus::Denied | RecipientStatus::Failed
+        ),
+        "consumed approval ticket should reject the replay, not Duplicate/Delivered: {replay_after_cancel:?}"
+    );
+    assert!(!replay_after_cancel.results[0].executed);
+    assert!(
+        replay_after_cancel.results[0]
+            .detail
+            .to_ascii_lowercase()
+            .contains("ticket"),
+        "rejection should explain the ticket state: {replay_after_cancel:?}"
+    );
+    assert_eq!(slow_count.load(Ordering::SeqCst), 1);
+
+    // A fresh request key with a fresh approval still executes after the cancellation.
+    let mut retry_req = build_req("bridge-slow", "cancel-2", "task-cancel-2", "slow");
+    let retry_ticket = mint_dispatch_ticket(&slow_hub, &retry_req, "inst-bridge-slow").await;
+    retry_req
+        .approval_tickets
+        .insert("inst-bridge-slow".to_string(), retry_ticket);
+    let retry = slow_hub.dispatch_targets(retry_req).await;
+    assert!(!retry.duplicate && !retry.conflict && retry.executed_count == 1);
+    assert_eq!(slow_count.load(Ordering::SeqCst), 2);
+
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    slow_handle.abort();
     mock_handle.abort();
 }
 
@@ -1147,6 +1834,47 @@ async fn hub04_single_chat_broadcast_receipts_and_idempotent_replay() {
     assert!(dispatch_entries
         .iter()
         .all(|e| e.peer_id == "peer-broadcaster" || e.peer_id == "local"));
+}
+
+#[tokio::test]
+async fn hub04_dispatch_receipt_cache_evicts_oldest_entry() {
+    let env = TestEnv::new("hub04-evict");
+    let (hub, _audit_path, _) = make_hub(&env, None, vec![]);
+    let evict_req = |i: usize| DispatchRequest {
+        request_id: format!("evict-{i}"),
+        task_id: None,
+        caller_peer: "local".to_string(),
+        broadcast: true,
+        method: "message/send".to_string(),
+        rpc_body: message_body(None, "cache", None),
+        targets: vec![],
+        approval_tickets: BTreeMap::new(),
+    };
+
+    for i in 0..MAX_DISPATCH_RECEIPTS {
+        let receipt = hub.dispatch_targets(evict_req(i)).await;
+        assert!(!receipt.duplicate, "fresh key {i} must not be duplicate");
+        assert!(!receipt.conflict);
+    }
+    // The oldest key is still cached before overflow.
+    let still_cached = hub.dispatch_targets(evict_req(0)).await;
+    assert!(
+        still_cached.duplicate,
+        "oldest key should be cached before eviction"
+    );
+    assert_eq!(still_cached.executed_count, 0);
+
+    // Inserting one more entry evicts the oldest key (evict-0).
+    let extra = hub.dispatch_targets(evict_req(MAX_DISPATCH_RECEIPTS)).await;
+    assert!(!extra.duplicate && !extra.conflict);
+
+    // Replaying the evicted key is a cache miss and executes as a new dispatch.
+    let evicted_replay = hub.dispatch_targets(evict_req(0)).await;
+    assert!(
+        !evicted_replay.duplicate,
+        "evicted oldest key must be treated as a new dispatch"
+    );
+    assert!(!evicted_replay.conflict);
 }
 
 // ───────────────────────────── HUB-05 ─────────────────────────────
@@ -1445,6 +2173,454 @@ async fn hub05_three_tiers_enforced_with_zero_peer_execution() {
     assert!(audit
         .iter()
         .any(|e| e.action == "agent_hub_approval_decision_denied" && !e.allowed));
+}
+
+#[tokio::test]
+async fn hub05_default_remote_is_read_only_and_local_legacy() {
+    let env = TestEnv::new("hub05-default");
+    let scripts = env.dir("scripts");
+    let (alpha_cfg, alpha_log) = write_fake_exec_cli(&scripts, "alpha");
+    let (hub, audit_path, _) = make_hub(&env, None, vec![alpha_cfg]);
+    hub.set_agent_selection(&["alpha"]).unwrap();
+
+    // Default permissions: local retains legacy approve + all selected agents; any unrecognized
+    // remote peer defaults to read_only + all selected agents (fail-closed).
+    match hub.caller_access("local") {
+        CallerAccess::Granted(g) => {
+            assert_eq!(g.tier, AccessTier::Approve);
+            assert!(g.allows_agent("alpha"));
+        }
+        other => panic!("local caller should default to Approve, got {other:?}"),
+    }
+    match hub.caller_access("peer-unauth") {
+        CallerAccess::Granted(g) => {
+            assert_eq!(g.tier, AccessTier::ReadOnly);
+            assert!(g.allows_agent("alpha"));
+        }
+        other => panic!("remote caller should default to ReadOnly, got {other:?}"),
+    }
+    let all = AccessGrant::new(AccessTier::Approve, ALL_AGENTS);
+    assert!(all.allows_agent("alpha"));
+    assert!(all.allows_agent("any-agent"));
+
+    // Remote peer with no explicit grant cannot dispatch/execute.
+    let denied = hub
+        .on_agent_rpc_v2(peer_rpc(
+            "peer-unauth",
+            "alpha",
+            "req-unauth-1",
+            "trace-unauth-1",
+            message_body(Some("task-unauth"), "ping", None),
+            None,
+        ))
+        .await;
+    assert!(!denied.ok);
+    assert_eq!(
+        denied.error_code,
+        Some(HitlErrorCode::ApprovalDenied.code())
+    );
+    let denied_text = denied.error.as_deref().unwrap_or("");
+    assert!(
+        denied_text.contains("access denied") && denied_text.contains("read_only"),
+        "unexpected default remote denial: {denied:?}"
+    );
+    assert_eq!(
+        exec_count(&alpha_log),
+        0,
+        "default remote denial must not execute"
+    );
+
+    // Remote default read_only cannot submit an approval decision for a local challenge.
+    let local_challenge = hub
+        .on_agent_rpc_v2(local_rpc(
+            "alpha",
+            "req-local-challenge",
+            "trace-local-challenge",
+            message_body(Some("task-local-ch"), "ping", None),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        local_challenge.error_code,
+        Some(HitlErrorCode::ApprovalRequired.code())
+    );
+    let ch = local_challenge.challenge.expect("challenge");
+    let remote_decision = hub.on_approval_decision_for_peer(
+        ApprovalDecisionPayload {
+            challenge_id: ch.challenge_id.clone(),
+            request_id: ch.request_id.clone(),
+            mode: ApprovalMode::Deny,
+            channel: ConfirmationChannel::VoiceHintOnly,
+            approver_id: "peer-unauth".to_string(),
+            decided_at_unix_ms: now_unix_secs() * 1000,
+            reason: None,
+        },
+        "peer-unauth",
+    );
+    assert_eq!(remote_decision.state, ApprovalState::Denied);
+    assert_eq!(
+        remote_decision.error_code,
+        Some(HitlErrorCode::ApprovalDenied.code())
+    );
+    assert!(remote_decision
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("does not satisfy required tier 'approve'"));
+
+    // Remote default read_only dispatch receipt is Denied with zero execution.
+    let dispatch_denied = hub
+        .dispatch_targets(DispatchRequest {
+            request_id: "unauth-dispatch".to_string(),
+            task_id: None,
+            caller_peer: "peer-unauth".to_string(),
+            broadcast: true,
+            method: "message/send".to_string(),
+            rpc_body: message_body(None, "ping", None),
+            targets: vec![DispatchTarget::local("inst-alpha", "alpha")],
+            approval_tickets: BTreeMap::new(),
+        })
+        .await;
+    assert_eq!(dispatch_denied.executed_count, 0);
+    assert_eq!(dispatch_denied.results.len(), 1);
+    assert_eq!(dispatch_denied.results[0].status, RecipientStatus::Denied);
+    assert!(
+        dispatch_denied.results[0].detail.contains("read_only"),
+        "dispatch denial should mention default read_only: {:?}",
+        dispatch_denied.results[0]
+    );
+    assert_eq!(exec_count(&alpha_log), 0);
+
+    let audit = read_recent_audit_entries(&audit_path, 300);
+    assert!(audit.iter().any(|e| e.action == "agent_hub_access_denied"
+        && !e.allowed
+        && e.peer_id == "peer-unauth"));
+    assert!(audit
+        .iter()
+        .any(|e| e.action == "agent_hub_approval_decision_denied"
+            && !e.allowed
+            && e.peer_id == "peer-unauth"));
+
+    // Local caller keeps legacy approve-all behavior on a fresh hub/process instance.
+    let env2 = TestEnv::new("hub05-default-restart");
+    let scripts2 = env2.dir("scripts");
+    let (alpha_cfg2, alpha_log2) = write_fake_exec_cli(&scripts2, "alpha");
+    let (hub2, _audit2, _) = make_hub(&env2, None, vec![alpha_cfg2]);
+    hub2.set_agent_selection(&["alpha"]).unwrap();
+    let local_ok = call_local_with_approval(&hub2, |ticket| {
+        local_rpc(
+            "alpha",
+            "req-local-ok",
+            "trace-local-ok",
+            message_body(Some("task-local-ok"), "ping", None),
+            ticket,
+        )
+    })
+    .await;
+    assert!(
+        local_ok.ok,
+        "local legacy approve flow should work: {local_ok:?}"
+    );
+    assert_eq!(exec_count(&alpha_log2), 1);
+    let remote_after_restart = hub2
+        .on_agent_rpc_v2(peer_rpc(
+            "peer-unauth",
+            "alpha",
+            "req-unauth-2",
+            "trace-unauth-2",
+            message_body(Some("task-unauth-2"), "ping", None),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        remote_after_restart.error_code,
+        Some(HitlErrorCode::ApprovalDenied.code())
+    );
+    assert_eq!(exec_count(&alpha_log2), 1);
+}
+
+#[tokio::test]
+async fn hub05_approval_decision_and_status_enforce_scope_and_selection() {
+    let env = TestEnv::new("hub05-scope");
+    let scripts = env.dir("scripts");
+    let (alpha_cfg, _alpha_log) = write_fake_exec_cli(&scripts, "alpha");
+    let (beta_cfg, _beta_log) = write_fake_exec_cli(&scripts, "beta");
+    let (hub, audit_path, _) = make_hub(&env, None, vec![alpha_cfg, beta_cfg]);
+    hub.set_agent_selection(&["alpha", "beta"]).unwrap();
+    hub.grant_access("peer-scope", AccessTier::Approve, &["alpha", "beta"]);
+
+    let challenge_resp = hub
+        .on_agent_rpc_v2(peer_rpc(
+            "peer-scope",
+            "beta",
+            "req-scope-ch",
+            "trace-scope-ch",
+            message_body(Some("task-scope-ch"), "ping", None),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        challenge_resp.error_code,
+        Some(HitlErrorCode::ApprovalRequired.code())
+    );
+    let ch = challenge_resp.challenge.expect("challenge");
+    assert_eq!(hub.approval_gate().pending_count(), 1);
+
+    // Narrow the caller's allowlist: both decision and status must be denied before the gate.
+    hub.grant_access("peer-scope", AccessTier::Approve, &["alpha"]);
+    let out_of_scope_decision = hub.on_approval_decision_for_peer(
+        ApprovalDecisionPayload {
+            challenge_id: ch.challenge_id.clone(),
+            request_id: ch.request_id.clone(),
+            mode: ApprovalMode::Deny,
+            channel: ConfirmationChannel::VoiceHintOnly,
+            approver_id: "peer-scope".to_string(),
+            decided_at_unix_ms: now_unix_secs() * 1000,
+            reason: None,
+        },
+        "peer-scope",
+    );
+    assert_eq!(out_of_scope_decision.state, ApprovalState::Denied);
+    assert_eq!(
+        out_of_scope_decision.error_code,
+        Some(HitlErrorCode::ApprovalDenied.code())
+    );
+    assert!(out_of_scope_decision
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("outside the caller authorized scope"));
+    let out_of_scope_status = hub.on_approval_status_for_peer(
+        ApprovalStatusQuery {
+            challenge_id: ch.challenge_id.clone(),
+            request_id: ch.request_id.clone(),
+        },
+        "peer-scope",
+    );
+    assert_eq!(out_of_scope_status.state, ApprovalState::Denied);
+    assert_eq!(
+        out_of_scope_status.error_code,
+        Some(HitlErrorCode::ApprovalDenied.code())
+    );
+    assert!(out_of_scope_status
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("outside the caller authorized scope"));
+    assert_eq!(hub.approval_gate().pending_count(), 1);
+
+    // Restore allowlist but deselect beta: decision/status must be denied as not selected.
+    hub.grant_access("peer-scope", AccessTier::Approve, &["alpha", "beta"]);
+    assert!(hub.deselect_agent("beta"));
+    let deselected_decision = hub.on_approval_decision_for_peer(
+        ApprovalDecisionPayload {
+            challenge_id: ch.challenge_id.clone(),
+            request_id: ch.request_id.clone(),
+            mode: ApprovalMode::Deny,
+            channel: ConfirmationChannel::VoiceHintOnly,
+            approver_id: "peer-scope".to_string(),
+            decided_at_unix_ms: now_unix_secs() * 1000,
+            reason: None,
+        },
+        "peer-scope",
+    );
+    assert_eq!(deselected_decision.state, ApprovalState::Denied);
+    assert_eq!(
+        deselected_decision.error_code,
+        Some(HitlErrorCode::ApprovalDenied.code())
+    );
+    assert!(deselected_decision
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("not selected"));
+    let deselected_status = hub.on_approval_status_for_peer(
+        ApprovalStatusQuery {
+            challenge_id: ch.challenge_id.clone(),
+            request_id: ch.request_id.clone(),
+        },
+        "peer-scope",
+    );
+    assert_eq!(deselected_status.state, ApprovalState::Denied);
+    assert!(deselected_status
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("not selected"));
+    assert_eq!(hub.approval_gate().pending_count(), 1);
+
+    // Restore selection: status becomes visible and the owner's decision reaches the gate.
+    assert!(hub.select_agent("beta"));
+    let restored_status = hub.on_approval_status_for_peer(
+        ApprovalStatusQuery {
+            challenge_id: ch.challenge_id.clone(),
+            request_id: ch.request_id.clone(),
+        },
+        "peer-scope",
+    );
+    assert_eq!(restored_status.state, ApprovalState::Pending);
+    assert!(restored_status.ticket.is_none());
+    let allowed_decision = hub.on_approval_decision_for_peer(
+        ApprovalDecisionPayload {
+            challenge_id: ch.challenge_id.clone(),
+            request_id: ch.request_id.clone(),
+            mode: ApprovalMode::Deny,
+            channel: ConfirmationChannel::VoiceHintOnly,
+            approver_id: "peer-scope".to_string(),
+            decided_at_unix_ms: now_unix_secs() * 1000,
+            reason: Some("owner deny after restoring scope/selection".to_string()),
+        },
+        "peer-scope",
+    );
+    assert_eq!(allowed_decision.state, ApprovalState::Denied);
+    assert!(allowed_decision.ticket.is_none());
+    let allowed_text = allowed_decision.message.as_deref().unwrap_or("");
+    assert!(
+        !allowed_text.contains("outside the caller authorized scope")
+            && !allowed_text.contains("not selected")
+            && !allowed_text.contains("does not satisfy required tier"),
+        "owner decision should pass scope/selection/tier checks: {allowed_decision:?}"
+    );
+
+    let audit = read_recent_audit_entries(&audit_path, 300);
+    assert!(audit
+        .iter()
+        .any(|e| e.action == "agent_hub_approval_decision_denied" && !e.allowed));
+    assert!(audit
+        .iter()
+        .any(|e| e.action == "agent_hub_approval_status_denied" && !e.allowed));
+}
+
+#[tokio::test]
+async fn hub05_task_claim_atomic_concurrency_and_owner_spoof() {
+    let env = TestEnv::new("hub05-task");
+    let scripts = env.dir("scripts");
+    let (alpha_cfg, alpha_log) = write_fake_slow_exec_cli(&scripts, "alpha");
+    let (hub, _audit_path, _) = make_hub(&env, None, vec![alpha_cfg]);
+    hub.set_agent_selection(&["alpha"]).unwrap();
+    hub.grant_access("peer-spoof", AccessTier::Approve, &["alpha"]);
+
+    // Two separately approved requests target the same taskId concurrently: exactly one claims
+    // and executes the task; the other is rejected as already in progress with zero execution.
+    let task_id = "task-conc-claim";
+    let body1 = message_body(Some(task_id), "one", None);
+    let body2 = message_body(Some(task_id), "two", None);
+    let first_challenge = hub
+        .on_agent_rpc_v2(local_rpc(
+            "alpha",
+            "req-conc-1",
+            "trace-conc-1",
+            body1.clone(),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        first_challenge.error_code,
+        Some(HitlErrorCode::ApprovalRequired.code())
+    );
+    let ticket1 = approve_locally(&hub, first_challenge.challenge.as_ref().unwrap());
+    let second_challenge = hub
+        .on_agent_rpc_v2(local_rpc(
+            "alpha",
+            "req-conc-2",
+            "trace-conc-2",
+            body2.clone(),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        second_challenge.error_code,
+        Some(HitlErrorCode::ApprovalRequired.code())
+    );
+    let ticket2 = approve_locally(&hub, second_challenge.challenge.as_ref().unwrap());
+    let (resp1, resp2) = tokio::join!(
+        hub.on_agent_rpc_v2(local_rpc(
+            "alpha",
+            "req-conc-1",
+            "trace-conc-1",
+            body1,
+            Some(ticket1),
+        )),
+        hub.on_agent_rpc_v2(local_rpc(
+            "alpha",
+            "req-conc-2",
+            "trace-conc-2",
+            body2,
+            Some(ticket2),
+        ))
+    );
+    let ok_count = [&resp1, &resp2].iter().filter(|r| r.ok).count();
+    assert_eq!(ok_count, 1, "exactly one concurrent claim may execute");
+    let denied = if resp1.ok { &resp2 } else { &resp1 };
+    assert_eq!(
+        denied.error_code,
+        Some(HitlErrorCode::ApprovalDenied.code())
+    );
+    assert!(
+        denied
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("already in progress"),
+        "second concurrent claim should be rejected atomically: {denied:?}"
+    );
+    assert_eq!(exec_count(&alpha_log), 1);
+
+    // Remote owner spoofing: ownerPeerId="local" or another peer must be rejected without
+    // creating/executing a task, while the caller's own peer id is accepted.
+    let baseline_exec = exec_count(&alpha_log);
+    for (idx, spoof_owner) in ["local", "other-peer"].iter().enumerate() {
+        let task_id = format!("task-spoof-{idx}");
+        let spoof = call_peer_with_approval(
+            &hub,
+            "peer-spoof",
+            "alpha",
+            &format!("req-spoof-{idx}"),
+            &format!("trace-spoof-{idx}"),
+            message_body(
+                Some(&task_id),
+                "ping",
+                Some(json!({ "ownerPeerId": spoof_owner })),
+            ),
+        )
+        .await;
+        assert!(!spoof.ok, "spoofed owner must be rejected: {spoof:?}");
+        assert_eq!(spoof.error_code, Some(HitlErrorCode::ApprovalDenied.code()));
+        assert!(
+            spoof.error.as_deref().unwrap_or("").contains("ownerPeerId"),
+            "owner spoof denial should name ownerPeerId: {spoof:?}"
+        );
+        assert!(
+            hub.get_task(&task_id).is_none(),
+            "spoofed task must not be persisted"
+        );
+    }
+    assert_eq!(
+        exec_count(&alpha_log),
+        baseline_exec,
+        "owner spoof attempts must not execute"
+    );
+
+    let valid_task = "task-spoof-valid";
+    let valid = call_peer_with_approval(
+        &hub,
+        "peer-spoof",
+        "alpha",
+        "req-spoof-valid",
+        "trace-spoof-valid",
+        message_body(
+            Some(valid_task),
+            "ping",
+            Some(json!({ "ownerPeerId": "peer-spoof" })),
+        ),
+    )
+    .await;
+    assert!(
+        valid.ok,
+        "caller's own ownerPeerId should be accepted: {valid:?}"
+    );
+    assert_eq!(exec_count(&alpha_log), baseline_exec + 1);
+    assert!(hub.get_task(valid_task).is_some());
 }
 
 #[tokio::test]

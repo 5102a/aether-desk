@@ -5558,6 +5558,15 @@ mod tests {
             tmp.join("artifacts"),
             Some(audit_logger.clone()),
         );
+        // F2 fail-closed default: explicitly grant the two remote peers the approve tier so this
+        // test can exercise the HITL challenge/ownership flow rather than the default read-only.
+        for pid in [&owner_id, &other_id] {
+            host_hub.grant_access(
+                pid,
+                crate::agent_hub::access::AccessTier::Approve,
+                &["echo"],
+            );
+        }
         let mut perms = HashMap::new();
         for pid in [&owner_id, &other_id] {
             perms.insert(

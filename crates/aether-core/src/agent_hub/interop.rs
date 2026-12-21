@@ -44,8 +44,55 @@ impl InteropFramework {
     }
 }
 
+/// How a capability is backed for a given adapter / harness.
+///
+/// - `Native`: implemented in the Hub/adapter code path (and covered by tests).
+/// - `ProxyPassthrough`: forwarded to an upstream service (e.g. HTTP A2A bridge); success and
+///   semantics depend on the upstream, so it is not a Hub-guaranteed native capability.
+/// - `Unsupported`: not implemented; requests are rejected with an explicit `unsupported` error.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySupport {
+    Native,
+    ProxyPassthrough,
+    Unsupported,
+}
+
+/// Per-capability support classification for one adapter / harness.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilitySupportMatrix {
+    pub task_submit: CapabilitySupport,
+    pub task_query: CapabilitySupport,
+    pub task_cancel: CapabilitySupport,
+    pub streaming: CapabilitySupport,
+    pub auto_wake: CapabilitySupport,
+    pub model_override: CapabilitySupport,
+    pub file_parts: CapabilitySupport,
+    pub hitl_approval: CapabilitySupport,
+    pub task_takeover: CapabilitySupport,
+    pub dialogue_only_detection: CapabilitySupport,
+}
+
+impl CapabilitySupportMatrix {
+    pub const fn unsupported_all() -> Self {
+        Self {
+            task_submit: CapabilitySupport::Unsupported,
+            task_query: CapabilitySupport::Unsupported,
+            task_cancel: CapabilitySupport::Unsupported,
+            streaming: CapabilitySupport::Unsupported,
+            auto_wake: CapabilitySupport::Unsupported,
+            model_override: CapabilitySupport::Unsupported,
+            file_parts: CapabilitySupport::Unsupported,
+            hitl_approval: CapabilitySupport::Unsupported,
+            task_takeover: CapabilitySupport::Unsupported,
+            dialogue_only_detection: CapabilitySupport::Unsupported,
+        }
+    }
+}
+
 /// Capability matrix for one adapter / harness framework. `false` means explicitly unsupported
-/// and surfaced as `missing_capabilities()`.
+/// and surfaced as `missing_capabilities()`. `support` records whether each `true` capability is
+/// native to the Hub or only proxied to an upstream.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CapabilityMatrix {
     pub task_submit: bool,
@@ -58,6 +105,8 @@ pub struct CapabilityMatrix {
     pub hitl_approval: bool,
     pub task_takeover: bool,
     pub dialogue_only_detection: bool,
+    /// Per-capability backing level (`Native` / `ProxyPassthrough` / `Unsupported`).
+    pub support: CapabilitySupportMatrix,
 }
 
 impl CapabilityMatrix {
@@ -73,6 +122,7 @@ impl CapabilityMatrix {
             hitl_approval: false,
             task_takeover: false,
             dialogue_only_detection: false,
+            support: CapabilitySupportMatrix::unsupported_all(),
         }
     }
 
@@ -116,29 +166,90 @@ impl CapabilityMatrix {
     }
 }
 
+/// A2A JSON-RPC methods that the HTTP bridge proxy may forward upstream.
+/// Unknown/administrative methods are rejected before any network I/O.
+pub const A2A_BRIDGE_ALLOWED_METHODS: &[&str] = &[
+    "message/send",
+    "message/stream",
+    "tasks/get",
+    "tasks/cancel",
+    "tasks/resubscribe",
+];
+
+/// Whether `method` is in the HTTP bridge proxy allowlist.
+pub fn bridge_method_allowed(method: &str) -> bool {
+    A2A_BRIDGE_ALLOWED_METHODS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(method.trim()))
+}
+
 /// Capability matrix for a registered Hub adapter.
+///
+/// Local CLI adapters execute natively in the Hub, but they do **not** implement dialogue-only
+/// detection/normalization (that normalization exists only for the HTTP A2A bridge response path).
+/// The HTTP A2A bridge forwards most operations to an upstream service, so its true capabilities
+/// are marked `ProxyPassthrough` rather than native guarantees.
 pub fn capability_matrix_for_adapter(adapter: LocalAgentAdapter) -> CapabilityMatrix {
-    let mut caps = CapabilityMatrix {
+    if adapter == LocalAgentAdapter::A2aHttp {
+        let support = CapabilitySupportMatrix {
+            task_submit: CapabilitySupport::ProxyPassthrough,
+            task_query: CapabilitySupport::ProxyPassthrough,
+            task_cancel: CapabilitySupport::ProxyPassthrough,
+            streaming: CapabilitySupport::ProxyPassthrough,
+            auto_wake: CapabilitySupport::ProxyPassthrough,
+            model_override: CapabilitySupport::Unsupported,
+            file_parts: CapabilitySupport::ProxyPassthrough,
+            hitl_approval: CapabilitySupport::ProxyPassthrough,
+            task_takeover: CapabilitySupport::ProxyPassthrough,
+            dialogue_only_detection: CapabilitySupport::Native,
+        };
+        return CapabilityMatrix {
+            task_submit: true,
+            task_query: true,
+            task_cancel: true,
+            streaming: true,
+            auto_wake: true,
+            model_override: false,
+            file_parts: true,
+            hitl_approval: true,
+            task_takeover: true,
+            dialogue_only_detection: true,
+            support,
+        };
+    }
+    let model_override = !matches!(adapter, LocalAgentAdapter::CustomCli);
+    let native = CapabilitySupport::Native;
+    let support = CapabilitySupportMatrix {
+        task_submit: native,
+        task_query: native,
+        task_cancel: native,
+        streaming: native,
+        auto_wake: native,
+        model_override: if model_override {
+            native
+        } else {
+            CapabilitySupport::Unsupported
+        },
+        file_parts: native,
+        hitl_approval: native,
+        task_takeover: native,
+        // Local CLI adapters return their ordinary task result shape; there is no local
+        // dialogue-only detection/normalization implementation.
+        dialogue_only_detection: CapabilitySupport::Unsupported,
+    };
+    CapabilityMatrix {
         task_submit: true,
         task_query: true,
         task_cancel: true,
         streaming: true,
         auto_wake: true,
-        model_override: true,
+        model_override,
         file_parts: true,
         hitl_approval: true,
         task_takeover: true,
-        dialogue_only_detection: true,
-    };
-    if matches!(
-        adapter,
-        LocalAgentAdapter::CustomCli | LocalAgentAdapter::A2aHttp
-    ) {
-        // The Hub cannot guarantee model/reasoningEffort overrides for custom scripts or remote
-        // HTTP A2A upstreams; such overrides are rejected as explicitly unsupported.
-        caps.model_override = false;
+        dialogue_only_detection: false,
+        support,
     }
-    caps
 }
 
 /// Capability matrix for the five discovered CLI harnesses. Pi and OMP are discovery-only in this
@@ -159,9 +270,16 @@ pub fn unsupported_capability(
     params: &Value,
 ) -> Option<&'static str> {
     let caps = capability_matrix_for_adapter(adapter);
-    match method.trim() {
+    let method = method.trim();
+    if adapter == LocalAgentAdapter::A2aHttp && !bridge_method_allowed(method) {
+        return Some("method");
+    }
+    match method {
         "message/send" | "message/stream" => {
-            if method.trim() == "message/stream" && !caps.streaming {
+            if !caps.task_submit {
+                return Some("task_submit");
+            }
+            if method == "message/stream" && !caps.streaming {
                 return Some("streaming");
             }
             let meta = params
@@ -179,6 +297,9 @@ pub fn unsupported_capability(
             }
             None
         }
+        "tasks/get" => (!caps.task_query).then_some("task_query"),
+        "tasks/cancel" => (!caps.task_cancel).then_some("task_cancel"),
+        "tasks/resubscribe" => (!caps.streaming).then_some("streaming"),
         _ => None,
     }
 }

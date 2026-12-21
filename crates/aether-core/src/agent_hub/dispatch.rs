@@ -5,7 +5,8 @@
 //! recipients. Replaying the same request/task idempotency key returns the cached receipt with
 //! `Duplicate` statuses and does not re-execute any recipient or consume approval tickets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 use aether_protocol::approval::{
     AgentRpcRequestV2, ApprovalTicket, CallerKind, AGENT_RPC_V2_VERSION,
@@ -18,8 +19,78 @@ use crate::agent_hub::access::{AccessDenial, AccessGrant, AccessTier};
 use crate::agent_hub::adapters::probe_local_agent;
 use crate::agent_hub::interop::{parse_task_state, unsupported_capability};
 use crate::agent_hub::AgentHubService;
-use crate::app_config::short_id;
+use crate::audit::sha256_hex;
 use aether_protocol::approval::HitlErrorCode;
+
+/// ASCII-only short hash used in derived task/request/trace ids. `short_id` may include a
+/// Unicode ellipsis, which is invalid in HTTP headers when dispatch targets an `a2a-http` bridge.
+fn ascii_short_hash(input: &str) -> String {
+    sha256_hex(input.as_bytes())[..16].to_string()
+}
+
+/// Maximum number of cached dispatch receipts retained in memory. Once exceeded, the oldest
+/// receipt is evicted; a later replay of an evicted key is treated as a new dispatch and may
+/// execute again (documented idempotency window).
+pub const MAX_DISPATCH_RECEIPTS: usize = 1024;
+
+/// Cached dispatch receipt plus the request fingerprint it was produced from.
+#[derive(Debug, Clone)]
+pub struct DispatchCacheEntry {
+    pub fingerprint: String,
+    pub receipt: DispatchReceipt,
+}
+
+/// Shared dispatch idempotency state: cache lookup and in-flight registration happen under one
+/// mutex so concurrent identical keys cannot slip past each other (no TOCTOU).
+#[derive(Debug, Default)]
+pub struct DispatchState {
+    pub receipts: HashMap<String, DispatchCacheEntry>,
+    pub order: VecDeque<String>,
+    pub in_flight: HashMap<String, String>,
+}
+
+impl DispatchState {
+    pub fn insert_receipt(&mut self, key: String, entry: DispatchCacheEntry) {
+        if !self.receipts.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.receipts.insert(key, entry);
+        while self.receipts.len() > MAX_DISPATCH_RECEIPTS {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.receipts.remove(&old);
+        }
+    }
+
+    pub fn remove_in_flight(&mut self, key: &str) {
+        self.in_flight.remove(key);
+    }
+}
+
+/// RAII guard that clears an in-flight dispatch key when the future is canceled, dropped, or
+/// panics before execution finishes.
+struct InFlightGuard {
+    service: Arc<AgentHubService>,
+    key: String,
+    armed: bool,
+}
+
+impl InFlightGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut st) = self.service.dispatch_state.lock() {
+                st.remove_in_flight(&self.key);
+            }
+        }
+    }
+}
 
 fn default_dispatch_method() -> String {
     "message/send".to_string()
@@ -51,6 +122,7 @@ pub enum RecipientStatus {
     Denied,
     Unsupported,
     Duplicate,
+    Conflict,
     Failed,
 }
 
@@ -94,13 +166,19 @@ pub struct DispatchReceipt {
     pub idempotency_key: String,
     pub broadcast: bool,
     pub duplicate: bool,
+    /// True when the same idempotency key was reused with different request content; no target
+    /// was executed and the previous receipt is intentionally not returned.
+    #[serde(default)]
+    pub conflict: bool,
     pub results: Vec<RecipientReceipt>,
     pub executed_count: usize,
 }
 
 impl AgentHubService {
     /// Stable idempotency key combining caller peer, request id, task id, and (if both empty)
-    /// a digest of body+targets.
+    /// the full request content fingerprint. Content (method, canonical `rpc_body`, targets,
+    /// broadcast flag, approval tickets) is also bound in the cached entry fingerprint so the
+    /// same key with different content is rejected as an explicit conflict.
     pub fn dispatch_idempotency_key(&self, req: &DispatchRequest) -> String {
         let peer = Self::normalize_peer_key(&req.caller_peer);
         let req_id = req.request_id.trim();
@@ -110,17 +188,36 @@ impl AgentHubService {
         } else if !task_id.is_empty() {
             format!("{peer}:task:{task_id}")
         } else {
-            let targets = req
-                .targets
-                .iter()
-                .map(|t| format!("{}:{}:{}", t.instance_id, t.peer_id, t.agent_id))
-                .collect::<Vec<_>>()
-                .join("|");
-            format!(
-                "{peer}:body:{}",
-                short_id(&format!("{}:{targets}", req.rpc_body))
-            )
+            format!("{peer}:body:{}", self.dispatch_request_fingerprint(req))
         }
+    }
+
+    /// Content fingerprint bound to a dispatch idempotency entry: method, canonicalized
+    /// `rpc_body` digest, broadcast flag, ordered targets, and approval tickets.
+    pub fn dispatch_request_fingerprint(&self, req: &DispatchRequest) -> String {
+        let method = if req.method.trim().is_empty() {
+            "message/send"
+        } else {
+            req.method.trim()
+        };
+        let body_digest = match serde_json::from_str::<Value>(&req.rpc_body) {
+            Ok(value) => serde_json::to_string(&value)
+                .map(|canonical| sha256_hex(canonical.as_bytes()))
+                .unwrap_or_else(|_| sha256_hex(req.rpc_body.as_bytes())),
+            Err(_) => sha256_hex(req.rpc_body.as_bytes()),
+        };
+        let targets = req
+            .targets
+            .iter()
+            .map(|t| format!("{}|{}|{}", t.instance_id, t.peer_id, t.agent_id))
+            .collect::<Vec<_>>()
+            .join(";");
+        let tickets = serde_json::to_string(&req.approval_tickets).unwrap_or_default();
+        let material = format!(
+            "dispatch-fp-v1\nmethod={method}\nbody={body_digest}\nbroadcast={}\ntargets={targets}\ntickets={tickets}",
+            req.broadcast
+        );
+        sha256_hex(material.as_bytes())
     }
 
     /// Per-target task id: the caller's `task_id` directly for single-chat, or a deterministic
@@ -138,11 +235,14 @@ impl AgentHubService {
             } else {
                 format!(
                     "{base}:{}",
-                    short_id(&format!("{key}:{}", target.instance_id))
+                    ascii_short_hash(&format!("{key}:{}", target.instance_id))
                 )
             }
         } else {
-            format!("dpt-{}", short_id(&format!("{key}:{}", target.instance_id)))
+            format!(
+                "dpt-{}",
+                ascii_short_hash(&format!("{key}:{}", target.instance_id))
+            )
         }
     }
 
@@ -169,8 +269,8 @@ impl AgentHubService {
             rpc.params = json!({});
         }
         let task_id = self.dispatch_task_id(req, target);
-        let key_hash = short_id(&self.dispatch_idempotency_key(req));
-        let inst_hash = short_id(&format!(
+        let key_hash = ascii_short_hash(&self.dispatch_idempotency_key(req));
+        let inst_hash = ascii_short_hash(&format!(
             "{}:{}:{}",
             target.instance_id, target.peer_id, target.agent_id
         ));
@@ -214,59 +314,100 @@ impl AgentHubService {
         req: DispatchRequest,
     ) -> DispatchReceipt {
         let key = self.dispatch_idempotency_key(&req);
+        let fingerprint = self.dispatch_request_fingerprint(&req);
 
-        let cached = self
-            .dispatch_receipts
-            .read()
-            .ok()
-            .and_then(|g| g.get(&key).cloned());
-        if let Some(existing) = cached {
-            return duplicate_of(&existing);
-        }
-
+        // Atomic check-and-register: cache lookup, fingerprint comparison, and in-flight
+        // registration all happen under the same mutex.
         {
-            let Ok(mut inflight) = self.dispatch_in_flight.lock() else {
-                return DispatchReceipt {
-                    idempotency_key: key,
-                    broadcast: req.broadcast,
-                    duplicate: false,
-                    results: Vec::new(),
-                    executed_count: 0,
-                };
+            let Ok(mut st) = self.dispatch_state.lock() else {
+                return error_receipt(
+                    &req,
+                    key,
+                    "dispatch state lock poisoned; request not executed",
+                );
             };
-            if !inflight.insert(key.clone()) {
-                let results = req
-                    .targets
-                    .iter()
-                    .map(|t| RecipientReceipt {
-                        instance_id: t.instance_id.clone(),
-                        peer_id: t.peer_id.clone(),
-                        agent_id: t.agent_id.clone(),
-                        status: RecipientStatus::Duplicate,
-                        executed: false,
-                        task_id: None,
-                        task_state: None,
-                        detail: "identical dispatch request is already in flight; not re-executed"
-                            .to_string(),
-                    })
-                    .collect();
-                return DispatchReceipt {
-                    idempotency_key: key,
-                    broadcast: req.broadcast,
-                    duplicate: true,
-                    results,
-                    executed_count: 0,
-                };
+            if let Some(existing) = st.receipts.get(&key) {
+                if existing.fingerprint == fingerprint {
+                    return duplicate_of(&existing.receipt);
+                }
+                let receipt = conflict_receipt(
+                    &req,
+                    key,
+                    "idempotency key conflict: same key reused with different request content; previous receipt withheld and request not executed",
+                );
+                self.record_audit(
+                    &req.caller_peer,
+                    "agent_hub_dispatch_conflict",
+                    format!(
+                        "request={} reason=fingerprint_mismatch_cached",
+                        receipt.idempotency_key
+                    ),
+                    false,
+                );
+                return receipt;
             }
+            if let Some(inflight_fp) = st.in_flight.get(&key) {
+                if *inflight_fp == fingerprint {
+                    let results = req
+                        .targets
+                        .iter()
+                        .map(|t| RecipientReceipt {
+                            instance_id: t.instance_id.clone(),
+                            peer_id: t.peer_id.clone(),
+                            agent_id: t.agent_id.clone(),
+                            status: RecipientStatus::Duplicate,
+                            executed: false,
+                            task_id: None,
+                            task_state: None,
+                            detail:
+                                "identical dispatch request is already in flight; not re-executed"
+                                    .to_string(),
+                        })
+                        .collect();
+                    return DispatchReceipt {
+                        idempotency_key: key,
+                        broadcast: req.broadcast,
+                        duplicate: true,
+                        conflict: false,
+                        results,
+                        executed_count: 0,
+                    };
+                }
+                let receipt = conflict_receipt(
+                    &req,
+                    key,
+                    "idempotency key conflict: same key is in flight with different request content; request not executed",
+                );
+                self.record_audit(
+                    &req.caller_peer,
+                    "agent_hub_dispatch_conflict",
+                    format!(
+                        "request={} reason=fingerprint_mismatch_in_flight",
+                        receipt.idempotency_key
+                    ),
+                    false,
+                );
+                return receipt;
+            }
+            st.in_flight.insert(key.clone(), fingerprint.clone());
         }
 
+        let mut guard = InFlightGuard {
+            service: Arc::clone(self),
+            key: key.clone(),
+            armed: true,
+        };
         let receipt = self.execute_dispatch(&req, &key).await;
-
-        if let Ok(mut inflight) = self.dispatch_in_flight.lock() {
-            inflight.remove(&key);
-        }
-        if let Ok(mut g) = self.dispatch_receipts.write() {
-            g.insert(key, receipt.clone());
+        if let Ok(mut st) = self.dispatch_state.lock() {
+            st.remove_in_flight(&key);
+            st.insert_receipt(
+                key.clone(),
+                DispatchCacheEntry {
+                    fingerprint,
+                    receipt: receipt.clone(),
+                },
+            );
+            guard.disarm();
         }
         receipt
     }
@@ -310,6 +451,7 @@ impl AgentHubService {
             idempotency_key: key.to_string(),
             broadcast: req.broadcast,
             duplicate: false,
+            conflict: false,
             results,
             executed_count,
         }
@@ -577,6 +719,57 @@ fn duplicate_of(receipt: &DispatchReceipt) -> DispatchReceipt {
         idempotency_key: receipt.idempotency_key.clone(),
         broadcast: receipt.broadcast,
         duplicate: true,
+        conflict: false,
+        results,
+        executed_count: 0,
+    }
+}
+
+fn conflict_receipt(req: &DispatchRequest, key: String, detail: &str) -> DispatchReceipt {
+    let results = req
+        .targets
+        .iter()
+        .map(|t| RecipientReceipt {
+            instance_id: t.instance_id.clone(),
+            peer_id: t.peer_id.clone(),
+            agent_id: t.agent_id.clone(),
+            status: RecipientStatus::Conflict,
+            executed: false,
+            task_id: None,
+            task_state: None,
+            detail: detail.to_string(),
+        })
+        .collect();
+    DispatchReceipt {
+        idempotency_key: key,
+        broadcast: req.broadcast,
+        duplicate: false,
+        conflict: true,
+        results,
+        executed_count: 0,
+    }
+}
+
+fn error_receipt(req: &DispatchRequest, key: String, detail: &str) -> DispatchReceipt {
+    let results = req
+        .targets
+        .iter()
+        .map(|t| RecipientReceipt {
+            instance_id: t.instance_id.clone(),
+            peer_id: t.peer_id.clone(),
+            agent_id: t.agent_id.clone(),
+            status: RecipientStatus::Failed,
+            executed: false,
+            task_id: None,
+            task_state: None,
+            detail: detail.to_string(),
+        })
+        .collect();
+    DispatchReceipt {
+        idempotency_key: key,
+        broadcast: req.broadcast,
+        duplicate: false,
+        conflict: false,
         results,
         executed_count: 0,
     }

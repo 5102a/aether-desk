@@ -53,7 +53,7 @@ use crate::agent_hub::approval::{
     ApprovalGate, GateError, GatePermit, GateRequest, RiskClassifier,
 };
 use crate::agent_hub::artifacts::{ArtifactStore, StagedArtifact};
-use crate::agent_hub::dispatch::DispatchReceipt;
+use crate::agent_hub::dispatch::DispatchState;
 use crate::app_config::{
     now_unix_secs, short_id, AgentHubConfig, DeskAppConfig, LocalAgentAdapter, LocalAgentConfig,
     SavedHost,
@@ -78,10 +78,6 @@ fn owner_peer_from_metadata(meta: &Value) -> Option<String> {
         }
     }
     None
-}
-
-fn is_remote_peer(peer: &str) -> bool {
-    !peer.is_empty() && !peer.eq_ignore_ascii_case("local")
 }
 
 fn extract_task_id_for_method(method: &str, params: &Value) -> Option<String> {
@@ -262,10 +258,10 @@ pub struct AgentHubService {
     agent_selection: RwLock<Option<BTreeSet<String>>>,
     /// Explicit per-caller access grants / revocations (HUB-05).
     caller_access: RwLock<HashMap<String, CallerAccess>>,
-    /// Idempotent dispatch receipts keyed by dispatch idempotency key (HUB-04).
-    dispatch_receipts: RwLock<HashMap<String, DispatchReceipt>>,
-    /// In-flight dispatch keys to prevent concurrent duplicate execution (HUB-04).
-    dispatch_in_flight: Mutex<BTreeSet<String>>,
+    /// Idempotent dispatch cache + in-flight keys under one mutex (HUB-04).
+    dispatch_state: Mutex<DispatchState>,
+    /// Challenge id -> agent id mapping for approval scope/selection checks (HUB-05).
+    challenge_agents: RwLock<HashMap<String, String>>,
 }
 
 impl AgentHubService {
@@ -298,8 +294,8 @@ impl AgentHubService {
                     remote_catalogs: RwLock::new(HashMap::new()),
                     agent_selection: RwLock::new(None),
                     caller_access: RwLock::new(HashMap::new()),
-                    dispatch_receipts: RwLock::new(HashMap::new()),
-                    dispatch_in_flight: Mutex::new(BTreeSet::new()),
+                    dispatch_state: Mutex::new(DispatchState::default()),
+                    challenge_agents: RwLock::new(HashMap::new()),
                 });
             }
         };
@@ -320,8 +316,8 @@ impl AgentHubService {
             remote_catalogs: RwLock::new(HashMap::new()),
             agent_selection: RwLock::new(None),
             caller_access: RwLock::new(HashMap::new()),
-            dispatch_receipts: RwLock::new(HashMap::new()),
-            dispatch_in_flight: Mutex::new(BTreeSet::new()),
+            dispatch_state: Mutex::new(DispatchState::default()),
+            challenge_agents: RwLock::new(HashMap::new()),
         })
     }
 
@@ -836,6 +832,29 @@ impl AgentHubService {
             })
     }
 
+    pub(crate) fn record_challenge_agent(&self, challenge_id: &str, agent_id: &str) {
+        let challenge_id = challenge_id.trim();
+        let agent_id = agent_id.trim();
+        if challenge_id.is_empty() || agent_id.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.challenge_agents.write() {
+            if g.len() >= 1024 {
+                if let Some(oldest) = g.keys().next().cloned() {
+                    g.remove(&oldest);
+                }
+            }
+            g.insert(challenge_id.to_string(), agent_id.to_string());
+        }
+    }
+
+    pub(crate) fn challenge_agent_id(&self, challenge_id: &str) -> Option<String> {
+        self.challenge_agents
+            .read()
+            .ok()
+            .and_then(|g| g.get(challenge_id.trim()).cloned())
+    }
+
     fn caller_owns_task(&self, task_id: &str, caller_peer: &str) -> bool {
         if caller_peer == "local" || caller_peer.eq_ignore_ascii_case(&self.endpoint_id) {
             return true;
@@ -1113,6 +1132,9 @@ impl AgentHubService {
         let permit = match self.approval_gate.authorize_or_challenge(gate_req) {
             Ok(p) => p,
             Err(e) => {
+                if let Some(ch) = &e.challenge {
+                    self.record_challenge_agent(&ch.challenge_id, &req.agent_id);
+                }
                 if let Some(task_state) = TaskState::from_hitl_error_code(e.code) {
                     if let Some(ch) = &e.challenge {
                         self.update_task_status(
@@ -1218,8 +1240,9 @@ impl AgentHubService {
     ) -> ApprovalStatusEvent {
         let challenge_id = decision.challenge_id.clone();
         let request_id = decision.request_id.clone();
-        // HUB-05: approval decisions require the `approve` tier.
-        if let Err(denial) = self.check_approval_decision_access(caller_peer) {
+        // HUB-05: approval decisions require the `approve` tier plus challenge agent scope and
+        // current selection.
+        if let Err(denial) = self.check_approval_decision_access(caller_peer, &challenge_id) {
             let reason = denial.message();
             self.record_audit(
                 caller_peer,
@@ -1287,8 +1310,9 @@ impl AgentHubService {
     ) -> ApprovalStatusEvent {
         let challenge_id = query.challenge_id;
         let request_id = query.request_id;
-        // HUB-05: status queries require at least the read-only tier (and a non-revoked caller).
-        if let Err(denial) = self.effective_access_grant(caller_peer) {
+        // HUB-05: status queries require at least the read-only tier, a non-revoked caller, and
+        // challenge agent scope/selection.
+        if let Err(denial) = self.check_approval_status_access(caller_peer, &challenge_id) {
             let reason = denial.message();
             self.record_audit(
                 caller_peer,
@@ -1875,21 +1899,7 @@ impl AgentHubService {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| approval_task_id_override.map(ToString::to_string))
             .unwrap_or_else(generate_task_id);
-        // If the caller is resuming/updating an existing task, enforce ownerPeerId binding.
-        // A brand-new explicit taskId supplied by a remote caller is allowed to create the task
-        // (owned by that caller); only resuming an existing task owned by someone else is denied.
-        if msg.task_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-            && self.get_task(&task_id).is_some()
-            && !self.caller_owns_task(&task_id, caller_peer)
-        {
-            return serde_json::to_string(&JsonRpcResponse::err(
-                req.id,
-                HitlErrorCode::ApprovalDenied.code(),
-                "caller peer is not the owner of this task",
-            ))
-            .unwrap_or_default();
-        }
-        let owner_peer = msg
+        let requested_owner = msg
             .metadata
             .as_ref()
             .and_then(owner_peer_from_metadata)
@@ -1898,24 +1908,84 @@ impl AgentHubService {
                     .get("ownerPeerId")
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
-            })
-            .unwrap_or_else(|| caller_peer.to_string());
-        if is_remote_peer(owner_peer.as_str())
-            && !owner_peer.eq_ignore_ascii_case(caller_peer)
-            && caller_peer != "local"
-        {
-            return serde_json::to_string(&JsonRpcResponse::err(
-                req.id,
-                HitlErrorCode::ApprovalDenied.code(),
-                "ownerPeerId does not match caller peer",
-            ))
-            .unwrap_or_default();
-        }
+            });
+        let owner_peer = match requested_owner {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim().to_string();
+                if self.caller_is_local_peer(caller_peer)
+                    || trimmed.eq_ignore_ascii_case(caller_peer)
+                {
+                    trimmed
+                } else {
+                    // Reject remote callers claiming another peer (including "local") as owner.
+                    return serde_json::to_string(&JsonRpcResponse::err(
+                        req.id,
+                        HitlErrorCode::ApprovalDenied.code(),
+                        "ownerPeerId does not match caller peer",
+                    ))
+                    .unwrap_or_default();
+                }
+            }
+            _ => caller_peer.to_string(),
+        };
         let context_id = msg
             .context_id
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("ctx-{}", short_id(&task_id)));
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (events_tx, _) = broadcast::channel::<String>(128);
+        let initial_task = A2aTask {
+            id: task_id.clone(),
+            context_id: context_id.clone(),
+            status: TaskStatus {
+                state: TaskState::Working,
+                message: Some(A2aMessage::agent_text(format!(
+                    "Waking {} on {}...\n",
+                    agent_cfg.name,
+                    self.device_name()
+                ))),
+                timestamp: iso8601_now(),
+            },
+            artifacts: Vec::new(),
+            history: vec![msg.clone()],
+            metadata: Some(serde_json::json!({
+                "agentId": agent_cfg.id,
+                "deviceName": self.device_name(),
+                "endpointId": self.endpoint_id,
+                "callerPeer": caller_peer,
+                "callerAgent": caller_agent.unwrap_or("unknown"),
+                "traceId": trace_id.unwrap_or(""),
+                "ownerPeerId": owner_peer,
+            })),
+        };
+
+        // Atomically claim/insert the task under the tasks write lock before any artifact
+        // materialization or agent execution. Rejects a concurrent same-taskId request and
+        // rejects resuming/overwriting a task owned by another peer.
+        if let Err(reason) = self.claim_managed_task(
+            ManagedTask {
+                task: initial_task.clone(),
+                target_peer: "local".to_string(),
+                target_agent: agent_cfg.id.clone(),
+                caller_peer: caller_peer.to_string(),
+                caller_agent: caller_agent.unwrap_or("client").to_string(),
+                prompt_preview: truncate_preview(&msg.text_body(), 160),
+                updated_at_unix: now_unix_secs(),
+                cancel_tx,
+                events_tx: events_tx.clone(),
+                owner_peer: Some(owner_peer.clone()),
+            },
+            caller_peer,
+        ) {
+            return serde_json::to_string(&JsonRpcResponse::err(
+                req.id,
+                HitlErrorCode::ApprovalDenied.code(),
+                reason,
+            ))
+            .unwrap_or_default();
+        }
 
         // Materialize any attached `aether://artifact/...` files from the caller peer into a
         // task-local sandbox directory so the woken CLI agent can read them directly!
@@ -1958,46 +2028,11 @@ impl AgentHubService {
         }
 
         let prompt_preview = truncate_preview(&prompt, 160);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (events_tx, _) = broadcast::channel::<String>(128);
-
-        let initial_task = A2aTask {
-            id: task_id.clone(),
-            context_id: context_id.clone(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: Some(A2aMessage::agent_text(format!(
-                    "Waking {} on {}...\n",
-                    agent_cfg.name,
-                    self.device_name()
-                ))),
-                timestamp: iso8601_now(),
-            },
-            artifacts: Vec::new(),
-            history: vec![msg.clone()],
-            metadata: Some(serde_json::json!({
-                "agentId": agent_cfg.id,
-                "deviceName": self.device_name(),
-                "endpointId": self.endpoint_id,
-                "callerPeer": caller_peer,
-                "callerAgent": caller_agent.unwrap_or("unknown"),
-                "traceId": trace_id.unwrap_or(""),
-                "ownerPeerId": owner_peer,
-            })),
-        };
-
-        self.insert_managed_task(ManagedTask {
-            task: initial_task.clone(),
-            target_peer: "local".to_string(),
-            target_agent: agent_cfg.id.clone(),
-            caller_peer: caller_peer.to_string(),
-            caller_agent: caller_agent.unwrap_or("client").to_string(),
-            prompt_preview: prompt_preview.clone(),
-            updated_at_unix: now_unix_secs(),
-            cancel_tx,
-            events_tx: events_tx.clone(),
-            owner_peer: Some(owner_peer.clone()),
-        });
+        if let Ok(mut g) = self.tasks.write() {
+            if let Some(m) = g.get_mut(&task_id) {
+                m.prompt_preview = prompt_preview;
+            }
+        }
 
         self.record_audit(
             caller_peer,
@@ -2135,6 +2170,53 @@ impl AgentHubService {
             let _ = tx.send(final_rpc.clone());
         }
         final_rpc
+    }
+
+    fn claim_managed_task(&self, managed: ManagedTask, caller_peer: &str) -> Result<(), String> {
+        let mut g = self
+            .tasks
+            .write()
+            .map_err(|_| "task store lock poisoned".to_string())?;
+        let task_id = managed.task.id.clone();
+        if let Some(existing) = g.get(&task_id) {
+            let owner = existing
+                .owner_peer
+                .clone()
+                .or_else(|| {
+                    existing
+                        .task
+                        .metadata
+                        .as_ref()
+                        .and_then(owner_peer_from_metadata)
+                })
+                .or_else(|| {
+                    if existing.caller_peer.is_empty() {
+                        None
+                    } else {
+                        Some(existing.caller_peer.clone())
+                    }
+                });
+            let owned_by_caller = owner
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(caller_peer));
+            if !self.caller_is_local_peer(caller_peer) && !owned_by_caller {
+                return Err("caller peer is not the owner of this task".to_string());
+            }
+            if !existing.task.status.state.is_terminal() {
+                return Err("task is already in progress; concurrent update rejected".to_string());
+            }
+        } else if g.len() >= MAX_RETAINED_TASKS {
+            if let Some(oldest_key) = g
+                .iter()
+                .filter(|(_, m)| m.task.status.state.is_terminal())
+                .min_by_key(|(_, m)| m.updated_at_unix)
+                .map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest_key);
+            }
+        }
+        g.insert(task_id, managed);
+        Ok(())
     }
 
     fn insert_managed_task(&self, managed: ManagedTask) {
@@ -2878,6 +2960,13 @@ mod tests {
             Some(host_audit),
         );
         host_hub.set_shared_endpoint(Some(host_ep.clone()));
+        // F2 fail-closed default: explicitly grant the remote client the approve tier over the
+        // echo agent so this test still exercises the remote HITL approval flow.
+        host_hub.grant_access(
+            &client_id,
+            crate::agent_hub::access::AccessTier::Approve,
+            &["echo"],
+        );
 
         let host_ctx = TunnelHostContext::new(
             "Remote-Mac-Test",

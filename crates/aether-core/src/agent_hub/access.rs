@@ -51,11 +51,17 @@ impl AccessTier {
     }
 }
 
+/// Explicit marker for an "all selected agents" allowlist. Passing `ALL_AGENTS` (an empty slice)
+/// to `grant_access` means unrestricted agent scope; it is intentionally named so callers do not
+/// mistake an empty list for "no agents".
+pub const ALL_AGENTS: &[&str] = &[];
+
 /// An explicit grant for one caller peer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccessGrant {
     pub tier: AccessTier,
-    /// Empty = all selected agents on this Host; otherwise explicit agent-id allowlist.
+    /// Empty (`ALL_AGENTS`) = all selected agents on this Host; otherwise explicit agent-id
+    /// allowlist. Use `AccessGrant::allows_agent` rather than inspecting this vector directly.
     #[serde(default)]
     pub allowed_agents: Vec<String>,
     #[serde(default)]
@@ -103,6 +109,9 @@ pub enum AccessDenial {
         agent_id: String,
         tier: AccessTier,
     },
+    AgentNotSelected {
+        agent_id: String,
+    },
 }
 
 impl AccessDenial {
@@ -119,6 +128,9 @@ impl AccessDenial {
                 agent_id,
                 tier.as_str()
             ),
+            Self::AgentNotSelected { agent_id } => {
+                format!("agent '{}' is not selected on this Host", agent_id)
+            }
         }
     }
 }
@@ -182,8 +194,12 @@ impl AgentHubService {
             .unwrap_or(false)
     }
 
-    /// Current access state for a caller. Without an explicit grant/revocation the legacy Agent
-    /// Hub policy applies: local owner and authorized exposed peers keep the `Approve` tier.
+    /// Current access state for a caller. Without an explicit grant/revocation the security
+    /// default is fail-closed:
+    /// - trusted local callers (`"local"` or this Host's own endpoint id) keep the legacy
+    ///   `Approve` tier over all selected agents;
+    /// - any remote/unrecognized peer defaults to `ReadOnly` over all selected agents (read-only
+    ///   queries only; dispatch, mutation, and approval decisions require an explicit grant).
     pub fn caller_access(&self, caller_peer: &str) -> CallerAccess {
         let key = Self::normalize_peer_key(caller_peer);
         if let Ok(g) = self.caller_access.read() {
@@ -191,8 +207,13 @@ impl AgentHubService {
                 return entry.clone();
             }
         }
+        let tier = if self.caller_is_local_peer(caller_peer) {
+            AccessTier::Approve
+        } else {
+            AccessTier::ReadOnly
+        };
         CallerAccess::Granted(AccessGrant {
-            tier: AccessTier::Approve,
+            tier,
             allowed_agents: Vec::new(),
             granted_at_unix: 0,
         })
@@ -230,14 +251,59 @@ impl AgentHubService {
         Ok(grant)
     }
 
-    /// Approval decisions require the `approve` tier.
-    pub fn check_approval_decision_access(&self, caller_peer: &str) -> Result<(), AccessDenial> {
+    /// Approval decisions require the `approve` tier and, when the challenge is bound to an
+    /// agent known to this Hub, that agent must still be inside the caller's allowlist and
+    /// currently selected on this Host.
+    pub fn check_approval_decision_access(
+        &self,
+        caller_peer: &str,
+        challenge_id: &str,
+    ) -> Result<(), AccessDenial> {
         let grant = self.effective_access_grant(caller_peer)?;
         if !grant.tier.satisfies(AccessTier::Approve) {
             return Err(AccessDenial::InsufficientTier {
                 granted: grant.tier,
                 required: AccessTier::Approve,
             });
+        }
+        self.check_challenge_agent_scope(caller_peer, &grant, challenge_id)
+    }
+
+    /// Approval status queries require at least the `read_only` tier, a non-revoked caller, and
+    /// (when known) the challenge agent must be in scope and selected.
+    pub fn check_approval_status_access(
+        &self,
+        caller_peer: &str,
+        challenge_id: &str,
+    ) -> Result<AccessGrant, AccessDenial> {
+        let grant = self.effective_access_grant(caller_peer)?;
+        if !grant.tier.satisfies(AccessTier::ReadOnly) {
+            return Err(AccessDenial::InsufficientTier {
+                granted: grant.tier,
+                required: AccessTier::ReadOnly,
+            });
+        }
+        self.check_challenge_agent_scope(caller_peer, &grant, challenge_id)?;
+        Ok(grant)
+    }
+
+    fn check_challenge_agent_scope(
+        &self,
+        _caller_peer: &str,
+        grant: &AccessGrant,
+        challenge_id: &str,
+    ) -> Result<(), AccessDenial> {
+        let Some(agent_id) = self.challenge_agent_id(challenge_id) else {
+            return Ok(());
+        };
+        if !grant.allows_agent(&agent_id) {
+            return Err(AccessDenial::AgentOutOfScope {
+                agent_id,
+                tier: grant.tier,
+            });
+        }
+        if !self.is_agent_selected(&agent_id) {
+            return Err(AccessDenial::AgentNotSelected { agent_id });
         }
         Ok(())
     }

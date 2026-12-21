@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -146,7 +147,9 @@ pub enum HarnessProbeStatus {
 pub struct DiscoveryOptions {
     /// When `Some`, environment lookups consult ONLY this map (never the process env).
     pub env: Option<BTreeMap<String, String>>,
-    /// Home directory used for read-only login checks and home-relative search dirs.
+    /// Home directory used read-only for login marker checks and home-relative search dirs.
+    /// It is never passed as HOME to the `--version` probe child; the child gets a freshly
+    /// created temporary HOME/XDG/AppData directory that is deleted after the probe.
     pub home_dir: PathBuf,
     /// Extra search directories checked right after the explicit env override.
     pub extra_search_dirs: Vec<PathBuf>,
@@ -157,7 +160,9 @@ pub struct DiscoveryOptions {
 }
 
 impl DiscoveryOptions {
-    /// Build options from the current process environment (read-only).
+    /// Build options from the current process environment (read-only). `home_dir` is used only
+    /// for read-only login marker checks and search dirs; the probe child environment is
+    /// isolated to a temporary directory and never inherits the real user profile.
     pub fn from_process_env() -> Self {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -257,10 +262,10 @@ pub fn discover_harnesses(opts: &DiscoveryOptions) -> Vec<HarnessProbe> {
 /// Probe one harness kind without writing any files or invoking login/account commands.
 pub fn discover_harness(kind: HarnessKind, opts: &DiscoveryOptions) -> HarnessProbe {
     let candidates = find_candidate_binaries(kind, opts);
-    let resolved = candidates.first().cloned();
+    let first_candidate = candidates.first().cloned();
     let (logged_in, login_source) = detect_login_marker(kind, opts);
 
-    if resolved.is_none() {
+    if first_candidate.is_none() {
         return HarnessProbe {
             kind,
             display_name: kind.display_name().to_string(),
@@ -280,17 +285,30 @@ pub fn discover_harness(kind: HarnessKind, opts: &DiscoveryOptions) -> HarnessPr
         };
     }
 
-    let binary = resolved.expect("checked above");
+    let first_binary = first_candidate.expect("checked above");
     let mut probed_commands = Vec::new();
     let mut version = None;
     let mut probe_error = None;
+    let mut resolved_binary = None;
 
-    if !opts.skip_version_probe {
-        let (program, args, display) = build_probe_command(&binary);
-        probed_commands.push(display);
-        match run_version_probe(&program, &args, &binary, opts) {
-            Ok(ver) => version = Some(ver),
-            Err(e) => probe_error = Some(e),
+    if opts.skip_version_probe {
+        resolved_binary = Some(first_binary.clone());
+    } else {
+        // Try candidates in order; a failing/timing-out candidate falls back to the next one.
+        for candidate in &candidates {
+            let (program, args, display) = build_probe_command(candidate);
+            probed_commands.push(display);
+            match run_version_probe(&program, &args, candidate, opts) {
+                Ok(ver) => {
+                    version = Some(ver);
+                    resolved_binary = Some(candidate.clone());
+                    probe_error = None;
+                    break;
+                }
+                Err(e) => {
+                    probe_error = Some(format!("{}: {e}", candidate.display()));
+                }
+            }
         }
     }
 
@@ -298,7 +316,8 @@ pub fn discover_harness(kind: HarnessKind, opts: &DiscoveryOptions) -> HarnessPr
         .iter()
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>();
-    let resolved_path = Some(binary.display().to_string());
+    let resolved_binary = resolved_binary.unwrap_or(first_binary);
+    let resolved_path = Some(resolved_binary.display().to_string());
 
     if let Some(err) = probe_error {
         return HarnessProbe {
@@ -312,7 +331,7 @@ pub fn discover_harness(kind: HarnessKind, opts: &DiscoveryOptions) -> HarnessPr
             version: None,
             login_source,
             probed_commands,
-            detail: format!("version probe failed: {err}"),
+            detail: format!("version probe failed for all candidates: {err}"),
         };
     }
 
@@ -610,29 +629,80 @@ fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Str
     rx
 }
 
+static PROBE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Owns a temporary probe HOME directory and removes it on drop.
+struct ProbeHomeGuard {
+    path: PathBuf,
+}
+
+impl Drop for ProbeHomeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_probe_home() -> Result<ProbeHomeGuard, String> {
+    let seq = PROBE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("aether-harness-probe-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&path)
+        .map_err(|e| format!("failed to create isolated probe home: {e}"))?;
+    let guard = ProbeHomeGuard { path };
+    for rel in [
+        ".config",
+        ".local/share",
+        ".local/state",
+        ".cache",
+        "AppData/Roaming",
+        "AppData/Local",
+        "Temp",
+    ] {
+        std::fs::create_dir_all(guard.path.join(rel))
+            .map_err(|e| format!("failed to prepare isolated probe home: {e}"))?;
+    }
+    Ok(guard)
+}
+
+fn probe_os_env(opts: &DiscoveryOptions, key: &str) -> Option<String> {
+    opts.env_get_ci(key).or_else(|| std::env::var(key).ok())
+}
+
 fn run_version_probe(
     program: &Path,
     args: &[String],
     binary: &Path,
     opts: &DiscoveryOptions,
 ) -> Result<String, String> {
+    let probe_home = create_probe_home()?;
+    let home = &probe_home.path;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Pin HOME/XDG for the probe child so it can never read/write the real user profile.
-        .env("HOME", &opts.home_dir)
-        .env("USERPROFILE", &opts.home_dir)
-        .env("XDG_CONFIG_HOME", opts.home_dir.join(".config"))
-        .env("XDG_DATA_HOME", opts.home_dir.join(".local/share"))
-        .env("XDG_STATE_HOME", opts.home_dir.join(".local/state"))
-        .env("XDG_CACHE_HOME", opts.home_dir.join(".cache"));
-    if let Some(map) = &opts.env {
-        for key in ["PATH", "Path", "PATHEXT", "SystemRoot", "COMSPEC"] {
-            if let Some(v) = map.get(key) {
-                cmd.env(key, v);
-            }
+        .env_clear()
+        // Minimal OS runtime variables only; never forward user secrets/tokens from the parent.
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("TEMP", home.join("Temp"))
+        .env("TMP", home.join("Temp"));
+    if let Some(path) = opts.env_get_ci("PATH") {
+        cmd.env("PATH", path);
+    } else if opts.env.is_none() {
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+    }
+    for key in ["PATHEXT", "SystemRoot", "WINDIR", "COMSPEC"] {
+        if let Some(v) = probe_os_env(opts, key) {
+            cmd.env(key, v);
         }
     }
     #[cfg(target_os = "windows")]
@@ -700,6 +770,7 @@ fn run_version_probe(
         return Err("empty version output".to_string());
     }
     Ok(line)
+    // `probe_home` guard drops here and removes the temporary isolated HOME/XDG/AppData dirs.
 }
 
 #[cfg(test)]
