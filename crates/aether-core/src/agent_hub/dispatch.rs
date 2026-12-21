@@ -1,0 +1,583 @@
+//! Targeted single-chat and authorized-scope broadcast dispatch (`HUB-04`).
+//!
+//! Each recipient instance receives an independent status receipt (`Delivered` / `Offline` /
+//! `Denied` / `Unsupported` / `Failed`). Offline or unauthorized recipients never block other
+//! recipients. Replaying the same request/task idempotency key returns the cached receipt with
+//! `Duplicate` statuses and does not re-execute any recipient or consume approval tickets.
+
+use std::collections::BTreeMap;
+
+use aether_protocol::approval::{
+    AgentRpcRequestV2, ApprovalTicket, CallerKind, AGENT_RPC_V2_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::agent_hub::a2a::{JsonRpcRequest, TaskState};
+use crate::agent_hub::access::{AccessDenial, AccessGrant, AccessTier};
+use crate::agent_hub::adapters::probe_local_agent;
+use crate::agent_hub::interop::{parse_task_state, unsupported_capability};
+use crate::agent_hub::AgentHubService;
+use crate::app_config::short_id;
+use aether_protocol::approval::HitlErrorCode;
+
+fn default_dispatch_method() -> String {
+    "message/send".to_string()
+}
+
+/// One recipient instance: a specific peer + agent + instance identifier.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchTarget {
+    pub instance_id: String,
+    pub peer_id: String,
+    pub agent_id: String,
+}
+
+impl DispatchTarget {
+    pub fn local(instance_id: impl Into<String>, agent_id: impl Into<String>) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            peer_id: "local".to_string(),
+            agent_id: agent_id.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipientStatus {
+    Delivered,
+    Offline,
+    Denied,
+    Unsupported,
+    Duplicate,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecipientReceipt {
+    pub instance_id: String,
+    pub peer_id: String,
+    pub agent_id: String,
+    pub status: RecipientStatus,
+    /// True only when this dispatch caused an agent-side task execution/takeover.
+    pub executed: bool,
+    pub task_id: Option<String>,
+    pub task_state: Option<TaskState>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchRequest {
+    /// Caller-chosen request identifier (part of the idempotency key).
+    pub request_id: String,
+    /// Optional caller-chosen task identifier (base id; multi-target broadcasts derive per-instance
+    /// task ids deterministically).
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub caller_peer: String,
+    /// `false` = single-chat (must have exactly one target); `true` = broadcast within scope.
+    pub broadcast: bool,
+    #[serde(default = "default_dispatch_method")]
+    pub method: String,
+    /// Base A2A JSON-RPC body; per-target task/request ids are injected deterministically.
+    pub rpc_body: String,
+    pub targets: Vec<DispatchTarget>,
+    /// Optional pre-approved HITL tickets keyed by `instance_id` (bound to the exact inner call
+    /// produced by `build_dispatch_agent_request`).
+    #[serde(default)]
+    pub approval_tickets: BTreeMap<String, ApprovalTicket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchReceipt {
+    pub idempotency_key: String,
+    pub broadcast: bool,
+    pub duplicate: bool,
+    pub results: Vec<RecipientReceipt>,
+    pub executed_count: usize,
+}
+
+impl AgentHubService {
+    /// Stable idempotency key combining caller peer, request id, task id, and (if both empty)
+    /// a digest of body+targets.
+    pub fn dispatch_idempotency_key(&self, req: &DispatchRequest) -> String {
+        let peer = Self::normalize_peer_key(&req.caller_peer);
+        let req_id = req.request_id.trim();
+        let task_id = req.task_id.as_deref().map(str::trim).unwrap_or("");
+        if !req_id.is_empty() {
+            format!("{peer}:req:{req_id}:task:{task_id}")
+        } else if !task_id.is_empty() {
+            format!("{peer}:task:{task_id}")
+        } else {
+            let targets = req
+                .targets
+                .iter()
+                .map(|t| format!("{}:{}:{}", t.instance_id, t.peer_id, t.agent_id))
+                .collect::<Vec<_>>()
+                .join("|");
+            format!(
+                "{peer}:body:{}",
+                short_id(&format!("{}:{targets}", req.rpc_body))
+            )
+        }
+    }
+
+    /// Per-target task id: the caller's `task_id` directly for single-chat, or a deterministic
+    /// `{task_id}:{instance_id}` suffix for multi-target broadcasts; derived when absent.
+    pub fn dispatch_task_id(&self, req: &DispatchRequest, target: &DispatchTarget) -> String {
+        let key = self.dispatch_idempotency_key(req);
+        if let Some(base) = req
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if req.targets.len() <= 1 {
+                base.to_string()
+            } else {
+                format!(
+                    "{base}:{}",
+                    short_id(&format!("{key}:{}", target.instance_id))
+                )
+            }
+        } else {
+            format!("dpt-{}", short_id(&format!("{key}:{}", target.instance_id)))
+        }
+    }
+
+    /// Build the exact inner v2 RPC request that `dispatch_targets` will execute for `target`.
+    /// Exposed so an owner UI can mint per-recipient HITL tickets for that exact bound request.
+    pub fn build_dispatch_agent_request(
+        &self,
+        req: &DispatchRequest,
+        target: &DispatchTarget,
+    ) -> Result<AgentRpcRequestV2, String> {
+        let method = if req.method.trim().is_empty() {
+            "message/send"
+        } else {
+            req.method.trim()
+        };
+        if !matches!(method, "message/send" | "message/stream") {
+            return Err(format!(
+                "unsupported dispatch method '{method}' (expected message/send or message/stream)"
+            ));
+        }
+        let mut rpc: JsonRpcRequest = serde_json::from_str(&req.rpc_body)
+            .map_err(|e| format!("invalid base rpc_body JSON: {e}"))?;
+        if !rpc.params.is_object() {
+            rpc.params = json!({});
+        }
+        let task_id = self.dispatch_task_id(req, target);
+        let key_hash = short_id(&self.dispatch_idempotency_key(req));
+        let inst_hash = short_id(&format!(
+            "{}:{}:{}",
+            target.instance_id, target.peer_id, target.agent_id
+        ));
+        let request_id = format!("dreq_{key_hash}_{inst_hash}");
+        let trace_id = format!("dtrace_{key_hash}_{inst_hash}");
+
+        rpc.id = Value::String(request_id.clone());
+        rpc.method = method.to_string();
+        if let Some(obj) = rpc.params.as_object_mut() {
+            obj.insert("taskId".to_string(), Value::String(task_id.clone()));
+            if let Some(msg) = obj.get_mut("message").and_then(Value::as_object_mut) {
+                msg.insert("taskId".to_string(), Value::String(task_id));
+            }
+        }
+        let jsonrpc_body = serde_json::to_string(&rpc)
+            .map_err(|e| format!("failed to serialize dispatch rpc_body: {e}"))?;
+        let caller_kind = if self.caller_is_local_peer(&req.caller_peer) {
+            CallerKind::LocalUser
+        } else {
+            CallerKind::RemotePeer
+        };
+        Ok(AgentRpcRequestV2 {
+            protocol_version: AGENT_RPC_V2_VERSION,
+            request_id,
+            agent_id: target.agent_id.clone(),
+            jsonrpc_body,
+            caller_peer: req.caller_peer.clone(),
+            caller_agent: Some("hub-dispatch".to_string()),
+            caller_kind,
+            trace_id,
+            hop_count: 0,
+            approval_ticket: req.approval_tickets.get(&target.instance_id).cloned(),
+            peer_supports_v2: true,
+        })
+    }
+
+    /// Execute a single-chat or broadcast dispatch. Returns per-recipient receipts; replaying the
+    /// same idempotency key returns cached receipts marked `Duplicate` without re-execution.
+    pub async fn dispatch_targets(
+        self: &std::sync::Arc<Self>,
+        req: DispatchRequest,
+    ) -> DispatchReceipt {
+        let key = self.dispatch_idempotency_key(&req);
+
+        let cached = self
+            .dispatch_receipts
+            .read()
+            .ok()
+            .and_then(|g| g.get(&key).cloned());
+        if let Some(existing) = cached {
+            return duplicate_of(&existing);
+        }
+
+        {
+            let Ok(mut inflight) = self.dispatch_in_flight.lock() else {
+                return DispatchReceipt {
+                    idempotency_key: key,
+                    broadcast: req.broadcast,
+                    duplicate: false,
+                    results: Vec::new(),
+                    executed_count: 0,
+                };
+            };
+            if !inflight.insert(key.clone()) {
+                let results = req
+                    .targets
+                    .iter()
+                    .map(|t| RecipientReceipt {
+                        instance_id: t.instance_id.clone(),
+                        peer_id: t.peer_id.clone(),
+                        agent_id: t.agent_id.clone(),
+                        status: RecipientStatus::Duplicate,
+                        executed: false,
+                        task_id: None,
+                        task_state: None,
+                        detail: "identical dispatch request is already in flight; not re-executed"
+                            .to_string(),
+                    })
+                    .collect();
+                return DispatchReceipt {
+                    idempotency_key: key,
+                    broadcast: req.broadcast,
+                    duplicate: true,
+                    results,
+                    executed_count: 0,
+                };
+            }
+        }
+
+        let receipt = self.execute_dispatch(&req, &key).await;
+
+        if let Ok(mut inflight) = self.dispatch_in_flight.lock() {
+            inflight.remove(&key);
+        }
+        if let Ok(mut g) = self.dispatch_receipts.write() {
+            g.insert(key, receipt.clone());
+        }
+        receipt
+    }
+
+    async fn execute_dispatch(
+        self: &std::sync::Arc<Self>,
+        req: &DispatchRequest,
+        key: &str,
+    ) -> DispatchReceipt {
+        let method = if req.method.trim().is_empty() {
+            "message/send"
+        } else {
+            req.method.trim()
+        };
+        let grant = self.effective_access_grant(&req.caller_peer);
+        let mut results = Vec::with_capacity(req.targets.len());
+
+        for target in &req.targets {
+            let receipt = self.dispatch_one(req, target, method, &grant).await;
+            let allowed = receipt.status == RecipientStatus::Delivered;
+            self.record_audit(
+                &req.caller_peer,
+                "agent_hub_dispatch",
+                format!(
+                    "request={key} task={} instance={} peer={} agent={} status={:?} executed={} detail={}",
+                    receipt.task_id.as_deref().unwrap_or(""),
+                    receipt.instance_id,
+                    receipt.peer_id,
+                    receipt.agent_id,
+                    receipt.status,
+                    receipt.executed,
+                    receipt.detail
+                ),
+                allowed,
+            );
+            results.push(receipt);
+        }
+
+        let executed_count = results.iter().filter(|r| r.executed).count();
+        DispatchReceipt {
+            idempotency_key: key.to_string(),
+            broadcast: req.broadcast,
+            duplicate: false,
+            results,
+            executed_count,
+        }
+    }
+
+    async fn dispatch_one(
+        self: &std::sync::Arc<Self>,
+        req: &DispatchRequest,
+        target: &DispatchTarget,
+        method: &str,
+        grant: &Result<AccessGrant, AccessDenial>,
+    ) -> RecipientReceipt {
+        let make = |status: RecipientStatus,
+                    executed: bool,
+                    task_id: Option<String>,
+                    task_state: Option<TaskState>,
+                    detail: String| RecipientReceipt {
+            instance_id: target.instance_id.clone(),
+            peer_id: target.peer_id.clone(),
+            agent_id: target.agent_id.clone(),
+            status,
+            executed,
+            task_id,
+            task_state,
+            detail,
+        };
+
+        // Single-chat / broadcast shape validation.
+        if !req.broadcast && req.targets.len() != 1 {
+            return make(
+                RecipientStatus::Denied,
+                false,
+                None,
+                None,
+                format!(
+                    "single-chat dispatch requires exactly one target (got {}); set broadcast=true",
+                    req.targets.len()
+                ),
+            );
+        }
+        if !matches!(method, "message/send" | "message/stream") {
+            return make(
+                RecipientStatus::Unsupported,
+                false,
+                None,
+                None,
+                format!("unsupported dispatch method '{method}'"),
+            );
+        }
+
+        // Caller-level tier / revocation check.
+        let grant = match grant {
+            Ok(grant) => grant.clone(),
+            Err(denial) => {
+                return make(RecipientStatus::Denied, false, None, None, denial.message());
+            }
+        };
+        if !grant.tier.satisfies(AccessTier::Dispatch) {
+            let denial = AccessDenial::InsufficientTier {
+                granted: grant.tier,
+                required: AccessTier::Dispatch,
+            };
+            return make(RecipientStatus::Denied, false, None, None, denial.message());
+        }
+
+        // Peer reachability: this offline slice dispatches to local Host instances only; remote
+        // peers without a live transport are reported `Offline` without blocking others.
+        let is_local_peer = target.peer_id.trim().is_empty()
+            || target.peer_id.eq_ignore_ascii_case("local")
+            || target
+                .peer_id
+                .trim()
+                .eq_ignore_ascii_case(&self.endpoint_id);
+        if !is_local_peer {
+            return make(
+                RecipientStatus::Offline,
+                false,
+                None,
+                None,
+                format!(
+                    "remote peer '{}' is not connected in the offline dispatch path",
+                    target.peer_id
+                ),
+            );
+        }
+
+        // Authorized scope check (agent allowlist).
+        if !grant.allows_agent(&target.agent_id) {
+            let denial = AccessDenial::AgentOutOfScope {
+                agent_id: target.agent_id.clone(),
+                tier: grant.tier,
+            };
+            return make(RecipientStatus::Denied, false, None, None, denial.message());
+        }
+
+        // Resolve registered agent configuration.
+        let hub_cfg = self.hub_config();
+        let Some(agent_cfg) = hub_cfg
+            .agents
+            .iter()
+            .find(|a| a.enabled && a.id.eq_ignore_ascii_case(target.agent_id.trim()))
+            .cloned()
+        else {
+            return make(
+                RecipientStatus::Offline,
+                false,
+                None,
+                None,
+                format!(
+                    "agent '{}' is not registered or is disabled on this Host",
+                    target.agent_id
+                ),
+            );
+        };
+
+        // HUB-02 selection enforcement.
+        if !self.is_agent_selected(&agent_cfg.id) {
+            return make(
+                RecipientStatus::Denied,
+                false,
+                None,
+                None,
+                format!("agent '{}' is not selected on this Host", agent_cfg.id),
+            );
+        }
+        // Remote expose enforcement.
+        if !self.caller_is_local_peer(&req.caller_peer) && !agent_cfg.expose_to_peers {
+            return make(
+                RecipientStatus::Denied,
+                false,
+                None,
+                None,
+                format!("agent '{}' is not exposed to remote peers", agent_cfg.id),
+            );
+        }
+
+        // Offline probe check (executable missing / endpoint not configured).
+        let probe = probe_local_agent(&agent_cfg);
+        if !probe.available {
+            return make(
+                RecipientStatus::Offline,
+                false,
+                None,
+                None,
+                format!(
+                    "agent '{}' harness unavailable: {}",
+                    agent_cfg.id, probe.detail
+                ),
+            );
+        }
+
+        let call = match self.build_dispatch_agent_request(req, target) {
+            Ok(call) => call,
+            Err(e) => {
+                return make(RecipientStatus::Failed, false, None, None, e);
+            }
+        };
+        let task_id = self.dispatch_task_id(req, target);
+
+        // Capability matrix enforcement (`unsupported` instead of fake success).
+        if let Ok(inner) = serde_json::from_str::<JsonRpcRequest>(&call.jsonrpc_body) {
+            if let Some(cap) =
+                unsupported_capability(agent_cfg.adapter, &inner.method, &inner.params)
+            {
+                return make(
+                    RecipientStatus::Unsupported,
+                    false,
+                    Some(task_id),
+                    None,
+                    format!(
+                        "unsupported capability '{cap}' for adapter '{}'",
+                        agent_cfg.adapter.as_str()
+                    ),
+                );
+            }
+        }
+
+        let resp = self.on_agent_rpc_v2(call).await;
+        if resp.ok {
+            let result = serde_json::from_str::<Value>(&resp.jsonrpc_body)
+                .ok()
+                .and_then(|v| v.get("result").cloned())
+                .unwrap_or(Value::Null);
+            let dialogue_only = result
+                .get("metadata")
+                .and_then(|m| m.get("dialogueOnly"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let state = parse_task_state_value(&result);
+            let returned_task_id = result
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or(task_id);
+            if dialogue_only {
+                return make(
+                    RecipientStatus::Failed,
+                    false,
+                    Some(returned_task_id),
+                    state,
+                    "upstream returned a dialogue-only reply; task not taken over".to_string(),
+                );
+            }
+            let status = match state {
+                Some(TaskState::Failed) | Some(TaskState::Canceled) => RecipientStatus::Failed,
+                _ => RecipientStatus::Delivered,
+            };
+            let detail = match state {
+                Some(st) => format!("agent task finished with state '{}'", st.as_str()),
+                None => "agent task accepted".to_string(),
+            };
+            return make(status, true, Some(returned_task_id), state, detail);
+        }
+
+        let code = resp.error_code;
+        let detail = resp
+            .error
+            .unwrap_or_else(|| "agent RPC returned an error".to_string());
+        let status = match code {
+            Some(c) if c == HitlErrorCode::ApprovalRequired.code() => RecipientStatus::Denied,
+            Some(c) if c == HitlErrorCode::ApprovalDenied.code() => RecipientStatus::Denied,
+            Some(-32003) => RecipientStatus::Denied,
+            Some(-32601) => RecipientStatus::Unsupported,
+            Some(-32002) => RecipientStatus::Offline,
+            _ => RecipientStatus::Failed,
+        };
+        let detail = if status == RecipientStatus::Denied
+            && code == Some(HitlErrorCode::ApprovalRequired.code())
+        {
+            format!("HITL approval required (no valid pre-approved ticket): {detail}")
+        } else {
+            detail
+        };
+        make(status, false, Some(task_id), None, detail)
+    }
+}
+
+fn parse_task_state_value(result: &Value) -> Option<TaskState> {
+    result
+        .get("status")
+        .and_then(|s| s.get("state"))
+        .and_then(Value::as_str)
+        .and_then(parse_task_state)
+}
+
+fn duplicate_of(receipt: &DispatchReceipt) -> DispatchReceipt {
+    let results = receipt
+        .results
+        .iter()
+        .map(|r| RecipientReceipt {
+            instance_id: r.instance_id.clone(),
+            peer_id: r.peer_id.clone(),
+            agent_id: r.agent_id.clone(),
+            status: RecipientStatus::Duplicate,
+            executed: false,
+            task_id: r.task_id.clone(),
+            task_state: r.task_state,
+            detail: format!(
+                "duplicate replay of idempotent dispatch (original status {:?}, executed={})",
+                r.status, r.executed
+            ),
+        })
+        .collect();
+    DispatchReceipt {
+        idempotency_key: receipt.idempotency_key.clone(),
+        broadcast: receipt.broadcast,
+        duplicate: true,
+        results,
+        executed_count: 0,
+    }
+}
