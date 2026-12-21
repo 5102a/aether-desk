@@ -520,13 +520,15 @@ pub struct AetherMobileCore {
     secret_key: SecretKey,
     data_dir: PathBuf,
     device_name: Mutex<String>,
+    loopback_only: bool,
 }
 
-#[uniffi::export]
 impl AetherMobileCore {
-    /// Initialize the mobile Rust core with persistent Ed25519 identity stored inside `data_dir`.
-    #[uniffi::constructor]
-    pub fn new(data_dir: String, device_name: String) -> Result<Arc<Self>, MobileError> {
+    fn create(
+        data_dir: String,
+        device_name: String,
+        loopback_only: bool,
+    ) -> Result<Arc<Self>, MobileError> {
         let dir = PathBuf::from(data_dir.trim());
         let key_path = dir.join("device.key");
         let secret_key =
@@ -545,7 +547,33 @@ impl AetherMobileCore {
             secret_key,
             data_dir: dir,
             device_name: Mutex::new(name),
+            loopback_only,
         }))
+    }
+
+    fn transport_config(&self, relay_url: &str, relay_token: &str) -> TransportConfig {
+        if self.loopback_only {
+            TransportConfig::loopback()
+        } else {
+            build_transport_config(relay_url, relay_token)
+        }
+    }
+}
+
+#[uniffi::export]
+impl AetherMobileCore {
+    /// Initialize the mobile Rust core with persistent Ed25519 identity stored inside `data_dir`.
+    #[uniffi::constructor]
+    pub fn new(data_dir: String, device_name: String) -> Result<Arc<Self>, MobileError> {
+        Self::create(data_dir, device_name, false)
+    }
+
+    /// Initialize the mobile Rust core in strict loopback-only transport mode (`127.0.0.1`,
+    /// no relay or public DNS discovery). Intended for local integration tests and third-party
+    /// samples that must never contact public relays.
+    #[uniffi::constructor]
+    pub fn new_loopback(data_dir: String, device_name: String) -> Result<Arc<Self>, MobileError> {
+        Self::create(data_dir, device_name, true)
     }
 
     pub fn local_endpoint_id(&self) -> String {
@@ -635,7 +663,7 @@ impl AetherMobileCore {
             }
         };
         let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
-        let transport = build_transport_config(&relay_url, &relay_token);
+        let transport = self.transport_config(&relay_url, &relay_token);
         self.rt.block_on(async move {
             let endpoint = self.pool.acquire(&transport, Role::Client, None).await?;
             let conn = tokio::time::timeout(
@@ -687,7 +715,7 @@ impl AetherMobileCore {
                 };
             }
         };
-        let transport = build_transport_config(&relay_url, &relay_token);
+        let transport = self.transport_config(&relay_url, &relay_token);
         self.rt.block_on(async move {
             let endpoint = match self.pool.acquire(&transport, Role::Client, None).await {
                 Ok(ep) => ep,
@@ -792,7 +820,7 @@ impl AetherMobileCore {
             });
         }
 
-        let transport = build_transport_config(&relay_url, &relay_token);
+        let transport = self.transport_config(&relay_url, &relay_token);
         let device_name = self
             .device_name
             .lock()
@@ -867,7 +895,7 @@ impl AetherMobileCore {
                 msg: "不能连接本机自身的设备 ID".to_string(),
             });
         }
-        let transport = build_transport_config(&relay_url, &relay_token);
+        let transport = self.transport_config(&relay_url, &relay_token);
         let pool = Arc::clone(&self.pool);
         let rt = Arc::clone(&self.rt);
         let local_peer_id = self.local_endpoint_id();
@@ -947,7 +975,7 @@ impl AetherMobileCore {
         allowed_peer_ids: Vec<String>,
         callback: Box<dyn MobileHostCallback>,
     ) -> Result<Arc<MobileHostSession>, MobileError> {
-        let mut transport = build_transport_config(&relay_url, &relay_token);
+        let mut transport = self.transport_config(&relay_url, &relay_token);
         transport.allowed_peer_ids = allowed_peer_ids;
         let device_name = self
             .device_name
@@ -1025,13 +1053,14 @@ impl AetherMobileCore {
         relay_token: String,
         skill_filter: Option<String>,
     ) -> Result<MobileAgentCatalog, MobileError> {
+        let transport = self.transport_config(&relay_url, &relay_token);
         agent_hub_ffi::core_query_remote_agent_catalog(
             &self.rt,
             &self.pool,
             host_id,
             direct_addr,
             relay_url,
-            relay_token,
+            transport,
             skill_filter,
         )
     }
@@ -1049,13 +1078,14 @@ impl AetherMobileCore {
         jsonrpc_body: String,
         caller_agent: Option<String>,
     ) -> Result<MobileAgentRpcResponse, MobileError> {
+        let transport = self.transport_config(&relay_url, &relay_token);
         agent_hub_ffi::core_call_remote_agent_rpc(
             &self.rt,
             &self.pool,
             host_id,
             direct_addr,
             relay_url,
-            relay_token,
+            transport,
             agent_id,
             jsonrpc_body,
             caller_agent,
@@ -1076,13 +1106,14 @@ impl AetherMobileCore {
         caller_agent: Option<String>,
         callback: Box<dyn MobileAgentStreamCallback>,
     ) -> Result<(), MobileError> {
+        let transport = self.transport_config(&relay_url, &relay_token);
         agent_hub_ffi::core_call_remote_agent_rpc_stream(
             &self.rt,
             &self.pool,
             host_id,
             direct_addr,
             relay_url,
-            relay_token,
+            transport,
             agent_id,
             jsonrpc_body,
             caller_agent,
@@ -1104,6 +1135,7 @@ impl AetherMobileCore {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "AetherDesk Mobile".to_string());
+        let transport = self.transport_config(&relay_url, &relay_token);
         agent_hub_ffi::start_agent_hub_host_impl(
             Arc::clone(&self.rt),
             Arc::clone(&self.pool),
@@ -1111,8 +1143,7 @@ impl AetherMobileCore {
             device_name,
             self.data_dir.join("agent-artifacts"),
             Some(self.data_dir.join("audit").join("audit.jsonl")),
-            relay_url,
-            relay_token,
+            transport,
             allowed_peer_ids,
             agents,
             callback,
@@ -1136,6 +1167,7 @@ impl AetherMobileCore {
         hop_count: u8,
         approval_ticket: Option<MobileApprovalTicket>,
     ) -> Result<MobileAgentRpcResponseV2, MobileError> {
+        let transport = self.transport_config(&relay_url, &relay_token);
         agent_hub_ffi::core_call_remote_agent_rpc_v2(
             &self.rt,
             &self.pool,
@@ -1143,7 +1175,7 @@ impl AetherMobileCore {
             host_id,
             direct_addr,
             relay_url,
-            relay_token,
+            transport,
             agent_id,
             jsonrpc_body,
             caller_agent,
@@ -1165,13 +1197,14 @@ impl AetherMobileCore {
         relay_token: String,
         decision: MobileApprovalDecision,
     ) -> Result<MobileApprovalStatusEvent, MobileError> {
+        let transport = self.transport_config(&relay_url, &relay_token);
         agent_hub_ffi::core_send_remote_approval_decision(
             &self.rt,
             &self.pool,
             host_id,
             direct_addr,
             relay_url,
-            relay_token,
+            transport,
             decision,
         )
     }
@@ -1188,13 +1221,14 @@ impl AetherMobileCore {
         challenge_id: String,
         request_id: String,
     ) -> Result<MobileApprovalStatusEvent, MobileError> {
+        let transport = self.transport_config(&relay_url, &relay_token);
         agent_hub_ffi::core_query_remote_approval_status(
             &self.rt,
             &self.pool,
             host_id,
             direct_addr,
             relay_url,
-            relay_token,
+            transport,
             challenge_id,
             request_id,
         )
@@ -1224,6 +1258,7 @@ impl AetherMobileCore {
             Some(p) if p.trim().is_empty() => None,
             Some(p) => Some(PathBuf::from(p.trim())),
         };
+        let transport = self.transport_config(&relay_url, &relay_token);
         agent_hub_ffi::start_agent_hub_host_v2_impl(
             Arc::clone(&self.rt),
             Arc::clone(&self.pool),
@@ -1231,8 +1266,7 @@ impl AetherMobileCore {
             device_name,
             self.data_dir.join("agent-artifacts"),
             resolved_audit_path,
-            relay_url,
-            relay_token,
+            transport,
             allowed_peer_ids,
             agents,
             callback,

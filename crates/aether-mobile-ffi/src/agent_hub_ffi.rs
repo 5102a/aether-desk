@@ -27,6 +27,7 @@ use aether_core::protocol::approval::{
 };
 use aether_core::protocol::tunnel::TunnelCapabilities;
 use aether_core::transport::iroh_backend::AetherEndpoint;
+use aether_core::transport::session::TransportConfig;
 use aether_core::transport::SecretKey;
 use aether_core::tunnel::{serve_tunnel_connection, TunnelClient, TunnelHostContext};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -36,9 +37,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tracing::{debug, warn};
 
 use crate::client_endpoint::{EndpointPool, Role};
-use crate::{
-    build_target_addr, build_transport_config, os_kind_label, wait_mobile_stop, MobileError,
-};
+use crate::{build_target_addr, os_kind_label, wait_mobile_stop, MobileError};
 
 const MAX_CONCURRENT_BRIDGE_RPCS: usize = 8;
 const STREAM_EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -703,11 +702,10 @@ pub(crate) fn core_query_remote_agent_catalog(
     host_id: String,
     direct_addr: String,
     relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     skill_filter: Option<String>,
 ) -> Result<MobileAgentCatalog, MobileError> {
     let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
-    let transport = build_transport_config(&relay_url, &relay_token);
     rt.block_on(async move {
         let endpoint = pool.acquire(&transport, Role::Client, None).await?;
         let conn = match tokio::time::timeout(
@@ -746,13 +744,12 @@ pub(crate) fn core_call_remote_agent_rpc(
     host_id: String,
     direct_addr: String,
     relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     agent_id: String,
     jsonrpc_body: String,
     caller_agent: Option<String>,
 ) -> Result<MobileAgentRpcResponse, MobileError> {
     let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
-    let transport = build_transport_config(&relay_url, &relay_token);
     rt.block_on(async move {
         let endpoint = pool.acquire(&transport, Role::Client, None).await?;
         let conn = match tokio::time::timeout(
@@ -792,14 +789,13 @@ pub(crate) fn core_call_remote_agent_rpc_stream(
     host_id: String,
     direct_addr: String,
     relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     agent_id: String,
     jsonrpc_body: String,
     caller_agent: Option<String>,
     callback: Box<dyn MobileAgentStreamCallback>,
 ) -> Result<(), MobileError> {
     let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
-    let transport = build_transport_config(&relay_url, &relay_token);
     let cb: Arc<dyn MobileAgentStreamCallback> = Arc::from(callback);
     rt.block_on(async move {
         let endpoint = pool.acquire(&transport, Role::Client, None).await?;
@@ -939,7 +935,7 @@ pub(crate) fn core_call_remote_agent_rpc_v2(
     host_id: String,
     direct_addr: String,
     relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     agent_id: String,
     jsonrpc_body: String,
     caller_agent: Option<String>,
@@ -949,7 +945,6 @@ pub(crate) fn core_call_remote_agent_rpc_v2(
     approval_ticket: Option<MobileApprovalTicket>,
 ) -> Result<MobileAgentRpcResponseV2, MobileError> {
     let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
-    let transport = build_transport_config(&relay_url, &relay_token);
     let local_peer = local_peer_id.to_string();
     rt.block_on(async move {
         let endpoint = pool.acquire(&transport, Role::Client, None).await?;
@@ -1000,11 +995,10 @@ pub(crate) fn core_send_remote_approval_decision(
     host_id: String,
     direct_addr: String,
     relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     decision: MobileApprovalDecision,
 ) -> Result<MobileApprovalStatusEvent, MobileError> {
     let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
-    let transport = build_transport_config(&relay_url, &relay_token);
     rt.block_on(async move {
         let endpoint = pool.acquire(&transport, Role::Client, None).await?;
         let conn = match tokio::time::timeout(
@@ -1043,12 +1037,11 @@ pub(crate) fn core_query_remote_approval_status(
     host_id: String,
     direct_addr: String,
     relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     challenge_id: String,
     request_id: String,
 ) -> Result<MobileApprovalStatusEvent, MobileError> {
     let target_addr = build_target_addr(&host_id, &direct_addr, &relay_url)?;
-    let transport = build_transport_config(&relay_url, &relay_token);
     rt.block_on(async move {
         let endpoint = pool.acquire(&transport, Role::Client, None).await?;
         let conn = match tokio::time::timeout(
@@ -1329,8 +1322,7 @@ pub(crate) fn start_agent_hub_host_impl(
     device_name: String,
     artifacts_dir: PathBuf,
     audit_log_path: Option<PathBuf>,
-    relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     allowed_peer_ids: Vec<String>,
     agents: Vec<MobileLocalAgentSpec>,
     callback: Box<dyn MobileAgentHostCallback>,
@@ -1342,8 +1334,7 @@ pub(crate) fn start_agent_hub_host_impl(
         device_name,
         artifacts_dir,
         audit_log_path,
-        relay_url,
-        relay_token,
+        transport,
         allowed_peer_ids,
         agents,
         HostCallbackAdapter::V1(Arc::from(callback)),
@@ -1359,8 +1350,7 @@ pub(crate) fn start_agent_hub_host_v2_impl(
     device_name: String,
     artifacts_dir: PathBuf,
     audit_log_path: Option<PathBuf>,
-    relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     allowed_peer_ids: Vec<String>,
     agents: Vec<MobileLocalAgentSpec>,
     callback: Box<dyn MobileAgentHostCallbackV2>,
@@ -1372,8 +1362,7 @@ pub(crate) fn start_agent_hub_host_v2_impl(
         device_name,
         artifacts_dir,
         audit_log_path,
-        relay_url,
-        relay_token,
+        transport,
         allowed_peer_ids,
         agents,
         HostCallbackAdapter::V2(Arc::from(callback)),
@@ -1389,13 +1378,12 @@ fn start_agent_hub_host_internal(
     device_name: String,
     artifacts_dir: PathBuf,
     audit_log_path: Option<PathBuf>,
-    relay_url: String,
-    relay_token: String,
+    transport: TransportConfig,
     allowed_peer_ids: Vec<String>,
     agents: Vec<MobileLocalAgentSpec>,
     cb: HostCallbackAdapter,
 ) -> Result<Arc<MobileAgentHostSession>, MobileError> {
-    let mut transport = build_transport_config(&relay_url, &relay_token);
+    let mut transport = transport;
     transport.allowed_peer_ids = allowed_peer_ids.clone();
 
     let endpoint_id = secret_key.public().to_string();

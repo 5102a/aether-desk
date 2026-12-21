@@ -1,0 +1,22 @@
+[package]
+name = "aether-sdk01-thirdparty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "SDK-only third-party sample exercising loopback discovery, tunnel, file transfer, and HITL v2 Agent A2A"
+
+[[bin]]
+name = "aether-sdk01-thirdparty"
+path = "src/main.rs"
+
+[dependencies]
+aether-mobile-ffi = { path = "../../crates/aether-mobile-ffi" }
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+aether-core = { path = "../../crates/aether-core", default-features = false }
+tokio.workspace = true

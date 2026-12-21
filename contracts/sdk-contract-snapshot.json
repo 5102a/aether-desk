@@ -659,6 +659,7 @@
     "object_methods": {
       "AetherMobileCore": [
         "new",
+        "new_loopback",
         "local_endpoint_id",
         "short_local_id",
         "set_device_name",
