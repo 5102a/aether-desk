@@ -467,8 +467,9 @@ fn collect_search_dirs(kind: HarnessKind, opts: &DiscoveryOptions) -> Vec<PathBu
         push_dir_unique(&mut dirs, &mut seen, home.join("scoop").join("shims"));
     }
 
+    // Explicit environments must not fall through to real system-wide CLIs.
     #[cfg(not(target_os = "windows"))]
-    {
+    if opts.env.is_none() {
         for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
             push_dir_unique(&mut dirs, &mut seen, PathBuf::from(sys));
         }
@@ -776,6 +777,16 @@ fn run_version_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_discovery_only_visits_explicit_paths_and_test_home() {
+        let home = Path::new("/isolated-home");
+        let opts = DiscoveryOptions::isolated(home).with_env("PATH", "/test-bin");
+        let dirs = collect_search_dirs(HarnessKind::Codex, &opts);
+        assert_eq!(dirs[0], Path::new("/test-bin"));
+        assert!(dirs[1..].iter().all(|dir| dir.starts_with(home)));
+    }
 
     #[test]
     fn credential_marker_ignores_empty_shapes() {
