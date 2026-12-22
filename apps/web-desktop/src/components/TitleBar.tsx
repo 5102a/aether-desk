@@ -12,8 +12,8 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useRef } from "react";
 import { isTauriRuntime } from "../bridge/desktop-bridge";
-import { BrandLogo } from "./BrandLogo";
 
 interface TitleBarProps {
   onOpenCommandPalette: () => void;
@@ -21,8 +21,8 @@ interface TitleBarProps {
 }
 
 /**
- * Pure 36px Frameless Window Titlebar (Final Edition, 100% HeroUI v3):
- * - Brand + centered Ctrl+K global search + contextual inspector toggle + QR + theme + window controls.
+ * Unified 36px toolbar (Final Edition, 100% HeroUI v3):
+ * - Centered Ctrl+K global search + contextual inspector toggle + QR + theme + window controls.
  * - Strictly NO primary page navigation tabs inside the window chrome.
  */
 export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProps) {
@@ -32,6 +32,10 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
   const pcInspectorOpen = useAetherStore((s) => s.pcInspectorOpen);
   const togglePcInspectorOpen = useAetherStore((s) => s.togglePcInspectorOpen);
   const isTauri = isTauriRuntime();
+  const windows = isTauri && navigator.userAgent.includes("Windows");
+  const mac = isTauri && navigator.userAgent.includes("Macintosh");
+  const press = useRef<{ x: number; y: number } | null>(null);
+  const dragged = useRef(false);
 
   const normalizedRoute = activeTab === "home" || activeTab === "devices" ? "workbench" : activeTab;
   const hasDeviceContext = shouldShowPcDeviceInspector(normalizedRoute);
@@ -51,6 +55,11 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
     }
   };
 
+  // React Aria can synthesize a press on pointer release after a native window drag.
+  const clickOnly = (run: () => void) => (event: { pointerType: string }) => {
+    if (!dragged.current || event.pointerType === "keyboard" || event.pointerType === "virtual")
+      run();
+  };
   const handleMinimize = () => {
     if (isTauri) void getCurrentWindow().minimize();
   };
@@ -64,19 +73,39 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
   return (
     <header
       data-tauri-drag-region
-      className="glass-panel border-ad-border bg-ad-chrome flex h-[36px] shrink-0 items-center justify-between gap-[12px] border-b px-[12px] select-none"
+      onPointerDownCapture={(e) => {
+        dragged.current = false;
+        press.current =
+          isTauri && e.button === 0 && (e.target as Element).closest("button")
+            ? { x: e.clientX, y: e.clientY }
+            : null;
+      }}
+      onPointerMoveCapture={(e) => {
+        const start = press.current;
+        if (!start || !(e.buttons & 1) || Math.hypot(e.clientX - start.x, e.clientY - start.y) < 6)
+          return;
+        press.current = null;
+        dragged.current = true;
+        void getCurrentWindow().startDragging();
+      }}
+      onPointerUpCapture={(e) => {
+        press.current = null;
+        if (dragged.current) e.preventDefault();
+      }}
+      onClickCapture={(e) => {
+        if (dragged.current && e.detail > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+      className={`glass-panel border-ad-border bg-ad-chrome flex h-[36px] shrink-0 items-center justify-between gap-[12px] border-b pr-[12px] select-none ${mac ? "pl-[88px]" : "pl-[12px]"}`}
     >
-      <div className="flex shrink-0 items-center gap-[8px]" data-tauri-drag-region>
-        <BrandLogo size={20} />
-        <span className="text-ad-fg text-[13px] font-semibold tracking-[-0.01em]">AetherDesk</span>
-      </div>
-
       {/* Centered Global Search (Ctrl+K) — HeroUI Button + Kbd */}
-      <div className="flex min-w-0 flex-1 justify-center">
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 justify-center">
         <Button
           size="sm"
           variant="outline"
-          onPress={onOpenCommandPalette}
+          onPress={clickOnly(onOpenCommandPalette)}
           className="bg-ad-surface text-ad-muted hover:text-ad-fg h-[26px] w-full max-w-[380px] justify-between rounded-[7px] px-[10px] text-[12px] font-normal"
         >
           <span className="flex min-w-0 items-center gap-[6px]">
@@ -84,17 +113,17 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
             <span className="truncate">搜索设备、Agent 或快捷命令…</span>
           </span>
           <Kbd className="tabular-telemetry shrink-0 px-[5px] py-0 text-[10px]">
-            <Kbd.Content>Ctrl+K</Kbd.Content>
+            <Kbd.Content>{mac ? "⌘K" : "Ctrl+K"}</Kbd.Content>
           </Kbd>
         </Button>
       </div>
 
-      <div className="flex shrink-0 items-center gap-[4px]">
+      <div data-tauri-drag-region className="flex shrink-0 items-center gap-[4px]">
         {hasDeviceContext ? (
           <Button
             size="sm"
             variant={pcInspectorOpen ? "secondary" : "ghost"}
-            onPress={togglePcInspectorOpen}
+            onPress={clickOnly(togglePcInspectorOpen)}
             className="h-[26px] gap-[5px] rounded-[7px] px-[9px] text-[11.5px] font-medium"
           >
             <SidebarSimple size={14} weight="regular" />
@@ -107,7 +136,7 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
           variant="ghost"
           isIconOnly
           aria-label="扫码与共享配对"
-          onPress={onOpenPairModal}
+          onPress={clickOnly(onOpenPairModal)}
           className="text-ad-fg-2 h-[26px] w-[26px] rounded-[7px]"
         >
           <QrCode size={15} weight="regular" />
@@ -118,7 +147,7 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
           variant="ghost"
           isIconOnly
           aria-label="切换深浅色主题"
-          onPress={toggleTheme}
+          onPress={clickOnly(toggleTheme)}
           className="text-ad-fg-2 h-[26px] w-[26px] rounded-[7px]"
         >
           {themeMode === "dark" ? (
@@ -128,14 +157,14 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
           )}
         </Button>
 
-        {isTauri ? (
-          <div className="ml-[2px] flex items-center gap-[2px]">
+        {windows ? (
+          <div data-tauri-drag-region className="ml-[2px] flex items-center gap-[2px]">
             <Button
               size="sm"
               variant="ghost"
               isIconOnly
-              onPress={handleMinimize}
-              aria-label="Minimize"
+              onPress={clickOnly(handleMinimize)}
+              aria-label="最小化"
               className="text-ad-fg-2 h-[26px] w-[28px] rounded-[6px]"
             >
               <Minus size={13} weight="regular" />
@@ -144,8 +173,8 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
               size="sm"
               variant="ghost"
               isIconOnly
-              onPress={handleToggleMaximize}
-              aria-label="Maximize"
+              onPress={clickOnly(handleToggleMaximize)}
+              aria-label="最大化或还原"
               className="text-ad-fg-2 h-[26px] w-[28px] rounded-[6px]"
             >
               <CornersOut size={13} weight="regular" />
@@ -154,8 +183,8 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
               size="sm"
               variant="ghost"
               isIconOnly
-              onPress={handleClose}
-              aria-label="Close"
+              onPress={clickOnly(handleClose)}
+              aria-label="关闭"
               className="text-ad-fg-2 h-[26px] w-[28px] rounded-[6px] hover:bg-rose-500/90 hover:text-white"
             >
               <X size={13} weight="regular" />

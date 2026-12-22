@@ -19,13 +19,13 @@ import {
 import { useLayoutEffect, useRef, useState } from "react";
 import { bindViewerInput } from "../bridge/viewer-hid";
 import { BrandLogo } from "../components/BrandLogo";
+import { notify } from "../components/Notifications";
 import { TelemetryOverlay } from "../components/TelemetryOverlay";
 
 interface ImmersiveRemoteViewProps {
   bridge: RuntimeBridge;
   inputBlocked: boolean;
   privacyActive: boolean | null;
-  viewerNotice: string;
   onOpenControlCenter: () => void;
   onOpenSafetyOrb: () => void;
 }
@@ -41,7 +41,6 @@ export function ImmersiveRemoteView({
   bridge,
   inputBlocked,
   privacyActive,
-  viewerNotice,
   onOpenControlCenter,
   onOpenSafetyOrb,
 }: ImmersiveRemoteViewProps) {
@@ -56,7 +55,7 @@ export function ImmersiveRemoteView({
   const disconnectViewerSession = useAetherStore((s) => s.disconnectViewerSession);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [displayError, setDisplayError] = useState(false);
+
   const [hasLiveFrame, setHasLiveFrame] = useState(false);
 
   const savedHost = viewer ? config.saved_hosts.find((h) => h.id === viewer.host_id) : undefined;
@@ -74,7 +73,7 @@ export function ImmersiveRemoteView({
 
   useLayoutEffect(() => {
     setHasLiveFrame(false);
-    setDisplayError(false);
+
     if (hostId == null || !bridge.takeLatestFrame) return;
     let disposed = false;
     let draining = false;
@@ -112,7 +111,7 @@ export function ImmersiveRemoteView({
       timer = window.setInterval(drainLatestFrame, 33);
     }
     void start().catch(() => {
-      if (!disposed) setDisplayError(true);
+      if (!disposed) notify("切换屏幕失败", "error");
     });
     return () => {
       disposed = true;
@@ -317,7 +316,7 @@ export function ImmersiveRemoteView({
                 <span className="flex min-w-0 items-center gap-[6px] text-[13.5px] font-semibold text-white">
                   <Monitor size={15} weight="regular" className="text-sky-400" />
                   <span className="truncate" title={viewer.host_name}>
-                    {displayError ? "切换屏幕失败" : "全应用沉浸远控中"} · {viewer.host_name}
+                    全应用沉浸远控中 · {viewer.host_name}
                   </span>
                 </span>
                 <Chip size="sm" variant="soft" color={privacyActive ? "warning" : "default"}>
@@ -376,15 +375,6 @@ export function ImmersiveRemoteView({
           >
             <BrandLogo size={26} />
           </Button>
-        ) : null}
-
-        {viewerNotice ? (
-          <div
-            role="status"
-            className="pointer-events-none absolute bottom-[18px] left-1/2 z-20 max-w-[80%] -translate-x-1/2 rounded-[9px] bg-slate-950/90 px-[14px] py-[8px] text-[13px] break-words text-white"
-          >
-            {viewerNotice}
-          </div>
         ) : null}
 
         {/* Bottom-Right 8-Line Pointer-Events-None Telemetry Overlay */}

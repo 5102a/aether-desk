@@ -4,6 +4,7 @@ import { Desktop, DeviceMobile, Laptop, Monitor, Robot } from "@phosphor-icons/r
 import { useState } from "react";
 import { useHostPreview } from "../bridge/desktop-bridge";
 import { BrandLogo } from "../components/BrandLogo";
+import { notify } from "../components/Notifications";
 
 interface TopologyViewProps {
   bridge: RuntimeBridge;
@@ -30,7 +31,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
   const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
   const remote = useAetherStore((s) => s.suspendedSessions.find((item) => item.kind === "remote"));
   const [connecting, setConnecting] = useState(false);
-  const [error, setError] = useState("");
+
   const agentHub = useAetherStore((s) => s.agentHub);
   const previewFor = useHostPreview();
   const pendingApprovals = useAetherStore((s) => s.pendingApprovals);
@@ -56,7 +57,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
       return;
     }
     setConnecting(true);
-    setError("");
+
     try {
       const session = await bridge.connectViewer(
         activeHost.id,
@@ -65,7 +66,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
       );
       setActiveViewer(session);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      notify(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setConnecting(false);
     }
@@ -291,11 +292,6 @@ export function TopologyView({ bridge }: TopologyViewProps) {
         })}
       </Card>
 
-      {error ? (
-        <div role="alert" className="text-ad-danger text-[12px] [overflow-wrap:anywhere]">
-          {error}
-        </div>
-      ) : null}
       {/* Selected Topology Node Quick Action Strip — HeroUI Card + Button */}
       {activeHost && activeMeta ? (
         <Card className="border-ad-border flex-row flex-wrap items-center justify-between gap-[10px] rounded-[14px] border px-[14px] py-[10px]">

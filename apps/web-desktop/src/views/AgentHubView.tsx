@@ -22,6 +22,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { useState } from "react";
+import { notify } from "../components/Notifications";
 
 interface AgentHubViewProps {
   bridge: RuntimeBridge;
@@ -51,7 +52,6 @@ export function AgentHubView({ bridge }: AgentHubViewProps) {
   const [targetPeerId, setTargetPeerId] = useState<string>("");
   const [prompt, setPrompt] = useState("");
   const [discovering, setDiscovering] = useState(false);
-  const [copiedGw, setCopiedGw] = useState(false);
 
   const pendingOnly = pendingApprovals.filter((a) => a.status === "pending");
 
@@ -84,10 +84,9 @@ export function AgentHubView({ bridge }: AgentHubViewProps) {
     if (!agentHub.gateway_url) return;
     try {
       await navigator.clipboard.writeText(agentHub.gateway_url);
-      setCopiedGw(true);
-      setTimeout(() => setCopiedGw(false), 1600);
+      notify("已复制网关地址", "success");
     } catch {
-      setCopiedGw(true);
+      notify("复制网关地址失败", "error");
     }
   };
 
@@ -108,14 +107,8 @@ export function AgentHubView({ bridge }: AgentHubViewProps) {
         <div className="flex items-center gap-[8px]">
           {agentHub.gateway_url ? (
             <Button size="sm" variant="secondary" onPress={() => void handleCopyGateway()}>
-              {copiedGw ? (
-                <Check size={14} weight="regular" />
-              ) : (
-                <Copy size={14} weight="regular" />
-              )}
-              <span className="tabular-telemetry text-[11.5px]">
-                {copiedGw ? "已复制网关地址" : agentHub.gateway_url}
-              </span>
+              <Copy size={14} weight="regular" />
+              <span className="tabular-telemetry text-[11.5px]">{agentHub.gateway_url}</span>
             </Button>
           ) : null}
 

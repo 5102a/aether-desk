@@ -10,6 +10,7 @@
 
 #[cfg(windows)]
 mod install_version;
+mod pairing;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -608,6 +609,7 @@ fn tauri_event_sender(app: AppHandle) -> RuntimeEventSender {
                 if matches!(status, HostStatus::Listening { .. }) {
                     if let Ok(hguard) = state.host_handle.lock() {
                         if let Some(ep) = hguard.as_ref().and_then(|h| h.shared_endpoint()) {
+                            ep.enable_pairing();
                             state.agent_hub.set_shared_endpoint(Some(ep));
                         }
                     }
@@ -661,17 +663,23 @@ fn load_app_config(state: State<'_, DesktopBridgeState>) -> Result<AppConfig, St
 }
 
 #[tauri::command]
-fn save_app_config(config: AppConfig, state: State<'_, DesktopBridgeState>) -> Result<(), String> {
+fn save_app_config(
+    mut config: AppConfig,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<(), String> {
+    // Webview snapshots can predate a local pairing decision. Only the native
+    // decision commands may mutate the allowlist, never a pending UI autosave.
+    let guard = state.host_handle.lock().map_err(|_| "被控服务状态不可用")?;
+    let current = AppConfig::load_or_default(&state.config_path);
+    pairing::preserve_native_settings(&mut config, current)?;
     config
-        .save_to(&state.config_path)
+        .save_settings_only(&state.config_path)
         .map_err(|e| e.to_string())?;
     state.agent_hub.sync_app_config(&config);
-    if let Ok(guard) = state.host_handle.lock() {
-        if let Some(handle) = guard.as_ref() {
-            handle.set_tunnel_capabilities(config.tunnel_capabilities);
-            handle.set_allow_power_control(config.allow_power_control);
-            handle.set_peer_permissions(&config.allowed_peers);
-        }
+    if let Some(handle) = guard.as_ref() {
+        handle.set_tunnel_capabilities(config.tunnel_capabilities);
+        handle.set_allow_power_control(config.allow_power_control);
+        handle.set_peer_permissions(&config.allowed_peers);
     }
     Ok(())
 }
@@ -1516,6 +1524,17 @@ fn main() {
         recent_logs: Mutex::new(Vec::new()),
     };
 
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "windows")]
+    let context = {
+        let mut context = context;
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" {
+                window.decorations = false;
+            }
+        }
+        context
+    };
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
@@ -1541,6 +1560,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_app_config,
             save_app_config,
+            pairing::pairing_requests,
+            pairing::decide_pairing,
+            pairing::request_pairing,
+            pairing::revoke_pairing,
             get_local_identity,
             get_host_status_command,
             start_host_command,
@@ -1570,7 +1593,7 @@ fn main() {
             check_for_update_command,
             install_update_command,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running AetherDesk Tauri desktop shell");
 }
 

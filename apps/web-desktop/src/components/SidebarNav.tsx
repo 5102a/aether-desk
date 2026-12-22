@@ -3,6 +3,7 @@ import { PC_NAV_ITEMS, type PcPrimaryRoute } from "@aetherdesk/ui-shared";
 import { Button, Card, Chip, Switch } from "@heroui/react";
 import { GearSix, Graph, Robot, ShieldCheck, SquaresFour } from "@phosphor-icons/react";
 import type { ComponentType } from "react";
+import { notify } from "./Notifications";
 
 interface SidebarNavProps {
   bridge: RuntimeBridge;
@@ -45,12 +46,16 @@ export function SidebarNav({ bridge, onOpenSafetyOrb }: SidebarNavProps) {
         : hostStarting
           ? "正在启动 QUIC 被控监听…"
           : hostStatus.state === "error"
-            ? `启动异常 · ${hostStatus.message}`
+            ? "启动异常"
             : "已停用 · 外部无法连接本机";
 
   const handleToggleHost = async (next: boolean) => {
-    const status = next ? await bridge.startHost() : await bridge.stopHost();
-    setHostStatus(status);
+    try {
+      const status = next ? await bridge.startHost() : await bridge.stopHost();
+      setHostStatus(status);
+    } catch {
+      notify(next ? "启动被控服务失败" : "停止被控服务失败", "error");
+    }
   };
 
   return (

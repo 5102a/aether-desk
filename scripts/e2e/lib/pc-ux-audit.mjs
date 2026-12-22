@@ -37,6 +37,10 @@ export function auditPcUx(repoRoot = REPO_ROOT) {
   const workbench = read(repoRoot, "apps/web-desktop/src/views/WorkbenchView.tsx");
   const immersive = read(repoRoot, "apps/web-desktop/src/views/ImmersiveRemoteView.tsx");
   const modals = read(repoRoot, "apps/web-desktop/src/components/Modals.tsx");
+  const notifications = read(repoRoot, "apps/web-desktop/src/components/Notifications.tsx");
+  const accessibleAlert = /<Notifications/.test(app) &&
+    /role=\{kind === "error" \? "alert" : "status"\}/.test(notifications) &&
+    /aria-label="关闭通知"/.test(notifications);
   const settings = read(repoRoot, "apps/web-desktop/src/views/SettingsView.tsx");
   const workspace = read(repoRoot, "apps/web-desktop/src/views/WorkspaceView.tsx");
   const telemetry = read(repoRoot, "apps/web-desktop/src/components/TelemetryOverlay.tsx");
@@ -49,9 +53,11 @@ export function auditPcUx(repoRoot = REPO_ROOT) {
   const checks = [
     check(
       "pc-window-chrome-36px",
-      "桌面顶栏为 36px 无边框窗口，标题栏不承载一级导航。",
+      "Mac 原生窗口按钮和 Windows 自绘窗口按钮共用 36px 工具栏，标题栏不承载一级导航。",
       /h-\[36px\]/.test(titleBar) &&
-        /decorations":\s*false/.test(JSON.stringify(tauriConfig)) &&
+        tauriWindow.decorations === true && tauriWindow.hiddenTitle === true &&
+        tauriWindow.titleBarStyle === "Overlay" && !/BrandLogo/.test(titleBar) &&
+        /data-tauri-drag-region/.test(titleBar) && /windows \?/.test(titleBar) &&
         /PC_NAV_ITEMS/.test(sidebar),
       {
         titlebar_36px: /h-\[36px\]/.test(titleBar),
@@ -82,11 +88,13 @@ export function auditPcUx(repoRoot = REPO_ROOT) {
       "配对采用居中模态弹窗，支持 QR、复制链接、导入链接与错误提示。",
       /export function PairDeviceModal/.test(modals) &&
         /aether:\/\/connect/.test(modals) &&
-        /role="alert"/.test(modals),
+        /notify\("请输入有效的/.test(modals) &&
+        /5000/.test(notifications) && /fixed right-.* bottom-/.test(notifications) &&
+        accessibleAlert,
       {
         modal: /export function PairDeviceModal/.test(modals),
         invite_uri: /aether:\/\/connect/.test(modals),
-        alert_role: /role="alert"/.test(modals),
+        alert_role: accessibleAlert,
       },
     ),
     check(
@@ -183,12 +191,12 @@ export function auditPcUx(repoRoot = REPO_ROOT) {
       /aria-label="扫码与共享配对"/.test(titleBar) &&
         /aria-label="切换深浅色主题"/.test(titleBar) &&
         /aria-label="主导航栏"/.test(sidebar) &&
-        /role="alert"/.test(modals),
+        accessibleAlert,
       {
         qr_aria: /aria-label="扫码与共享配对"/.test(titleBar),
         theme_aria: /aria-label="切换深浅色主题"/.test(titleBar),
         sidebar_aria: /aria-label="主导航栏"/.test(sidebar),
-        alert_role: /role="alert"/.test(modals),
+        alert_role: accessibleAlert,
       },
     ),
     check(

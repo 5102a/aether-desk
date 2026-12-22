@@ -1,0 +1,223 @@
+//! Desktop-only consent. Saving a host is never authority to control this computer.
+use super::{AppConfig, DesktopBridgeState, HostHandle, State};
+use aether_core::{
+    app_config::PeerEntry,
+    protocol::tunnel::PeerPermissions,
+    transport::{
+        identity::parse_endpoint_id,
+        iroh_backend::{
+            pairing::{Request, Verdict},
+            AetherEndpoint,
+        },
+        EndpointAddr,
+    },
+};
+
+pub(super) fn preserve_native_settings(
+    next: &mut AppConfig,
+    current: AppConfig,
+) -> Result<(), String> {
+    if next.relay_url != current.relay_url || next.backup_relay_urls != current.backup_relay_urls {
+        if !current.relay_token.is_empty()
+            || !current.all_relay_urls().is_empty()
+            || !next.backup_relay_urls.is_empty()
+            || next
+                .relay_url
+                .parse::<aether_core::transport::RelayUrl>()
+                .is_err()
+        {
+            return Err("无法通过分享链接替换已有中继配置".into());
+        }
+        next.relay_from_invite = true;
+    } else {
+        next.relay_from_invite = current.relay_from_invite;
+    }
+    next.relay_token = current.relay_token;
+    next.allowed_peers = current.allowed_peers;
+    Ok(())
+}
+
+#[tauri::command]
+pub(super) fn pairing_requests(
+    state: State<'_, DesktopBridgeState>,
+) -> Result<Vec<Request>, String> {
+    let handle = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
+    Ok(handle
+        .as_ref()
+        .and_then(|h| h.shared_endpoint())
+        .and_then(|ep| ep.pairing_inbox().map(|i| i.requests()))
+        .unwrap_or_default())
+}
+
+fn grant(cfg: &mut AppConfig, peer: &str) -> Result<PeerEntry, String> {
+    if cfg
+        .allowed_peers
+        .iter()
+        .any(|p| p.id.eq_ignore_ascii_case(peer))
+    {
+        return Err("该设备已有授权记录，请先核对原有权限".into());
+    }
+    if !cfg.add_allowed_peer(peer, "") {
+        return Err("设备身份无效".into());
+    }
+    let entry = cfg.allowed_peers.last_mut().ok_or("未能添加授权")?;
+    entry.permissions = PeerPermissions {
+        input_control: true,
+        audio: false,
+        ..PeerPermissions::view_only()
+    };
+    Ok(entry.clone())
+}
+
+fn persist(
+    state: &DesktopBridgeState,
+    handle: Option<&HostHandle>,
+    cfg: &AppConfig,
+) -> Result<(), String> {
+    cfg.save_settings_only(&state.config_path)
+        .map_err(|_| "授权变更未保存")?;
+    if let Some(handle) = handle {
+        handle.set_peer_permissions(&cfg.allowed_peers);
+        handle.set_allowed_peer_ids(cfg.active_allowed_peer_ids());
+    }
+    state.agent_hub.sync_app_config(cfg);
+    Ok(())
+}
+
+#[tauri::command]
+pub(super) fn decide_pairing(
+    ticket: u64,
+    allow: bool,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<Option<PeerEntry>, String> {
+    let guard = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
+    let handle = guard.as_ref().ok_or("被控服务已停止")?;
+    let endpoint = handle.shared_endpoint().ok_or("被控服务已停止")?;
+    if allow
+        && !matches!(
+            *state.host_status.lock().map_err(|_| "被控状态不可用")?,
+            super::HostStatus::Listening { .. }
+        )
+    {
+        return Err("请先结束现有远控会话，再授权新设备".into());
+    }
+    let inbox = endpoint.pairing_inbox().ok_or("配对未启用")?;
+    let mut result = None;
+    inbox.decide(ticket, allow, |peer| {
+        let mut cfg = AppConfig::load_or_default(&state.config_path);
+        result = Some(grant(&mut cfg, peer)?);
+        persist(&state, Some(handle), &cfg)
+    })?;
+    Ok(result)
+}
+
+#[tauri::command]
+pub(super) fn revoke_pairing(
+    peer: String,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<(), String> {
+    let guard = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
+    let mut cfg = AppConfig::load_or_default(&state.config_path);
+    let i = cfg
+        .allowed_peers
+        .iter()
+        .position(|p| p.id == peer)
+        .ok_or("未找到该授权")?;
+    cfg.allowed_peers.remove(i);
+    persist(&state, guard.as_ref(), &cfg)
+}
+
+#[tauri::command]
+pub(super) async fn request_pairing(
+    host_id: String,
+    progress: tauri::ipc::Channel<String>,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<Verdict, String> {
+    static OUTGOING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = OUTGOING
+        .try_lock()
+        .map_err(|_| "请等当前授权申请结束后重试")?;
+    let cfg = AppConfig::load_or_default(&state.config_path);
+    let host = cfg
+        .saved_hosts
+        .iter()
+        .find(|h| h.id == host_id)
+        .ok_or("请先保存设备")?;
+    let id = parse_endpoint_id(&host.id).map_err(|_| "设备身份格式不正确")?;
+    if id == state.secret_key.public() {
+        return Err("无法向本机申请授权".into());
+    }
+    let mut target = EndpointAddr::new(id);
+    if !host.direct_addr.trim().is_empty() {
+        target = target.with_ip_addr(
+            host.direct_addr
+                .trim()
+                .parse()
+                .map_err(|_| "直连地址无效")?,
+        );
+    }
+    for relay in cfg.all_relay_urls() {
+        target = target.with_relay_url(relay.parse().map_err(|_| "中继地址无效")?);
+    }
+    let shared = state
+        .host_handle
+        .lock()
+        .map_err(|_| "被控服务不可用")?
+        .as_ref()
+        .and_then(|h| h.shared_endpoint());
+    let owned = shared.is_none();
+    let ep = match shared {
+        Some(ep) => ep,
+        None => AetherEndpoint::bind(
+            cfg.build_transport_config(false),
+            Some(state.secret_key.clone()),
+        )
+        .await
+        .map_err(|_| "无法启动配对连接")?,
+    };
+    let result = ep
+        .request_pairing(target, || {
+            let _ = progress.send("pending".into());
+        })
+        .await;
+    if owned {
+        ep.close().await;
+    }
+    result.map_err(|_| "授权申请未送达或连接中断，请检查双方版本、网络和对方被控服务".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_save_cannot_grant_restore_or_erase_consent() {
+        let mut cfg = AppConfig::default();
+        let mut stale = cfg.clone();
+        let entry = grant(&mut cfg, "test-device").unwrap();
+        assert_eq!(
+            entry.permissions,
+            PeerPermissions {
+                desktop_view: true,
+                input_control: true,
+                clipboard: false,
+                audio: false,
+                file_transfer: false,
+                port_forward: false,
+                remote_terminal: false,
+                privacy_screen: false,
+                power_control: false,
+                agent_hub: false,
+                audit_read: false
+            }
+        );
+        let roundtrip: AppConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(roundtrip.allowed_peers[0].permissions, entry.permissions);
+        assert!(grant(&mut cfg, "test-device").is_err());
+        preserve_native_settings(&mut stale, cfg.clone()).unwrap();
+        assert_eq!(stale.allowed_peers, vec![entry]);
+        cfg.allowed_peers.clear();
+        preserve_native_settings(&mut stale, cfg).unwrap();
+        assert!(stale.allowed_peers.is_empty());
+    }
+}

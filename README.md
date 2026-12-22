@@ -28,6 +28,10 @@ If an update is interrupted, keep the existing app and data. Verify a fresh desk
 
 ## First connection
 
+When both desktops support workbench approval, enable the host service and copy the host's pairing link under Add Device. Paste it on the viewer and choose Add. For an existing device, choose Request access. The link alone grants no access.
+
+On the host, verify the applicant's full device ID through another trusted channel before choosing Allow or Deny on its workbench card. A pending request expires on disconnect or after ten minutes. Approval grants only screen viewing and keyboard/mouse input until revoked in the host's authorization list. If the reply is interrupted, check that list before retrying. Older clients, mobile apps and headless hosts do not support this card flow.
+
 1. Open AetherDesk on both devices. The **host** is the computer you want to reach. The **viewer** controls it. Verify the viewer's Ed25519 endpoint ID through a separate trusted channel before adding it to the host allowlist. An empty allowlist denies access.
 2. Add the host on the viewer, verify its ID and start a session. Grant only the features you need. Input, audio, clipboard, files, terminal access and forwarding can expose data or services to the other device.
 3. If the terminal works but the screen is blank, check capture permissions and the network path. Desktop media over a relay is off by default (`allow_relay_media = false`). A terminal connection can succeed while screen capture waits for a direct path.

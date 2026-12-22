@@ -33,6 +33,7 @@ import {
 } from "@phosphor-icons/react";
 import { useState } from "react";
 import { version as desktopVersion } from "../../package.json";
+import { notify } from "../components/Notifications";
 import { WorkspaceView } from "./WorkspaceView";
 
 interface SettingsViewProps {
@@ -77,7 +78,6 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
   const dismissUpdateTag = useAetherStore((s) => s.dismissUpdateTag);
 
   const [showTunnelTools, setShowTunnelTools] = useState(false);
-  const [diagExported, setDiagExported] = useState(false);
 
   const handleCheckForUpdate = async () => {
     if (!bridge.checkForUpdate || updateBusy) return;
@@ -503,7 +503,9 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
               <Separator />
 
               <div className="text-ad-muted text-[12px]">
-                {updateProgress?.message ??
+                {(updateProgress?.stage === "error" || updateProgress?.stage === "up_to_date"
+                  ? null
+                  : updateProgress?.message) ??
                   "启动时自动静默检查新版本；支持下载便携包、校验 SHA-256 摘要并自动原子替换与重启，无需手动重新运行安装向导。"}
               </div>
 
@@ -586,12 +588,11 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                     size="sm"
                     variant="secondary"
                     onPress={() => {
-                      setDiagExported(true);
-                      setTimeout(() => setDiagExported(false), 2000);
+                      notify("当前版本尚未接入诊断包导出");
                     }}
                   >
                     <DownloadSimple size={14} weight="regular" />
-                    {diagExported ? "已生成脱敏诊断包" : "导出脱敏诊断包"}
+                    导出脱敏诊断包
                   </Button>
                   <Button
                     size="sm"
