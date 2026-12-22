@@ -44,8 +44,10 @@ cargo run --locked -p aether-viewer -- --help
 
 预期协议兼容测试通过，控制端打印用法后退出。两条命令均不会启动远程会话。用以下命令构建桌面应用和两个命令行工具。
 
+桌面端仅使用 Tauri。请先安装 Node.js 22 和项目指定的 pnpm。Linux 还需要 CI 列出的 WebKitGTK 等开发包。构建会将网页资源嵌入程序，直接运行 `target/debug/AetherDesk`（Windows 加 `.exe`）。发布构建加 `--release`。
+
 ```sh
-cargo build --locked -p aether-desk -p aether-host -p aether-viewer
+python3 scripts/build_desktop.py
 ```
 
 运行 `python scripts/verify.py` 完成工作区检查。定位失败时也可以分步执行。
@@ -69,7 +71,7 @@ python scripts/verify.py --static-only
 
 ## 仓库结构
 
-[crates](crates/) 包含协议、传输、媒体、平台适配、渲染、会话核心与 UniFFI 桥接层。[apps](apps/) 包含 egui/wgpu 桌面应用、被控端与控制端命令行工具、Kotlin/Compose Android 应用和 SwiftUI iOS 应用。另见[图标](assets/icon/)、[打包脚本](packaging/)、[架构规格书](docs/SPEC.md)和[安装恢复指南](docs/installation.md)。
+[crates](crates/) 包含协议、传输、媒体、平台适配、渲染、会话核心与 UniFFI 桥接层。[apps](apps/) 包含 Tauri + HeroUI 桌面应用、被控端与控制端命令行工具、Kotlin/Compose Android 应用和 SwiftUI iOS 应用。另见[图标](assets/icon/)、[打包脚本](packaging/)、[架构规格书](docs/SPEC.md)和[安装恢复指南](docs/installation.md)。
 
 ## 开发部署与许可
 

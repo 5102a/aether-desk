@@ -296,7 +296,8 @@ for (const route of ["workbench", "topology"]) {
 // Cross-platform source route markers.
 const androidMain = requireFile("apps/android/app/src/main/java/com/aetherdesk/MainActivity.kt") ?? "";
 const iosApp = requireFile("apps/ios/AetherDesk/AetherDeskApp.swift") ?? "";
-const eguiMain = requireFile("apps/aether-desk/src/main.rs") ?? "";
+const desktopMain = requireFile("apps/desktop-tauri/src/main.rs") ?? "";
+const desktopSidebar = requireFile("apps/web-desktop/src/components/SidebarNav.tsx") ?? "";
 for (const tab of ["DEVICES", "WORKSPACE", "SETTINGS"]) {
   if (!androidMain.includes(tab)) errors.push(`Android Compose main missing '${tab}'`);
   if (userPaths && !userPaths.includes(tab)) errors.push(`docs/USER_PATHS.md missing Android tab '${tab}'`);
@@ -304,9 +305,12 @@ for (const tab of ["DEVICES", "WORKSPACE", "SETTINGS"]) {
 for (const tab of ["devices", "workspace", "settings"]) {
   if (!iosApp.toLowerCase().includes(tab)) errors.push(`iOS app source missing '${tab}'`);
 }
-for (const label of ["Devices", "Host", "Workspace", "AgentHub", "Settings"]) {
-  if (!eguiMain.includes(label)) errors.push(`egui main.rs missing '${label}'`);
-  if (userPaths && !userPaths.includes(label)) errors.push(`docs/USER_PATHS.md missing egui entry '${label}'`);
+for (const command of ["load_app_config", "start_host_command", "connect_viewer_command", "get_agent_hub_snapshot"]) {
+  requireContains(desktopMain, `fn ${command}(`, "Tauri desktop commands");
+  requireContains(desktopMain.split("tauri::generate_handler![").at(1) ?? "", `${command},`, "Tauri IPC registration");
+}
+for (const route of ["workbench", "topology", "agents", "settings"]) {
+  requireContains(desktopSidebar, `${route}:`, "Tauri sidebar");
 }
 
 // ── Contract enums and SDK versions ───────────────────────────────────────

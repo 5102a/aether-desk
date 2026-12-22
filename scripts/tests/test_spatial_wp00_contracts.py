@@ -54,7 +54,7 @@ ANDROID_ORB = (
     / "ui"
     / "QrAndBrandComponents.kt"
 )
-EGUI_PANELS = ROOT / "apps" / "aether-desk" / "src" / "ui_panels.rs"
+WEB_SRC = ROOT / "apps" / "web-desktop" / "src"
 AGENT_HUB_FFI = (
     ROOT / "crates" / "aether-mobile-ffi" / "src" / "agent_hub_ffi.rs"
 )
@@ -68,7 +68,6 @@ PROTOCOL_CONTROL = ROOT / "crates" / "aether-protocol" / "src" / "control.rs"
 NEGOTIATION = ROOT / "crates" / "aether-core" / "src" / "negotiation.rs"
 A2A_RS = ROOT / "crates" / "aether-core" / "src" / "agent_hub" / "a2a.rs"
 TTF_PATHS = [
-    ROOT / "apps" / "aether-desk" / "assets" / "fonts" / "Phosphor.ttf",
     ROOT / "apps" / "android" / "app" / "src" / "main" / "res" / "font" / "phosphor.ttf",
     ROOT / "apps" / "ios" / "AetherDesk" / "Resources" / "Phosphor.ttf",
 ]
@@ -214,14 +213,15 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn("光学间距", self.doc)
         self.assertIn("显式例外", self.doc)
 
-    def test_phosphor_three_ttf_files_match_v2_1_1_mit_and_sha(self) -> None:
+    def test_phosphor_mobile_fonts_and_desktop_icons(self) -> None:
         hashes = []
         for path in TTF_PATHS:
             self.assertTrue(path.is_file(), str(path))
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             self.assertEqual(len(path.read_bytes()), 488636)
             hashes.append(digest)
-        self.assertEqual(hashes, [EXPECTED_PHOSPHOR_SHA256] * 3)
+        self.assertEqual(hashes, [EXPECTED_PHOSPHOR_SHA256] * 2)
+        self.assertIn('@phosphor-icons/react', read_text(WEB_SRC / 'components' / 'SidebarNav.tsx'))
         notices = read_text(THIRD_PARTY)
         self.assertIn("Phosphor Icons Regular v2.1.1", notices)
         self.assertIn("MIT License", notices)
@@ -263,8 +263,11 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         android_orb = read_text(ANDROID_ORB)
         self.assertIn("HostSafetyOrbOverlay", android_orb)
         self.assertIn("boundsInWindow", android_orb)
-        egui = read_text(EGUI_PANELS)
-        self.assertIn(".interactable(false)", egui)
+        overlay = read_text(WEB_SRC / "components" / "TelemetryOverlay.tsx")
+        self.assertIn("telemetryOverlay()", overlay)
+        recipe = read_text(ROOT / "packages/ui-shared/src/recipes.ts")
+        style = recipe.split("export const telemetryOverlay = tv({", 1)[1].split("});", 1)[0]
+        self.assertIn("pointer-events-none", style)
         self.assertIn("OS 级自动化", self.doc)
         self.assertIn("AAP", self.doc)
 

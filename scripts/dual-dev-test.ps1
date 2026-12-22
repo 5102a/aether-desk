@@ -59,7 +59,7 @@ export TMP=/tmp
 export PATH="`$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:`$PATH"
 cd -- $quotedRemoteRepo
 git pull --ff-only origin main
-cargo build --release -p aether-desk -p aether-host -p aether-viewer
+python3 scripts/build_desktop.py --release
 mkdir -p /tmp/aether-update-stage
 cp target/release/AetherDesk target/release/aether-host target/release/aether-viewer /tmp/aether-update-stage/
 chmod +x /tmp/aether-update-stage/AetherDesk /tmp/aether-update-stage/aether-host /tmp/aether-update-stage/aether-viewer

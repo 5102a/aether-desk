@@ -23,7 +23,7 @@
 
 1. **统一图标库（Phosphor Icons Regular v2.1.1）**：
    - 全五端统一使用 **Phosphor Icons Regular** 矢量图标字体（`256×256` 光学网格、圆润均匀描边），**严禁使用 Emoji、杂乱 Unicode 符号或粗糙手绘折线**（如 `⚙`、`🔊`、`⊞`、`📁`、`▭`）。
-   - Desktop Rust (`egui`) 内嵌官方 `apps/aether-desk/assets/fonts/Phosphor.ttf`，统一通过 `apps/aether-desk/src/icons.rs` 渲染。
+   - 桌面端由 `apps/desktop-tauri` 承载 `apps/web-desktop`，图标统一使用 `@phosphor-icons/react`。
    - 光学尺寸严格分级：`12px`（微标）、`14px`（紧凑按钮/顶栏）、`16–18px`（标准按钮/卡片标题）、`19px`（悬浮 Dock / 移动底部导航）。
 2. **统一字体栈**：
    - Latin / UI：`Segoe UI Variable` / `SF Pro` / `Inter`（优先加载系统变量无衬线字体，而非粗糙老字体）。

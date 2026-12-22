@@ -44,8 +44,10 @@ cargo run --locked -p aether-viewer -- --help
 
 Expect the protocol compatibility tests to pass and the viewer to print usage and exit. Neither command starts a remote session. Use the following command to build the desktop app and both command-line tools.
 
+The desktop uses Tauri. Install Node.js 22 and the pnpm version pinned in package.json. Linux also needs the WebKitGTK development packages listed in CI. Launch `target/debug/AetherDesk` (add `.exe` on Windows) with embedded assets. Pass `--release` for a release build.
+
 ```sh
-cargo build --locked -p aether-desk -p aether-host -p aether-viewer
+python3 scripts/build_desktop.py
 ```
 
 Run `python scripts/verify.py` for the workspace checks. To isolate a failure, run the individual steps.
@@ -66,7 +68,7 @@ Before Android validation, optionally [prioritize SDK regression tests offline](
 - **Transport.** `DirectP2p` uses QUIC datagrams, adaptive SIMD forward error correction and one-way delay feedback. Where relay media is enabled, `RelayFallback` uses cancellable per-frame streams without that FEC layer. See the [private relay guide](deploy/relay/README.md) for a relay-only probe.
 - **Desktop video.** The initial target was a Windows RTX 4090 viewer controlling an Apple M2 Pro Mac. Codec negotiation depends on both ends. The Apple silicon profile supports HEVC 10-bit 4:2:0. Compatible Windows NVENC hosts can also negotiate 4:4:4. `StillRefinement` can send lossless RGB updates for static text.
 - **Screen-free access.** The `aether-tunnel/1` protocol supports `exec`, interactive PTYs via `shell` (for example, `zsh` or `pwsh` with tools such as `vim` and `tmux`), TCP forwarding with `forward -L` or `-R`, and `push` and `pull` transfers with BLAKE3 or SHA-256 integrity checks. It requires no SSH server. Host policy restricts forwarding targets to loopback by default.
-- **Code map.** [crates](crates/) contains the protocol, transport, media, platform backends, renderer, session core and UniFFI bridge. [apps](apps/) contains the egui/wgpu desktop client, host and viewer tools, Kotlin/Compose Android app and SwiftUI iOS app. See [icons](assets/icon/), [packaging](packaging/) and the [architecture specification in Chinese](docs/SPEC.md). The [installation and recovery guide in Chinese](docs/installation.md) covers platform-specific troubleshooting.
+- **Code map.** [crates](crates/) contains the protocol, transport, media, platform backends, renderer, session core and UniFFI bridge. [apps](apps/) contains the Tauri + HeroUI desktop client, host and viewer tools, Kotlin/Compose Android app and SwiftUI iOS app. See [icons](assets/icon/), [packaging](packaging/) and the [architecture specification in Chinese](docs/SPEC.md). The [installation and recovery guide in Chinese](docs/installation.md) covers platform-specific troubleshooting.
 
 For development, `aether-viewer service install` creates a macOS LaunchAgent. The [Windows two-machine script](scripts/dual-dev-test.ps1) accepts `-Target` and `-RemoteRepo` or `AETHERDESK_TEST_TARGET` and `AETHERDESK_MAC_REPO`. Use only an authorized, isolated test pair. By default it builds and installs Windows binaries, which can stop the local app and service. It also pulls code on the Mac, builds, replaces and re-signs the app, enables host autostart when a configuration exists and restarts the app. With `-SkipMacDeploy`, only the target is required. Add `-SkipWindowsBuild` to skip local installation too. Remote session tests still run.
 

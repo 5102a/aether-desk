@@ -2,11 +2,15 @@
 
 [package]
 name = "aether-desktop-tauri"
-version = "0.8.4"
+version = "0.8.5"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "Tauri v2 native desktop shell for AetherDesk (HeroUI v3 UI + aether-desk-runtime + native hot-paths)"
+
+[[bin]]
+name = "AetherDesk"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -26,4 +30,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 winreg = "0.56"
 
 [features]
+default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

@@ -43,7 +43,7 @@
       "expected": "合法链接可导入并进入已保存设备；非法链接显示可见错误且不创建会话。",
       "evidence_required": ["invite_uri", "pairing_ack"],
       "platforms": {
-        "windows": {"support": "supported", "note": "Tauri/egui pairing entry present; real app process required.", "networks": ["direct_p2p", "relay_fallback"]},
+        "windows": {"support": "supported", "note": "Tauri pairing entry present; real app process required.", "networks": ["direct_p2p", "relay_fallback"]},
         "macos": {"support": "supported", "note": "Viewer/Host pairing entry present; permissions required for host-side capture/input.", "networks": ["direct_p2p", "relay_fallback"]},
         "linux": {"support": "experimental", "note": "Viewer pairing path exists; Linux host capture/input limits remain.", "networks": ["direct_p2p", "relay_fallback"]},
         "android": {"support": "supported", "note": "Compose Devices/QR/import entry present; arm64 build and camera permission required.", "networks": ["direct_p2p", "relay_fallback"]},

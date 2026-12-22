@@ -26,7 +26,7 @@
 
 1. **100% 统一图标库 — Phosphor Icons Regular v2.1.1**
    - 统一采用 MIT 开源 **Phosphor Icons Regular**（`256×256` 光学网格、均匀圆润描边），**严禁使用 Emoji、杂乱 Unicode 符号（`⚙` / `🔊` / `⊞` / `📁` / `▭`）或混用 Lucide/手绘折线**。
-   - 载体：Web/Tauri 使用 `@phosphor-icons/react`；Mobile 使用 `phosphor-react-native`；原生桌面与离线原型使用 `apps/aether-desk/assets/fonts/Phosphor.ttf` 或官方 Regular SVG Path。
+   - 载体：Web/Tauri 使用 `@phosphor-icons/react`；Mobile 使用 `phosphor-react-native`；离线原型使用官方 Regular SVG Path。
    - 四阶光学尺寸：`12px`（XS 微标/胶囊）· `14px`（SM 紧凑按钮/顶栏）· `16–18px`（MD/LG 按钮/卡片标题/表单前缀）· `19px`（悬浮 Dock / 移动底部导航）。
    - 官方品牌图标全端统一为 **Spatial Portal Prism**（`assets/icon/aether-desk.svg`）。
 

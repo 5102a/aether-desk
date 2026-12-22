@@ -13,7 +13,7 @@ try {
 
     if (-not $SkipBuild) {
         Write-Host "==> Building Windows release binaries (AetherDesk, aether-host, aether-viewer)..."
-        cargo build --release -p aether-desk -p aether-host -p aether-viewer
+        python scripts/build_desktop.py --release
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
