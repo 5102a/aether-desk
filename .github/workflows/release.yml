@@ -95,22 +95,30 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
-          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'apps/desktop-tauri/Cargo.lock') }}
           restore-keys: cargo-registry-
 
       - name: Generate locked Rust third-party notices once for all platforms
         run: |
           set -euo pipefail
           cargo fetch --locked
+          cargo fetch --locked --manifest-path apps/desktop-tauri/Cargo.toml
           mkdir -p "$RUNNER_TEMP/release-notices"
-          python packaging/licenses/generate.py x86_64-pc-windows-msvc > "$RUNNER_TEMP/release-notices/windows-x86_64.txt" &
-          python packaging/licenses/generate.py aarch64-apple-darwin > "$RUNNER_TEMP/release-notices/macos-arm64.txt" &
-          python packaging/licenses/generate.py x86_64-apple-darwin > "$RUNNER_TEMP/release-notices/macos-x86_64.txt" &
-          python packaging/licenses/generate.py x86_64-unknown-linux-gnu > "$RUNNER_TEMP/release-notices/linux-x86_64.txt" &
+          pids=()
+          notices() {
+            local target="$1" file="$2"
+            shift 2
+            python packaging/licenses/generate.py "$target" "$@" > "$RUNNER_TEMP/release-notices/$file.txt" &
+            pids+=("$!")
+          }
+          notices x86_64-pc-windows-msvc windows-x86_64 --desktop
+          notices aarch64-apple-darwin macos-arm64 --desktop
+          notices x86_64-apple-darwin macos-x86_64 --desktop
+          notices x86_64-unknown-linux-gnu linux-x86_64 --desktop
           if [ "${{ steps.source.outputs.mode }}" = "all" ]; then
-            python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/release-notices/android-arm64.txt" &
+            notices aarch64-linux-android android-arm64
           fi
-          wait
+          for pid in "${pids[@]}"; do wait "$pid"; done
 
       - name: Upload pre-generated release notices
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
