@@ -182,13 +182,6 @@ jobs:
           node-version: "22"
           cache: "pnpm"
 
-      - name: Build HeroUI desktop frontend bundle (@aetherdesk/web-desktop)
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm install --frozen-lockfile
-          pnpm exec turbo run build --filter=@aetherdesk/web-desktop...
-
       - name: Install Rust toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
@@ -198,25 +191,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.artifact_target }}-v3
-          workspaces: |
-            .
-            apps/desktop-tauri -> apps/desktop-tauri/target
 
       - name: Build release binaries (HeroUI Tauri GUI + CLI tools)
         shell: bash
         run: |
           set -euo pipefail
           export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
-          cargo build --release --locked --target ${{ matrix.rust_target }} -p aether-host -p aether-viewer
-          cargo build --release --locked --manifest-path apps/desktop-tauri/Cargo.toml --features custom-protocol --target ${{ matrix.rust_target }}
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp "apps/desktop-tauri/target/${{ matrix.rust_target }}/release/aether-desktop-tauri.exe" \
-               "target/${{ matrix.rust_target }}/release/AetherDesk.exe"
-          else
-            cp "apps/desktop-tauri/target/${{ matrix.rust_target }}/release/aether-desktop-tauri" \
-               "target/${{ matrix.rust_target }}/release/AetherDesk"
-            chmod +x "target/${{ matrix.rust_target }}/release/AetherDesk"
-          fi
+          python scripts/build_desktop.py --release --target ${{ matrix.rust_target }}
 
       - name: Download pre-generated third-party notices
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

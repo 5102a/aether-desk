@@ -19,8 +19,8 @@ Changes to these paths can break wire compatibility, weaken cryptographic ACLs, 
 
 ### Replaceable Shells (Black-Box, Contract-Tested)
 
-- Desktop GUI presentation & diagnostics (`apps/aether-desk/src/`), CLI UX (`apps/aether-viewer/src/`), mobile UIs (`apps/android/`, `apps/ios/`), and design tokens (`design/`).
-- **Hard Boundary Rule**: Black-box shells (such as `apps/aether-desk/src/`) MUST NOT directly read or write `app-config.json`, `device.key`, or `cli.key`; all configuration and key persistence must go through `aether_core::app_config::DeskAppConfig`. Exported diagnostic bundles must pass through sanitization (`apps/aether-desk/src/diagnostics.rs`).
+- Desktop GUI presentation & diagnostics (`apps/desktop-tauri/src/`), CLI UX (`apps/aether-viewer/src/`), mobile UIs (`apps/android/`, `apps/ios/`), and design tokens (`design/`).
+- **Hard Boundary Rule**: Black-box shells (such as `apps/desktop-tauri/src/`) MUST NOT directly read or write `app-config.json`, `device.key`, or `cli.key`; all configuration and key persistence must go through `aether_core::app_config::DeskAppConfig`. Exported diagnostic bundles must pass through sanitization (`crates/aether-desk-runtime/src/diagnostics.rs`).
 
 ## 2. Risk Routing Table
 

@@ -11,7 +11,7 @@ Enforces:
   3. Governance/gate path isolation: protected paths may only be modified in dedicated
      governance commits (`chore(harness):`, `ci:`, `build(gate):`) or with `--allow-governance`,
      and must not be mixed with product code changes.
-  4. Black-box boundary enforcement: `apps/aether-desk/src/` may not directly read/write
+  4. Black-box boundary enforcement: `apps/desktop-tauri/src/` may not directly read/write
      `app-config.json`, `device.key`, or `cli.key`.
   5. Secret / private-relay / personal-path leak prevention on added lines.
 """
@@ -308,9 +308,9 @@ def main() -> int:
                 elif kind == "-":
                     removed_asserts += count
 
-            # Check 4: Black-box boundary bypass in apps/aether-desk/src/
+            # Check 4: Black-box boundary bypass in apps/desktop-tauri/src/
             if (
-                rel_path.startswith("apps/aether-desk/src/")
+                rel_path.startswith(("apps/desktop-tauri/src/", "apps/aether-desk/src/"))
                 and is_rust
                 and kind == "+"
                 and not in_test_section
