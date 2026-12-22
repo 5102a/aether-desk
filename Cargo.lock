@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "aether-c-abi"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-core",
  "aether-mobile-ffi",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "aether-core"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-media",
  "aether-platform",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "aether-desk-runtime"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-core",
  "anyhow",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "aether-host"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-core",
  "anyhow",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "aether-media"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-protocol",
  "bytes",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "aether-mobile-ffi"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-core",
  "anyhow",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "aether-platform"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-media",
  "aether-protocol",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "aether-protocol"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "aether-renderer"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-media",
  "aether-platform",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "aether-sdk01-thirdparty"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-core",
  "aether-mobile-ffi",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "aether-transport"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-protocol",
  "blake3",
@@ -226,14 +226,14 @@ dependencies = [
 
 [[package]]
 name = "aether-uniffi-bindgen"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "aether-viewer"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aether-core",
  "aether-renderer",

@@ -1,33 +1,33 @@
-# AetherDesk 可复用 SDK 与契约摘要（0.8.5）
+# AetherDesk 可复用 SDK 与契约摘要（0.9.0）
 
-> 版本：当前源码基线 `0.8.5`（HITL T+2 FFI / Android SDK 增量，2026-12-20）；初版整理源自 `1b5734e`（`0.8.4`）。
+> 版本：当前源码基线 `0.9.0`（桌面端工作台授权与 Tauri 统一构建）；初版整理源自 `1b5734e`（`0.8.4`）。
 > 受众：Spatial Workbench（SPATIAL-01）接入方、AAP（AAP-01）Agent 编排接入方、跨端 UI/运行时维护者。
 > 证据口径：以当前源码 `package.json`、`packages/contracts/src/`、`apps/android/aether-client-sdk/`、`sdk/apple/`、`sdk/python/`、`sdk/js/`、`sdk/c/include/aether_client.h` 为准。本文是只读摘要，不替代真源类型定义。
-> 历史说明：`docs/CROSS_PLATFORM_SDK.md` 与 `docs/pico-spatial-sdk-contract.md` 已在 HITL-T2 中同步至 `0.8.5`（修复了早期 `0.5.1` 陈旧漂移）；旧已发布 Maven 制品 `sdk/android/maven/.../0.8.4/` 保持冻结不覆盖，切勿将其误当 `0.8.5` HITL T+2 AAR。
+> 历史说明：`docs/CROSS_PLATFORM_SDK.md` 与 `docs/pico-spatial-sdk-contract.md` 已在 HITL-T2 中同步至 `0.8.5`（修复了早期 `0.5.1` 陈旧漂移）；旧已发布 Maven 制品 `sdk/android/maven/.../0.8.4/` 保持冻结不覆盖，切勿将其误当 `0.9.0` HITL T+2 AAR。
 
 ## 1. 版本与制品矩阵
 
 | 范围 | 当前版本/坐标 | 平台与构建基线 | 入口/产物 |
 | --- | --- | --- | --- |
-| 仓库根 | `aetherdesk-monorepo` `0.8.5`；Node `>=20`、pnpm `>=10` | 设计 Token、契约、验证脚本 | `package.json` |
-| Android / Pico AAR | `com.aetherdesk:aether-client-sdk:0.8.5` | `minSdk 26`、`compileSdk 35`、Java/Kotlin `11`、`arm64-v8a`、16KB 页对齐的 `libaether_mobile_ffi.so` | `apps/android/aether-client-sdk/` |
+| 仓库根 | `aetherdesk-monorepo` `0.9.0`；Node `>=20`、pnpm `>=10` | 设计 Token、契约、验证脚本 | `package.json` |
+| Android / Pico AAR | `com.aetherdesk:aether-client-sdk:0.9.0` | `minSdk 26`、`compileSdk 35`、Java/Kotlin `11`、`arm64-v8a`、16KB 页对齐的 `libaether_mobile_ffi.so` | `apps/android/aether-client-sdk/` |
 | Apple Swift | `swift-tools-version: 5.10` | 当前 `Package.swift` 仅声明 iOS 16（`.iOS(.v16)`）与 macOS 13（`.macOS(.v13)`）；README 提及未来 visionOS 但当前 manifest 无此平台 | `sdk/apple/AetherClientSDK/`：`AetherMobileFFI.xcframework`、`AetherClientSDK`、可选 `AetherClientSDKSwiftUI` |
-| Python | `aether-client-sdk` `0.8.5`，Python `>=3.10` | Windows/Linux/macOS，UniFFI `0.33`，带平台 `.dll/.so/.dylib` 包数据 | `sdk/python/aether-client/` |
+| Python | `aether-client-sdk` `0.9.0`，Python `>=3.10` | Windows/Linux/macOS，UniFFI `0.33`，带平台 `.dll/.so/.dylib` 包数据 | `sdk/python/aether-client/` |
 | C ABI | 头文件 `sdk/c/include/aether_client.h` | C/C++ 消费者；随原生脚本发布 | `libaether_mobile_ffi` / `libaether_c_abi` 生成的 C99 入口 |
-| JS / Node Agent Hub | `@5102a/aetherdesk-sdk` `0.8.5`，Node `>=18.18.0`，零运行时依赖 | TypeScript/Node SDK + CLI + MCP stdio | `sdk/js/aether-agent-sdk/`，`aether-hub`、`aether-mcp-hub` |
+| JS / Node Agent Hub | `@5102a/aetherdesk-sdk` `0.9.0`，Node `>=18.18.0`，零运行时依赖 | TypeScript/Node SDK + CLI + MCP stdio | `sdk/js/aether-agent-sdk/`，`aether-hub`、`aether-mcp-hub` |
 
 ### 1.1 Android AAR 依赖与兼容边界
 
 - JNA：`net.java.dev.jna:jna:5.17.0@aar`；协程：`org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0`；`androidx.annotation:annotation:1.8.2` 为 implementation 依赖。
 - **零 `androidx.compose.*` 传递依赖**，可嵌入 Compose、Android Views 或 Pico OS 6 Spatial SDK 应用。
 - 构建脚本为 SDK 的 `arm64-v8a` 原生库设置 16KB `max-page-size` 与 `common-page-size`；这是编译与构建契约，不替代真机制品对齐扫描。
-- 仅发布 `release` variant（带 `sourcesJar`）；旧 `mavenLocal()` 流程需确认本机确实存在 `0.8.5`，不能把旧 `0.8.4` 或 `0.5.1` 制品误接入。
+- 仅发布 `release` variant（带 `sourcesJar`）；旧 `mavenLocal()` 流程需确认本机确实存在 `0.9.0`，不能把旧 `0.8.4` 或 `0.5.1` 制品误接入。
 
 ### 1.2 Apple / Python / C 的边界
 
 - Apple XCFramework 当前按 README 打包 iOS arm64 device/sim 与 macOS arm64；`--universal` 才额外包含 Intel macOS。未提供当前构建的 visionOS slice。
 - Apple `AetherStreamSlot` 自带 `displayLayer: AVSampleBufferDisplayLayer`（由 `VideoToolboxStreamRenderer` 驱动），不是 Android 的 `attachSurface/detachSurface` 模型；可选 SwiftUI 目标提供 `AetherVideoLayerView`。
-- Python 通过 UniFFI 生成 Kotlin/Swift/Desktop 绑定；Windows/Linux/macOS 本机原生库须与 `0.8.5` 源码匹配重编。
+- Python 通过 UniFFI 生成 Kotlin/Swift/Desktop 绑定；Windows/Linux/macOS 本机原生库须与 `0.9.0` 源码匹配重编。
 - C ABI 是移动/桌面 FFI 的 C99 子集；目前公开的头文件没有所有高阶 Kotlin/Swift/Python 门面方法（尤其隐私、质量热调、多窗管理和流式事件封装）；C 接入方应按头文件逐函数集成，不假设面面俱到。
 
 ## 2. 跨平台 Client SDK 公共模型与路由 API
@@ -232,7 +232,7 @@ UI 遥测浮层使用 8 组行展示：`PATH / DELIVERY / CODEC / RTT / FPS / BI
 
 ## 7. 面向 Spatial Workbench（SPATIAL-01）的接入清单
 
-1. 本仓当前发布 `com.aetherdesk:aether-client-sdk:0.8.5`；但下游 `spatial-workbench` H1 当前仍冻结 pin `com.aetherdesk:aether-client-sdk:0.8.4`（见 `docs/CONTRACT_GATES.md` §3 与 `contracts/downstream-consumers.json`）。升级下游 pin 由 Spatial 单独变更，本仓不得代改；`0.8.4` 静态 Maven 目录保持冻结。
+1. 本仓当前发布 `com.aetherdesk:aether-client-sdk:0.9.0`；但下游 `spatial-workbench` H1 当前仍冻结 pin `com.aetherdesk:aether-client-sdk:0.8.4`（见 `docs/CONTRACT_GATES.md` §3 与 `contracts/downstream-consumers.json`）。升级下游 pin 由 Spatial 单独变更，本仓不得代改；`0.8.4` 静态 Maven 目录保持冻结。
 2. 应用级单例 `AetherMultiWindowClient` + 每空间窗口一 `AetherStreamSlot`（用 WindowContainer ID 作 `slotId`）；不要每窗重复创建 Core。
 3. 生命周期：
    - 创建窗口：`getOrCreateSlot` → `attachSurface` → `connect(target)`（或 `connectSlot`）。
@@ -258,7 +258,7 @@ UI 遥测浮层使用 8 组行展示：`PATH / DELIVERY / CODEC / RTT / FPS / BI
 
 | 风险 | 事实 | 建议 |
 | --- | --- | --- |
-| 旧 SDK 文档版本漂移（历史） | 早期 `CROSS_PLATFORM_SDK.md`、`pico-spatial-sdk-contract.md` 曾写 `0.5.1`，已在 HITL-T2 中同步到当前源码 `0.8.5` | 历史基线 `docs/USER_PATHS.md` 与 `design/INTERACTION_DESIGN_SYSTEM.md` 受 `external-references.json` SHA-256 冻结（2026-12-20 re-pin 至合并提交 `4b75991`），仍记录当时 `0.8.4` 审计事实 |
+| 旧 SDK 文档版本漂移（历史） | 早期 `CROSS_PLATFORM_SDK.md`、`pico-spatial-sdk-contract.md` 曾写 `0.5.1`，已在 HITL-T2 中同步到 `0.8.5` | 历史基线 `docs/USER_PATHS.md` 与 `design/INTERACTION_DESIGN_SYSTEM.md` 受 `external-references.json` SHA-256 冻结（2026-12-20 re-pin 至合并提交 `4b75991`），仍记录当时 `0.8.4` 审计事实 |
 | 旧 Kotlin API 描述可能不完整 | 旧契约文档未覆盖当前多窗 Surface 热切、多中继位置凭据、代理 Hub 方法等 | 按 `AetherMultiWindowClient.kt`/`AetherStreamSlot.kt`/`AetherAgentHubClient.kt` 校核 |
 | visionOS 未在当前 Package.swift 落地 | manifest 仅 `.iOS(.v16)` / `.macOS(.v13)`；README 仅说未来可复用 UIKit 适配 | 在 Pico/visionOS 支持完成前不将 visionOS 列为已支持制品 |
 | Android qualityPreset 默认大小写差异 | Kotlin/Python `AetherConnectTarget` 默认 `"smooth"`，Zod `QualityPresetSchema` 是 `"Smooth"/"CodingSharp"/"BandwidthSaver"` | 集成方传精确契约值或在桥接层统一规范化；补跨端契约测试 |

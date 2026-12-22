@@ -50,7 +50,7 @@ class SdkCompatGateTests(unittest.TestCase):
     def test_repo_snapshot_passes(self) -> None:
         proc = run_verifier(REPO_ROOT)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertIn("PASS [verify-sdk-compat] N-1 baseline 0.8.4 -> current 0.8.5", proc.stdout)
+        self.assertIn("PASS [verify-sdk-compat] N-1 baseline 0.8.4 -> current 0.9.0", proc.stdout)
 
     def test_fixture_copy_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -75,7 +75,7 @@ for (const id of ["P0-01", "P0-02", "P0-04", "P0-06", "P1-03", "P1-06", "P2-01",
 // scripts/e2e/external-references.json against merged commit 4b75991 (re-pinned 2026-12-20);
 // they record the 0.8.4 baseline audit. Current source manifests & SDK_CONTRACT_SUMMARY.md must
 // match CURRENT_SDK_VERSION.
-const CURRENT_SDK_VERSION = "0.8.5";
+const CURRENT_SDK_VERSION = "0.9.0";
 const FROZEN_AD02_BASELINE_VERSION = "0.8.4";
 
 for (const marker of ["L0", "L1", "L2", "L3", "Web/Tauri", "Mobile RN", "Android Compose", "iOS SwiftUI", "Rust egui", "16:10", "16 / 9.5", "0.5.1", FROZEN_AD02_BASELINE_VERSION]) {
