@@ -214,7 +214,7 @@ jobs:
           - name: Windows x86_64
             os: windows-latest
           - name: macOS Apple Silicon (ARM64)
-            os: macos-26
+            os: xcode-27
           - name: Linux x86_64 (Ubuntu 24.04)
             os: ubuntu-24.04
 
