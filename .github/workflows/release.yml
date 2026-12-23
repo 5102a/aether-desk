@@ -140,11 +140,11 @@ jobs:
             rust_target: x86_64-pc-windows-msvc
             installer_ext: exe
           - artifact_target: macos-arm64
-            os: macos-15
+            os: macos-26
             rust_target: aarch64-apple-darwin
             installer_ext: dmg
           - artifact_target: macos-x86_64
-            os: macos-15
+            os: macos-26
             rust_target: x86_64-apple-darwin
             installer_ext: dmg
           - artifact_target: linux-x86_64
