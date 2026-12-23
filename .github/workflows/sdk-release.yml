@@ -285,7 +285,7 @@ jobs:
     needs: source
     if: needs.source.outputs.publish_native == 'true'
     name: Build Apple FFI Slice (${{ matrix.rust_target }})
-    runs-on: macos-26
+    runs-on: macos-26-intel
     strategy:
       fail-fast: false
       matrix:
@@ -330,7 +330,7 @@ jobs:
     needs: [source, notices, build-apple-slice]
     if: needs.source.outputs.publish_native == 'true'
     name: Assemble & Verify Apple Unified Swift SDK (XCFramework)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
       CARGO_PROFILE_DEV_DEBUG: "0"
