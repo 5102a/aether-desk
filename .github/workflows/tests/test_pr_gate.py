@@ -319,7 +319,7 @@ class GateRegression(unittest.TestCase):
         self.manifest = self.repo / ".harness/skills.json"
         shutil.copy(ROOT / ".harness/skills.json", self.manifest)
         shutil.copy(ROOT / "AGENTS.md", self.repo / "AGENTS.md")
-        self.shell = self.repo / "apps/aether-desk/src/demo.rs"
+        self.shell = self.repo / "apps/desktop-tauri/src/demo.rs"
         self.shell.parent.mkdir(parents=True)
         self.shell.write_text("fn original() {}\n")
         self.base = self.commit("initial fixture")

@@ -21,9 +21,10 @@ permissions:
 jobs:
   build:
     name: Build & Verify iOS App (arm64, unsigned)
-    runs-on: macos-15
+    # Cross-compile for iOS arm64. The desktop test still runs natively on Apple Silicon.
+    runs-on: macos-26-intel
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:

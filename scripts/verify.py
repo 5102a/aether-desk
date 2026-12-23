@@ -158,9 +158,9 @@ def run_static_guards() -> None:
         except UnicodeDecodeError:
             continue
 
-        # 1. Black-box boundary guard: apps/aether-desk/src/ must not directly read/write
+        # 1. Black-box boundary guard: apps/desktop-tauri/src/ must not directly read/write
         #    app-config.json, device.key, or cli.key outside aether_core::app_config.
-        if rel.startswith("apps/aether-desk/src/") and rel.endswith(".rs"):
+        if rel.startswith(("apps/desktop-tauri/src/", "apps/aether-desk/src/")) and rel.endswith(".rs"):
             prod_code = strip_cfg_test_tail(content)
             for lineno, line in enumerate(prod_code.splitlines(), start=1):
                 stripped = line.lstrip()

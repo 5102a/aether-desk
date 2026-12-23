@@ -95,22 +95,30 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
-          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'apps/desktop-tauri/Cargo.lock') }}
           restore-keys: cargo-registry-
 
       - name: Generate locked Rust third-party notices once for all platforms
         run: |
           set -euo pipefail
           cargo fetch --locked
+          cargo fetch --locked --manifest-path apps/desktop-tauri/Cargo.toml
           mkdir -p "$RUNNER_TEMP/release-notices"
-          python packaging/licenses/generate.py x86_64-pc-windows-msvc > "$RUNNER_TEMP/release-notices/windows-x86_64.txt" &
-          python packaging/licenses/generate.py aarch64-apple-darwin > "$RUNNER_TEMP/release-notices/macos-arm64.txt" &
-          python packaging/licenses/generate.py x86_64-apple-darwin > "$RUNNER_TEMP/release-notices/macos-x86_64.txt" &
-          python packaging/licenses/generate.py x86_64-unknown-linux-gnu > "$RUNNER_TEMP/release-notices/linux-x86_64.txt" &
+          pids=()
+          notices() {
+            local target="$1" file="$2"
+            shift 2
+            python packaging/licenses/generate.py "$target" "$@" > "$RUNNER_TEMP/release-notices/$file.txt" &
+            pids+=("$!")
+          }
+          notices x86_64-pc-windows-msvc windows-x86_64 --desktop
+          notices aarch64-apple-darwin macos-arm64 --desktop
+          notices x86_64-apple-darwin macos-x86_64 --desktop
+          notices x86_64-unknown-linux-gnu linux-x86_64 --desktop
           if [ "${{ steps.source.outputs.mode }}" = "all" ]; then
-            python packaging/licenses/generate.py aarch64-linux-android > "$RUNNER_TEMP/release-notices/android-arm64.txt" &
+            notices aarch64-linux-android android-arm64
           fi
-          wait
+          for pid in "${pids[@]}"; do wait "$pid"; done
 
       - name: Upload pre-generated release notices
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -132,11 +140,11 @@ jobs:
             rust_target: x86_64-pc-windows-msvc
             installer_ext: exe
           - artifact_target: macos-arm64
-            os: macos-15
+            os: xcode-27
             rust_target: aarch64-apple-darwin
             installer_ext: dmg
           - artifact_target: macos-x86_64
-            os: macos-15
+            os: macos-26-intel
             rust_target: x86_64-apple-darwin
             installer_ext: dmg
           - artifact_target: linux-x86_64
@@ -182,13 +190,6 @@ jobs:
           node-version: "22"
           cache: "pnpm"
 
-      - name: Build HeroUI desktop frontend bundle (@aetherdesk/web-desktop)
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm install --frozen-lockfile
-          pnpm exec turbo run build --filter=@aetherdesk/web-desktop...
-
       - name: Install Rust toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
@@ -198,25 +199,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.artifact_target }}-v3
-          workspaces: |
-            .
-            apps/desktop-tauri -> apps/desktop-tauri/target
 
       - name: Build release binaries (HeroUI Tauri GUI + CLI tools)
         shell: bash
         run: |
           set -euo pipefail
           export AETHER_GIT_SHA="${GITHUB_SHA:0:7}"
-          cargo build --release --locked --target ${{ matrix.rust_target }} -p aether-host -p aether-viewer
-          cargo build --release --locked --manifest-path apps/desktop-tauri/Cargo.toml --features custom-protocol --target ${{ matrix.rust_target }}
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp "apps/desktop-tauri/target/${{ matrix.rust_target }}/release/aether-desktop-tauri.exe" \
-               "target/${{ matrix.rust_target }}/release/AetherDesk.exe"
-          else
-            cp "apps/desktop-tauri/target/${{ matrix.rust_target }}/release/aether-desktop-tauri" \
-               "target/${{ matrix.rust_target }}/release/AetherDesk"
-            chmod +x "target/${{ matrix.rust_target }}/release/AetherDesk"
-          fi
+          python scripts/build_desktop.py --release --target ${{ matrix.rust_target }}
 
       - name: Download pre-generated third-party notices
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
