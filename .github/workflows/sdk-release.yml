@@ -295,7 +295,7 @@ jobs:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -332,7 +332,7 @@ jobs:
     name: Assemble & Verify Apple Unified Swift SDK (XCFramework)
     runs-on: macos-26-intel
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.0.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout release source
