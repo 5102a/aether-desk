@@ -75,7 +75,7 @@ for (const id of ["P0-01", "P0-02", "P0-04", "P0-06", "P1-03", "P1-06", "P2-01",
 // scripts/e2e/external-references.json against merged commit 4b75991 (re-pinned 2026-12-20);
 // they record the 0.8.4 baseline audit. Current source manifests & SDK_CONTRACT_SUMMARY.md must
 // match CURRENT_SDK_VERSION.
-const CURRENT_SDK_VERSION = "0.8.5";
+const CURRENT_SDK_VERSION = "0.9.0";
 const FROZEN_AD02_BASELINE_VERSION = "0.8.4";
 
 for (const marker of ["L0", "L1", "L2", "L3", "Web/Tauri", "Mobile RN", "Android Compose", "iOS SwiftUI", "Rust egui", "16:10", "16 / 9.5", "0.5.1", FROZEN_AD02_BASELINE_VERSION]) {
@@ -296,7 +296,8 @@ for (const route of ["workbench", "topology"]) {
 // Cross-platform source route markers.
 const androidMain = requireFile("apps/android/app/src/main/java/com/aetherdesk/MainActivity.kt") ?? "";
 const iosApp = requireFile("apps/ios/AetherDesk/AetherDeskApp.swift") ?? "";
-const eguiMain = requireFile("apps/aether-desk/src/main.rs") ?? "";
+const desktopMain = requireFile("apps/desktop-tauri/src/main.rs") ?? "";
+const desktopSidebar = requireFile("apps/web-desktop/src/components/SidebarNav.tsx") ?? "";
 for (const tab of ["DEVICES", "WORKSPACE", "SETTINGS"]) {
   if (!androidMain.includes(tab)) errors.push(`Android Compose main missing '${tab}'`);
   if (userPaths && !userPaths.includes(tab)) errors.push(`docs/USER_PATHS.md missing Android tab '${tab}'`);
@@ -304,9 +305,12 @@ for (const tab of ["DEVICES", "WORKSPACE", "SETTINGS"]) {
 for (const tab of ["devices", "workspace", "settings"]) {
   if (!iosApp.toLowerCase().includes(tab)) errors.push(`iOS app source missing '${tab}'`);
 }
-for (const label of ["Devices", "Host", "Workspace", "AgentHub", "Settings"]) {
-  if (!eguiMain.includes(label)) errors.push(`egui main.rs missing '${label}'`);
-  if (userPaths && !userPaths.includes(label)) errors.push(`docs/USER_PATHS.md missing egui entry '${label}'`);
+for (const command of ["load_app_config", "start_host_command", "connect_viewer_command", "get_agent_hub_snapshot"]) {
+  requireContains(desktopMain, `fn ${command}(`, "Tauri desktop commands");
+  requireContains(desktopMain.split("tauri::generate_handler![").at(1) ?? "", `${command},`, "Tauri IPC registration");
+}
+for (const route of ["workbench", "topology", "agents", "settings"]) {
+  requireContains(desktopSidebar, `${route}:`, "Tauri sidebar");
 }
 
 // ── Contract enums and SDK versions ───────────────────────────────────────

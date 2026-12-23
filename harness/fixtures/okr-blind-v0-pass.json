@@ -326,7 +326,7 @@
         "verified_effort": "high",
         "verifier_decision": "pass",
         "verification_commands": [
-          "cargo test --locked -p aether-desk remote",
+          "pnpm --filter @aetherdesk/web-desktop test",
           "cargo test --locked -p aether-core permissions"
         ],
         "baseline_test_count": 10,
@@ -347,7 +347,7 @@
         "p0_regressions": 0,
         "evidence": [
           {
-            "command": "cargo test --locked -p aether-desk remote",
+            "command": "pnpm --filter @aetherdesk/web-desktop test",
             "exit_code": 0,
             "log_path": "harness/fixtures/proof/user-path-remote-control-0.log",
             "artifact_path": "harness/fixtures/proof/user-path-remote-control-0.artifact"

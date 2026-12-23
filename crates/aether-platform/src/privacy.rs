@@ -230,7 +230,7 @@ impl PrivacyCurtainController {
                 self.inner.active.store(false, Ordering::Relaxed);
                 self.inner.blocking_input.store(false, Ordering::Relaxed);
             }
-            return live;
+            live
         }
         #[cfg(not(all(target_os = "macos", feature = "host-os")))]
         {

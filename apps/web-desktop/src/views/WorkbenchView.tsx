@@ -8,12 +8,13 @@ import {
   Power,
   Sparkle,
   Trash,
-  WarningCircle,
 } from "@phosphor-icons/react";
 import { useState } from "react";
 import { createDemoSavedHosts, isTauriRuntime, useHostPreview } from "../bridge/desktop-bridge";
+import { requestPairing, usePairing, waiting } from "../bridge/pairing";
 import { HostScreenPreview } from "../components/HostScreenPreview";
 import { AetherModal } from "../components/Modals";
+import { PairingInbox } from "../components/PairingInbox";
 
 interface WorkbenchViewProps {
   bridge: RuntimeBridge;
@@ -27,6 +28,7 @@ interface WorkbenchViewProps {
  * - Click "全屏远控" (or double-click preview) -> full-window app-wide immersive remote takeover.
  */
 export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
+  const pairing = usePairing();
   const savedHosts = useAetherStore((s) => s.config.saved_hosts);
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
   const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
@@ -37,7 +39,6 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
   const agentHub = useAetherStore((s) => s.agentHub);
   const previewFor = useHostPreview();
-  const viewerError = useAetherStore((s) => s.viewerError);
   const setViewerError = useAetherStore((s) => s.setViewerError);
 
   const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
@@ -52,6 +53,8 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
     setProbing(true);
     try {
       await bridge.probeHosts();
+    } catch (err) {
+      setViewerError(String(err));
     } finally {
       setTimeout(() => setProbing(false), 600);
     }
@@ -134,18 +137,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
         </div>
       </div>
 
-      {viewerError ? (
-        <Card className="border-ad-danger/40 bg-ad-danger-soft/30 flex-row items-center justify-between gap-[10px] rounded-[12px] border px-[14px] py-[10px]">
-          <div className="flex min-w-0 items-center gap-[8px]">
-            <WarningCircle size={16} weight="regular" className="text-ad-danger shrink-0" />
-            <span className="text-ad-fg truncate text-[12px]">{viewerError}</span>
-          </div>
-          <Button size="sm" variant="ghost" onPress={() => setViewerError(null)}>
-            知道了
-          </Button>
-        </Card>
-      ) : null}
-
+      <PairingInbox />
       {/* Balanced 2-Column Live Preview Cards Grid (or Clean HeroUI EmptyState) */}
       {savedHosts.length === 0 ? (
         <Card className="border-ad-border rounded-[16px] border px-[20px] py-[42px]">
@@ -189,7 +181,9 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
             const peer = agentHub.remote_peers.find((p) => p.endpoint_id === host.id);
             const agentCount = peer?.agents.length ?? 0;
             const canResume = remote?.hostId === host.id;
+            const phase = pairing[host.id];
             const canConnect =
+              (!waiting(phase) || canResume) &&
               !ending &&
               !connectingHostId &&
               (remote ? canResume : meta.online || isTauriRuntime());
@@ -261,6 +255,24 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                   </div>
 
                   <div className="ml-auto flex flex-wrap justify-end gap-[8px]">
+                    {isTauriRuntime() && !remote ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        isDisabled={waiting(phase) || !!connectingHostId}
+                        onPress={() => void requestPairing(host.id)}
+                      >
+                        {phase === "saving"
+                          ? "正在保存…"
+                          : phase === "sending"
+                            ? "发送申请中…"
+                            : phase === "pending"
+                              ? "等待对方授权"
+                              : phase
+                                ? "重新申请"
+                                : "申请授权"}
+                      </Button>
+                    ) : null}
                     {canResume ? (
                       <Button
                         size="sm"
@@ -277,7 +289,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                         variant="ghost"
                         className="text-ad-danger"
                         aria-label={`删除设备 ${host.label}（${host.id}）`}
-                        isDisabled={!!connectingHostId}
+                        isDisabled={!!connectingHostId || waiting(phase)}
                         onPress={() => setDeleteId(host.id)}
                       >
                         <Trash size={14} weight="regular" />

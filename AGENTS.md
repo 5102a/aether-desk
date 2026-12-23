@@ -23,7 +23,7 @@
 
 1. **统一图标库（Phosphor Icons Regular v2.1.1）**：
    - 全五端统一使用 **Phosphor Icons Regular** 矢量图标字体（`256×256` 光学网格、圆润均匀描边），**严禁使用 Emoji、杂乱 Unicode 符号或粗糙手绘折线**（如 `⚙`、`🔊`、`⊞`、`📁`、`▭`）。
-   - Desktop Rust (`egui`) 内嵌官方 `apps/aether-desk/assets/fonts/Phosphor.ttf`，统一通过 `apps/aether-desk/src/icons.rs` 渲染。
+   - 桌面端由 `apps/desktop-tauri` 承载 `apps/web-desktop`，图标统一使用 `@phosphor-icons/react`。
    - 光学尺寸严格分级：`12px`（微标）、`14px`（紧凑按钮/顶栏）、`16–18px`（标准按钮/卡片标题）、`19px`（悬浮 Dock / 移动底部导航）。
 2. **统一字体栈**：
    - Latin / UI：`Segoe UI Variable` / `SF Pro` / `Inter`（优先加载系统变量无衬线字体，而非粗糙老字体）。
@@ -42,7 +42,7 @@
 
 ## 3. 核心架构与交互规范
 
-- **全端去原生丑边框**：Windows / macOS 统一无边框定制顶栏（36px），自绘矢量窗口控制与 8 向边缘缩放。
+- **桌面窗口**：macOS 左上角使用系统原生窗口按钮，Windows 右上角使用自绘窗口按钮。36px 工具栏支持拖动，不展示品牌名和图标。
 - **A+E 融合空间布局**：桌面端主界面采用「左侧悬浮毛玻璃药丸 Dock + 非对称 Bento 空间矩阵」；远控模式支持 **UU 风格 36px 融合多屏标签顶栏**（通过 `top_inset_px` 零遮挡远端菜单）与 **E 风格悬浮灵动玻璃顶岛** 在「控制中心」内一键切换。
 - **右下角实时数据传输面板**：半透明等宽 8 行遥测卡，强制鼠标穿透（`interactable(false)` / `pointer-events: none`），可在控制中心与设置中随时开关。
 - **角色配置严格分层与覆写优先级**：始终清晰区分 **控制端设置（Viewer）**、**被控端与服务（Host）**、**应用常规（App）** 与 **诊断与审计（Diagnostics）**。首次连接某台被控端时优先沿用被控端默认配置；控制过程中对可覆写项（防窥开关、画质、帧率、音画、剪贴板、只读）的调整仅保存在控制端该设备的专属覆盖记录（`PerHostViewerOverrides`）中，二次及后续连接由该覆盖项优先生效，绝不篡改被控端原始配置。

@@ -1166,13 +1166,18 @@ impl DeskAppConfig {
         cfg
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<(), CoreError> {
+    /// Persist application state without rewriting the device-bound relay vault.
+    pub fn save_settings_only(&self, path: &Path) -> Result<(), CoreError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| CoreError::Tunnel(format!("serialize config failed: {e}")))?;
-        atomic_write_config_with_backup(path, body.as_bytes())?;
+        atomic_write_config_with_backup(path, body.as_bytes())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), CoreError> {
+        self.save_settings_only(path)?;
 
         // Persist relay credentials ONLY in the separate hardware/device-key-bound sealed vault
         // when this installation already has a `device.key`. `app-config.json` never contains

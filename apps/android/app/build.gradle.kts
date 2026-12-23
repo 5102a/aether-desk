@@ -22,8 +22,8 @@ android {
         applicationId = "com.aetherdesk"
         minSdk = 26
         targetSdk = 35
-        versionCode = 85
-        versionName = "0.8.5"
+        versionCode = 90
+        versionName = "0.9.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

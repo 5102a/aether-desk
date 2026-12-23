@@ -69,7 +69,7 @@
       "category": "user_path",
       "title": "远控模式顶栏、防窥与剪贴板路径",
       "requirement": "远控模式保留无边框 36px 顶栏、角色分层覆盖与安全浮窗，本地物理鼠标仍可操作紧急控制。",
-      "verification_commands": ["cargo test --locked -p aether-desk remote", "cargo test --locked -p aether-core permissions"],
+      "verification_commands": ["pnpm --filter @aetherdesk/web-desktop test", "cargo test --locked -p aether-core permissions"],
       "required_artifacts": ["target/release-evidence/remote-control.log"],
       "thresholds": {"p0_regressions": 0, "evidence_complete": 1}
     },

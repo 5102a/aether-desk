@@ -19,18 +19,12 @@ import {
   ToggleButton,
   ToggleButtonGroup,
 } from "@heroui/react";
-import {
-  Check,
-  Copy,
-  Plus,
-  Power,
-  QrCode,
-  ShieldCheck,
-  SlidersHorizontal,
-} from "@phosphor-icons/react";
+import { Copy, Plus, Power, QrCode, ShieldCheck, SlidersHorizontal } from "@phosphor-icons/react";
 import QRCode from "qrcode";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { DEMO_LOCAL_ENDPOINT_ID } from "../bridge/desktop-bridge";
+import { DEMO_LOCAL_ENDPOINT_ID, isTauriRuntime } from "../bridge/desktop-bridge";
+import { queuePairing } from "../bridge/pairing";
+import { notify } from "../components/Notifications";
 import { BrandLogo } from "./BrandLogo";
 
 /**
@@ -130,15 +124,14 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
   const relayUrl = useAetherStore((s) => s.config.relay_url);
   const setRelayUrl = useAetherStore((s) => s.setRelayUrl);
   const hostStatus = useAetherStore((s) => s.hostStatus);
-  const endpointId = useAetherStore((s) => s.agentHub.local_endpoint_id) || DEMO_LOCAL_ENDPOINT_ID;
+  const endpointId =
+    useAetherStore((s) => s.agentHub.local_endpoint_id) ||
+    (isTauriRuntime() ? "" : DEMO_LOCAL_ENDPOINT_ID);
   const upsertSavedHost = useAetherStore((s) => s.upsertSavedHost);
   const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
 
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [pairInput, setPairInput] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [errorMsg, setErrorMsg] = useState("");
-
   const directAddr = hostStatus.state === "listening" ? (hostStatus.direct_addrs[0] ?? "") : "";
 
   const hasValidEndpointId = /^[0-9a-fA-F]{64}$/.test(endpointId);
@@ -166,10 +159,9 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(shareUri);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      notify("已复制共享链接", "success");
     } catch {
-      setCopied(true);
+      notify("复制失败，请手动复制共享链接", "error");
     }
   };
 
@@ -178,25 +170,42 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
     if (!trimmed) return;
     try {
       const parsed = parsePairUri(trimmed);
-      if (parsed.relay_url && !relayUrl) {
+      if (parsed.endpoint_id.toLowerCase() === endpointId.toLowerCase()) {
+        notify("不能添加本机", "error");
+        return;
+      }
+      const cfg = useAetherStore.getState().config;
+      const existing = cfg.saved_hosts.find(
+        (h) => h.id.toLowerCase() === parsed.endpoint_id.toLowerCase(),
+      );
+      if (parsed.relay_url && !relayUrl && !cfg.backup_relay_urls.length) {
+        const url = new URL(parsed.relay_url);
+        if (!["https:", "http:"].includes(url.protocol) || url.username || url.password)
+          throw new Error("中继地址无效");
         setRelayUrl(parsed.relay_url);
       }
-      upsertSavedHost({
-        id: parsed.endpoint_id,
-        label: parsed.label || `Peer ${parsed.endpoint_id.slice(0, 6)}`,
-        direct_addr: parsed.direct_addr ?? "",
-        mac_address: parsed.mac_address ?? "",
-        last_os: "Desktop",
-        viewer_overrides: {},
-        agent_discovery_enabled: true,
-      });
-      setSelectedHostId(parsed.endpoint_id);
+      const id = existing?.id ?? parsed.endpoint_id.toLowerCase();
+      queuePairing(id);
+      upsertSavedHost(
+        existing
+          ? { ...existing, direct_addr: parsed.direct_addr || existing.direct_addr }
+          : {
+              id,
+              label: parsed.label || `Peer ${parsed.endpoint_id.slice(0, 6)}`,
+              direct_addr: parsed.direct_addr ?? "",
+              mac_address: parsed.mac_address ?? "",
+              last_os: "Desktop",
+              viewer_overrides: {},
+              agent_discovery_enabled: false,
+            },
+      );
+      setSelectedHostId(id);
       setPairInput("");
-      setErrorMsg("");
+
       onClose();
       blurRestoredPointerFocus();
     } catch {
-      setErrorMsg("请输入有效的 aether://connect?... 共享配对链接");
+      notify("请输入有效的 aether://connect?... 共享配对链接", "error");
     }
   };
 
@@ -212,9 +221,9 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
       }
       footer={
         <>
-          <Button size="sm" variant="secondary" onPress={handleCopy}>
-            {copied ? <Check size={14} weight="regular" /> : <Copy size={14} weight="regular" />}
-            {copied ? "已复制共享链接" : "复制本机配对链接"}
+          <Button size="sm" variant="secondary" isDisabled={!shareUri} onPress={handleCopy}>
+            <Copy size={14} weight="regular" />
+            复制本机配对链接
           </Button>
           <Button
             size="sm"
@@ -240,13 +249,13 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
         <div className="flex min-w-0 flex-1 flex-col gap-[6px]">
           <div className="text-ad-fg text-[13.5px] font-semibold">本机零信任共享二维码</div>
           <p className="text-ad-muted m-0 text-[12px]">
-            使用手机端扫码或在其他桌面端粘贴下方链接即可建立 Ed25519 公钥白名单信任。
+            开启本机被控服务后，对方在新版桌面端添加链接即可申请。请在工作台核对设备 ID 后授权。
           </p>
           <Card
             variant="secondary"
             className="tabular-telemetry text-ad-fg-2 rounded-[9px] p-[8px] text-[10.5px] break-all"
           >
-            {shareUri}
+            {shareUri || "正在读取本机身份…"}
           </Card>
         </div>
       </div>
@@ -255,7 +264,7 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
 
       <div className="flex flex-col gap-[8px]">
         <label htmlFor="pair-uri-input" className="text-ad-fg text-[12.5px] font-medium">
-          粘贴对方共享链接添加设备
+          粘贴对方共享链接，添加后自动申请远控授权
         </label>
         <div className="flex items-center gap-[8px]">
           <Input
@@ -270,7 +279,6 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
             添加
           </Button>
         </div>
-        {errorMsg ? <span className="text-ad-danger text-[11.5px]">{errorMsg}</span> : null}
       </div>
     </AetherModal>
   );
@@ -334,7 +342,7 @@ export function ControlCenterModal({
   const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
   const busy = useRef(false);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState("");
+
   const supported = !activeViewer || !!bridge?.updateSessionOverrides;
   const disabled = pending || !supported;
 
@@ -352,11 +360,11 @@ export function ControlCenterModal({
     if (busy.current || !supported) return;
     busy.current = true;
     setPending(true);
-    setError("");
+
     try {
       await applyControlCenterOverride(hostId, patch, bridge);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      notify(err instanceof Error ? err.message : String(err), "error");
     } finally {
       busy.current = false;
       setPending(false);
@@ -405,11 +413,6 @@ export function ControlCenterModal({
         </>
       }
     >
-      {error && (
-        <p role="alert" className="text-danger text-[12px]">
-          {error}
-        </p>
-      )}
       {!supported && <p className="text-ad-muted text-[12px]">当前会话不支持实时调整</p>}
       <div className="flex items-center justify-between gap-[8px]">
         <span className="text-ad-muted text-[12px]">仅在本机保存此设备的偏好</span>

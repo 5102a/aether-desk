@@ -244,7 +244,8 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
       async loadConfig() {
         const raw = await invoke<unknown>("load_app_config");
         const parsed = DeskAppConfigSchema.safeParse(raw);
-        return parsed.success ? parsed.data : createDemoConfig();
+        if (!parsed.success) throw new Error("无法读取本机配置");
+        return parsed.data;
       },
       async saveConfig(config) {
         await invoke("save_app_config", { config });

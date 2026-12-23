@@ -80,7 +80,7 @@ EOF
 fi
 
 echo "==> Building release binaries (AetherDesk, aether-host, aether-viewer)..."
-cargo build --release -p aether-desk -p aether-host -p aether-viewer
+python3 scripts/build_desktop.py --release
 
 APP_DIR="/Applications/AetherDesk.app"
 if [ ! -d "${APP_DIR}/Contents/MacOS" ]; then

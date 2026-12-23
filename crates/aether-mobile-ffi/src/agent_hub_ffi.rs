@@ -1916,13 +1916,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
 
         let host_core =
-            AetherMobileCore::new(host_dir.to_string_lossy().into(), "Pico-Test".into())
+            AetherMobileCore::new_loopback(host_dir.to_string_lossy().into(), "Pico-Test".into())
                 .expect("host core");
         let client_core =
-            AetherMobileCore::new(client_dir.to_string_lossy().into(), "PC-Test".into())
+            AetherMobileCore::new_loopback(client_dir.to_string_lossy().into(), "PC-Test".into())
                 .expect("client core");
         let unauth_core =
-            AetherMobileCore::new(unauth_dir.to_string_lossy().into(), "Stranger".into())
+            AetherMobileCore::new_loopback(unauth_dir.to_string_lossy().into(), "Stranger".into())
                 .expect("unauth core");
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -2302,15 +2302,21 @@ mod tests {
             now_unix_ms()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        let host_core =
-            AetherMobileCore::new(base.join("host").to_string_lossy().into(), "Pico-V2".into())
-                .expect("host core");
-        let owner_core =
-            AetherMobileCore::new(base.join("owner").to_string_lossy().into(), "Owner".into())
-                .expect("owner core");
-        let other_core =
-            AetherMobileCore::new(base.join("other").to_string_lossy().into(), "Other".into())
-                .expect("other core");
+        let host_core = AetherMobileCore::new_loopback(
+            base.join("host").to_string_lossy().into(),
+            "Pico-V2".into(),
+        )
+        .expect("host core");
+        let owner_core = AetherMobileCore::new_loopback(
+            base.join("owner").to_string_lossy().into(),
+            "Owner".into(),
+        )
+        .expect("owner core");
+        let other_core = AetherMobileCore::new_loopback(
+            base.join("other").to_string_lossy().into(),
+            "Other".into(),
+        )
+        .expect("other core");
 
         let V2TestHarness {
             cb,
@@ -2633,12 +2639,12 @@ mod tests {
         let bad_audit_dir = base.join("audit-is-a-directory");
         std::fs::create_dir_all(&bad_audit_dir).expect("create blocking audit dir");
 
-        let host_core = AetherMobileCore::new(
+        let host_core = AetherMobileCore::new_loopback(
             base.join("host").to_string_lossy().into(),
             "Pico-Fail".into(),
         )
         .expect("host core");
-        let client_core = AetherMobileCore::new(
+        let client_core = AetherMobileCore::new_loopback(
             base.join("client").to_string_lossy().into(),
             "Client".into(),
         )

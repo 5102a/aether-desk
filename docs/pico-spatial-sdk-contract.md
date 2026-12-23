@@ -17,8 +17,8 @@
 
 ## 2. SDK 制品与兼容性基线
 
-- **当前版本基线**：`0.8.5`（与根 `package.json`、`Cargo.toml` `[workspace.package]`、`apps/android/aether-client-sdk/build.gradle.kts` 及 `sdk/python`、`sdk/linux`、`sdk/js` 一致；已修复历史文档 `0.5.1` 漂移。历史已发布标签 `sdk-v0.8.4` / `v0.8.4` 与 `sdk/android/maven/.../0.8.4/` 保持原样不覆盖，**不得把旧 `0.8.4` AAR 冒充 `0.8.5` HITL T+2 AAR**）。
-- **Maven 坐标**：`com.aetherdesk:aether-client-sdk:0.8.5`
+- **当前版本基线**：`0.9.0`（与根 `package.json`、`Cargo.toml` `[workspace.package]`、`apps/android/aether-client-sdk/build.gradle.kts` 及 `sdk/python`、`sdk/linux`、`sdk/js` 一致；已修复历史文档 `0.5.1` 漂移。历史已发布标签 `sdk-v0.8.4` / `v0.8.4` 与 `sdk/android/maven/.../0.8.4/` 保持原样不覆盖，**不得把旧 `0.8.4` AAR 冒充 `0.9.0` HITL T+2 AAR**）。
+- **Maven 坐标**：`com.aetherdesk:aether-client-sdk:0.9.0`
 - **发布流程**：
   - 本地开发联调：通过 `.\scripts\android-build-sdk.ps1` 构建 Release AAR 并可选执行 `:aether-client-sdk:publishToMavenLocal`（当前未发布至 Maven Central / 公开私有仓库，详见 [CONTRACT_GATES.md](CONTRACT_GATES.md) 分发限制说明）。
   - 官方 SDK 发布：推送 `sdk-v<MAJOR.MINOR.PATCH>`（如 `sdk-v0.8.5`）触发 `.github/workflows/sdk-release.yml`，校验 `Cargo.toml`、`apps/android/aether-client-sdk/build.gradle.kts`、`sdk/python/aether-client/pyproject.toml`、`sdk/linux/aether-client.pc.in` 与 `sdk/js/aether-agent-sdk/package.json` 版本一致后，产出 `AetherClientSDK-<tag>-android-arm64.aar`、SHA-256 校验清单与构建溯源（attestation）。
@@ -47,7 +47,7 @@
 
 ```kotlin
 dependencies {
-    implementation("com.aetherdesk:aether-client-sdk:0.8.5")
+    implementation("com.aetherdesk:aether-client-sdk:0.9.0")
 }
 ```
 

@@ -1,7 +1,5 @@
 import { useAetherStore } from "@aetherdesk/core";
 import { shouldShowPcDeviceInspector } from "@aetherdesk/ui-shared";
-import { Button, Card, Chip } from "@heroui/react";
-import { DownloadSimple, X } from "@phosphor-icons/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -9,9 +7,11 @@ import {
   createInitialDemoApprovals,
   isTauriRuntime,
 } from "./bridge/desktop-bridge";
+import { afterSave } from "./bridge/pairing";
 import { CommandPalette } from "./components/CommandPalette";
 import { DeviceInspector } from "./components/DeviceInspector";
 import { ControlCenterModal, PairDeviceModal, SafetyOrbModal } from "./components/Modals";
+import { dismiss, Notifications, notify } from "./components/Notifications";
 import { SidebarNav } from "./components/SidebarNav";
 import { TitleBar } from "./components/TitleBar";
 import { AgentHubView } from "./views/AgentHubView";
@@ -23,13 +23,7 @@ import { WorkbenchView } from "./views/WorkbenchView";
 const queryClient = new QueryClient();
 
 function AetherShell() {
-  const [viewerNotice, setViewerNotice] = useState("");
   const [privacyActive, setPrivacyActive] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (!viewerNotice) return;
-    const timer = window.setTimeout(() => setViewerNotice(""), 7000);
-    return () => window.clearTimeout(timer);
-  }, [viewerNotice]);
   const bridge = useMemo(() => createDesktopRuntimeBridge(), []);
   const config = useAetherStore((s) => s.config);
   const activeTab = useAetherStore((s) => s.activeTab);
@@ -42,25 +36,33 @@ function AetherShell() {
   const pcInspectorOpen = useAetherStore((s) => s.pcInspectorOpen);
   const hydrateConfig = useAetherStore((s) => s.hydrateConfig);
   const setHostStatus = useAetherStore((s) => s.setHostStatus);
+  const hostStatus = useAetherStore((s) => s.hostStatus);
+  useEffect(() => {
+    if (hostStatus.state === "error") notify(hostStatus.message, "error");
+  }, [hostStatus]);
   const upsertHostProbe = useAetherStore((s) => s.upsertHostProbe);
   const setAgentHubSnapshot = useAetherStore((s) => s.setAgentHubSnapshot);
   const appendTaskStreamDelta = useAetherStore((s) => s.appendTaskStreamDelta);
   const enqueueToolApproval = useAetherStore((s) => s.enqueueToolApproval);
   const disconnectViewerSession = useAetherStore((s) => s.disconnectViewerSession);
-  const setSettingsRoleTab = useAetherStore((s) => s.setSettingsRoleTab);
-  const updateInfo = useAetherStore((s) => s.updateInfo);
+  const viewerError = useAetherStore((s) => s.viewerError);
   const updateProgress = useAetherStore((s) => s.updateProgress);
-  const updateBusy = useAetherStore((s) => s.updateBusy);
-  const updateDismissedTag = useAetherStore((s) => s.updateDismissedTag);
+  useEffect(() => {
+    if (viewerError) {
+      notify(viewerError, "error");
+      setViewerError(null);
+    }
+  }, [viewerError, setViewerError]);
+  useEffect(() => {
+    if (updateProgress?.stage === "error" || updateProgress?.stage === "up_to_date")
+      notify(updateProgress.message, updateProgress.stage === "error" ? "error" : "success");
+  }, [updateProgress]);
   const setUpdateInfo = useAetherStore((s) => s.setUpdateInfo);
   const setUpdateProgress = useAetherStore((s) => s.setUpdateProgress);
-  const setUpdateBusy = useAetherStore((s) => s.setUpdateBusy);
-  const dismissUpdateTag = useAetherStore((s) => s.dismissUpdateTag);
-
+  const saveNotice = useRef<number | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const saveQueue = useRef(Promise.resolve());
   const previousHosts = useRef(config.saved_hosts);
-  const [saveFailed, setSaveFailed] = useState(false);
   const [retrySave, setRetrySave] = useState(0);
   const [commandOpen, setCommandOpen] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
@@ -77,20 +79,20 @@ function AetherShell() {
       },
       onViewerPrivacy: (status) => {
         setPrivacyActive(status.active);
-        setViewerNotice(
+        notify(
           status.error ||
             (status.active
               ? status.blocking_local_input
                 ? "防窥已开启，本机键鼠已锁定"
                 : "防窥已开启"
               : "防窥已关闭"),
+          status.error ? "error" : "info",
         );
       },
-      onViewerNotice: ({ message }) => setViewerNotice(message),
+      onViewerNotice: ({ message }) => notify(message),
       onViewerDisplays: (displays) => updateActiveViewerDisplays(displays),
       onViewerTelemetry: (telemetry) => setLiveTelemetry(telemetry),
       onViewerDisconnected: (reason) => {
-        setViewerNotice("");
         setPrivacyActive(null);
         disconnectViewerSession();
         setControlCenterOpen(false);
@@ -118,11 +120,24 @@ function AetherShell() {
     const timer = setTimeout(() => {
       void bridge
         .checkForUpdate?.()
-        .then((res) => setUpdateInfo(res))
+        .then((res) => {
+          setUpdateInfo(res);
+          if (
+            res.update_available &&
+            res.latest_tag !== useAetherStore.getState().updateDismissedTag
+          )
+            notify(`发现新版本 ${res.latest_tag}`, "info", {
+              label: "查看更新",
+              run: () => {
+                setActiveTab("settings");
+                useAetherStore.getState().setSettingsRoleTab("app");
+              },
+            });
+        })
         .catch(() => undefined);
     }, 2500);
     return () => clearTimeout(timer);
-  }, [bridge, setUpdateInfo]);
+  }, [bridge, setUpdateInfo, setActiveTab]);
 
   useEffect(() => {
     void (async () => {
@@ -150,7 +165,7 @@ function AetherShell() {
             void bridge
               .startHost()
               .then((started) => setHostStatus(started))
-              .catch((err) => console.warn("[AetherDesk] auto-start host failed:", err));
+              .catch(() => notify("被控服务自动启动失败", "error"));
           }
           void bridge.probeHosts?.();
           void bridge
@@ -166,8 +181,8 @@ function AetherShell() {
             enqueueToolApproval(req);
           }
         }
-      } catch (err) {
-        console.error("[AetherDesk] bootstrap failed:", err);
+      } catch {
+        notify("启动失败，请检查本机配置和服务状态", "error");
       }
     })();
   }, [bridge, hydrateConfig, setAgentHubSnapshot, setHostStatus, enqueueToolApproval]);
@@ -181,10 +196,14 @@ function AetherShell() {
       saveQueue.current = saveQueue.current.then(async () => {
         try {
           await bridge.saveConfig(config);
-          setSaveFailed(false);
-        } catch (err) {
-          console.warn("[AetherDesk] saveConfig failed:", err);
-          setSaveFailed(true);
+          afterSave(config.saved_hosts, true);
+          if (saveNotice.current !== null) dismiss(saveNotice.current);
+        } catch {
+          afterSave(config.saved_hosts, false);
+          saveNotice.current = notify("配置保存失败，重启后可能丢失更改。", "error", {
+            label: "重新保存",
+            run: () => setRetrySave((n) => n + 1),
+          });
         }
       });
     };
@@ -210,40 +229,12 @@ function AetherShell() {
     await bridge.hostDisconnectActivePeer?.();
   };
 
-  const handleQuickInstallUpdate = async () => {
-    if (!updateInfo?.update_available || !bridge.installUpdate || updateBusy) return;
-    setActiveTab("settings");
-    setSettingsRoleTab("app");
-    setUpdateBusy(true);
-    try {
-      const outcome = await bridge.installUpdate(updateInfo, (p) => setUpdateProgress(p));
-      setUpdateProgress({
-        stage: outcome.status === "restarting" ? "restarting" : "installing",
-        downloaded_bytes: 0,
-        total_bytes: null,
-        percent: 100,
-        message: outcome.message,
-      });
-    } catch (err) {
-      setUpdateProgress({
-        stage: "error",
-        downloaded_bytes: 0,
-        total_bytes: null,
-        percent: null,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setUpdateBusy(false);
-    }
-  };
-
   // Full-Window App-Wide Immersive Remote Mode (hides TitleBar, Sidebar, Workbench, Inspector!)
   if (activeViewer) {
     return (
       <>
         <ImmersiveRemoteView
           privacyActive={privacyActive}
-          viewerNotice={viewerNotice}
           inputBlocked={controlCenterOpen || safetyOrbOpen}
           bridge={bridge}
           onOpenControlCenter={() => setControlCenterOpen(true)}
@@ -283,51 +274,6 @@ function AetherShell() {
         <SidebarNav bridge={bridge} onOpenSafetyOrb={() => setSafetyOrbOpen(true)} />
 
         <main className="aether-scroll min-w-0 flex-1 overflow-y-auto px-[20px] py-[18px]">
-          {saveFailed ? (
-            <div
-              role="alert"
-              className="text-ad-danger mb-[12px] flex flex-wrap items-center gap-[8px]"
-            >
-              配置保存失败，重启后可能丢失更改。
-              <Button size="sm" variant="secondary" onPress={() => setRetrySave((n) => n + 1)}>
-                重新保存
-              </Button>
-            </div>
-          ) : null}
-          {updateInfo?.update_available && updateDismissedTag !== updateInfo.latest_tag ? (
-            <Card className="border-ad-accent/35 bg-ad-accent-soft/45 mb-[14px] flex flex-row items-center justify-between gap-[12px] rounded-[14px] border px-[14px] py-[10px]">
-              <div className="flex min-w-0 flex-1 items-center gap-[10px]">
-                <Chip size="sm" variant="soft" color="accent">
-                  <Chip.Label>发现新版本 {updateInfo.latest_tag}</Chip.Label>
-                </Chip>
-                <span className="text-ad-fg truncate text-[12.5px]">
-                  {updateProgress?.stage === "downloading" || updateProgress?.stage === "verifying"
-                    ? updateProgress.message
-                    : `当前 v${updateInfo.current_version}，支持 SHA-256 校验后应用内一键原地升级`}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-[6px]">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  isDisabled={updateBusy}
-                  onPress={() => void handleQuickInstallUpdate()}
-                >
-                  <DownloadSimple size={14} weight="regular" />
-                  {updateBusy ? "正在升级…" : "立即应用内升级"}
-                </Button>
-                <Button
-                  isIconOnly
-                  size="sm"
-                  variant="ghost"
-                  aria-label="稍后提醒更新"
-                  onPress={() => dismissUpdateTag(updateInfo.latest_tag)}
-                >
-                  <X size={14} weight="regular" />
-                </Button>
-              </div>
-            </Card>
-          ) : null}
           {normalizedRoute === "workbench" ? (
             <WorkbenchView bridge={bridge} onOpenPairModal={() => setPairModalOpen(true)} />
           ) : null}
@@ -376,6 +322,7 @@ export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <AetherShell />
+      <Notifications />
     </QueryClientProvider>
   );
 }

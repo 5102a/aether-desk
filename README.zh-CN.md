@@ -28,6 +28,10 @@ AetherDesk 用于远程操作桌面、打开终端和传输文件。底层 Rust 
 
 ## 首次连接
 
+使用支持工作台授权的两台桌面设备时，在被控端开启「本机被控」，通过「添加设备」复制本机配对链接。控制端粘贴链接并点「添加」，已保存的设备可以直接点「申请授权」。链接本身不授予访问权限。
+
+被控端工作台会显示申请卡片。通过另一个可信渠道核对申请方的完整设备 ID，再点「允许」或「拒绝」。申请在断线或十分钟后失效。允许后只授予屏幕查看和键鼠控制，后续可在「本机被控授权列表」中撤销。通信中断时请核实授权列表再重试。旧版、移动端与无界面服务没有此卡片流程。
+
 1. 在两台设备上打开 AetherDesk。**被控端**是你要访问的电脑，**控制端**用于操作它。通过独立可信渠道核对控制端的 Ed25519 端点 ID，再把它加入被控端的允许列表。空列表拒绝所有连接。
 2. 在控制端添加被控设备，核对 ID 后发起连接。按需开放输入、音频、剪贴板、文件、终端和转发权限，这些功能可能让对端访问本机数据或服务。
 3. 如果终端能用却看不到画面，请先检查屏幕录制权限和网络路径。桌面媒体默认不走中继（`allow_relay_media = false`）。终端已经连通时，采集仍可能在等待直连。
@@ -44,8 +48,10 @@ cargo run --locked -p aether-viewer -- --help
 
 预期协议兼容测试通过，控制端打印用法后退出。两条命令均不会启动远程会话。用以下命令构建桌面应用和两个命令行工具。
 
+桌面端仅使用 Tauri。请先安装 Node.js 22 和项目指定的 pnpm。Linux 还需要 CI 列出的 WebKitGTK 等开发包。构建会将网页资源嵌入程序，直接运行 `target/debug/AetherDesk`（Windows 加 `.exe`）。发布构建加 `--release`。
+
 ```sh
-cargo build --locked -p aether-desk -p aether-host -p aether-viewer
+python3 scripts/build_desktop.py
 ```
 
 运行 `python scripts/verify.py` 完成工作区检查。定位失败时也可以分步执行。
@@ -69,7 +75,7 @@ python scripts/verify.py --static-only
 
 ## 仓库结构
 
-[crates](crates/) 包含协议、传输、媒体、平台适配、渲染、会话核心与 UniFFI 桥接层。[apps](apps/) 包含 egui/wgpu 桌面应用、被控端与控制端命令行工具、Kotlin/Compose Android 应用和 SwiftUI iOS 应用。另见[图标](assets/icon/)、[打包脚本](packaging/)、[架构规格书](docs/SPEC.md)和[安装恢复指南](docs/installation.md)。
+[crates](crates/) 包含协议、传输、媒体、平台适配、渲染、会话核心与 UniFFI 桥接层。[apps](apps/) 包含 Tauri + HeroUI 桌面应用、被控端与控制端命令行工具、Kotlin/Compose Android 应用和 SwiftUI iOS 应用。另见[图标](assets/icon/)、[打包脚本](packaging/)、[架构规格书](docs/SPEC.md)和[安装恢复指南](docs/installation.md)。
 
 ## 开发部署与许可
 

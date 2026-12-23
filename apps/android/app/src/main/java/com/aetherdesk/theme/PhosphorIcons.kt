@@ -15,7 +15,7 @@ val PhosphorFontFamily = FontFamily(Font(R.font.phosphor))
 
 /**
  * Official Phosphor Icons Regular v2.1.1 codepoints shared identically with
- * Desktop (`apps/aether-desk/src/icons.rs`) and iOS (`PhosphorIcons.swift`).
+ * Desktop (`@phosphor-icons/react`) and iOS (`PhosphorIcons.swift`).
  */
 enum class PhIcon(val glyph: String) {
     GRID("\uE464"),

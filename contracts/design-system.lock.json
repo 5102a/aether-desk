@@ -39,8 +39,8 @@
       "bytes": 6665
     },
     "design/DESIGN.md": {
-      "sha256": "bd4ee89bc144fede20426105f5611c0927a0ed210cefe337146e4f8e87b7867c",
-      "bytes": 15643
+      "sha256": "b94fea84809d7e4aa43acf027591edbe51bca5fd7e4018ecfac8de5348664dcb",
+      "bytes": 15579
     },
     "design/opendesign/aetherdesk-fusion-spatial-bento/design-tokens.json": {
       "sha256": "e064ac5fd228626eaa00893b815eaf2f2666779b67f9a30517b9753d88f0027e",
@@ -51,15 +51,15 @@
       "bytes": 6665
     },
     "design/opendesign/aetherdesk-fusion-spatial-bento/DESIGN.md": {
-      "sha256": "bd4ee89bc144fede20426105f5611c0927a0ed210cefe337146e4f8e87b7867c",
-      "bytes": 15643
+      "sha256": "b94fea84809d7e4aa43acf027591edbe51bca5fd7e4018ecfac8de5348664dcb",
+      "bytes": 15579
     },
     "design/opendesign/aetherdesk-fusion-spatial-bento/manifest.json": {
       "sha256": "9601a518ab657ea353351237edce5d1d1760039c282ebefb57a7a7080ba2e7ea",
       "bytes": 1137
     },
     "packages/tokens/package.json": {
-      "sha256": "d94ab052fba453b5958f05429e9cd409651d99984bc696432fe2a61bf85d4455",
+      "sha256": "d304ca36daa26de71db0a17a3d3d7c136ee5918c27bf20e63f7789467159f18a",
       "bytes": 448
     },
     "packages/tokens/src/index.ts": {
@@ -71,7 +71,7 @@
       "bytes": 8976
     },
     "packages/ui-shared/package.json": {
-      "sha256": "60dab2e910e6acb2f65a6050f545fe172bc44f879fb1f024ffcfb3e2373c4bd9",
+      "sha256": "77c2ac6b3064f4d6fc737fdc6a2ebaadb15dd3623d3c1a8759017bfdca004051",
       "bytes": 589
     },
     "packages/ui-shared/src/index.ts": {

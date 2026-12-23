@@ -1,3 +1,5 @@
+pub mod pairing;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
@@ -460,6 +462,7 @@ impl AsyncRead for RecvStream {
 /// Live Iroh QUIC endpoint configured for AetherDesk Route A2 dual-track transport.
 #[derive(Clone)]
 pub struct AetherEndpoint {
+    pairing: Arc<std::sync::OnceLock<pairing::Inbox>>,
     endpoint: Endpoint,
     secret_key: SecretKey,
     config: TransportConfig,
@@ -668,6 +671,7 @@ impl AetherEndpoint {
         };
 
         Ok(Self {
+            pairing: Arc::default(),
             endpoint,
             secret_key,
             config,
@@ -817,14 +821,29 @@ impl AetherEndpoint {
     /// Accept the next incoming connection and enforce the Host Ed25519 allowlist.
     /// Returns `Err(TransportError::UnauthorizedPeer)` immediately if the connecting peer is rejected.
     pub async fn accept_once(&self) -> Result<AetherConnection, TransportError> {
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .ok_or(TransportError::EndpointClosed)?;
-        let conn = incoming
-            .await
-            .map_err(|e| TransportError::Connection(format!("incoming handshake failed: {e}")))?;
+        let conn = loop {
+            let incoming = self
+                .endpoint
+                .accept()
+                .await
+                .ok_or(TransportError::EndpointClosed)?;
+            let conn = incoming.await.map_err(|e| {
+                TransportError::Connection(format!("incoming handshake failed: {e}"))
+            })?;
+            if conn.alpn() != pairing::ALPN {
+                break conn;
+            }
+            if let Some(inbox) = self.pairing_inbox() {
+                let peer = conn.remote_id().to_string();
+                let known = self
+                    .allowed_peer_ids
+                    .read()
+                    .is_ok_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(&peer)));
+                inbox.receive(conn, known);
+            } else {
+                conn.close(0u32.into(), b"disabled");
+            }
+        };
         let peer_id = conn.remote_id();
 
         let live_cfg = {
