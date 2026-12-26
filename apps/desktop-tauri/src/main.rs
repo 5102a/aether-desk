@@ -58,6 +58,7 @@ struct ViewerSlot<H, W> {
     generation: u64,
     handle: Option<H>,
     waiter: Option<W>,
+    probe: Option<oneshot::Sender<()>>,
 }
 
 impl<H, W> ViewerSlot<H, W> {
@@ -66,6 +67,7 @@ impl<H, W> ViewerSlot<H, W> {
             generation: 0,
             handle: None,
             waiter: None,
+            probe: None,
         }
     }
 
@@ -77,6 +79,7 @@ impl<H, W> ViewerSlot<H, W> {
         if self.handle.is_some() {
             return Err("已有远控会话或正在连接，请先断开".to_string());
         }
+        self.probe = None;
         self.generation = self.generation.wrapping_add(1);
         self.handle = Some(launch(self.generation)?);
         self.waiter = Some(waiter);
@@ -625,6 +628,9 @@ async fn start_host_command(
         .host_generation
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_add(1);
+    if let Ok(mut viewer) = state.viewer.lock() {
+        viewer.probe = None;
+    }
     let handle = start_host_service(
         &rt,
         state.secret_key.clone(),
@@ -701,7 +707,19 @@ async fn probe_saved_hosts_command(
         .ok()
         .and_then(|g| g.as_ref().and_then(|h| h.shared_endpoint()));
     let rt = tokio::runtime::Handle::current();
-    spawn_saved_hosts_online_probe(
+    let mut viewer = state.viewer.lock().map_err(|_| "远控会话不可用")?;
+    let shared_ep = shared_ep.or_else(|| {
+        viewer
+            .handle
+            .as_ref()
+            .and_then(ViewerSessionHandle::shared_endpoint)
+    });
+    if shared_ep.is_none() && (viewer.handle.is_some() || state.outgoing_pairing.busy()) {
+        // Binding a second endpoint here would evict a foreground dial.
+        return Ok(());
+    }
+    viewer.probe = None;
+    viewer.probe = spawn_saved_hosts_online_probe(
         &rt,
         state.secret_key.clone(),
         shared_ep,
@@ -1529,6 +1547,23 @@ fn main() {
 #[cfg(test)]
 mod viewer_generation_tests {
     use super::ViewerSlot;
+
+    #[test]
+    fn foreground_dial_cancels_the_background_probe_before_launch() {
+        let mut viewer = ViewerSlot::new();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        viewer.probe = Some(tx);
+        viewer
+            .start(1, |_| {
+                assert_eq!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                );
+                Ok("viewer")
+            })
+            .unwrap();
+        assert!(viewer.probe.is_none());
+    }
 
     #[test]
     fn duplicate_connect_cannot_replace_pending_or_connected_viewer() {

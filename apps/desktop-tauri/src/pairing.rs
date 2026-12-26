@@ -185,6 +185,12 @@ pub(super) struct Outgoing {
 }
 
 impl Outgoing {
+    pub(super) fn busy(&self) -> bool {
+        self.active.lock().map_or(true, |slot| {
+            slot.as_ref().is_some_and(|(_, tx)| !tx.is_closed())
+        })
+    }
+
     fn begin(&self, id: &str) -> Result<tokio::sync::watch::Receiver<bool>, String> {
         let mut slot = self.active.lock().map_err(|_| "配对暂不可用")?;
         if slot.as_ref().is_some_and(|(_, tx)| !tx.is_closed()) {
@@ -249,6 +255,18 @@ pub(super) async fn request_pairing(
         .map_err(|_| "被控服务不可用")?
         .as_ref()
         .and_then(|h| h.shared_endpoint());
+    let shared = {
+        let mut viewer = state.viewer.lock().map_err(|_| "远控会话不可用")?;
+        viewer.probe = None;
+        match (shared, &viewer.handle) {
+            (None, Some(handle)) => Some(
+                handle
+                    .shared_endpoint()
+                    .ok_or("正在建立远控连接，请稍后再试")?,
+            ),
+            (endpoint, _) => endpoint,
+        }
+    };
     let owned = shared.is_none();
     let ep = match shared {
         Some(ep) => ep,
@@ -278,7 +296,9 @@ mod tests {
     #[test]
     fn outgoing_cancellation_is_scoped_and_resets_after_return() {
         let outgoing = Outgoing::default();
+        assert!(!outgoing.busy());
         let first = outgoing.begin("one").unwrap();
+        assert!(outgoing.busy());
         assert!(outgoing.begin("two").is_err());
         outgoing.cancel("two").unwrap();
         assert!(!*first.borrow());
@@ -286,6 +306,7 @@ mod tests {
         assert!(*first.borrow());
         assert!(outgoing.begin("one").is_err());
         drop(first);
+        assert!(!outgoing.busy());
         let next = outgoing.begin("two").unwrap();
         outgoing.cancel("one").unwrap();
         assert!(!*next.borrow());

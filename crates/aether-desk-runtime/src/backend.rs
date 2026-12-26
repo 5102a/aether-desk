@@ -213,6 +213,7 @@ impl ViewerRoutes {
 }
 
 pub struct ViewerSessionHandle {
+    endpoint: Arc<std::sync::OnceLock<AetherEndpoint>>,
     pub reliable_tx: SessionRoute<ReliableInputEvent>,
     pub pointer_tx: SessionRoute<PointerMoveDatagram>,
     ctrl_cmd_tx: SessionRoute<ControlMessage>,
@@ -223,6 +224,12 @@ pub struct ViewerSessionHandle {
 }
 
 impl ViewerSessionHandle {
+    /// Auxiliary outgoing requests must not replace the active relay
+    /// registration by binding another endpoint for the same device ID.
+    pub fn shared_endpoint(&self) -> Option<AetherEndpoint> {
+        self.endpoint.get().cloned()
+    }
+
     pub fn disconnect(&self) {
         let _ = self.stop_tx.send(true);
     }
@@ -867,11 +874,14 @@ pub fn start_viewer_session(
     let (stop_tx, stop_rx) = watch::channel(false);
 
     let viewer_cfg = cfg.build_viewer_config();
+    let endpoint = Arc::new(std::sync::OnceLock::new());
+    let registered = Arc::clone(&endpoint);
     let latest_frame_task = latest_frame.clone();
     let clip_flag_task = Arc::clone(&clipboard);
     let audio_flag_task = Arc::clone(&audio_enabled);
     rt.spawn(async move {
         let result = run_viewer_pipeline(
+            registered,
             secret_key,
             shared_endpoint,
             viewer_cfg,
@@ -896,6 +906,7 @@ pub fn start_viewer_session(
     });
 
     Ok(ViewerSessionHandle {
+        endpoint,
         reliable_tx: routes.reliable,
         pointer_tx: routes.pointer,
         ctrl_cmd_tx: routes.control,
@@ -984,6 +995,7 @@ async fn dial_peer_for_handover(
 // reason: desktop session orchestration passes distinct atomic/channel handles
 #[allow(clippy::too_many_arguments)]
 async fn run_viewer_pipeline(
+    registered: Arc<std::sync::OnceLock<AetherEndpoint>>,
     secret_key: SecretKey,
     shared_endpoint: Option<AetherEndpoint>,
     viewer_cfg: aether_core::config::ViewerConfig,
@@ -1000,6 +1012,7 @@ async fn run_viewer_pipeline(
         Some(ep) => ep,
         None => AetherEndpoint::bind(viewer_cfg.transport.clone(), Some(secret_key)).await?,
     };
+    let _ = registered.set(endpoint.clone());
     let lan_only = endpoint.configured_relay_urls().is_empty()
         && target_addr.relay_urls().next().is_none()
         && target_addr.ip_addrs().any(
@@ -1897,7 +1910,8 @@ async fn run_viewer_single_connection(
                                 frame_id = header.frame_id,
                                 bytes = payload.len(),
                                 is_keyframe = header.is_keyframe,
-                                "viewer received first MoQ relay video frame"
+                                path = ?conn.link_metrics(0.0).path_mode,
+                                "viewer received first reliable-stream video frame"
                             );
                         }
                         if decode_tx.try_send(EncodedFrame {
@@ -2061,13 +2075,16 @@ pub fn spawn_saved_hosts_online_probe(
     shared_endpoint: Option<AetherEndpoint>,
     cfg: AppConfig,
     proxy: RuntimeEventSender,
-) {
+) -> Option<tokio::sync::oneshot::Sender<()>> {
     if cfg.saved_hosts.is_empty() {
-        return;
+        return None;
     }
     let hosts = cfg.saved_hosts.clone();
     let transport = cfg.build_transport_config(false);
     let all_relays = cfg.all_relay_urls();
+    // Retain the sender until the next foreground action. Its drop cancels
+    // all outstanding peer probes but never closes a borrowed host or viewer.
+    let (keep, mut stop) = tokio::sync::oneshot::channel();
     rt.spawn(async move {
         let owns_ep = shared_endpoint.is_none();
         let ep = match shared_endpoint {
@@ -2077,12 +2094,12 @@ pub fn spawn_saved_hosts_online_probe(
                 Err(_) => return,
             },
         };
-        let mut tasks = Vec::new();
+        let mut tasks = tokio::task::JoinSet::new();
         for host in hosts {
             let ep_c = ep.clone();
             let proxy_c = proxy.clone();
             let relays_c = all_relays.clone();
-            tasks.push(tokio::spawn(async move {
+            tasks.spawn(async move {
                 let Ok(target_id) = parse_endpoint_id(host.id.trim()) else {
                     return;
                 };
@@ -2131,15 +2148,23 @@ pub fn spawn_saved_hosts_online_probe(
                         });
                     }
                 }
-            }));
+            });
         }
-        for t in tasks {
-            let _ = t.await;
+        while !tasks.is_empty() {
+            tokio::select! {
+                biased;
+                _ = &mut stop => {
+                    tasks.shutdown().await;
+                    break;
+                }
+                _ = tasks.join_next() => {}
+            }
         }
         if owns_ep {
             ep.close().await;
         }
     });
+    Some(keep)
 }
 
 /// Parameters for uploading a file dropped onto the Remote Desktop viewport.
