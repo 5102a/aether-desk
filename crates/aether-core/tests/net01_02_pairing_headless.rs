@@ -1151,8 +1151,11 @@ async fn loopback_desktop_pair(
     (temp, host_ep, client_ep, host_conn, client_conn, client_id)
 }
 
+// Each scenario owns an independent registry and loopback endpoints. Keep its
+// timeout local so DNS/interface setup and close latency on a previous
+// Windows endpoint cannot consume another scenario's assertion window.
 #[tokio::test]
-async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconnect() {
+async fn net01_desktop_registry_expires_sessions() {
     tokio::time::timeout(Duration::from_secs(30), async {
         // --- Expiry of the active desktop session is enforced by the shared tick helper. ---
         let (temp, host_ep, client_ep, host_conn, client_conn, client_id) =
@@ -1204,7 +1207,15 @@ async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconne
         }));
         client_ep.close().await;
         host_ep.close().await;
+        drop(temp);
+    })
+    .await
+    .expect("desktop registry test timed out");
+}
 
+#[tokio::test]
+async fn net01_desktop_registry_revokes_only_current_reconnection() {
+    tokio::time::timeout(Duration::from_secs(30), async {
         // --- Same-peer reconnect: an old task finishing must not clear the new slot. ---
         let (temp2, host_ep2, client_ep2, host_conn1, client_conn1, client_id2) =
             loopback_desktop_pair("desktop-reconnect").await;
@@ -1254,7 +1265,16 @@ async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconne
         host_ep2.close().await;
         client_ep3.close().await;
         host_ep3.close().await;
+        drop(temp2);
+        drop(temp2b);
+    })
+    .await
+    .expect("desktop registry test timed out");
+}
 
+#[tokio::test]
+async fn net01_desktop_registry_revokes_on_permission_narrowing() {
+    tokio::time::timeout(Duration::from_secs(30), async {
         // --- Permission narrowing closes the session; widening updates live permissions. ---
         let (temp3, host_ep4, client_ep4, host_conn3, _client_conn3, client_id3) =
             loopback_desktop_pair("desktop-narrow").await;
@@ -1278,7 +1298,15 @@ async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconne
         assert!(registry3.active_session_id().is_none());
         client_ep4.close().await;
         host_ep4.close().await;
+        drop(temp3);
+    })
+    .await
+    .expect("desktop registry test timed out");
+}
 
+#[tokio::test]
+async fn net01_desktop_registry_widens_permissions_without_disconnect() {
+    tokio::time::timeout(Duration::from_secs(30), async {
         // Widening while active: no disconnect, live policy updated, view-only remains false
         // only when the new permissions allow input.
         let (temp4, host_ep5, client_ep5, host_conn4, _client_conn4, client_id4) =
@@ -1303,11 +1331,6 @@ async fn net01_desktop_registry_enforces_expiry_revocation_narrowing_and_reconne
         assert!(registry4.finish_session(sid4));
         client_ep5.close().await;
         host_ep5.close().await;
-
-        drop(temp);
-        drop(temp2);
-        drop(temp2b);
-        drop(temp3);
         drop(temp4);
     })
     .await
