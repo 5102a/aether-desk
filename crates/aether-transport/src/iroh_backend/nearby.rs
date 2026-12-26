@@ -3,7 +3,7 @@
 //! identity and require a separate decision on the host.
 use super::AetherEndpoint;
 use crate::p2p_boost::is_physical_interface;
-use iroh::{EndpointAddr, EndpointId, SecretKey, Signature, Watcher};
+use iroh::{EndpointAddr, EndpointId, SecretKey, Signature, TransportAddr, Watcher};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -290,7 +290,7 @@ async fn browse_link(link: Network, target: Option<EndpointId>) -> io::Result<Ve
     let msg = query(nonce, target);
     let mut buf = [0; QUERY_LEN + 1];
     let mut devices = Vec::new();
-    let attempts = if target.is_some() { 1 } else { 2 };
+    let attempts = if target.is_some() { 3 } else { 2 };
     let wait = Duration::from_millis(if target.is_some() { 150 } else { 375 });
     for _ in 0..attempts {
         sock.send_to(&msg, SocketAddrV4::new(GROUP, PORT)).await?;
@@ -349,26 +349,96 @@ pub async fn discover(local: EndpointId) -> Vec<NearbyDevice> {
     devices
 }
 
-/// The QUIC listener's ephemeral port can change after a restart. Keep all old
-/// hints and relays as fallback and never change the key used for authentication.
-pub async fn refreshed(addr: &EndpointAddr) -> EndpointAddr {
-    let mut resolved = addr.clone();
-    if addr
+fn update_private_hint(mut addr: EndpointAddr, hint: SocketAddrV4) -> Option<EndpointAddr> {
+    if addr.ip_addrs().any(|a| *a == SocketAddr::V4(hint)) {
+        return None;
+    }
+    addr.addrs
+        .retain(|a| !matches!(a, TransportAddr::Ip(SocketAddr::V4(ip)) if ip.ip().is_private()));
+    Some(addr.with_ip_addr(hint.into()))
+}
+
+async fn refresh(addr: EndpointAddr) -> Option<EndpointAddr> {
+    let mut found = timeout(Duration::from_millis(2500), find(Some(addr.id)))
+        .await
+        .ok()?;
+    update_private_hint(addr, found.pop()?.direct_addr)
+}
+
+/// The ephemeral QUIC port can change when a desktop restarts. Try the saved
+/// endpoint immediately. Only look up a signed hint if that dial stalls or
+/// fails. Drop the old dial before the retry, and never replay application data.
+pub async fn dial<T, E, F, Fut>(addr: EndpointAddr, connect: F) -> Result<T, E>
+where
+    F: Fn(EndpointAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    if !addr
         .ip_addrs()
         .any(|a| matches!(a, SocketAddr::V4(s) if s.ip().is_private()))
     {
-        if let Ok(mut found) = timeout(Duration::from_millis(220), find(Some(addr.id))).await {
-            if let Some(device) = found.pop() {
-                resolved = resolved.with_ip_addr(device.direct_addr.into());
+        return connect(addr).await;
+    }
+    let next = {
+        let first = connect(addr.clone());
+        tokio::pin!(first);
+        let lookup = async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            refresh(addr).await
+        };
+        tokio::pin!(lookup);
+        tokio::select! {
+            biased;
+            result = &mut first => match result {
+                Ok(value) => return Ok(value),
+                Err(err) => match lookup.await {
+                    Some(updated) => updated,
+                    None => return Err(err),
+                },
+            },
+            hint = &mut lookup => match hint {
+                Some(updated) => updated,
+                None => return first.await,
             }
         }
-    }
-    resolved
+    };
+    debug!("retrying with a verified LAN address");
+    connect(next).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_only_replaces_stale_private_hints() {
+        let id = SecretKey::generate().public();
+        let old = source();
+        let fresh = SocketAddrV4::new(*old.ip(), 4444);
+        let global: SocketAddr = "[2001:db8::1]:5678".parse().unwrap();
+        let addr = EndpointAddr::new(id)
+            .with_ip_addr(old.into())
+            .with_ip_addr(global)
+            .with_relay_url("https://relay.example.org".parse().unwrap());
+        assert!(update_private_hint(addr.clone(), old).is_none());
+        let updated = update_private_hint(addr, fresh).unwrap();
+        assert_eq!(updated.id, id);
+        assert_eq!(updated.relay_urls().count(), 1);
+        assert!(updated.ip_addrs().any(|a| *a == global));
+        assert!(updated.ip_addrs().any(|a| *a == SocketAddr::V4(fresh)));
+        assert!(!updated.ip_addrs().any(|a| *a == SocketAddr::V4(old)));
+    }
+
+    #[tokio::test]
+    async fn immediate_success_does_not_wait_for_or_replay_discovery() {
+        let addr = EndpointAddr::new(SecretKey::generate().public()).with_ip_addr(source().into());
+        let result = timeout(
+            Duration::from_millis(30),
+            dial(addr, |_| std::future::ready(Ok::<_, ()>(7))),
+        )
+        .await;
+        assert_eq!(result.unwrap(), Ok(7));
+    }
 
     fn source() -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), PORT)

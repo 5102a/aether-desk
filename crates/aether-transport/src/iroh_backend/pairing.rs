@@ -191,9 +191,7 @@ impl AetherEndpoint {
             None => target,
         };
         let (conn, mut stream, mut code) = timeout(Duration::from_secs(15), async {
-            let conn = self
-                .endpoint
-                .connect(target, ALPN)
+            let conn = super::nearby::dial(target, |addr| self.endpoint.connect(addr, ALPN))
                 .await
                 .map_err(|_| failed())?;
             let mut stream = conn.accept_uni().await.map_err(|_| failed())?;
