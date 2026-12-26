@@ -12,6 +12,8 @@ mod frame_ipc;
 #[cfg(windows)]
 mod install_version;
 mod pairing;
+#[cfg(windows)]
+mod shared_frames;
 
 use std::path::PathBuf;
 use std::sync::{
@@ -1493,6 +1495,10 @@ fn main() {
             connect_viewer_command,
             disconnect_viewer_command,
             take_latest_viewer_frame,
+            #[cfg(windows)]
+            shared_frames::take_shared_viewer_frame,
+            #[cfg(windows)]
+            shared_frames::release_shared_viewer_frame,
             viewer_send_pointer_move,
             viewer_send_mouse_button,
             viewer_send_mouse_wheel,
