@@ -1148,6 +1148,22 @@ async fn run_viewer_pipeline(
     final_result
 }
 
+/// Older hosts restart capture and reset frame IDs on every SelectDisplay.
+/// Remember only selections actually queued on this connection.
+fn select_viewer_display(
+    tx: &mpsc::Sender<ControlMessage>,
+    active: &mut Option<u32>,
+    display_id: u32,
+) {
+    if *active != Some(display_id)
+        && tx
+            .try_send(ControlMessage::SelectDisplay { display_id })
+            .is_ok()
+    {
+        *active = Some(display_id);
+    }
+}
+
 // reason: internal single-connection viewer cycle sharing persistent router handles across handovers
 // reason: desktop session orchestration passes distinct atomic/channel handles
 #[allow(clippy::too_many_arguments)]
@@ -1267,14 +1283,15 @@ async fn run_viewer_single_connection(
 
     let (mut ctrl_sender, mut ctrl_receiver) = session.control.split();
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(32);
+    let mut selected_display = session.displays.first().map(|d| d.display_id);
     if is_handover {
         if let Some(ControlMessage::SelectDisplay { display_id }) = saved_select_display {
             if session.displays.iter().all(|d| d.display_id != *display_id) {
                 *saved_select_display = None;
             }
         }
-        if let Some(cmd) = saved_select_display.clone() {
-            let _ = ctrl_out_tx.try_send(cmd);
+        if let Some(ControlMessage::SelectDisplay { display_id }) = saved_select_display {
+            select_viewer_display(&ctrl_out_tx, &mut selected_display, *display_id);
         }
         if let Some(cmd) = saved_update_pref.clone() {
             let _ = ctrl_out_tx.try_send(cmd);
@@ -1945,7 +1962,11 @@ async fn run_viewer_single_connection(
             maybe_cmd = ctrl_cmd_rx.recv() => {
                 if let Some(cmd) = maybe_cmd {
                     match &cmd {
-                        ControlMessage::SelectDisplay { .. } => *saved_select_display = Some(cmd.clone()),
+                        ControlMessage::SelectDisplay { display_id } => {
+                            *saved_select_display = Some(cmd.clone());
+                            select_viewer_display(&ctrl_out_tx, &mut selected_display, *display_id);
+                            continue;
+                        }
                         ControlMessage::UpdatePreference(_) => *saved_update_pref = Some(cmd.clone()),
                         ControlMessage::SetPrivacyScreen(_) => *saved_privacy_cmd = Some(cmd.clone()),
                         ControlMessage::SetInputMode { .. } => *saved_input_mode = Some(cmd.clone()),
@@ -1973,6 +1994,8 @@ async fn run_viewer_single_connection(
                         let _ = proxy.send_event(RuntimeEvent::ViewerPrivacyState(st));
                     }
                     Some(Some(ControlMessage::DisplaysUpdated(displays))) => {
+                        // A virtual display can become active independently of this viewer.
+                        selected_display = None;
                         let _ = proxy.send_event(RuntimeEvent::ViewerDisplaysUpdated(displays));
                     }
                     Some(Some(ControlMessage::HostNotice { level, message })) => {
@@ -2265,6 +2288,32 @@ pub fn spawn_desktop_file_drop_upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resuming_the_same_display_does_not_restart_capture() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut active = Some(3);
+        select_viewer_display(&tx, &mut active, 3);
+        assert!(rx.try_recv().is_err());
+        select_viewer_display(&tx, &mut active, 7);
+        select_viewer_display(&tx, &mut active, 3);
+        assert_eq!(
+            active,
+            Some(7),
+            "a full queue must not suppress a later retry"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ControlMessage::SelectDisplay { display_id: 7 })
+        ));
+        select_viewer_display(&tx, &mut active, 7);
+        assert!(rx.try_recv().is_err());
+        select_viewer_display(&tx, &mut active, 3);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ControlMessage::SelectDisplay { display_id: 3 })
+        ));
+    }
 
     #[tokio::test]
     async fn host_handle_peer_permission_narrowing_revokes_active_desktop_session() {

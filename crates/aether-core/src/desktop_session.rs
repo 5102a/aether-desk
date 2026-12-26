@@ -2091,7 +2091,12 @@ mod host_runtime {
             // `DirectUpgradeOffer` for OS-kernel TUN-bypass P2P hole-punching.
             let mut last_applied_kbps = initial_bitrate_kbps;
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            let mut active_display_id: Option<u32> = None;
+            // Initial capture uses the first advertised display. A returning UI may
+            // reselect it while the same stream is still running.
+            let mut active_display_id = display_switch_rt
+                .as_ref()
+                .and_then(|rt| rt.displays.first())
+                .map(|d| d.display_id);
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             let mut pending_display_switch: Option<u32> = None;
             #[cfg(target_os = "macos")]
@@ -2553,6 +2558,15 @@ mod host_runtime {
                     ControlMessage::SelectDisplay { display_id } => {
                         #[cfg(any(target_os = "windows", target_os = "macos"))]
                         {
+                            // Restarting the same capture resets frame IDs without changing
+                            // display epochs. The sequencer would discard the new frames as
+                            // stale until the counter caught up. Preserve any pending retry.
+                            if active_display_id == Some(display_id) {
+                                if let Some(ctrl) = capture_ctrl_rx.borrow().as_ref() {
+                                    ctrl.force_keyframe();
+                                }
+                                continue;
+                            }
                             active_display_id = Some(display_id);
                             pending_display_switch = Some(display_id);
                             #[cfg(target_os = "macos")]
