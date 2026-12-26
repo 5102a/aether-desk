@@ -263,6 +263,8 @@ pub const CLOSE_CODE_UNAUTHORIZED: u32 = 403;
 
 /// A replacement only authorizes an already prepared handover, never a fresh reconnect.
 pub const CLOSE_CODE_REPLACED: u32 = 0xAE02;
+/// Existing headless hosts send 409 when replacing a registry slot.
+pub const CLOSE_CODE_SESSION_CONFLICT: u32 = 409;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DesktopSessionState {
@@ -293,7 +295,7 @@ impl DesktopSessionState {
 pub fn is_terminal_peer_close(code: u32, replacement_ready: bool) -> bool {
     code == 0
         || code == CLOSE_CODE_UNAUTHORIZED
-        || (code == CLOSE_CODE_REPLACED && !replacement_ready)
+        || (matches!(code, CLOSE_CODE_REPLACED | CLOSE_CODE_SESSION_CONFLICT) && !replacement_ready)
 }
 
 /// QUIC stream reset code used on `RelayFallback` when a newer frame cancels an obsolete frame.
@@ -2717,6 +2719,9 @@ mod tests {
         assert!(!state.replace_if_running());
         assert!(is_terminal_peer_close(state.close_code(), true));
         assert!(is_terminal_peer_close(CLOSE_CODE_UNAUTHORIZED, true));
+        assert!(is_terminal_peer_close(CLOSE_CODE_SESSION_CONFLICT, false));
+        assert!(!is_terminal_peer_close(CLOSE_CODE_SESSION_CONFLICT, true));
+        assert!(!is_terminal_peer_close(1, false));
     }
 
     #[tokio::test]

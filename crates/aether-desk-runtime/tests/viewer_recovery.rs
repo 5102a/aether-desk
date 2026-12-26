@@ -40,6 +40,9 @@ async fn viewer_recovers_real_video_after_host_restart() -> anyhow::Result<()> {
         env::var("AETHER_TEST_HOST_ADDR")?,
         RuntimeEventSender::from_fn(move |event| tx.send(event).is_ok()),
     )?;
+    // A competing, explicitly started viewer must keep the host slot. The old
+    // client may not enter recovery and repeatedly kick out the new one.
+    let expect_replaced = env::var("AETHER_TEST_EXPECT_REPLACED").as_deref() == Ok("1");
     let mut connected = false;
     let mut pictures = 0;
     let mut retry = 0;
@@ -58,6 +61,7 @@ async fn viewer_recovers_real_video_after_host_restart() -> anyhow::Result<()> {
                 connected = true;
             }
             RuntimeEvent::ViewerReconnecting(attempt) => {
+                assert!(!expect_replaced, "must not redial after replacement");
                 assert!(pictures > 0 && !stopped);
                 assert!(attempt > retry && attempt <= 3);
                 assert!(handle.reliable_tx.is_closed() && handle.pointer_tx.is_closed());
@@ -89,6 +93,13 @@ async fn viewer_recovers_real_video_after_host_restart() -> anyhow::Result<()> {
                 }
             }
             RuntimeEvent::ViewerDisconnected(reason) => {
+                if expect_replaced {
+                    assert!(pictures > 0 && retry == 0);
+                    assert_eq!(reason, "另一条远控连接已接管会话");
+                    assert!(handle.reliable_tx.is_closed() && handle.pointer_tx.is_closed());
+                    assert!(handle.take_latest_frame().is_none());
+                    break;
+                }
                 anyhow::ensure!(stopped && restored >= 30, "unexpected disconnect: {reason}");
                 assert_eq!(reason, "已主动断开连接");
                 eprintln!("received {pictures} initial and {restored} restored pictures");

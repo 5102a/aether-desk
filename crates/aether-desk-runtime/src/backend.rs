@@ -934,6 +934,14 @@ fn is_intentional_remote_close(conn: &AetherConnection, replacement_ready: bool)
     if code == aether_core::transport::iroh_backend::CLOSE_CODE_UNAUTHORIZED {
         return Some("远端拒绝连接（未在被控端授权列表中）".to_string());
     }
+    if matches!(
+        code,
+        aether_core::transport::iroh_backend::CLOSE_CODE_SESSION_CONFLICT
+            | aether_core::transport::iroh_backend::CLOSE_CODE_REPLACED
+    ) && !replacement_ready
+    {
+        return Some("另一条远控连接已接管会话".to_string());
+    }
     if is_terminal_peer_close(code, replacement_ready) {
         return Some(if reason.is_empty() {
             "被控端已主动断开连接".to_string()

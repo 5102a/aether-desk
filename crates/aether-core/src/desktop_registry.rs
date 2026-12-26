@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use aether_protocol::tunnel::PeerPermissions;
-use aether_transport::iroh_backend::{AetherConnection, DesktopSessionState};
+use aether_transport::iroh_backend::{
+    AetherConnection, DesktopSessionState, CLOSE_CODE_SESSION_CONFLICT,
+};
 use tokio::sync::watch;
 
 use crate::audit::{AssistCodeManager, AuditLogger};
@@ -149,7 +151,8 @@ impl DesktopSessionRegistry {
             let _ = old
                 .stop_tx
                 .send_if_modified(DesktopSessionState::replace_if_running);
-            old.conn.close(409, b"desktop_session_replaced");
+            old.conn
+                .close(CLOSE_CODE_SESSION_CONFLICT, b"desktop_session_replaced");
         }
         (session_id, stop_rx, replaced_id)
     }
