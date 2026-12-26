@@ -116,42 +116,49 @@ pub fn is_usable_physical_ip(ip: IpAddr) -> bool {
     !is_unsuitable_p2p_ip(ip)
 }
 
+pub(crate) fn is_physical_interface(iface: &netdev::Interface) -> bool {
+    if matches!(
+        iface.oper_state,
+        OperState::Down | OperState::LowerLayerDown | OperState::NotPresent
+    ) {
+        return false;
+    }
+    if matches!(
+        iface.if_type,
+        InterfaceType::Loopback
+            | InterfaceType::Tunnel
+            | InterfaceType::Ppp
+            | InterfaceType::ProprietaryVirtual
+            | InterfaceType::Bridge
+            | InterfaceType::PeerToPeerWireless
+    ) {
+        return false;
+    }
+    if is_virtual_or_tun_interface(&iface.name) {
+        return false;
+    }
+    if let Some(ref friendly) = iface.friendly_name {
+        if is_virtual_or_tun_interface(friendly) {
+            return false;
+        }
+    }
+    if let Some(ref desc) = iface.description {
+        if is_virtual_or_tun_interface(desc) {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Synchronously enumerate active physical network interfaces and their clean IPv4 / global IPv6
 /// addresses along with real OS interface indices (`IfIndex`) and gateway presence.
 pub fn discover_physical_interfaces_sync() -> Vec<PhysicalInterface> {
     let mut out = Vec::new();
     for iface in netdev::get_interfaces() {
-        if matches!(
-            iface.oper_state,
-            OperState::Down | OperState::LowerLayerDown | OperState::NotPresent
-        ) {
+        if !is_physical_interface(&iface) {
             continue;
         }
-        if matches!(
-            iface.if_type,
-            InterfaceType::Loopback
-                | InterfaceType::Tunnel
-                | InterfaceType::Ppp
-                | InterfaceType::ProprietaryVirtual
-                | InterfaceType::Bridge
-                | InterfaceType::PeerToPeerWireless
-        ) {
-            continue;
-        }
-        if is_virtual_or_tun_interface(&iface.name) {
-            continue;
-        }
-        if let Some(ref friendly) = iface.friendly_name {
-            if is_virtual_or_tun_interface(friendly) {
-                continue;
-            }
-        }
-        if let Some(ref desc) = iface.description {
-            if is_virtual_or_tun_interface(desc) {
-                continue;
-            }
-        }
-
         let mut ipv4 = Vec::new();
         for net in &iface.ipv4 {
             let ip = net.addr();

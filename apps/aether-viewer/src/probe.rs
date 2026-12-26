@@ -381,6 +381,7 @@ async fn run_single_desktop_probe(
     let (endpoint, target_addr) = resolve_and_bind_client(&opts.common).await?;
     let timeout = Duration::from_secs(opts.common.timeout_secs.max(5));
     let start_connect = Instant::now();
+    let target_addr = aether_core::transport::iroh_backend::nearby::refreshed(&target_addr).await;
     let conn = tokio::time::timeout(timeout, endpoint.connect(target_addr)).await??;
     let connect_ms = start_connect.elapsed().as_millis() as u64;
 

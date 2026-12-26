@@ -46,6 +46,7 @@ pub fn is_mgmt_subcommand(arg: &str) -> bool {
             | "privacy"
             | "power"
             | "audit"
+            | "nearby"
             | "pair-uri"
             | "pair-import"
     )
@@ -75,6 +76,20 @@ pub async fn run_mgmt_subcommand(args: &[String]) -> anyhow::Result<i32> {
         "privacy" => run_privacy(rest).await,
         "power" => run_power(rest).await,
         "audit" => run_audit(rest).await,
+        "nearby" => {
+            anyhow::ensure!(rest.iter().all(|flag| flag == "--json"), "nearby [--json]");
+            let local = DeskAppConfig::load_or_create_device_key(&DeskAppConfig::key_file_path())?;
+            let devices =
+                aether_core::transport::iroh_backend::nearby::discover(local.public()).await;
+            if rest.is_empty() {
+                for device in devices {
+                    println!("{}\t{}\t{}", device.label, device.id, device.direct_addr);
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&devices)?);
+            }
+            Ok(0)
+        }
         "pair-uri" => run_pair_uri(rest),
         "pair-import" => run_pair_import(rest).await,
         other => bail!("unknown management subcommand: {other}"),

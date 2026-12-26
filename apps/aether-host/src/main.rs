@@ -55,6 +55,7 @@ struct CliArgs {
     print_addr_file: Option<PathBuf>,
     loopback: bool,
     no_relay: bool,
+    nearby: bool,
     demo_frames: u32,
     once: bool,
     virtual_display: Option<(u32, u32)>,
@@ -99,6 +100,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
             }
             "--loopback" => args.loopback = true,
             "--no-relay" => args.no_relay = true,
+            "--nearby" => args.nearby = true,
             "--once" => args.once = true,
             "--demo-frames" => {
                 let raw = next_val(&mut it, &flag)?;
@@ -120,7 +122,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                      aether-host --win-service [--config-dir PATH]   # Windows SCM Session-0 broker\n  \
                      aether-host [--key-file PATH] [--allow-peer ENDPOINT_ID]... \
                      [--relay-url HTTPS_URL]... [--relay-token TOKEN] [--device-name NAME] \
-                     [--virtual-display WxH] [--loopback] [--no-relay] [--demo-frames N] [--once] \
+                     [--virtual-display WxH] [--loopback] [--no-relay] [--nearby] [--demo-frames N] [--once] \
                      [--print-addr-file PATH] [--disable-port-forward] [--allow-lan-forward] \
                      [--disable-terminal] [--disable-file-transfer] [--disable-os-input]"
                 );
@@ -129,6 +131,10 @@ fn parse_args() -> anyhow::Result<CliArgs> {
             other => bail!("unknown argument: {other}"),
         }
     }
+    anyhow::ensure!(
+        !args.nearby || !(args.daemon_mode || args.loopback),
+        "--nearby requires a standalone LAN host"
+    );
     Ok(args)
 }
 
@@ -317,8 +323,7 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
 
     let endpoint = AetherEndpoint::bind(transport, secret_key).await?;
 
-    let addr = endpoint.endpoint_addr();
-    let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+    let direct_addrs = endpoint.direct_hints();
 
     info!(
         device = %host_cfg.device_name,
@@ -394,6 +399,13 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     .with_peer_acl(Arc::clone(&standalone_acl))
     .with_agent_hub(Arc::clone(&agent_hub));
 
+    let mut responder = tokio::task::JoinSet::new();
+    if cli.nearby {
+        let ep = endpoint.clone();
+        let name = host_cfg.device_name.clone();
+        ep.set_nearby_visible(true);
+        responder.spawn(async move { ep.serve_nearby(&name).await });
+    }
     let mut authorization_tick = tokio::time::interval(Duration::from_secs(1));
     authorization_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -538,8 +550,6 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
 struct DaemonHostSlot {
     endpoint: AetherEndpoint,
     task: tokio::task::JoinHandle<()>,
-    relay_online: Arc<AtomicBool>,
-    direct_addrs: Vec<String>,
     desktop_sessions: Arc<DesktopSessionRegistry>,
 }
 
@@ -642,11 +652,7 @@ impl DaemonRuntimeState {
             .await
             .map_err(|e| format!("bind host endpoint failed: {e}"))?;
 
-        let relay_online_flag = Arc::new(AtomicBool::new(false));
-        let online = endpoint.wait_online(Duration::from_secs(5)).await;
-        relay_online_flag.store(online, Ordering::Relaxed);
-        let addr = endpoint.endpoint_addr();
-        let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+        let online = endpoint.is_relay_online();
         let desktop_sessions: Arc<DesktopSessionRegistry> = Arc::new(DesktopSessionRegistry::new());
 
         let (audit_tx, mut audit_rx) = mpsc::unbounded_channel::<String>();
@@ -840,8 +846,6 @@ impl DaemonRuntimeState {
         *slot = Some(DaemonHostSlot {
             endpoint,
             task,
-            relay_online: relay_online_flag,
-            direct_addrs,
             desktop_sessions,
         });
         Ok(())
@@ -853,8 +857,8 @@ impl DaemonRuntimeState {
         let (host_running, relay_online, direct_addrs, active_peer) = match slot.as_ref() {
             Some(s) => (
                 true,
-                s.relay_online.load(Ordering::Relaxed),
-                s.direct_addrs.clone(),
+                s.endpoint.is_relay_online(),
+                s.endpoint.direct_hints(),
                 s.desktop_sessions.active_peer_id(),
             ),
             None => (false, false, Vec::new(), None),
@@ -1489,8 +1493,6 @@ mod tests {
         *state.host_slot.lock().await = Some(DaemonHostSlot {
             endpoint: host_ep_slot,
             task: tokio::spawn(async {}),
-            relay_online: Arc::new(AtomicBool::new(false)),
-            direct_addrs: Vec::new(),
             desktop_sessions: Arc::clone(&desktop_sessions),
         });
         DaemonTestFixture {

@@ -1,0 +1,428 @@
+//! On-demand, link-local address hints for desktop pairing. Receiving a hint never
+//! opens a connection or changes an ACL. QUIC and the pairing inbox still verify
+//! identity and require a separate decision on the host.
+use super::AetherEndpoint;
+use crate::p2p_boost::is_physical_interface;
+use iroh::{EndpointAddr, EndpointId, SecretKey, Signature, Watcher};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::Serialize;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{net::UdpSocket, task::JoinSet, time::timeout};
+use tracing::debug;
+
+const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 65, 68);
+const PORT: u16 = 18107;
+const QUERY: &[u8; 8] = b"AD-LAN1?";
+const REPLY: &[u8; 8] = b"AD-LAN1!";
+const NAME_LIMIT: usize = 64;
+const QUERY_LEN: usize = 192;
+const WINDOW: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Default)]
+pub(super) struct Visibility(Arc<Mutex<Option<Instant>>>);
+
+impl Visibility {
+    fn open(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|until| until.is_some_and(|t| t > Instant::now()))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NearbyDevice {
+    pub id: String,
+    pub label: String,
+    pub direct_addr: SocketAddrV4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Network {
+    ip: Ipv4Addr,
+    mask: u32,
+}
+
+impl Network {
+    fn contains(self, ip: Ipv4Addr) -> bool {
+        ip.is_private() && (ip.to_bits() & self.mask) == (self.ip.to_bits() & self.mask)
+    }
+}
+
+async fn networks() -> Vec<Network> {
+    tokio::task::spawn_blocking(|| {
+        let mut result = Vec::new();
+        for iface in netdev::get_interfaces()
+            .into_iter()
+            .filter(is_physical_interface)
+        {
+            for net in iface.ipv4 {
+                let ip = net.addr();
+                if ip.is_private() && net.prefix_len() >= 8 && net.prefix_len() <= 30 {
+                    let link = Network {
+                        ip,
+                        mask: u32::MAX << (32 - net.prefix_len()),
+                    };
+                    if !result.contains(&link) {
+                        result.push(link);
+                    }
+                }
+            }
+        }
+        result.truncate(8);
+        result
+    })
+    .await
+    .unwrap_or_default()
+}
+
+// A reconnect asks about a device whose key the viewer already has. Avoid
+// multicasting a durable device identifier. This tag confers no authority.
+fn lookup_tag(nonce: &[u8], id: EndpointId) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(QUERY);
+    h.update(nonce);
+    h.update(id.as_bytes());
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    tag
+}
+
+fn query(nonce: [u8; 16], target: Option<EndpointId>) -> [u8; QUERY_LEN] {
+    // Pad to the maximum reply size so a query cannot amplify network traffic.
+    let mut wire = [0; QUERY_LEN];
+    wire[..8].copy_from_slice(QUERY);
+    wire[8..24].copy_from_slice(&nonce);
+    if let Some(id) = target {
+        wire[24..40].copy_from_slice(&lookup_tag(&nonce, id));
+    }
+    wire
+}
+
+fn label(text: &str) -> String {
+    let mut name = String::new();
+    for ch in text.trim().chars().filter(|c| {
+        !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        if name.len() + ch.len_utf8() > NAME_LIMIT {
+            break;
+        }
+        name.push(ch);
+    }
+    name
+}
+
+fn reply(
+    key: &SecretKey,
+    msg: &[u8],
+    visible: bool,
+    addr: SocketAddrV4,
+    name: &str,
+) -> Option<Vec<u8>> {
+    if msg.len() != QUERY_LEN || &msg[..8] != QUERY || msg[40..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let browse = msg[24..40] == [0; 16];
+    if (browse && !visible) || (!browse && msg[24..40] != lookup_tag(&msg[8..24], key.public())) {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(QUERY_LEN);
+    buf.extend_from_slice(REPLY);
+    buf.extend_from_slice(&msg[8..24]);
+    buf.extend_from_slice(&addr.ip().octets());
+    buf.extend_from_slice(&addr.port().to_be_bytes());
+    if browse {
+        buf.extend_from_slice(key.public().as_bytes());
+        buf.extend_from_slice(label(name).as_bytes());
+    }
+    buf.extend_from_slice(&key.sign(&buf).to_bytes());
+    Some(buf)
+}
+
+fn parse_reply(
+    packet: &[u8],
+    nonce: [u8; 16],
+    source: SocketAddrV4,
+    target: Option<EndpointId>,
+) -> Option<NearbyDevice> {
+    if packet.len() > QUERY_LEN
+        || packet.len() < 94
+        || source.port() != PORT
+        || !source.ip().is_private()
+    {
+        return None;
+    }
+    let (msg, sig) = packet.split_at(packet.len() - 64);
+    if &msg[..8] != REPLY || msg[8..24] != nonce || msg[24..28] != source.ip().octets() {
+        return None;
+    }
+    let port = u16::from_be_bytes(msg[28..30].try_into().ok()?);
+    if port == 0 {
+        return None;
+    }
+    let (id, name) = match target {
+        Some(id) if msg.len() == 30 => (id, String::new()),
+        Some(_) => return None,
+        None => {
+            let id = EndpointId::from_bytes(msg.get(30..62)?.try_into().ok()?).ok()?;
+            let raw = std::str::from_utf8(&msg[62..]).ok()?;
+            if raw.len() > NAME_LIMIT {
+                return None;
+            }
+            (id, label(raw))
+        }
+    };
+    id.verify(msg, &Signature::try_from(sig).ok()?).ok()?;
+    Some(NearbyDevice {
+        id: id.to_string(),
+        label: name,
+        direct_addr: SocketAddrV4::new(*source.ip(), port),
+    })
+}
+
+fn socket(local: SocketAddrV4, reuse: bool) -> io::Result<Socket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(reuse)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&local.into())?;
+    Ok(sock)
+}
+
+fn as_udp(sock: Socket) -> io::Result<UdpSocket> {
+    UdpSocket::from_std(sock.into())
+}
+
+async fn listen(ep: &AetherEndpoint, name: &str, links: &[Network]) -> io::Result<()> {
+    let sock = socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT), true)?;
+    let mut joined = Vec::new();
+    for link in links {
+        if sock.join_multicast_v4(&GROUP, &link.ip).is_ok() {
+            joined.push(*link);
+        }
+    }
+    if joined.is_empty() {
+        return Err(io::ErrorKind::AddrNotAvailable.into());
+    }
+    let sock = as_udp(sock)?;
+    let mut buf = [0u8; QUERY_LEN + 1];
+    let mut since = Instant::now();
+    let mut budget = 16;
+    loop {
+        let (n, from) = sock.recv_from(&mut buf).await?;
+        let SocketAddr::V4(from) = from else { continue };
+        if n != QUERY_LEN || from.port() < 1024 || from.port() == PORT || &buf[..8] != QUERY {
+            continue;
+        }
+        if since.elapsed() >= Duration::from_secs(1) {
+            budget = 16;
+            since = Instant::now();
+        }
+        if budget == 0 {
+            continue;
+        }
+        let Some(link) = joined.iter().find(|link| link.contains(*from.ip())) else {
+            continue;
+        };
+        let Some(port) = ep
+            .endpoint_addr()
+            .ip_addrs()
+            .find(|a| a.ip() == link.ip)
+            .map(|a| a.port())
+        else {
+            continue;
+        };
+        if let Some(bytes) = reply(
+            &ep.secret_key,
+            &buf[..n],
+            ep.nearby.open(),
+            SocketAddrV4::new(link.ip, port),
+            name,
+        ) {
+            budget -= 1;
+            let _ = sock.send_to(&bytes, from).await;
+        }
+    }
+}
+
+impl AetherEndpoint {
+    /// Lasts at most two minutes. The caller can hide immediately on dialog close.
+    pub fn set_nearby_visible(&self, visible: bool) {
+        if let Ok(mut until) = self.nearby.0.lock() {
+            *until = visible.then(|| Instant::now() + WINDOW);
+        }
+    }
+
+    /// Run only alongside an active desktop host. Dropping this future drops all sockets.
+    pub async fn serve_nearby(&self, name: &str) {
+        if self.config.bind_loopback_only {
+            return;
+        }
+        let mut changes = self.endpoint.watch_addr();
+        loop {
+            let links = networks().await;
+            let _ = changes.get();
+            tokio::select! {
+                _ = self.endpoint.closed() => return,
+                change = changes.updated() => if change.is_err() { return; },
+                Err(err) = listen(self, name, &links) => {
+                    debug!(%err, "local discovery unavailable; pairing links remain usable");
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+        }
+    }
+}
+
+async fn browse_link(link: Network, target: Option<EndpointId>) -> io::Result<Vec<NearbyDevice>> {
+    let sock = socket(SocketAddrV4::new(link.ip, 0), false)?;
+    sock.set_multicast_if_v4(&link.ip)?;
+    sock.set_multicast_ttl_v4(1)?;
+    let sock = as_udp(sock)?;
+    let mut nonce = [0; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| io::Error::other("discovery nonce unavailable"))?;
+    let msg = query(nonce, target);
+    let mut buf = [0; QUERY_LEN + 1];
+    let mut devices = Vec::new();
+    let attempts = if target.is_some() { 1 } else { 2 };
+    let wait = Duration::from_millis(if target.is_some() { 150 } else { 375 });
+    for _ in 0..attempts {
+        sock.send_to(&msg, SocketAddrV4::new(GROUP, PORT)).await?;
+        let deadline = tokio::time::Instant::now() + wait;
+        // Cap work per request, including malformed datagrams.
+        for _ in 0..64 {
+            let Ok(result) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+            else {
+                break;
+            };
+            let (n, SocketAddr::V4(from)) = result? else {
+                continue;
+            };
+            if !link.contains(*from.ip()) {
+                continue;
+            }
+            if let Some(device) = parse_reply(&buf[..n], nonce, from, target) {
+                devices.push(device);
+                if target.is_some() {
+                    return Ok(devices);
+                }
+            }
+        }
+    }
+    Ok(devices)
+}
+
+async fn find(target: Option<EndpointId>) -> Vec<NearbyDevice> {
+    let mut search = JoinSet::new();
+    for link in networks().await {
+        search.spawn(browse_link(link, target));
+    }
+    let mut result: Vec<NearbyDevice> = Vec::new();
+    while let Some(done) = search.join_next().await {
+        if let Ok(Ok(devices)) = done {
+            for device in devices {
+                if !result.iter().any(|d| d.id == device.id) {
+                    result.push(device);
+                    if result.len() == 32 || target.is_some() {
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+    result.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+    result
+}
+
+/// Only triggered by an explicit action in the pairing dialog.
+pub async fn discover(local: EndpointId) -> Vec<NearbyDevice> {
+    let mut devices = timeout(Duration::from_secs(2), find(None))
+        .await
+        .unwrap_or_default();
+    devices.retain(|d| d.id != local.to_string());
+    devices
+}
+
+/// The QUIC listener's ephemeral port can change after a restart. Keep all old
+/// hints and relays as fallback and never change the key used for authentication.
+pub async fn refreshed(addr: &EndpointAddr) -> EndpointAddr {
+    let mut resolved = addr.clone();
+    if addr
+        .ip_addrs()
+        .any(|a| matches!(a, SocketAddr::V4(s) if s.ip().is_private()))
+    {
+        if let Ok(mut found) = timeout(Duration::from_millis(220), find(Some(addr.id))).await {
+            if let Some(device) = found.pop() {
+                resolved = resolved.with_ip_addr(device.direct_addr.into());
+            }
+        }
+    }
+    resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), PORT)
+    }
+
+    #[test]
+    fn browse_needs_visibility_and_signature_bound_to_address_and_challenge() {
+        let key = SecretKey::generate();
+        let nonce = [15; 16];
+        let msg = query(nonce, None);
+        let addr = SocketAddrV4::new(*source().ip(), 5555);
+        assert!(reply(&key, &msg, false, addr, "secret name").is_none());
+        assert!(reply(&key, &msg[..191], true, addr, "").is_none());
+        let mut response = reply(&key, &msg, true, addr, "PC\n\u{202e}桌面").unwrap();
+        let parsed = parse_reply(&response, nonce, source(), None).unwrap();
+        assert_eq!(parsed.id, key.public().to_string());
+        assert_eq!(parsed.direct_addr, addr);
+        assert_eq!(parsed.label, "PC桌面");
+        assert!(parse_reply(&response, [16; 16], source(), None).is_none());
+        let other = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 11), PORT);
+        assert!(parse_reply(&response, nonce, other, None).is_none());
+        for len in 0..response.len() {
+            assert!(parse_reply(&response[..len], nonce, source(), None).is_none());
+        }
+        response[29] ^= 1;
+        assert!(parse_reply(&response, nonce, source(), None).is_none());
+    }
+
+    #[test]
+    fn refresh_uses_known_key_only_without_broadcasting_name_or_identity() {
+        let key = SecretKey::generate();
+        let stranger = SecretKey::generate();
+        let nonce = [91; 16];
+        let msg = query(nonce, Some(key.public()));
+        let host = SocketAddrV4::new(*source().ip(), 7890);
+        assert!(reply(&stranger, &msg, true, host, "other").is_none());
+        let bytes = reply(&key, &msg, false, host, "private").unwrap();
+        assert_eq!(bytes.len(), 94);
+        assert!(parse_reply(&bytes, nonce, source(), None).is_none());
+        assert!(parse_reply(&bytes, nonce, source(), Some(stranger.public())).is_none());
+        let device = parse_reply(&bytes, nonce, source(), Some(key.public())).unwrap();
+        assert!(device.label.is_empty());
+        assert_eq!(device.direct_addr, host);
+    }
+
+    #[test]
+    fn discovery_only_accepts_private_ips_in_the_joined_network() {
+        let link = Network {
+            ip: Ipv4Addr::new(192, 168, 2, 3),
+            mask: 0xffff_ff00,
+        };
+        assert!(link.contains(Ipv4Addr::new(192, 168, 2, 20)));
+        assert!(!link.contains(Ipv4Addr::new(192, 168, 3, 20)));
+        assert!(!link.contains(Ipv4Addr::LOCALHOST));
+        assert!(!link.contains(Ipv4Addr::new(198, 18, 0, 1)));
+    }
+}

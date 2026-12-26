@@ -1,3 +1,4 @@
+pub mod nearby;
 pub mod pairing;
 
 use std::borrow::Cow;
@@ -469,6 +470,7 @@ const MAX_PENDING_HANDSHAKES: usize = 16;
 #[derive(Clone)]
 pub struct AetherEndpoint {
     pairing: Arc<std::sync::OnceLock<pairing::Inbox>>,
+    nearby: nearby::Visibility,
     handshakes: Arc<tokio::sync::Mutex<Handshakes>>,
     endpoint: Endpoint,
     secret_key: SecretKey,
@@ -679,6 +681,7 @@ impl AetherEndpoint {
 
         Ok(Self {
             pairing: Arc::default(),
+            nearby: nearby::Visibility::default(),
             handshakes: Arc::default(),
             endpoint,
             secret_key,
@@ -778,6 +781,24 @@ impl AetherEndpoint {
         self.endpoint.addr()
     }
 
+    /// Prefer physical private IPv4 hints over VPN adapters and public addresses in pairing links.
+    pub fn direct_hints(&self) -> Vec<String> {
+        let mut addrs: Vec<_> = self
+            .endpoint_addr()
+            .ip_addrs()
+            .copied()
+            .filter(|a| {
+                self.config.bind_loopback_only || crate::p2p_boost::is_usable_physical_ip(a.ip())
+            })
+            .collect();
+        addrs.sort_by_key(|a| match a.ip() {
+            IpAddr::V4(ip) if ip.is_private() => 0,
+            IpAddr::V4(_) => 1,
+            IpAddr::V6(_) => 2,
+        });
+        addrs.into_iter().map(|a| a.to_string()).collect()
+    }
+
     pub fn config(&self) -> &TransportConfig {
         &self.config
     }
@@ -795,7 +816,7 @@ impl AetherEndpoint {
     /// Returns whether at least one home relay connection is currently established.
     pub fn is_relay_online(&self) -> bool {
         if !self.config.allow_relay_fallback {
-            return true;
+            return false;
         }
         let mut watcher = self.endpoint.home_relay_status();
         watcher

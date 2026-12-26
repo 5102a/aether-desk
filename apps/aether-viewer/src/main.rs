@@ -98,7 +98,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                         aether-viewer privacy <TARGET> on|off ...\n\
                         aether-viewer power   <TARGET> lock|sleep|restart|shutdown\n\
                         aether-viewer wol     <SAVED_HOST_LABEL_OR_MAC>\n\
-                        aether-viewer pair-uri|pair-import ...\n\n\
+                        aether-viewer nearby [--json]\n  aether-viewer pair-uri|pair-import ...\n\n\
                       P2P A2A Agent Hub & MCP Bridge:\n\
                         aether-viewer agent   status|list|discover|register|unregister|peer-discovery|send|tasks|get|authorize|cancel\n\
                         aether-viewer mcp-hub"
