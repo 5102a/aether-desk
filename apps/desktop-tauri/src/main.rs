@@ -431,6 +431,12 @@ fn viewer_event_sender(app: AppHandle, generation: u64) -> RuntimeEventSender {
                 }
                 app.emit("aether://viewer-connected", &ui_info).is_ok()
             }
+            RuntimeEvent::ViewerReconnecting(attempt) => {
+                app.emit("aether://viewer-reconnecting", attempt).is_ok()
+            }
+            RuntimeEvent::ViewerResumed(info) => app
+                .emit("aether://viewer-resumed", UiViewerSessionInfo::from(&info))
+                .is_ok(),
             RuntimeEvent::ViewerVideoFrameReady => {
                 app.emit("aether://viewer-frame-ready", ()).is_ok()
             }
@@ -456,7 +462,8 @@ fn viewer_event_sender(app: AppHandle, generation: u64) -> RuntimeEventSender {
                 .is_ok(),
             RuntimeEvent::ViewerDisconnected(reason) => {
                 if let Some((_, Some(tx))) = viewer.finish(generation) {
-                    let _ = tx.send(Err(reason.clone()));
+                    // Initial failure is reported by the outstanding command.
+                    return tx.send(Err(reason)).is_ok();
                 }
                 app.emit("aether://viewer-disconnected", &reason).is_ok()
             }
@@ -769,7 +776,7 @@ async fn connect_viewer_command(
             .map_err(|e| e.to_string())
         })?;
 
-    // The runtime allows 25s for the initial dial, followed by the application handshake.
+    // Outer guard for endpoint startup, initial dial and application handshake.
     let outcome = tokio::time::timeout(Duration::from_secs(45), rx).await;
     let mut viewer = state
         .viewer
@@ -1047,8 +1054,10 @@ fn viewer_send_power_action(
 ) -> Result<(), String> {
     if let Ok(guard) = state.viewer.lock() {
         if let Some(h) = guard.handle.as_ref() {
-            h.send_control(ControlMessage::PowerAction(action));
-            return Ok(());
+            return h
+                .send_control(ControlMessage::PowerAction(action))
+                .then_some(())
+                .ok_or_else(|| "连接已中断，未发送电源操作".to_string());
         }
     }
     Err("当前未建立远控会话".to_string())
@@ -1061,7 +1070,9 @@ fn viewer_send_system_shortcut(
 ) -> Result<(), String> {
     if let Ok(guard) = state.viewer.lock() {
         if let Some(h) = guard.handle.as_ref() {
-            h.send_control(ControlMessage::SendSystemShortcut(shortcut));
+            if !h.send_control(ControlMessage::SendSystemShortcut(shortcut)) {
+                return Err("连接已中断，未发送快捷键".to_string());
+            }
         }
     }
     Ok(())

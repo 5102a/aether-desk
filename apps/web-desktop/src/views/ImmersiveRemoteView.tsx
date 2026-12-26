@@ -58,7 +58,8 @@ export function ImmersiveRemoteView({
   const [frameState, setFrameState] = useState<FrameState>("waiting");
   const [retry, setRetry] = useState(0);
   const [drawFps, setDrawFps] = useState<number>();
-  const hasLiveFrame = frameState === "live";
+  const reconnecting = useAetherStore((s) => s.viewerReconnectAttempt);
+  const hasLiveFrame = !reconnecting && frameState === "live";
 
   const savedHost = viewer ? config.saved_hosts.find((h) => h.id === viewer.host_id) : undefined;
   const effective = resolveEffectiveViewerSettings(
@@ -78,13 +79,20 @@ export function ImmersiveRemoteView({
     setDrawFps(undefined);
     const canvas = canvasRef.current;
     if (!hostId || !bridge.takeLatestFrame || !canvas) return;
+    if (reconnecting) {
+      // Release the previous frame and the input bindings until the fresh
+      // handshake and a matching picture have both been received.
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
+    }
     if (retry > 0 && displayId != null) {
       void bridge.requestViewerKeyframe?.(displayId).catch(() => {});
     }
     return startViewerFrames(bridge, canvas, displayId, setFrameState, (fps) => {
       if (useAetherStore.getState().config.show_live_stats_overlay) setDrawFps(fps);
     });
-  }, [hostId, displayId, bridge, retry]);
+  }, [hostId, displayId, bridge, retry, reconnecting]);
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
@@ -286,11 +294,13 @@ export function ImmersiveRemoteView({
               ) : null}
             </div>
             <div role="status" className="text-[13px] leading-[1.55] text-slate-200">
-              {frameState === "timeout"
-                ? "已连接，但还没有画面。请检查对方的显示器是否可用，Mac 还需要允许屏幕录制。"
-                : frameState === "recovering"
-                  ? "正在重新请求画面…"
-                  : "已连接，正在等待首帧…"}
+              {reconnecting
+                ? `连接中断，正在自动重连（${reconnecting}/3）…`
+                : frameState === "timeout"
+                  ? "已连接，但还没有画面。请检查对方的显示器是否可用，Mac 还需要允许屏幕录制。"
+                  : frameState === "recovering"
+                    ? "正在重新请求画面…"
+                    : "已连接，正在等待首帧…"}
             </div>
             <div className="tabular-telemetry text-[11.5px] text-slate-400">
               {currentDisplay?.name} · {viewer.display_width}×{viewer.display_height} ·{" "}
@@ -299,7 +309,11 @@ export function ImmersiveRemoteView({
                 <span> · top_inset_px: {immersiveMinimalDot ? "0" : "36"}</span>
               ) : null}
             </div>
-            {frameState === "timeout" ? (
+            {reconnecting ? (
+              <Button size="sm" variant="secondary" onPress={() => void handleExit()}>
+                取消重连
+              </Button>
+            ) : frameState === "timeout" ? (
               <div className="flex gap-[8px]">
                 <Button size="sm" variant="primary" onPress={() => setRetry((value) => value + 1)}>
                   重试画面

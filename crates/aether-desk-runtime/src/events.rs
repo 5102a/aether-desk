@@ -61,6 +61,8 @@ pub enum RuntimeEvent {
     HostStateChanged(HostStatus),
     HostLog(String),
     ViewerConnected(ViewerSessionInfo),
+    ViewerReconnecting(u32),
+    ViewerResumed(ViewerSessionInfo),
     ViewerTelemetry(ViewerLiveTelemetry),
     ViewerVideoFrameReady,
     ViewerStillRefinement(StillRefinementFrame),

@@ -157,6 +157,34 @@ describe("@aetherdesk/core", () => {
     displays: [{ id: 0, name: "Display 1", width: 2560, height: 1440, is_primary: true }],
   } satisfies NonNullable<ReturnType<typeof useAetherStore.getState>["activeViewer"]>;
 
+  it("keeps a recovering session suspended and ignores stale recovery events", () => {
+    const store = useAetherStore.getState();
+    store.setActiveViewer(viewer);
+    store.setViewerReconnecting(1);
+    store.suspendActiveViewer();
+    expect(store.resumeViewerSession(viewer.host_id)).toBe(true);
+    expect(useAetherStore.getState().viewerReconnectAttempt).toBe(1);
+    store.suspendActiveViewer();
+    store.updateActiveViewerDisplays(viewer.displays, { ...viewer, host_id: "different" });
+    expect(useAetherStore.getState().viewerReconnectAttempt).toBe(1);
+    const resumed = {
+      ...viewer,
+      display_width: 1920,
+      displays: viewer.displays.map((d) => ({ ...d, id: 4, width: 1920 })),
+    };
+    store.updateActiveViewerDisplays(resumed.displays, resumed);
+    expect(useAetherStore.getState().viewerReconnectAttempt).toBe(0);
+    expect(useAetherStore.getState().activeViewer).toBeNull();
+    expect(store.resumeViewerSession(viewer.host_id)).toBe(true);
+    expect(useAetherStore.getState().activeViewer?.display_width).toBe(1920);
+    store.setViewerReconnecting(2);
+    store.disconnectViewerSession();
+    store.updateActiveViewerDisplays(resumed.displays, resumed);
+    expect(useAetherStore.getState().viewerReconnectAttempt).toBe(0);
+    expect(useAetherStore.getState().activeViewer).toBeNull();
+    expect(useAetherStore.getState().suspendedSessions).toHaveLength(0);
+  });
+
   it("distinguishes suspendActiveViewer (keeps session pod) from disconnectViewerSession", () => {
     const store = useAetherStore.getState();
     store.setActiveViewer(viewer);

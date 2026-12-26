@@ -392,6 +392,8 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         bind<HostStatus>("aether://host-status", handlers.onHostStatus);
         bind<HostOnlineProbe>("aether://host-probe", handlers.onHostProbe);
         bind<ViewerSessionInfo>("aether://viewer-connected", handlers.onViewerConnected);
+        bind<number>("aether://viewer-reconnecting", handlers.onViewerReconnecting);
+        bind<ViewerSessionInfo>("aether://viewer-resumed", handlers.onViewerResumed);
         bind<DisplayDescriptor[]>("aether://viewer-displays", handlers.onViewerDisplays);
         bind<ViewerLiveTelemetry>("aether://viewer-telemetry", handlers.onViewerTelemetry);
         bind("aether://viewer-privacy", handlers.onViewerPrivacy);

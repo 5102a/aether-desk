@@ -83,6 +83,8 @@ export interface RuntimeBridgeEventHandlers {
   onHostStatus?: (status: HostStatus) => void;
   onHostProbe?: (probe: HostOnlineProbe) => void;
   onViewerConnected?: (info: ViewerSessionInfo) => void;
+  onViewerReconnecting?: (attempt: number) => void;
+  onViewerResumed?: (info: ViewerSessionInfo) => void;
   onViewerDisplays?: (displays: DisplayDescriptor[]) => void;
   onViewerTelemetry?: (telemetry: ViewerLiveTelemetry) => void;
   onViewerPrivacy?: (status: {

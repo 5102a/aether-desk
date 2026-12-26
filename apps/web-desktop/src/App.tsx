@@ -79,6 +79,12 @@ function AetherShell() {
         setViewerError(null);
         setActiveViewer(info);
       },
+      onViewerReconnecting: (attempt) => {
+        setPrivacyActive(null);
+        setControlCenterOpen(false);
+        useAetherStore.getState().setViewerReconnecting(attempt);
+      },
+      onViewerResumed: (info) => updateActiveViewerDisplays(info.displays, info),
       onViewerPrivacy: (status) => {
         setPrivacyActive(status.active);
         notify(
