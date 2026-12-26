@@ -125,7 +125,7 @@ export function NearbyVisibility() {
       <p className="text-ad-muted m-0 text-[12px]">
         {showing
           ? "本机可被发现。关闭此窗口即停止展示，收到申请后请核对设备 ID。"
-          : "同一局域网可看到本机名称和设备 ID。新设备需要你手动授权。"}
+          : "局域网内会公布本机名称、设备 ID 和本地地址。新设备仍需手动授权。"}
       </p>
       <Button size="sm" variant="secondary" isPending={busy} onPress={() => void toggle()}>
         {showing ? `停止发现 · ${seconds}s` : "允许发现 2 分钟"}

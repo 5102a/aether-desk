@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::UdpSocket, task::JoinSet, time::timeout};
 use tracing::debug;
@@ -23,6 +23,9 @@ const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 65, 68);
 const PORT: u16 = 18107;
 const QUERY: &[u8; 8] = b"AD-LAN1?";
 const REPLY: &[u8; 8] = b"AD-LAN1!";
+// Different domain from challenge replies. A presence announcement is only
+// eligible for the foreground picker, never for reconnecting a saved device.
+const PRESENT: &[u8; 8] = b"AD-LAN1+";
 const NAME_LIMIT: usize = 64;
 const QUERY_LEN: usize = 192;
 const WINDOW: Duration = Duration::from_secs(120);
@@ -31,6 +34,7 @@ const WINDOW: Duration = Duration::from_secs(120);
 pub(super) struct Visibility {
     until: Arc<Mutex<Option<Instant>>>,
     listeners: Arc<AtomicUsize>,
+    changed: Arc<tokio::sync::Notify>,
 }
 
 struct Listening<'a>(&'a Visibility);
@@ -161,21 +165,68 @@ fn reply(
     if (browse && !visible) || (!browse && msg[24..40] != lookup_tag(&msg[8..24], key.public())) {
         return None;
     }
+    Some(signed_hint(
+        key,
+        REPLY,
+        &msg[8..24],
+        addr,
+        browse.then_some(name),
+    ))
+}
+
+fn signed_hint(
+    key: &SecretKey,
+    kind: &[u8; 8],
+    stamp: &[u8],
+    addr: SocketAddrV4,
+    name: Option<&str>,
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(QUERY_LEN);
-    buf.extend_from_slice(REPLY);
-    buf.extend_from_slice(&msg[8..24]);
+    buf.extend_from_slice(kind);
+    buf.extend_from_slice(stamp);
     buf.extend_from_slice(&addr.ip().octets());
     buf.extend_from_slice(&addr.port().to_be_bytes());
-    if browse {
+    if let Some(name) = name {
         buf.extend_from_slice(key.public().as_bytes());
         buf.extend_from_slice(label(name).as_bytes());
     }
     buf.extend_from_slice(&key.sign(&buf).to_bytes());
-    Some(buf)
+    buf
+}
+
+fn presence_stamp(seconds: u64) -> [u8; 16] {
+    let mut stamp = [0; 16];
+    stamp[..8].copy_from_slice(&seconds.to_be_bytes());
+    stamp
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn parse_presence(packet: &[u8], source: SocketAddrV4, now: u64) -> Option<NearbyDevice> {
+    let seconds = u64::from_be_bytes(packet.get(8..16)?.try_into().ok()?);
+    if now.abs_diff(seconds) > 5 {
+        return None;
+    }
+    parse_hint(packet, PRESENT, presence_stamp(seconds), source, None)
 }
 
 fn parse_reply(
     packet: &[u8],
+    nonce: [u8; 16],
+    source: SocketAddrV4,
+    target: Option<EndpointId>,
+) -> Option<NearbyDevice> {
+    parse_hint(packet, REPLY, nonce, source, target)
+}
+
+fn parse_hint(
+    packet: &[u8],
+    kind: &[u8; 8],
     nonce: [u8; 16],
     source: SocketAddrV4,
     target: Option<EndpointId>,
@@ -188,7 +239,7 @@ fn parse_reply(
         return None;
     }
     let (msg, sig) = packet.split_at(packet.len() - 64);
-    if &msg[..8] != REPLY || msg[8..24] != nonce || msg[24..28] != source.ip().octets() {
+    if &msg[..8] != kind || msg[8..24] != nonce || msg[24..28] != source.ip().octets() {
         return None;
     }
     let port = u16::from_be_bytes(msg[28..30].try_into().ok()?);
@@ -233,7 +284,7 @@ fn as_udp(sock: Socket) -> io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
-async fn listen(ep: &AetherEndpoint, name: &str, links: &[Network]) -> io::Result<()> {
+fn multicast_listener(links: &[Network]) -> io::Result<(UdpSocket, Vec<Network>)> {
     let sock = socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT), true)?;
     let mut joined = Vec::new();
     for link in links {
@@ -244,13 +295,64 @@ async fn listen(ep: &AetherEndpoint, name: &str, links: &[Network]) -> io::Resul
     if joined.is_empty() {
         return Err(io::ErrorKind::AddrNotAvailable.into());
     }
-    let sock = as_udp(sock)?;
+    sock.set_multicast_ttl_v4(1)?;
+    Ok((as_udp(sock)?, joined))
+}
+
+fn local_addr(ep: &AetherEndpoint, link: &Network) -> Option<SocketAddrV4> {
+    ep.endpoint_addr()
+        .ip_addrs()
+        .find(|a| a.ip() == link.ip)
+        .map(|a| SocketAddrV4::new(link.ip, a.port()))
+}
+
+// LANs can deliver multicast in only one direction. Send a short-lived,
+// signed picker hint from the host only during explicit public visibility.
+// When hidden this future sleeps indefinitely without periodic wakeups.
+async fn announce(ep: &AetherEndpoint, name: &str, sock: &UdpSocket, joined: &[Network]) {
+    loop {
+        if !ep.nearby.open() {
+            ep.nearby.changed.notified().await;
+            continue;
+        }
+        for link in joined {
+            let Some(addr) = local_addr(ep, link) else {
+                continue;
+            };
+            if socket2::SockRef::from(sock)
+                .set_multicast_if_v4(&link.ip)
+                .is_err()
+            {
+                continue;
+            }
+            let bytes = signed_hint(
+                &ep.secret_key,
+                PRESENT,
+                &presence_stamp(unix_seconds()),
+                addr,
+                Some(name),
+            );
+            if ep.nearby.open() {
+                let _ = sock.send_to(&bytes, SocketAddrV4::new(GROUP, PORT)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn listen(ep: &AetherEndpoint, name: &str, links: &[Network]) -> io::Result<()> {
+    let (sock, joined) = multicast_listener(links)?;
+    let presence = announce(ep, name, &sock, &joined);
+    tokio::pin!(presence);
     let _listening = ep.nearby.listening();
     let mut buf = [0u8; QUERY_LEN + 1];
     let mut since = Instant::now();
     let mut budget = 16;
     loop {
-        let (n, from) = sock.recv_from(&mut buf).await?;
+        let (n, from) = tokio::select! {
+            _ = &mut presence => return Ok(()),
+            recv = sock.recv_from(&mut buf) => recv?,
+        };
         let SocketAddr::V4(from) = from else { continue };
         if n != QUERY_LEN || from.port() < 1024 || from.port() == PORT || &buf[..8] != QUERY {
             continue;
@@ -265,21 +367,10 @@ async fn listen(ep: &AetherEndpoint, name: &str, links: &[Network]) -> io::Resul
         let Some(link) = joined.iter().find(|link| link.contains(*from.ip())) else {
             continue;
         };
-        let Some(port) = ep
-            .endpoint_addr()
-            .ip_addrs()
-            .find(|a| a.ip() == link.ip)
-            .map(|a| a.port())
-        else {
+        let Some(addr) = local_addr(ep, link) else {
             continue;
         };
-        if let Some(bytes) = reply(
-            &ep.secret_key,
-            &buf[..n],
-            ep.nearby.open(),
-            SocketAddrV4::new(link.ip, port),
-            name,
-        ) {
+        if let Some(bytes) = reply(&ep.secret_key, &buf[..n], ep.nearby.open(), addr, name) {
             budget -= 1;
             let _ = sock.send_to(&bytes, from).await;
         }
@@ -291,6 +382,9 @@ impl AetherEndpoint {
     pub fn set_nearby_visible(&self, visible: bool) {
         if let Ok(mut until) = self.nearby.until.lock() {
             *until = visible.then(|| Instant::now() + WINDOW);
+            if visible {
+                self.nearby.changed.notify_one();
+            }
         }
     }
 
@@ -373,9 +467,35 @@ async fn browse_link(link: Network, target: Option<EndpointId>) -> io::Result<Ve
     Ok(devices)
 }
 
+async fn collect_presence(links: Vec<Network>) -> io::Result<Vec<NearbyDevice>> {
+    let (sock, joined) = multicast_listener(&links)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+    let mut buf = [0; QUERY_LEN + 1];
+    let mut devices = Vec::new();
+    for _ in 0..128 {
+        let Ok(result) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await else {
+            break;
+        };
+        let (n, SocketAddr::V4(from)) = result? else {
+            continue;
+        };
+        if !joined.iter().any(|link| link.contains(*from.ip())) {
+            continue;
+        }
+        if let Some(device) = parse_presence(&buf[..n], from, unix_seconds()) {
+            devices.push(device);
+        }
+    }
+    Ok(devices)
+}
+
 async fn find(target: Option<EndpointId>) -> Vec<NearbyDevice> {
     let mut search = JoinSet::new();
-    for link in networks().await {
+    let links = networks().await;
+    if target.is_none() {
+        search.spawn(collect_presence(links.clone()));
+    }
+    for link in links {
         search.spawn(browse_link(link, target));
     }
     let mut result: Vec<NearbyDevice> = Vec::new();
@@ -561,6 +681,29 @@ mod tests {
         let device = parse_reply(&bytes, nonce, source(), Some(key.public())).unwrap();
         assert!(device.label.is_empty());
         assert_eq!(device.direct_addr, host);
+    }
+
+    #[test]
+    fn public_presence_is_fresh_signed_and_cannot_answer_a_challenge() {
+        let key = SecretKey::generate();
+        let addr = SocketAddrV4::new(*source().ip(), 9000);
+        let stamp = presence_stamp(1000);
+        let mut wire = signed_hint(&key, PRESENT, &stamp, addr, Some("preview"));
+        let device = parse_presence(&wire, source(), 1003).unwrap();
+        assert_eq!(device.direct_addr, addr);
+        assert_eq!(device.label, "preview");
+        assert_eq!(device.id, key.public().to_string());
+        assert!(parse_presence(&wire, source(), 1006).is_none());
+        assert!(parse_presence(&wire, source(), 994).is_none());
+        assert!(parse_reply(&wire, stamp, source(), None).is_none());
+        assert!(parse_reply(&wire, stamp, source(), Some(key.public())).is_none());
+        let reply = reply(&key, &query(stamp, None), true, addr, "preview").unwrap();
+        assert!(parse_presence(&reply, source(), 1000).is_none());
+        for n in 0..wire.len() {
+            assert!(parse_presence(&wire[..n], source(), 1000).is_none());
+        }
+        wire[29] ^= 1;
+        assert!(parse_presence(&wire, source(), 1000).is_none());
     }
 
     #[test]

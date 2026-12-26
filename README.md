@@ -30,7 +30,7 @@ If an update is interrupted, keep the existing app and data. Verify a fresh desk
 
 Mac and Windows desktops can each host or view a session. The same steps work between two Macs or two Windows PCs.
 
-1. On the **host**, open Add Device, enable hosting and allow discovery for two minutes. Keep the dialog open. Devices on the same LAN can see your device name and ID.
+1. On the **host**, open Add Device, enable hosting and allow discovery for two minutes. Keep the dialog open. During that window the host announces its name, ID and local address on the LAN.
 2. On the **viewer**, open Add Device, find nearby devices, check the host and choose Add and Request. If discovery is unavailable, expand the pairing link and QR code on the host and paste the link on the viewer.
 3. On the host, verify the viewer’s full device ID through a trusted channel. Choose View Only, Allow Control or Deny. View Only shares the screen. Allow Control also permits keyboard and mouse input. Once authorized, choose Full Screen Control on the viewer.
 4. Connect from the workbench next time. To connect in the opposite direction, approve the other computer separately. Revoke access in the host’s authorization list.
