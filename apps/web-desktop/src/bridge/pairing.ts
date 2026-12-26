@@ -45,7 +45,12 @@ export async function requestPairing(id: string) {
   try {
     const result = await invoke<Verdict>("request_pairing", { hostId: id, progress });
     usePairing.setState({ [id]: result });
-    if (saved(id)) notify(messages[result], result === "accepted" ? "success" : "info");
+    if (saved(id)) {
+      notify(messages[result], result === "accepted" ? "success" : "info");
+      if (result === "accepted") {
+        void invoke("probe_saved_hosts_command").catch(() => {});
+      }
+    }
   } catch (err) {
     usePairing.setState({ [id]: "failed" });
     if (saved(id)) notify(String(err), "error");

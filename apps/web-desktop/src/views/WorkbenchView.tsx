@@ -131,6 +131,14 @@ export function WorkbenchView({ bridge, onOpenPairModal, pairingOpen }: Workbenc
       </div>
 
       {!pairingOpen && <PairingInbox />}
+      {isTauriRuntime() && savedHosts.some((host) => pairing[host.id] === "pending") ? (
+        <Card className="border-ad-border flex flex-col gap-[6px] rounded-[12px] border px-[14px] py-[10px]">
+          <div className="text-ad-fg text-[12.5px] font-medium">请让对方核对本机设备 ID 后授权</div>
+          <code className="text-ad-fg-2 text-[12px] break-all select-text">
+            {agentHub.local_endpoint_id}
+          </code>
+        </Card>
+      ) : null}
       {/* Balanced 2-Column Live Preview Cards Grid (or Clean HeroUI EmptyState) */}
       {savedHosts.length === 0 ? (
         <Card className="border-ad-border rounded-[16px] border px-[20px] py-[42px]">
@@ -177,8 +185,9 @@ export function WorkbenchView({ bridge, onOpenPairModal, pairingOpen }: Workbenc
             const canResume = remote?.hostId === host.id;
             const phase = pairing[host.id];
             const ready = meta.online || phase === "accepted";
+            const awaitingAccess = waiting(phase);
             const canConnect =
-              (!waiting(phase) || canResume) &&
+              (!awaitingAccess || canResume) &&
               !ending &&
               !connectingHostId &&
               (remote ? canResume : meta.online || isTauriRuntime());
@@ -238,6 +247,9 @@ export function WorkbenchView({ bridge, onOpenPairModal, pairingOpen }: Workbenc
                   </div>
                 </Button>
 
+                {phase === "accepted" && !meta.online && (
+                  <div className="text-ad-success text-[12px]">对方已授权，可以连接</div>
+                )}
                 {/* Card Action Footer */}
                 <Card.Footer className="flex-wrap justify-between gap-[8px] pt-[2px]">
                   <div className="flex min-w-0 items-center gap-[6px]">

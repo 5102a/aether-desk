@@ -2,6 +2,7 @@ import type { SavedHost } from "@aetherdesk/contracts";
 import { type RuntimeBridge, useAetherStore } from "@aetherdesk/core";
 import { create } from "zustand";
 import { isTauriRuntime } from "./desktop-bridge";
+import { usePairing } from "./pairing";
 
 // The workbench and topology can unmount during a dial. Keep a single attempt
 // alive across tab changes, and finish cancellation before accepting another.
@@ -22,8 +23,22 @@ export async function connectDesktop(bridge: RuntimeBridge, host: SavedHost) {
       state.setActiveViewer(session);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (message !== "已取消连接" && useViewerDial.getState().pending === attempt)
+    if (message !== "已取消连接" && useViewerDial.getState().pending === attempt) {
+      if (isTauriRuntime()) {
+        // A grant or a successful probe may have been revoked since the last dial.
+        if (usePairing.getState()[host.id] === "accepted")
+          usePairing.setState({ [host.id]: "failed" });
+        state.upsertHostProbe({
+          id: host.id,
+          online: false,
+          rtt_ms: null,
+          os: null,
+          path_mode: null,
+          privacy_active: false,
+        });
+      }
       state.setViewerError(message);
+    }
   } finally {
     if (useViewerDial.getState().pending === attempt) useViewerDial.setState({ pending: null });
   }
