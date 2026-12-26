@@ -120,7 +120,8 @@ export interface RuntimeBridge {
   disconnectViewer(): Promise<void>;
   selectDisplay?(displayId: number): Promise<void>;
   updateSessionOverrides?(overrides: PerHostViewerOverrides): Promise<void>;
-  takeLatestFrame?(): Promise<ArrayBuffer | null>;
+  requestViewerKeyframe?(displayId: number): Promise<void>;
+  takeLatestFrame?(displayId?: number, compact?: boolean): Promise<ArrayBuffer | null>;
   sendPointerMove?(displayId: number, x: number, y: number, dx?: number, dy?: number): void;
   sendMouseButton?(
     displayId: number,

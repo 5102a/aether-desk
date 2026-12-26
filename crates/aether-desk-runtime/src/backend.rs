@@ -198,6 +198,10 @@ impl ViewerSessionHandle {
     pub fn take_latest_frame(&self) -> Option<NativeFrameHandle> {
         self.latest_frame.take()
     }
+
+    pub fn take_display_frame(&self, display_id: Option<u32>) -> Option<NativeFrameHandle> {
+        self.latest_frame.take_display(display_id)
+    }
 }
 
 // reason: host service startup wires explicit runtime handles and controllers cleanly from main
@@ -1328,14 +1332,15 @@ async fn run_viewer_single_connection(
     let decoder_stop = Arc::new(AtomicBool::new(false));
     let decoder_stop_push = Arc::clone(&decoder_stop);
     let decoder_stop_loop = Arc::clone(&decoder_stop);
-    let push_latest = move |handle: NativeFrameHandle| {
+    let push_latest = move |display_id: u32, handle: NativeFrameHandle| {
         if decoder_stop_push.load(Ordering::Acquire) {
             return;
         }
-        if latest_frame_dec.push(handle) {
+        if latest_frame_dec.push_display(display_id, handle) {
             let _ = proxy_dec.send_event(RuntimeEvent::ViewerVideoFrameReady);
         }
     };
+    let (decoder_error, mut decoder_errors) = mpsc::channel::<String>(1);
     let decoder_join = std::thread::Builder::new()
         .name("aether-desk-decoder".to_string())
         .spawn(move || {
@@ -1349,18 +1354,24 @@ async fn run_viewer_single_connection(
                 Ok(d) => Some(d),
                 Err(e) => {
                     error!(error = %e, "failed to initialize Windows MF D3D11 decoder");
-                    None
+                    let _ = decoder_error.try_send("本机无法启动 Windows MF D3D11 视频解码器，请检查硬件支持或切换编码后重连。".into());
+                    return;
                 }
             };
             #[cfg(target_os = "macos")]
-            let mut decoder = match MacVideoDecoder::new(negotiated.codec, negotiated.bit_depth) {
+            // The desktop WebView consumes byte planes. A native CVPixelBuffer can
+            // only be imported by the Metal renderer used in the standalone viewer.
+            let mut decoder = match MacVideoDecoder::new_cpu_readback(negotiated.codec, negotiated.bit_depth) {
                 Ok(d) => Some(d),
                 Err(e) => {
                     error!(error = %e, "failed to initialize macOS VideoToolbox decoder");
-                    None
+                    let _ = decoder_error.try_send("本机无法启动 macOS VideoToolbox 视频解码器，请检查硬件支持或切换编码后重连。".into());
+                    return;
                 }
             };
 
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let _ = decoder_error;
             let mut decoded_count = 0u64;
             let mut sequencer = VideoFrameSequencer::default();
             let mut consecutive_none = 0u32;
@@ -1448,11 +1459,11 @@ async fn run_viewer_single_connection(
                                 if decoded_count == 1 {
                                     info!(frame_id = enc.frame_id, "decoded first GPU video frame");
                                 }
-                                push_latest(handle);
+                                push_latest(enc.display_id, handle);
                                 while let Ok(Some(extra)) = dec.drain_next_frame() {
                                     decoded_count += 1;
                                     dec_out_t.fetch_add(1, Ordering::Relaxed);
-                                    push_latest(extra);
+                                    push_latest(enc.display_id, extra);
                                 }
                             }
                             Ok(None) => {
@@ -1508,9 +1519,9 @@ async fn run_viewer_single_connection(
                                 decoded_count += 1;
                                 dec_out_t.fetch_add(1, Ordering::Relaxed);
                                 if decoded_count == 1 {
-                                    info!(frame_id = enc.frame_id, "decoded first VideoToolbox GPU video frame");
+                                    info!(frame_id = enc.frame_id, "decoded first VideoToolbox frame for WebView");
                                 }
-                                push_latest(handle);
+                                push_latest(enc.display_id, handle);
                             }
                             Ok(None) => {
                                 consecutive_none = consecutive_none.saturating_add(1);
@@ -1642,6 +1653,11 @@ async fn run_viewer_single_connection(
                 end_reason = "已主动断开连接".to_string();
                 conn.close(0, b"user disconnect");
                 cycle_outcome = Some(ViewerCycleOutcome::Finished(end_reason.clone()));
+                break;
+            }
+            Some(message) = decoder_errors.recv() => {
+                conn.close(0, b"decoder unavailable");
+                cycle_outcome = Some(ViewerCycleOutcome::Finished(message));
                 break;
             }
             Ok(sw) = relay_switch_rx.recv() => {
@@ -1957,6 +1973,8 @@ async fn run_viewer_single_connection(
         let _ = decoder_join.join();
     })
     .await;
+
+    let _ = latest_frame.take();
 
     // Order-2 handover race guard: if Host replaced our old session just before `handover_task`
     // delivered the newly dialed connection B, briefly wait for `handover_rx` instead of aborting B.

@@ -278,8 +278,14 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
       async updateSessionOverrides(overrides: PerHostViewerOverrides) {
         await invoke("viewer_update_overrides", { overrides });
       },
-      async takeLatestFrame() {
-        const bytes = await invoke<ArrayBuffer>("take_latest_viewer_frame");
+      async requestViewerKeyframe(displayId: number) {
+        await invoke("viewer_request_keyframe", { displayId });
+      },
+      async takeLatestFrame(displayId?: number, compact = false) {
+        const bytes = await invoke<ArrayBuffer>("take_latest_viewer_frame", {
+          displayId: displayId ?? null,
+          compact,
+        });
         return bytes && bytes.byteLength >= 8 ? bytes : null;
       },
       sendPointerMove(displayId: number, x: number, y: number, dx = 0, dy = 0) {
@@ -383,7 +389,7 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         bind<ViewerLiveTelemetry>("aether://viewer-telemetry", handlers.onViewerTelemetry);
         bind("aether://viewer-privacy", handlers.onViewerPrivacy);
         bind("aether://viewer-notice", handlers.onViewerNotice);
-        bind<void>("aether://viewer-frame-ready", () => handlers.onViewerFrameReady?.());
+        bind<void>("aether://viewer-frame-ready", handlers.onViewerFrameReady);
         bind<string>("aether://viewer-disconnected", handlers.onViewerDisconnected);
         bind<{ task_id: string; delta: string }>("aether://agent-delta", (p) =>
           handlers.onAgentDelta?.(p.task_id, p.delta),

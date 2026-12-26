@@ -293,7 +293,7 @@ fn combined_queue_delay_ms(viewer_queue_delay_ms: f32, local_queue_delay_ms: f32
 /// `CVPixelBuffer`s back to VideoToolbox's pool without ever entering the OS event queue).
 #[derive(Clone, Default)]
 pub struct LatestFrameSlot {
-    inner: Arc<Mutex<Option<NativeFrameHandle>>>,
+    inner: Arc<Mutex<Option<(u32, NativeFrameHandle)>>>,
 }
 
 impl LatestFrameSlot {
@@ -301,31 +301,51 @@ impl LatestFrameSlot {
         Self::default()
     }
 
-    /// Store `frame` as the newest pending frame. Returns `true` only when transitioning from
-    /// empty -> occupied so the caller wakes the UI event loop at most once per frame drain.
     pub fn push(&self, frame: NativeFrameHandle) -> bool {
-        match self.inner.lock() {
-            Ok(mut guard) => {
-                let was_empty = guard.is_none();
-                *guard = Some(frame);
-                was_empty
-            }
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                let was_empty = guard.is_none();
-                *guard = Some(frame);
-                was_empty
-            }
-        }
+        self.push_display(0, frame)
     }
 
-    /// Take the latest pending frame for GPU upload/import.
-    pub fn take(&self) -> Option<NativeFrameHandle> {
-        match self.inner.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        }
+    /// Wake the consumer only on empty -> occupied. Keep the display ID and pixels in
+    /// the same slot so a delayed decoder output cannot be shown against a new input map.
+    pub fn push_display(&self, display_id: u32, frame: NativeFrameHandle) -> bool {
+        let previous = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((display_id, frame));
+        previous.is_none()
     }
+
+    pub fn take(&self) -> Option<NativeFrameHandle> {
+        self.take_display(None)
+    }
+
+    /// Drain even on mismatch, so the first matching frame will wake the consumer.
+    pub fn take_display(&self, expected: Option<u32>) -> Option<NativeFrameHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|(id, _)| expected.is_none_or(|target| *id == target))
+            .map(|(_, frame)| frame)
+    }
+}
+
+#[test]
+fn switching_display_drops_stale_pixels_and_rearms_frame_events() {
+    let slot = LatestFrameSlot::new();
+    let frame = NativeFrameHandle::CpuBgra {
+        width: 1,
+        height: 1,
+        stride: 4,
+        data: vec![0; 4].into(),
+    };
+    assert!(slot.push_display(7, frame.clone()));
+    assert!(!slot.push_display(7, frame.clone()));
+    assert!(slot.take_display(Some(9)).is_none());
+    assert!(slot.push_display(9, frame));
+    assert!(slot.take_display(Some(9)).is_some());
+    assert!(slot.take().is_none());
 }
 
 /// Output of [`VideoFrameSequencer::push`] ready to be fed straight into the hardware video decoder.

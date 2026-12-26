@@ -89,7 +89,9 @@ function AetherShell() {
           status.error ? "error" : "info",
         );
       },
-      onViewerNotice: ({ message }) => notify(message),
+      onViewerNotice: ({ message }) => {
+        if (message.trim()) notify(message);
+      },
       onViewerDisplays: (displays) => updateActiveViewerDisplays(displays),
       onViewerTelemetry: (telemetry) => setLiveTelemetry(telemetry),
       onViewerDisconnected: (reason) => {

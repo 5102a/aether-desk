@@ -5,7 +5,7 @@ import { formatBitrateKbps, telemetryOverlay } from "@aetherdesk/ui-shared";
  * Translucent bottom-right 8-row live transfer telemetry panel.
  * Strictly pointer-events-none per AGENTS.md redline.
  */
-export function TelemetryOverlay() {
+export function TelemetryOverlay({ drawFps }: { drawFps?: number }) {
   const show = useAetherStore((s) => s.config.show_live_stats_overlay);
   const telemetry = useAetherStore((s) => s.liveTelemetry);
   const viewer = useAetherStore((s) => s.activeViewer);
@@ -30,7 +30,7 @@ export function TelemetryOverlay() {
     ],
     ["CODEC", `${viewer.codec} · ${viewer.bit_depth} · ${viewer.chroma}`],
     ["RTT", `${telemetry.rtt_ms.toFixed(1)} ms`],
-    ["FPS", `${telemetry.fps.toFixed(0)} fps`],
+    ["FPS 收 / 绘", `${telemetry.fps.toFixed(0)} / ${drawFps ?? "–"}`],
     ["BITRATE", formatBitrateKbps(telemetry.bitrate_kbps)],
     ["DECODE", `${telemetry.decode_ms.toFixed(1)} ms`],
     ["LOSS / FEC", `${telemetry.packet_loss_pct.toFixed(2)}% / ${telemetry.fec_recoveries}`],

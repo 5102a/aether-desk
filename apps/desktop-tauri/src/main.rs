@@ -8,6 +8,7 @@
 //! - Hot-paths kept native: hardware video decode (`aether-desk-runtime` / `aether-media`),
 //!   binary IPC frame drain (`tauri::ipc::Response`), real QUIC Host/Viewer/A2A Agent Hub.
 
+mod frame_ipc;
 #[cfg(windows)]
 mod install_version;
 mod pairing;
@@ -21,7 +22,6 @@ use aether_core::agent_hub::gateway::AgentHubGatewayHandle;
 use aether_core::agent_hub::{AgentHubService, AgentHubSnapshot};
 use aether_core::app_config::{now_unix_secs, LocalAgentConfig, PerHostViewerOverrides};
 use aether_core::audit::{AssistCodeManager, AuditLogger};
-use aether_core::media::traits::NativeFrameHandle;
 use aether_core::platform::privacy::PrivacyCurtainController;
 use aether_core::protocol::agent::AgentStreamFrame;
 use aether_core::protocol::control::{
@@ -404,143 +404,6 @@ fn extract_a2a_text(raw_json: &str) -> Option<String> {
         None
     } else {
         Some(out)
-    }
-}
-
-/// Convert a decoded `NativeFrameHandle` into `[width: u32 LE][height: u32 LE][RGBA8 bytes]`.
-fn encode_rgba_ipc_frame(handle: NativeFrameHandle) -> Option<Vec<u8>> {
-    match handle {
-        NativeFrameHandle::CpuBgra {
-            width,
-            height,
-            stride,
-            data,
-        } => {
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let w = width as usize;
-            let h = height as usize;
-            let row_stride = (stride as usize).max(w * 4);
-            let mut out = Vec::with_capacity(8 + w * h * 4);
-            out.extend_from_slice(&width.to_le_bytes());
-            out.extend_from_slice(&height.to_le_bytes());
-            for y in 0..h {
-                let row_start = y * row_stride;
-                if row_start + w * 4 > data.len() {
-                    return None;
-                }
-                let row = &data[row_start..row_start + w * 4];
-                for px in row.as_chunks::<4>().0 {
-                    out.push(px[2]); // R
-                    out.push(px[1]); // G
-                    out.push(px[0]); // B
-                    out.push(255); // A
-                }
-            }
-            Some(out)
-        }
-        NativeFrameHandle::CpuNv12 {
-            width,
-            height,
-            y_stride,
-            uv_stride,
-            y_plane,
-            uv_plane,
-        } => {
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let w = width as usize;
-            let h = height as usize;
-            let ys = (y_stride as usize).max(w);
-            let uvs = (uv_stride as usize).max(w);
-            let mut out = Vec::with_capacity(8 + w * h * 4);
-            out.extend_from_slice(&width.to_le_bytes());
-            out.extend_from_slice(&height.to_le_bytes());
-            for row in 0..h {
-                let y_row_idx = row * ys;
-                let uv_row_idx = (row >> 1) * uvs;
-                if y_row_idx + w > y_plane.len() || uv_row_idx + (w & !1) + 2 > uv_plane.len() + 2 {
-                    break;
-                }
-                for col in 0..w {
-                    let y_val = y_plane[y_row_idx + col] as i32;
-                    let uv_idx = uv_row_idx + (col & !1);
-                    let u_val = uv_plane.get(uv_idx).copied().unwrap_or(128) as i32 - 128;
-                    let v_val = uv_plane.get(uv_idx + 1).copied().unwrap_or(128) as i32 - 128;
-                    // BT.709 limited-range YUV -> RGB integer math
-                    let c = (y_val - 16).max(0) * 298;
-                    let r = ((c + 459 * v_val + 128) >> 8).clamp(0, 255) as u8;
-                    let g = ((c - 55 * u_val - 136 * v_val + 128) >> 8).clamp(0, 255) as u8;
-                    let b = ((c + 541 * u_val + 128) >> 8).clamp(0, 255) as u8;
-                    out.push(r);
-                    out.push(g);
-                    out.push(b);
-                    out.push(255);
-                }
-            }
-            if out.len() == 8 + w * h * 4 {
-                Some(out)
-            } else {
-                None
-            }
-        }
-        NativeFrameHandle::CpuP010 {
-            width,
-            height,
-            y_stride,
-            uv_stride,
-            y_plane,
-            uv_plane,
-        } => {
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let w = width as usize;
-            let h = height as usize;
-            let ys = (y_stride as usize).max(w * 2);
-            let uvs = (uv_stride as usize).max(w * 2);
-            let mut out = Vec::with_capacity(8 + w * h * 4);
-            out.extend_from_slice(&width.to_le_bytes());
-            out.extend_from_slice(&height.to_le_bytes());
-            for row in 0..h {
-                let y_row_idx = row * ys;
-                let uv_row_idx = (row >> 1) * uvs;
-                if y_row_idx + w * 2 > y_plane.len() {
-                    break;
-                }
-                for col in 0..w {
-                    // P010 stores 10-bit samples in the top bits of u16 LE -> MSB byte is 8-bit sample
-                    let y_val = y_plane[y_row_idx + col * 2 + 1] as i32;
-                    let uv_pair = (col & !1) * 2;
-                    let u_val = uv_plane
-                        .get(uv_row_idx + uv_pair + 1)
-                        .copied()
-                        .unwrap_or(128) as i32
-                        - 128;
-                    let v_val = uv_plane
-                        .get(uv_row_idx + uv_pair + 3)
-                        .copied()
-                        .unwrap_or(128) as i32
-                        - 128;
-                    let c = (y_val - 16).max(0) * 298;
-                    let r = ((c + 459 * v_val + 128) >> 8).clamp(0, 255) as u8;
-                    let g = ((c - 55 * u_val - 136 * v_val + 128) >> 8).clamp(0, 255) as u8;
-                    let b = ((c + 541 * u_val + 128) >> 8).clamp(0, 255) as u8;
-                    out.push(r);
-                    out.push(g);
-                    out.push(b);
-                    out.push(255);
-                }
-            }
-            if out.len() == 8 + w * h * 4 {
-                Some(out)
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
 }
 
@@ -941,17 +804,25 @@ fn disconnect_viewer_command(
     Ok(())
 }
 
-#[tauri::command]
-fn take_latest_viewer_frame(state: State<'_, DesktopBridgeState>) -> tauri::ipc::Response {
+#[tauri::command(async)]
+fn take_latest_viewer_frame(
+    display_id: Option<u32>,
+    compact: Option<bool>,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<tauri::ipc::Response, String> {
     let frame = state
         .viewer
         .lock()
-        .ok()
-        .and_then(|g| g.handle.as_ref().and_then(|h| h.take_latest_frame()));
-    match frame.and_then(encode_rgba_ipc_frame) {
-        Some(bytes) => tauri::ipc::Response::new(bytes),
-        None => tauri::ipc::Response::new(Vec::<u8>::new()),
-    }
+        .map_err(|_| "远控会话不可用")?
+        .handle
+        .as_ref()
+        .and_then(|h| h.take_display_frame(display_id));
+    let bytes = match frame {
+        Some(frame) => frame_ipc::encode(frame, compact.unwrap_or(false))
+            .ok_or("无法读取解码画面，请尝试重新连接")?,
+        None => Vec::new(),
+    };
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -1077,15 +948,27 @@ fn viewer_select_display(
     display_id: u32,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    if let Ok(guard) = state.viewer.lock() {
-        if let Some(h) = guard.handle.as_ref() {
-            h.send_control(ControlMessage::SelectDisplay { display_id });
-            h.send_control(ControlMessage::RequestKeyframe {
-                display_id,
-                reason: KeyframeReason::DisplayChanged,
-            });
-        }
-    }
+    let guard = state.viewer.lock().map_err(|_| "远控会话不可用")?;
+    let h = guard.handle.as_ref().ok_or("远控已断开")?;
+    h.send_control(ControlMessage::SelectDisplay { display_id });
+    h.send_control(ControlMessage::RequestKeyframe {
+        display_id,
+        reason: KeyframeReason::DisplayChanged,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn viewer_request_keyframe(
+    display_id: u32,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<(), String> {
+    let guard = state.viewer.lock().map_err(|_| "远控会话不可用")?;
+    let h = guard.handle.as_ref().ok_or("远控已断开")?;
+    h.send_control(ControlMessage::RequestKeyframe {
+        display_id,
+        reason: KeyframeReason::PacketLoss,
+    });
     Ok(())
 }
 
@@ -1581,6 +1464,7 @@ fn main() {
             viewer_send_key,
             viewer_release_all_keys,
             viewer_select_display,
+            viewer_request_keyframe,
             viewer_update_overrides,
             viewer_send_power_action,
             viewer_send_system_shortcut,
