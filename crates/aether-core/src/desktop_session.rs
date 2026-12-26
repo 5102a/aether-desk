@@ -956,7 +956,8 @@ mod host_runtime {
         }
 
         pub(super) fn shortcut_allowed(&self, shortcut: SystemShortcut) -> bool {
-            self.permissions().input_control
+            self.allow_os_input_injection
+                && self.permissions().input_control
                 && !self.view_only_flag.load(Ordering::Relaxed)
                 && (shortcut != SystemShortcut::LockScreen || self.power_allowed())
         }
@@ -1337,6 +1338,14 @@ mod host_runtime {
         let (capture_ctrl_tx, capture_ctrl_rx) =
             tokio::sync::watch::channel::<Option<PlatformCaptureControl>>(None);
         let (notice_tx, notice_rx) = mpsc::channel::<ControlMessage>(16);
+        if peer_supports_host_notice
+            && (!policy.permissions().input_control || !policy.allow_os_input_injection)
+        {
+            let _ = notice_tx.try_send(ControlMessage::HostNotice {
+                level: 0,
+                message: "仅查看模式，对方未开放键鼠控制".into(),
+            });
+        }
         let stream_task_slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
         let initial_capture_attempted = Arc::new(AtomicBool::new(false));
         let initial_capture_notify = Arc::new(Notify::new());

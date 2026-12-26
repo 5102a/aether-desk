@@ -90,7 +90,7 @@ pub(super) fn pairing_requests(
         .unwrap_or_default())
 }
 
-fn grant(cfg: &mut AppConfig, peer: &str) -> Result<PeerEntry, String> {
+fn grant(cfg: &mut AppConfig, peer: &str, view_only: bool) -> Result<PeerEntry, String> {
     if cfg
         .allowed_peers
         .iter()
@@ -103,7 +103,7 @@ fn grant(cfg: &mut AppConfig, peer: &str) -> Result<PeerEntry, String> {
     }
     let entry = cfg.allowed_peers.last_mut().ok_or("未能添加授权")?;
     entry.permissions = PeerPermissions {
-        input_control: true,
+        input_control: !view_only,
         audio: false,
         ..PeerPermissions::view_only()
     };
@@ -129,6 +129,7 @@ fn persist(
 pub(super) fn decide_pairing(
     ticket: u64,
     allow: bool,
+    view_only: Option<bool>,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<Option<PeerEntry>, String> {
     let guard = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
@@ -146,7 +147,7 @@ pub(super) fn decide_pairing(
     let mut result = None;
     inbox.decide(ticket, allow, |peer| {
         let mut cfg = AppConfig::load_or_default(&state.config_path);
-        result = Some(grant(&mut cfg, peer)?);
+        result = Some(grant(&mut cfg, peer, view_only.unwrap_or(false))?);
         persist(&state, Some(handle), &cfg)
     })?;
     Ok(result)
@@ -231,10 +232,33 @@ pub(super) async fn request_pairing(
 mod tests {
     use super::*;
     #[test]
+    fn view_only_consent_grants_only_the_desktop_stream() {
+        let mut cfg = AppConfig::default();
+        let peer = grant(&mut cfg, "test-viewer", true).unwrap();
+        assert_eq!(
+            peer.permissions,
+            PeerPermissions {
+                desktop_view: true,
+                input_control: false,
+                clipboard: false,
+                audio: false,
+                file_transfer: false,
+                port_forward: false,
+                remote_terminal: false,
+                privacy_screen: false,
+                power_control: false,
+                agent_hub: false,
+                audit_read: false,
+            }
+        );
+        assert!(grant(&mut cfg, "test-viewer", false).is_err());
+    }
+
+    #[test]
     fn stale_save_cannot_grant_restore_or_erase_consent() {
         let mut cfg = AppConfig::default();
         let mut stale = cfg.clone();
-        let entry = grant(&mut cfg, "test-device").unwrap();
+        let entry = grant(&mut cfg, "test-device", false).unwrap();
         assert_eq!(
             entry.permissions,
             PeerPermissions {
@@ -254,7 +278,7 @@ mod tests {
         let roundtrip: AppConfig =
             serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert_eq!(roundtrip.allowed_peers[0].permissions, entry.permissions);
-        assert!(grant(&mut cfg, "test-device").is_err());
+        assert!(grant(&mut cfg, "test-device", false).is_err());
         preserve_native_settings(&mut stale, cfg.clone()).unwrap();
         assert_eq!(stale.allowed_peers, vec![entry]);
         cfg.allowed_peers.clear();
