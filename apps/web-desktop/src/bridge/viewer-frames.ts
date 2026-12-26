@@ -1,10 +1,16 @@
 import type { RuntimeBridge } from "@aetherdesk/core";
+import { openSharedFrames } from "./webview2-frames";
 
 // Little-endian FourCCs follow the width and height in the compact IPC response.
 const NV12 = 0x3231564e;
 const RGBA = 0x41424752;
 
-export function drawViewerFrame(canvas: HTMLCanvasElement, buffer: ArrayBuffer, compact: boolean) {
+export function drawViewerFrame(
+  canvas: HTMLCanvasElement,
+  buffer: ArrayBuffer,
+  compact: boolean,
+  shared = false,
+) {
   const offset = compact ? 12 : 8;
   if (buffer.byteLength < offset) throw new Error("画面数据不完整");
   const view = new DataView(buffer);
@@ -30,13 +36,15 @@ export function drawViewerFrame(canvas: HTMLCanvasElement, buffer: ArrayBuffer, 
   const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
   if (!ctx) throw new Error("无法打开本机画布");
   if (format === NV12) {
-    const init: VideoFrameBufferInit & { transfer: ArrayBuffer[] } = {
+    const init: VideoFrameBufferInit & { transfer?: ArrayBuffer[] } = {
       format: "NV12",
       codedWidth: width,
       codedHeight: height,
       timestamp: Math.round(performance.now() * 1000),
       colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false },
-      transfer: [buffer],
+      // WebView2 owns the shared mapping. It must never be detached or
+      // transferred to an asynchronously drawn VideoFrame.
+      ...(shared ? {} : { transfer: [buffer] }),
     };
     const frame = new VideoFrame(new Uint8Array(buffer, offset), init);
     try {
@@ -69,6 +77,7 @@ export function startViewerFrames(
   let draining = false;
   let pending = false;
   let compact = typeof VideoFrame !== "undefined";
+  let shared = compact ? openSharedFrames() : undefined;
   let state: FrameState = "waiting";
   const update = (next: FrameState) => {
     if (active && state !== next) {
@@ -89,14 +98,33 @@ export function startViewerFrames(
     }
     draining = true;
     try {
-      const buffer = await bridge.takeLatestFrame(displayId, compact);
+      let buffer: ArrayBuffer | null;
+      if (shared) {
+        try {
+          buffer = await shared.read(displayId);
+        } catch {
+          shared.close();
+          shared = undefined;
+          request();
+          return;
+        }
+      } else {
+        buffer = await bridge.takeLatestFrame(displayId, compact);
+      }
       if (!active || !buffer) return;
       try {
-        drawViewerFrame(canvas, buffer, compact);
+        drawViewerFrame(canvas, buffer, compact, !!shared);
+        if (state !== "live")
+          canvas.setAttribute?.("aria-label", shared ? "远控画面 · 共享内存" : "远控画面");
       } catch (error) {
         // Some WebViews expose VideoFrame but reject NV12, transfer lists or canvas import.
         if (!compact) throw error;
-        compact = false;
+        if (shared) {
+          shared.close();
+          shared = undefined;
+        } else {
+          compact = false;
+        }
         request();
         return;
       }
@@ -145,6 +173,7 @@ export function startViewerFrames(
   );
   return () => {
     active = false;
+    shared?.close();
     unsubscribe?.();
     clearInterval(poll);
     for (const timer of timers) clearTimeout(timer);
