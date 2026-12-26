@@ -35,6 +35,7 @@ pub(super) fn preserve_native_settings(
     }
     next.relay_token = current.relay_token;
     next.allowed_peers = current.allowed_peers;
+    next.disable_os_input = current.disable_os_input;
     Ok(())
 }
 
@@ -86,6 +87,58 @@ pub(super) async fn set_nearby_visible(
     Err("局域网发现不可用，请检查本地网络权限，或复制配对链接。".into())
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct MacAccess {
+    screen: bool,
+    keyboard: bool,
+}
+
+#[tauri::command]
+pub(super) fn mac_host_access() -> Option<MacAccess> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = aether_core::platform::macos::preflight_permissions();
+        Some(MacAccess {
+            screen: status.screen_capture_granted,
+            keyboard: status.accessibility_granted,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+// An explicit local action is the only path to system prompts. Never request
+// permissions from the network event, a background check, or an active session.
+#[tauri::command]
+pub(super) fn request_mac_access(
+    kind: String,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<(), String> {
+    if matches!(
+        *state.host_status.lock().map_err(|_| "被控状态不可用")?,
+        super::HostStatus::Connected { .. }
+    ) {
+        return Err("请先结束远控，再由本机确认系统权限".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        Err("当前系统不支持该权限请求".into())
+    }
+    #[cfg(target_os = "macos")]
+    match kind.as_str() {
+        "screen" => {
+            aether_core::platform::macos::request_screen_capture_permission();
+            Ok(())
+        }
+        "keyboard" => {
+            aether_core::platform::macos::request_accessibility_permission();
+            Ok(())
+        }
+        _ => Err("当前系统不支持该权限请求".into()),
+    }
+}
+
 #[tauri::command]
 pub(super) fn pairing_requests(
     state: State<'_, DesktopBridgeState>,
@@ -99,6 +152,9 @@ pub(super) fn pairing_requests(
 }
 
 fn grant(cfg: &mut AppConfig, peer: &str, view_only: bool) -> Result<PeerEntry, String> {
+    if cfg.disable_os_input && !view_only {
+        return Err("本机已禁用远程键鼠，请选择仅查看".into());
+    }
     if cfg
         .allowed_peers
         .iter()
@@ -151,11 +207,20 @@ pub(super) fn decide_pairing(
     {
         return Err("请先结束现有远控会话，再授权新设备".into());
     }
+    // Check before consuming the ticket so the local user can confirm
+    // Accessibility and try again, or choose view-only in the same dialog.
+    #[cfg(target_os = "macos")]
+    if allow
+        && view_only == Some(false)
+        && !aether_core::platform::macos::preflight_permissions().accessibility_granted
+    {
+        return Err("请先在本机允许辅助功能，或选择仅查看".into());
+    }
     let inbox = endpoint.pairing_inbox().ok_or("配对未启用")?;
     let mut result = None;
     inbox.decide(ticket, allow, |peer| {
         let mut cfg = AppConfig::load_or_default(&state.config_path);
-        result = Some(grant(&mut cfg, peer, view_only.unwrap_or(false))?);
+        result = Some(grant(&mut cfg, peer, view_only.unwrap_or(true))?);
         persist(&state, Some(handle), &cfg)
     })?;
     Ok(result)
@@ -313,6 +378,25 @@ mod tests {
     }
 
     #[test]
+    fn disabled_input_cannot_be_overridden_by_a_grant_or_stale_autosave() {
+        let mut cfg = AppConfig {
+            disable_os_input: true,
+            ..AppConfig::default()
+        };
+        assert!(grant(&mut cfg, "test-viewer", false).is_err());
+        assert!(cfg.allowed_peers.is_empty());
+        assert!(
+            !grant(&mut cfg, "test-viewer", true)
+                .unwrap()
+                .permissions
+                .input_control
+        );
+        let mut stale = AppConfig::default();
+        preserve_native_settings(&mut stale, cfg).unwrap();
+        assert!(stale.disable_os_input);
+    }
+
+    #[test]
     fn view_only_consent_grants_only_the_desktop_stream() {
         let mut cfg = AppConfig::default();
         let peer = grant(&mut cfg, "test-viewer", true).unwrap();
@@ -367,3 +451,6 @@ mod tests {
         assert!(stale.allowed_peers.is_empty());
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+mod live;

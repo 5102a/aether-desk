@@ -23,6 +23,7 @@ pub enum HostStatus {
         peer_id: String,
         client_name: String,
         client_os: String,
+        input_control: bool,
         path_mode: PathMode,
         delivery_mode: VideoDeliveryMode,
     },
@@ -33,6 +34,7 @@ pub enum HostStatus {
 pub struct ViewerSessionInfo {
     pub host_name: String,
     pub host_id: String,
+    pub desktop_access: Option<aether_core::protocol::control::DesktopAccess>,
     pub codec: VideoCodec,
     pub bit_depth: BitDepth,
     pub chroma: ChromaSubsampling,
@@ -59,6 +61,9 @@ pub struct ViewerLiveTelemetry {
 #[derive(Debug)]
 pub enum RuntimeEvent {
     HostStateChanged(HostStatus),
+    HostPairingChanged {
+        arriving: bool,
+    },
     HostLog(String),
     ViewerConnected(ViewerSessionInfo),
     ViewerReconnecting(u32),

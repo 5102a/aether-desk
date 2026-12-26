@@ -15,12 +15,11 @@ import { cancelPairing, requestPairing, usePairing, waiting } from "../bridge/pa
 import { cancelDesktop, connectDesktop, useViewerDial } from "../bridge/viewer-dial";
 import { HostScreenPreview } from "../components/HostScreenPreview";
 import { AetherModal } from "../components/Modals";
-import { PairingInbox } from "../components/PairingInbox";
+import { PairedDevices } from "../components/PairingInbox";
 
 interface WorkbenchViewProps {
   bridge: RuntimeBridge;
   onOpenPairModal: () => void;
-  pairingOpen?: boolean;
 }
 
 /**
@@ -29,7 +28,7 @@ interface WorkbenchViewProps {
  * - Click card -> selects host & updates right 3-Tab DeviceInspector.
  * - Click "全屏远控" (or double-click preview) -> full-window app-wide immersive remote takeover.
  */
-export function WorkbenchView({ bridge, onOpenPairModal, pairingOpen }: WorkbenchViewProps) {
+export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   const pairing = usePairing();
   const savedHosts = useAetherStore((s) => s.config.saved_hosts);
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
@@ -130,10 +129,12 @@ export function WorkbenchView({ bridge, onOpenPairModal, pairingOpen }: Workbenc
         </div>
       </div>
 
-      {!pairingOpen && <PairingInbox />}
+      <PairedDevices />
       {isTauriRuntime() && savedHosts.some((host) => pairing[host.id] === "pending") ? (
         <Card className="border-ad-border flex flex-col gap-[6px] rounded-[12px] border px-[14px] py-[10px]">
-          <div className="text-ad-fg text-[12.5px] font-medium">请让对方核对本机设备 ID 后授权</div>
+          <div className="text-ad-fg text-[12.5px] font-medium">
+            已送达，等待对方核对以下设备 ID 并授权
+          </div>
           <code className="text-ad-fg-2 text-[12px] break-all select-text">
             {agentHub.local_endpoint_id}
           </code>

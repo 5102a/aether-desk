@@ -165,6 +165,7 @@ export const DeskAppConfigSchema = z
     virtual_width: z.number().int().default(2560),
     virtual_height: z.number().int().default(1440),
     auto_start_host: z.boolean().default(false),
+    disable_os_input: z.boolean().default(false),
     enable_clipboard_sync: z.boolean().default(true),
     enable_audio: z.boolean().default(true),
     minimize_to_tray_on_close: z.boolean().default(true),

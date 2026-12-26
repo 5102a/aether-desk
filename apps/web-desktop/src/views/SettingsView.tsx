@@ -33,10 +33,13 @@ import {
 } from "@phosphor-icons/react";
 import { useState } from "react";
 import { version as desktopVersion } from "../../package.json";
+import { MacHostAccess } from "../components/MacHostAccess";
 import { notify } from "../components/Notifications";
+import { PairedDevices } from "../components/PairingInbox";
 import { WorkspaceView } from "./WorkspaceView";
 
 interface SettingsViewProps {
+  revision?: string;
   bridge: RuntimeBridge;
   onOpenPairModal: () => void;
   onOpenSafetyOrb: () => void;
@@ -53,7 +56,12 @@ const ROLE_TABS: ReadonlyArray<{ id: SettingsRoleTab; label: string }> = [
  * Full-Width Role-Separated Settings & Diagnostics (Final Edition, 100% HeroUI v3).
  * Strictly NO single-device right Inspector on this page.
  */
-export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: SettingsViewProps) {
+export function SettingsView({
+  bridge,
+  revision,
+  onOpenPairModal,
+  onOpenSafetyOrb,
+}: SettingsViewProps) {
   const config = useAetherStore((s) => s.config);
   const roleTab = useAetherStore((s) => s.settingsRoleTab);
   const setRoleTab = useAetherStore((s) => s.setSettingsRoleTab);
@@ -62,6 +70,7 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
   const setHostStatus = useAetherStore((s) => s.setHostStatus);
   const setThemeMode = useAetherStore((s) => s.setThemeMode);
   const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
+  const setAutoStartHost = useAetherStore((s) => s.setAutoStartHost);
   const setShowHostFloatingOrb = useAetherStore((s) => s.setShowHostFloatingOrb);
   const immersiveMinimalDot = useAetherStore((s) => s.immersiveMinimalDot);
   const setImmersiveMinimalDot = useAetherStore((s) => s.setImmersiveMinimalDot);
@@ -70,6 +79,7 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
   const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
   const clearHostViewerOverrides = useAetherStore((s) => s.clearHostViewerOverrides);
   const updateInfo = useAetherStore((s) => s.updateInfo);
+  const buildRevision = revision ?? updateInfo?.current_git_sha;
   const updateProgress = useAetherStore((s) => s.updateProgress);
   const updateBusy = useAetherStore((s) => s.updateBusy);
   const setUpdateInfo = useAetherStore((s) => s.setUpdateInfo);
@@ -323,16 +333,22 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                 <div className="flex items-center gap-[8px]">
                   <Broadcast size={17} weight="regular" className="text-ad-success" />
                   <div>
-                    <div className="text-ad-fg text-[14px] font-semibold">
-                      本机被控服务与零信任白名单
-                    </div>
+                    <div className="text-ad-fg text-[14px] font-semibold">本机被控与设备授权</div>
                     <div className="text-ad-muted text-[11.5px]">
-                      独立于控制端配置 · 仅允许授权 Ed25519 公钥设备接入本机
+                      仅已授权的设备可以连接本机。反向连接需要对方单独授权。
                     </div>
                   </div>
                 </div>
                 <Chip size="sm" variant="soft" color={hostOnline ? "success" : "default"}>
-                  {hostOnline ? "监听中" : "已停止"}
+                  {hostStatus.state === "connected"
+                    ? hostStatus.input_control === false
+                      ? "对方仅查看"
+                      : "正在被控"
+                    : hostStatus.state === "starting"
+                      ? "正在启动"
+                      : hostOnline
+                        ? "监听中"
+                        : "已停止"}
                 </Chip>
               </div>
 
@@ -342,9 +358,14 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                 <span className="text-[13px]">启用本机被控服务</span>
                 <Switch
                   isSelected={hostOnline}
-                  onChange={async (v) =>
-                    setHostStatus(v ? await bridge.startHost() : await bridge.stopHost())
-                  }
+                  isDisabled={hostStatus.state === "starting"}
+                  onChange={async (v) => {
+                    try {
+                      setHostStatus(v ? await bridge.startHost() : await bridge.stopHost());
+                    } catch (err) {
+                      notify(String(err), "error");
+                    }
+                  }}
                   aria-label="启用本机被控服务"
                 >
                   <Switch.Content>
@@ -354,6 +375,29 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                   </Switch.Content>
                 </Switch>
               </div>
+
+              <div className="flex items-center justify-between gap-[10px]">
+                <div>
+                  <div className="text-[13px]">打开 AD 时启动被控服务</div>
+                  <div className="text-ad-muted text-[11.5px]">
+                    下次打开应用后可接收申请，不自动授权新设备。
+                  </div>
+                </div>
+                <Switch
+                  isSelected={config.auto_start_host}
+                  onChange={setAutoStartHost}
+                  aria-label="打开 AD 时启动被控服务"
+                >
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
+              </div>
+              <MacHostAccess canRequest={hostStatus.state !== "connected"} />
+              <PairedDevices />
+              <Separator />
 
               <div className="flex items-center justify-between gap-[10px]">
                 <div>
@@ -465,7 +509,7 @@ export function SettingsView({ bridge, onOpenPairModal, onOpenSafetyOrb }: Setti
                     <div className="text-ad-fg text-[14px] font-semibold">版本与应用内自动更新</div>
                     <div className="text-ad-muted tabular-telemetry text-[11.5px]">
                       当前版本 v{updateInfo?.current_version ?? desktopVersion}
-                      {updateInfo?.current_git_sha ? ` (${updateInfo.current_git_sha})` : ""}
+                      {buildRevision ? ` (${buildRevision})` : ""}
                       {updateInfo?.release_target ? ` · ${updateInfo.release_target}` : ""}
                     </div>
                   </div>

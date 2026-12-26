@@ -51,6 +51,11 @@ mod imp {
         extern "C" fn(*mut c_void, u8, u32, u32, u32, *const u8, usize, u32, *const u8, usize);
 
     unsafe extern "C" {
+        fn aether_mac_install_window_chrome(window: *mut c_void);
+        fn aether_mac_preflight_permissions(
+            out_screen_capture: *mut u8,
+            out_accessibility: *mut u8,
+        );
         fn aether_mac_check_permissions(out_screen_capture: *mut u8, out_accessibility: *mut u8);
         fn aether_mac_request_permissions(kind: u8);
         fn aether_mac_start_keep_awake() -> u32;
@@ -239,6 +244,25 @@ mod imp {
 
     pub fn privacy_curtain_is_active() -> bool {
         unsafe { aether_mac_privacy_is_active() != 0 }
+    }
+
+    /// Keep the desktop shell's overlay controls aligned across AppKit layout passes.
+    ///
+    /// # Safety
+    /// Call on the main thread with a live NSWindow. Swift keeps only a weak reference.
+    pub unsafe fn install_window_chrome(window: *mut c_void) {
+        unsafe { aether_mac_install_window_chrome(window) };
+    }
+
+    /// Non-interactive hint only. Actual capture startup is authoritative.
+    pub fn preflight_permissions() -> MacPermissionStatus {
+        let mut sc = 0u8;
+        let mut ax = 0u8;
+        unsafe { aether_mac_preflight_permissions(&mut sc, &mut ax) };
+        MacPermissionStatus {
+            screen_capture_granted: sc != 0,
+            accessibility_granted: ax != 0,
+        }
     }
 
     pub fn check_permissions() -> MacPermissionStatus {
@@ -1087,9 +1111,9 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    capture_system_cursor, check_permissions, list_displays, privacy_curtain_hide,
-    privacy_curtain_is_active, privacy_curtain_show_color, privacy_curtain_show_image,
-    privacy_curtain_show_text, request_accessibility_permission, request_screen_capture_permission,
-    MacCaptureControl, MacCapturePipeline, MacInputInjector, MacKeepAwakeGuard, MacVideoDecoder,
-    MacVirtualDisplay,
+    capture_system_cursor, check_permissions, install_window_chrome, list_displays,
+    preflight_permissions, privacy_curtain_hide, privacy_curtain_is_active,
+    privacy_curtain_show_color, privacy_curtain_show_image, privacy_curtain_show_text,
+    request_accessibility_permission, request_screen_capture_permission, MacCaptureControl,
+    MacCapturePipeline, MacInputInjector, MacKeepAwakeGuard, MacVideoDecoder, MacVirtualDisplay,
 };

@@ -942,6 +942,16 @@ mod host_runtime {
                 .unwrap_or(self.peer_permissions)
         }
 
+        pub fn desktop_access(&self) -> aether_protocol::control::DesktopAccess {
+            let perms = self.permissions();
+            aether_protocol::control::DesktopAccess {
+                input_control: self.allow_os_input_injection && perms.input_control,
+                audio: perms.audio,
+                clipboard: perms.clipboard,
+                privacy_screen: perms.privacy_screen,
+            }
+        }
+
         pub(super) fn restrict_preference(
             &self,
             pref: &mut aether_protocol::control::SessionPreference,
@@ -982,7 +992,7 @@ mod host_runtime {
         }
 
         pub(super) fn set_view_only(&self, requested: bool) {
-            let blocked = requested || !self.permissions().input_control;
+            let blocked = requested || !self.desktop_access().input_control;
             let was_blocked = self.view_only_flag.swap(blocked, Ordering::AcqRel);
             if blocked && !was_blocked {
                 // The control stream may overtake the reliable input stream.
@@ -1317,7 +1327,7 @@ mod host_runtime {
         } = session;
         let peer_supports_host_notice =
             (negotiated_features & aether_protocol::control::features::HOST_NOTICE) != 0;
-        if !policy.permissions().input_control {
+        if !policy.desktop_access().input_control {
             policy.view_only_flag.store(true, Ordering::Relaxed);
         }
         let observed_loss_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -1338,9 +1348,7 @@ mod host_runtime {
         let (capture_ctrl_tx, capture_ctrl_rx) =
             tokio::sync::watch::channel::<Option<PlatformCaptureControl>>(None);
         let (notice_tx, notice_rx) = mpsc::channel::<ControlMessage>(16);
-        if peer_supports_host_notice
-            && (!policy.permissions().input_control || !policy.allow_os_input_injection)
-        {
+        if peer_supports_host_notice && !policy.desktop_access().input_control {
             let _ = notice_tx.try_send(ControlMessage::HostNotice {
                 level: 0,
                 message: "仅查看模式，对方未开放键鼠控制".into(),
@@ -3081,6 +3089,9 @@ mod tests {
         assert!(!pref.enable_clipboard_sync);
         assert!(!pref.enable_audio);
         assert!(!policy.permissions().input_control);
+        assert!(!policy.desktop_access().input_control);
+        assert!(!policy.desktop_access().audio);
+        assert!(!policy.desktop_access().clipboard);
         assert!(!policy.power_allowed());
         assert!(!policy.shortcut_allowed(SystemShortcut::ShowDesktop));
         policy.set_view_only(false);

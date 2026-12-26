@@ -140,6 +140,7 @@ enum UiHostStatus {
         peer_id: String,
         client_name: String,
         client_os: String,
+        input_control: bool,
         path_mode: PathMode,
         delivery_mode: VideoDeliveryMode,
     },
@@ -164,12 +165,14 @@ impl From<&HostStatus> for UiHostStatus {
                 peer_id,
                 client_name,
                 client_os,
+                input_control,
                 path_mode,
                 delivery_mode,
             } => Self::Connected {
                 peer_id: peer_id.clone(),
                 client_name: client_name.clone(),
                 client_os: client_os.clone(),
+                input_control: *input_control,
                 path_mode: *path_mode,
                 delivery_mode: *delivery_mode,
             },
@@ -205,6 +208,7 @@ impl From<&DisplayDescriptor> for UiDisplayDescriptor {
 struct UiViewerSessionInfo {
     host_name: String,
     host_id: String,
+    desktop_access: Option<aether_core::protocol::control::DesktopAccess>,
     codec: VideoCodec,
     bit_depth: BitDepth,
     chroma: ChromaSubsampling,
@@ -219,6 +223,7 @@ impl From<&ViewerSessionInfo> for UiViewerSessionInfo {
         Self {
             host_name: info.host_name.clone(),
             host_id: info.host_id.clone(),
+            desktop_access: info.desktop_access,
             codec: info.codec,
             bit_depth: info.bit_depth,
             chroma: info.chroma,
@@ -367,6 +372,7 @@ struct LocalIdentityPayload {
     os: &'static str,
     arch: &'static str,
     app_version: &'static str,
+    git_sha: &'static str,
     native_hotpaths: NativeHotpathInfo,
 }
 
@@ -510,6 +516,20 @@ fn tauri_event_sender(app: AppHandle, generation: Option<u64>) -> RuntimeEventSe
                 let ui_status = UiHostStatus::from(&status);
                 app.emit("aether://host-status", &ui_status).is_ok()
             }
+            RuntimeEvent::HostPairingChanged { arriving } => {
+                if generation != Some(state.host_generation.load(Ordering::Relaxed)) {
+                    return false;
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    if arriving && matches!(window.is_focused(), Ok(false)) {
+                        let _ = window
+                            .request_user_attention(Some(tauri::UserAttentionType::Informational));
+                    }
+                    // No peer data in the event. The window reads the current local inbox.
+                    return window.emit("aether://pairing-changed", ()).is_ok();
+                }
+                false
+            }
             RuntimeEvent::HostLog(line) => {
                 if let Ok(mut logs) = state.recent_logs.lock() {
                     if logs.len() >= 500 {
@@ -588,6 +608,7 @@ fn get_local_identity(
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         app_version: aether_core::version::APP_VERSION,
+        git_sha: aether_core::version::GIT_SHA,
         native_hotpaths: NativeHotpathInfo {
             video_renderer: "aether-desk-runtime-native-decoder-ipc",
             safety_orb_mode: "native-host-controls",
@@ -1430,6 +1451,16 @@ fn main() {
         )
         .init();
 
+    #[cfg(target_os = "macos")]
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let access = aether_core::platform::macos::preflight_permissions();
+        tracing::debug!(
+            revision = aether_core::version::GIT_SHA,
+            screen = access.screen_capture_granted,
+            keyboard = access.accessibility_granted,
+            "desktop permission preflight"
+        );
+    }
     let config_path = AppConfig::config_file_path();
     let key_path = AppConfig::key_file_path();
     let cfg = AppConfig::load_or_default(&config_path);
@@ -1476,6 +1507,12 @@ fn main() {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            if let Some(main) = app.get_webview_window("main") {
+                // SAFETY: setup runs on the AppKit thread and the window is alive
+                // for the duration of this call. No ownership is transferred.
+                unsafe { aether_core::platform::macos::install_window_chrome(main.ns_window()?) };
+            }
             #[cfg(windows)]
             if let Err(error) = install_version::sync() {
                 tracing::warn!(%error, "could not refresh per-user installation version");
@@ -1501,6 +1538,8 @@ fn main() {
             pairing::discover_nearby,
             pairing::set_nearby_visible,
             pairing::nearby_seconds_left,
+            pairing::mac_host_access,
+            pairing::request_mac_access,
             pairing::pairing_requests,
             pairing::decide_pairing,
             pairing::request_pairing,

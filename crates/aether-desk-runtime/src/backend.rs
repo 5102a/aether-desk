@@ -35,7 +35,7 @@ use aether_core::protocol::wire::{
     decode_datagram_payload, DatagramHeader, DatagramKind, PingProbePayload,
 };
 use aether_core::protocol::PROTOCOL_VERSION;
-use aether_core::session::{host_perform_handshake, viewer_perform_handshake};
+use aether_core::session::{host_perform_handshake_with_access, viewer_perform_handshake};
 use aether_core::transport::fec::{FecReassembler, ReassembleOutcome};
 use aether_core::transport::identity::parse_endpoint_id;
 use aether_core::transport::iroh_backend::{
@@ -404,6 +404,8 @@ async fn run_host_loop(
 
     // A local connection and the consent inbox are usable as soon as QUIC binds.
     endpoint.enable_pairing();
+    let inbox = endpoint.pairing_inbox().context("被控端无法接收授权申请")?;
+    let mut last_ticket = 0;
     let mut relay_online = endpoint.is_relay_online();
     let mut direct_addrs = endpoint.direct_hints();
     let mut discovery = tokio::task::JoinSet::new();
@@ -467,6 +469,13 @@ async fn run_host_loop(
                 if *stop_rx.borrow() {
                     break;
                 }
+                continue;
+            }
+            _ = inbox.changed() => {
+                let newest = inbox.requests().last().map_or(0, |r| r.ticket);
+                let arriving = newest > last_ticket;
+                last_ticket = last_ticket.max(newest);
+                let _ = proxy.send_event(RuntimeEvent::HostPairingChanged { arriving });
                 continue;
             }
             _ = desktop_auth_tick.tick() => {
@@ -734,18 +743,31 @@ async fn run_gui_desktop_host_session(
     let peer_id = conn.remote_id().to_string();
     let displays = enumerate_host_displays();
 
-    let session =
-        match host_perform_handshake(&conn, &host_cfg, &host_caps, displays.clone(), None).await {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
-                    "与 {} 握手失败：{e}",
-                    short_id(&peer_id)
-                )));
-                conn.close(1, b"handshake failed");
-                return;
-            }
-        };
+    #[cfg(target_os = "macos")]
+    {
+        policy.allow_os_input_injection &=
+            aether_core::platform::macos::preflight_permissions().accessibility_granted;
+    }
+    let session = match host_perform_handshake_with_access(
+        &conn,
+        &host_cfg,
+        &host_caps,
+        displays.clone(),
+        None,
+        Some(policy.desktop_access()),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
+                "与 {} 握手失败：{e}",
+                short_id(&peer_id)
+            )));
+            conn.close(1, b"handshake failed");
+            return;
+        }
+    };
 
     let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
         "已接入主控端 {} ({})，协商 {:?} {:?}",
@@ -756,6 +778,7 @@ async fn run_gui_desktop_host_session(
     )));
     let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Connected {
         peer_id: peer_id.clone(),
+        input_control: policy.desktop_access().input_control,
         client_name: session.client_device_name.clone(),
         client_os: format!("{:?}", session.client_os),
         path_mode: metrics.path_mode,
@@ -1260,6 +1283,7 @@ async fn run_viewer_single_connection(
     let info = ViewerSessionInfo {
         host_name: session.host_name.clone(),
         host_id: target_id_text,
+        desktop_access: session.desktop_access,
         codec: negotiated.codec,
         bit_depth: negotiated.bit_depth,
         chroma: negotiated.chroma,

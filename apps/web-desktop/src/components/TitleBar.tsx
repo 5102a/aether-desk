@@ -13,7 +13,7 @@ import {
 } from "@phosphor-icons/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useRef } from "react";
-import { isTauriRuntime } from "../bridge/desktop-bridge";
+import { windowChrome } from "../bridge/window-chrome";
 
 interface TitleBarProps {
   onOpenCommandPalette: () => void;
@@ -31,9 +31,7 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
   const setThemeMode = useAetherStore((s) => s.setThemeMode);
   const pcInspectorOpen = useAetherStore((s) => s.pcInspectorOpen);
   const togglePcInspectorOpen = useAetherStore((s) => s.togglePcInspectorOpen);
-  const isTauri = isTauriRuntime();
-  const windows = isTauri && navigator.userAgent.includes("Windows");
-  const mac = isTauri && navigator.userAgent.includes("Macintosh");
+  const { native: isTauri, windows, mac, inset } = windowChrome();
   const press = useRef<{ x: number; y: number } | null>(null);
   const dragged = useRef(false);
 
@@ -98,7 +96,7 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
           e.stopPropagation();
         }
       }}
-      className={`glass-panel border-ad-border bg-ad-chrome flex h-[36px] shrink-0 items-center justify-between gap-[12px] border-b pr-[12px] select-none ${mac ? "pl-[88px]" : "pl-[12px]"}`}
+      className={`glass-panel border-ad-border bg-ad-chrome flex h-[36px] shrink-0 items-center justify-between gap-[12px] border-b pr-[12px] select-none ${inset}`}
     >
       {/* Centered Global Search (Ctrl+K) — HeroUI Button + Kbd */}
       <div data-tauri-drag-region className="flex min-w-0 flex-1 justify-center">

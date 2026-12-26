@@ -25,7 +25,7 @@ use aether_core::protocol::control::{ControlMessage, TelemetrySnapshot};
 use aether_core::protocol::media::{StillPatchCodec, StillRefinementFrame, StillRefinementTile};
 use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_core::protocol::{ALPN_AETHER_TUNNEL_V1, ALPN_AETHER_V1, PROTOCOL_VERSION};
-use aether_core::session::host_perform_handshake;
+use aether_core::session::host_perform_handshake_with_access;
 use aether_core::transport::fec::FecFrameDescriptor;
 use aether_core::transport::identity::{load_or_generate_secret_key, parse_endpoint_id};
 use aether_core::transport::iroh_backend::{AetherConnection, AetherEndpoint};
@@ -1165,8 +1165,20 @@ async fn handle_desktop_session_with_policy(
     mut policy: HostSessionPolicy,
 ) -> anyhow::Result<()> {
     let displays = enumerate_host_displays();
-    let session =
-        host_perform_handshake(&conn, &host_cfg, &host_caps, displays.clone(), None).await?;
+    #[cfg(target_os = "macos")]
+    {
+        policy.allow_os_input_injection &=
+            aether_core::platform::macos::preflight_permissions().accessibility_granted;
+    }
+    let session = host_perform_handshake_with_access(
+        &conn,
+        &host_cfg,
+        &host_caps,
+        displays.clone(),
+        None,
+        Some(policy.desktop_access()),
+    )
+    .await?;
 
     info!(
         client = %session.client_device_name,

@@ -77,6 +77,7 @@ export interface AetherStoreState {
   setRemoteHudStyle: (style: RemoteHudStyle) => void;
   setShowLiveStatsOverlay: (show: boolean) => void;
   setShowHostFloatingOrb: (show: boolean) => void;
+  setAutoStartHost: (enabled: boolean) => void;
   setHostStatus: (status: HostStatus) => void;
   upsertHostProbe: (probe: HostOnlineProbe) => void;
   setActiveViewer: (session: ViewerSessionInfo | null) => void;
@@ -198,6 +199,8 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
     set((s) => ({
       config: { ...s.config, show_live_stats_overlay },
     })),
+
+  setAutoStartHost: (auto_start_host) => set((s) => ({ config: { ...s.config, auto_start_host } })),
 
   setShowHostFloatingOrb: (show_host_floating_orb) =>
     set((s) => ({

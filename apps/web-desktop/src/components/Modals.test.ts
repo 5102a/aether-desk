@@ -107,3 +107,32 @@ it("saves an offline device preference without contacting another session", asyn
   expect(updateSessionOverrides).not.toHaveBeenCalled();
   expect(overrides()?.enable_audio).toBe(true);
 });
+
+it("keeps the host's view-only grant when clearing overrides and refuses input escalation", async () => {
+  const session = useAetherStore.getState().activeViewer;
+  if (!session) throw new Error("missing viewer");
+  useAetherStore.setState({
+    activeViewer: {
+      ...session,
+      desktop_access: {
+        input_control: false,
+        audio: false,
+        clipboard: false,
+        privacy_screen: false,
+      },
+    },
+  });
+  await expect(applyControlCenterOverride("pc", { view_only: false }, bridge)).rejects.toThrow(
+    "仅允许查看",
+  );
+  expect(updateSessionOverrides).not.toHaveBeenCalled();
+  await applyControlCenterOverride("pc", null, bridge);
+  expect(updateSessionOverrides).toHaveBeenCalledWith({
+    quality_preset: useAetherStore.getState().config.quality_preset,
+    target_fps: 60,
+    enable_audio: false,
+    enable_clipboard_sync: false,
+    view_only: true,
+  });
+  expect(overrides()).toEqual({});
+});

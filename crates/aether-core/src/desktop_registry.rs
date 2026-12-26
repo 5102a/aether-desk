@@ -203,6 +203,9 @@ impl DesktopSessionRegistry {
     pub fn set_active_input_allowed(&self, allowed: bool) -> bool {
         let guard = self.lock_active();
         if let Some(session) = guard.as_ref() {
+            if allowed && !session.applied_permissions.input_control {
+                return false;
+            }
             session.view_only_flag.store(!allowed, Ordering::Relaxed);
             true
         } else {
@@ -405,6 +408,24 @@ mod tests {
             client_res.unwrap(),
             client_id,
         )
+    }
+
+    #[tokio::test]
+    async fn a_local_session_toggle_cannot_elevate_a_view_only_grant() {
+        let (host, viewer, connection, _client, id) = loopback_pair().await;
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        acl.write()
+            .unwrap()
+            .insert(&id, PeerPermissions::view_only(), None);
+        let registry = DesktopSessionRegistry::new();
+        registry
+            .install_session_authorized(&acl, 0, None, &id, connection)
+            .unwrap();
+        assert!(!registry.set_active_input_allowed(true));
+        assert!(!registry.is_active_input_allowed());
+        registry.disconnect_active("done");
+        host.close().await;
+        viewer.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

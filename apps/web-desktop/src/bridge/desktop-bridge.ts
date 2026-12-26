@@ -251,7 +251,9 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         await invoke("save_app_config", { config });
       },
       async getLocalIdentity() {
-        return invoke<{ endpoint_id: string; device_name: string }>("get_local_identity");
+        return invoke<{ endpoint_id: string; device_name: string; git_sha?: string }>(
+          "get_local_identity",
+        );
       },
       async startHost() {
         let status = await invoke<HostStatus>("start_host_command");

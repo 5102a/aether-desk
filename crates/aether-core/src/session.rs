@@ -1,6 +1,7 @@
 use aether_platform::current_os;
 use aether_protocol::control::{
-    features, ClientCapabilities, ControlMessage, DisplayDescriptor, OsKind, SessionPreference,
+    features, ClientCapabilities, ControlMessage, DesktopAccess, DisplayDescriptor, OsKind,
+    SessionPreference,
 };
 use aether_protocol::{PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, PROTOCOL_VERSION_V1};
 use aether_transport::iroh_backend::{AetherConnection, ControlChannel};
@@ -31,6 +32,7 @@ pub struct ViewerSession {
     pub host_name: String,
     pub host_os: OsKind,
     pub host_app_version: Option<String>,
+    pub desktop_access: Option<DesktopAccess>,
     pub negotiated_protocol_version: u16,
     pub negotiated_features: u64,
     pub displays: Vec<DisplayDescriptor>,
@@ -48,6 +50,27 @@ pub async fn host_perform_handshake(
     host_caps: &HostMediaCapabilities,
     displays: Vec<DisplayDescriptor>,
     expected_auth_proof: Option<&[u8]>,
+) -> Result<HostSession, CoreError> {
+    host_perform_handshake_with_access(
+        conn,
+        host_cfg,
+        host_caps,
+        displays,
+        expected_auth_proof,
+        None,
+    )
+    .await
+}
+
+/// A desktop host may describe its already approved limits using the optional
+/// WelcomeV2 extensions. Older peers and v1 sessions retain their original wire format.
+pub async fn host_perform_handshake_with_access(
+    conn: &AetherConnection,
+    host_cfg: &HostConfig,
+    host_caps: &HostMediaCapabilities,
+    displays: Vec<DisplayDescriptor>,
+    expected_auth_proof: Option<&[u8]>,
+    desktop_access: Option<DesktopAccess>,
 ) -> Result<HostSession, CoreError> {
     let mut control = conn.accept_control_stream().await?;
 
@@ -201,7 +224,10 @@ pub async fn host_perform_handshake(
                 negotiated_chroma: negotiated.chroma,
                 negotiated_bit_depth: negotiated.bit_depth,
                 still_rgb_refinement_enabled: negotiated.still_rgb_refinement_enabled,
-                extensions: Vec::new(),
+                extensions: desktop_access
+                    .into_iter()
+                    .map(DesktopAccess::extension)
+                    .collect(),
             })
             .await?;
     } else {
@@ -292,6 +318,10 @@ pub async fn viewer_perform_handshake(
         CoreError::Handshake("host closed control stream before Welcome".to_string())
     })?;
 
+    let desktop_access = match &reply {
+        ControlMessage::WelcomeV2 { extensions, .. } => DesktopAccess::from_extensions(extensions),
+        _ => None,
+    };
     let (
         host_name,
         host_os,
@@ -369,6 +399,7 @@ pub async fn viewer_perform_handshake(
 
     Ok(ViewerSession {
         host_id: conn.remote_id(),
+        desktop_access,
         host_name,
         host_os,
         host_app_version,
@@ -535,8 +566,21 @@ mod tests {
         assert_eq!(host_conn.alpn(), ALPN_AETHER_V2);
         assert_eq!(viewer_conn.alpn(), ALPN_AETHER_V2);
 
+        let access = DesktopAccess {
+            input_control: false,
+            audio: true,
+            clipboard: false,
+            privacy_screen: true,
+        };
         let (mut host_sess, mut viewer_sess) = tokio::try_join!(
-            host_perform_handshake(&host_conn, &host_cfg, &mac_caps, vec![], None),
+            host_perform_handshake_with_access(
+                &host_conn,
+                &host_cfg,
+                &mac_caps,
+                vec![],
+                None,
+                Some(access)
+            ),
             viewer_perform_handshake(&viewer_conn, &viewer_cfg, sample_viewer_caps(), None)
         )
         .unwrap();
@@ -549,6 +593,7 @@ mod tests {
         assert_eq!(host_sess.negotiated_features, features::CURRENT_SUPPORTED);
         assert_eq!(viewer_sess.negotiated_features, features::CURRENT_SUPPORTED);
         assert!(viewer_sess.host_app_version.is_some());
+        assert_eq!(viewer_sess.desktop_access, Some(access));
 
         // Inject an unknown future non-critical control frame (kind=999) before a real Heartbeat.
         // Receiver MUST skip kind=999 transparently without dropping the session.
@@ -608,6 +653,7 @@ mod tests {
             viewer_perform_handshake(&v_conn, &viewer_cfg, sample_viewer_caps(), None)
         )
         .unwrap();
+        assert!(v_sess.desktop_access.is_none());
         assert_eq!(h_sess.negotiated_protocol_version, PROTOCOL_VERSION_V1);
         assert_eq!(v_sess.negotiated_protocol_version, PROTOCOL_VERSION_V1);
         assert_eq!(h_sess.negotiated_features, features::LEGACY_V1_SAFE_MASK);

@@ -110,7 +110,7 @@ export interface RuntimeBridge {
   readonly platform: "desktop-tauri" | "mobile-rn" | "web";
   loadConfig(): Promise<DeskAppConfig>;
   saveConfig(config: DeskAppConfig): Promise<void>;
-  getLocalIdentity?(): Promise<{ endpoint_id: string; device_name: string }>;
+  getLocalIdentity?(): Promise<{ endpoint_id: string; device_name: string; git_sha?: string }>;
   startHost(): Promise<HostStatus>;
   stopHost(): Promise<HostStatus>;
   probeHosts?(): Promise<void>;

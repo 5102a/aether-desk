@@ -18,6 +18,7 @@ import {
 import { useLayoutEffect, useRef, useState } from "react";
 import { type FrameState, startViewerFrames } from "../bridge/viewer-frames";
 import { bindViewerInput } from "../bridge/viewer-hid";
+import { windowChrome } from "../bridge/window-chrome";
 import { BrandLogo } from "../components/BrandLogo";
 import { TelemetryOverlay } from "../components/TelemetryOverlay";
 
@@ -66,6 +67,13 @@ export function ImmersiveRemoteView({
     extractDefaultViewerSettings(config),
     savedHost?.viewer_overrides,
   );
+  const remoteViewOnly = viewer?.desktop_access?.input_control === false;
+  const viewOnly = effective.view_only || remoteViewOnly;
+  const mode = viewOnly ? (
+    <Chip size="sm" variant="soft" color="warning" className="shrink-0 text-amber-200">
+      {remoteViewOnly ? "对方仅允许查看" : "只读观察"}
+    </Chip>
+  ) : null;
   const hasOverride = hasAnyHostOverride(savedHost?.viewer_overrides);
   const currentDisplay = viewer
     ? (viewer.displays[activeDisplayIndex] ?? viewer.displays[0])
@@ -96,10 +104,9 @@ export function ImmersiveRemoteView({
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !hasLiveFrame || inputBlocked || effective.view_only || displayId == null)
-      return;
+    if (!canvas || !hasLiveFrame || inputBlocked || viewOnly || displayId == null) return;
     return bindViewerInput(canvas, bridge, displayId);
-  }, [bridge, displayId, effective.view_only, hasLiveFrame, inputBlocked, hostId]);
+  }, [bridge, displayId, viewOnly, hasLiveFrame, inputBlocked, hostId]);
 
   if (!viewer) return null;
 
@@ -114,7 +121,7 @@ export function ImmersiveRemoteView({
       {!immersiveMinimalDot ? (
         <header
           data-tauri-drag-region
-          className="flex h-[36px] shrink-0 items-center justify-between gap-[8px] border-b border-white/12 bg-[#080d18]/95 px-[10px] select-none"
+          className={`flex h-[36px] shrink-0 items-center justify-between gap-[8px] border-b border-white/12 bg-[#080d18]/95 pr-[10px] select-none ${windowChrome().inset}`}
         >
           <div className="flex items-center gap-[8px]">
             <Button
@@ -134,6 +141,7 @@ export function ImmersiveRemoteView({
             >
               {viewer.host_name}
             </span>
+            {mode}
           </div>
 
           {/* Multi-Screen Switcher Tabs (HeroUI Buttons) */}
@@ -238,6 +246,7 @@ export function ImmersiveRemoteView({
               <ArrowLeft size={12} weight="regular" />
               返回
             </Button>
+            {mode}
             <Separator orientation="vertical" className="h-[12px] bg-white/15" />
             {viewer.displays.map((disp, idx) => (
               <Button

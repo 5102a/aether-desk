@@ -7,7 +7,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio::time::timeout;
 
 pub(super) const ALPN: &[u8] = b"aether-pair/1";
@@ -52,6 +52,7 @@ pub struct Inbox {
     mode: Mode,
     pending: Mutex<Vec<Pending>>,
     slots: Arc<Semaphore>,
+    changed: Arc<Notify>,
 }
 
 impl Inbox {
@@ -60,7 +61,14 @@ impl Inbox {
             mode,
             pending: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_PENDING + 4)),
+            changed: Arc::new(Notify::new()),
         }
+    }
+
+    /// Single host event loop. Multiple changes can be coalesced, so consumers
+    /// always re-read the live requests, never authorize from an event payload.
+    pub async fn changed(&self) {
+        self.changed.notified().await;
     }
 
     pub fn requests(&self) -> Vec<Request> {
@@ -88,6 +96,7 @@ impl Inbox {
                 .ok_or("申请已失效")?;
             items.remove(i)
         };
+        self.changed.notify_one();
         if allow {
             grant(&item.request.peer)?;
         }
@@ -116,6 +125,7 @@ impl Inbox {
             since: Instant::now(),
             reply,
         });
+        self.changed.notify_one();
         Some(rx)
     }
 
@@ -130,7 +140,8 @@ impl Inbox {
         } else {
             self.enqueue(conn.remote_id())
         };
-        tokio::spawn(async move {
+        let changed = response.is_some().then(|| self.changed.clone());
+        let respond = async move {
             let _slot = slot;
             let Ok(Ok(mut stream)) = timeout(Duration::from_secs(4), conn.open_uni()).await else {
                 return;
@@ -161,6 +172,14 @@ impl Inbox {
             };
             if stream.write_all(&[code]).await.is_ok() && stream.finish().is_ok() {
                 let _ = timeout(Duration::from_secs(3), stream.stopped()).await;
+            }
+        };
+        tokio::spawn(async move {
+            respond.await;
+            // The receiver has dropped even on cancellation, timeout or a failed
+            // first write. Notify after that so requests() can prune it.
+            if let Some(changed) = changed {
+                changed.notify_one();
             }
         });
     }
@@ -296,16 +315,16 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            timeout(Duration::from_secs(1), inbox.changed())
+                .await
+                .unwrap();
             let ticket = inbox.requests()[0].ticket;
             request.abort();
             let _ = request.await;
-            timeout(Duration::from_secs(4), async {
-                while !inbox.requests().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
+            timeout(Duration::from_secs(4), inbox.changed())
+                .await
+                .unwrap();
+            assert!(inbox.requests().is_empty());
             assert!(inbox.decide(ticket, true, |_| panic!()).is_err());
             assert!(host.allowed_peer_ids.read().unwrap().is_empty());
             assert!(!accept.is_finished());

@@ -26,8 +26,8 @@ import { DEMO_LOCAL_ENDPOINT_ID, isTauriRuntime } from "../bridge/desktop-bridge
 import { queuePairing } from "../bridge/pairing";
 import { notify } from "../components/Notifications";
 import { BrandLogo } from "./BrandLogo";
+import { MacHostAccess } from "./MacHostAccess";
 import { NearbyDevices, NearbyVisibility } from "./NearbyDevices";
-import { PairingInbox } from "./PairingInbox";
 
 /**
  * Track whether the user is actively navigating via keyboard (Tab / Arrow keys)
@@ -251,7 +251,6 @@ export function PairDeviceModal({
         </>
       }
     >
-      {native && open && <PairingInbox requestsOnly />}
       {native && open && <NearbyDevices onAdd={handleImportUri} />}
       <div className="flex flex-col gap-[6px]">
         <label htmlFor="pair-uri-input" className="text-ad-fg text-[12.5px] font-medium">
@@ -285,6 +284,7 @@ export function PairDeviceModal({
         {hostStatus.state === "listening" ? (
           <>
             {native && open && <NearbyVisibility />}
+            {native && open && <MacHostAccess warningsOnly />}
             <details className="text-ad-fg-2 text-[12px]">
               <summary className="cursor-pointer">本机配对链接和二维码</summary>
               <div className="mt-[8px] flex items-center gap-[12px]">
@@ -350,6 +350,9 @@ export async function applyControlCenterOverride(
   if (!host) throw new Error("设备不存在");
   if (store.activeViewer?.host_id === hostId) {
     if (!bridge?.updateSessionOverrides) throw new Error("当前会话不支持实时调整");
+    const access = store.activeViewer.desktop_access;
+    if (patch?.view_only === false && access?.input_control === false)
+      throw new Error("对方仅允许查看，不能开启远程键鼠");
     const previous = host.viewer_overrides;
     const defaults = extractDefaultViewerSettings(store.config);
     const next = patch ? { ...previous, ...patch } : {};
@@ -357,18 +360,18 @@ export async function applyControlCenterOverride(
     const preferences: PerHostViewerOverrides = {
       quality_preset: effective.quality_preset,
       target_fps: effective.target_fps,
-      enable_audio: effective.enable_audio,
-      enable_clipboard_sync: effective.enable_clipboard_sync,
+      enable_audio: access?.audio !== false && effective.enable_audio,
+      enable_clipboard_sync: access?.clipboard !== false && effective.enable_clipboard_sync,
     };
     if (patch ? patch.view_only != null : previous.view_only != null) {
-      preferences.view_only = effective.view_only;
+      preferences.view_only = access?.input_control === false || effective.view_only;
     }
     if (
       patch
         ? patch.privacy_screen != null
         : previous.privacy_screen != null && previous.privacy_screen !== defaults.privacy_screen
     ) {
-      preferences.privacy_screen = effective.privacy_screen;
+      if (access?.privacy_screen !== false) preferences.privacy_screen = effective.privacy_screen;
     }
     await bridge.updateSessionOverrides(preferences);
     if (useAetherStore.getState().activeViewer?.host_id !== hostId) {
@@ -399,6 +402,8 @@ export function ControlCenterModal({
 
   const supported = !activeViewer || !!bridge?.updateSessionOverrides;
   const disabled = pending || !supported;
+  const access = activeViewer?.desktop_access;
+  const forcedViewOnly = access?.input_control === false;
 
   const hostId = activeViewer?.host_id ?? selectedHostId ?? config.saved_hosts[0]?.id ?? "";
   const host = config.saved_hosts.find((h) => h.id === hostId);
@@ -468,6 +473,11 @@ export function ControlCenterModal({
       }
     >
       {!supported && <p className="text-ad-muted text-[12px]">当前会话不支持实时调整</p>}
+      {forcedViewOnly && (
+        <p className="text-ad-fg text-[12px]">
+          对方仅允许查看。需要操作时，请对方检查本机授权和键鼠权限后重新连接。
+        </p>
+      )}
       <div className="flex items-center justify-between gap-[8px]">
         <span className="text-ad-muted text-[12px]">仅在本机保存此设备的偏好</span>
         <Chip size="sm" variant="soft" color={hasOv ? "accent" : "default"}>
@@ -495,8 +505,8 @@ export function ControlCenterModal({
       <div className="flex items-center justify-between">
         <span className="text-ad-fg text-[13px]">防窥黑屏（锁定远端物理键鼠）</span>
         <Switch
-          isDisabled={disabled}
-          isSelected={eff.privacy_screen}
+          isDisabled={disabled || access?.privacy_screen === false}
+          isSelected={access?.privacy_screen !== false && eff.privacy_screen}
           onChange={(v) => applyOverride({ privacy_screen: v })}
           aria-label="防窥黑屏"
         >
@@ -511,8 +521,8 @@ export function ControlCenterModal({
       <div className="flex items-center justify-between">
         <span className="text-ad-fg text-[13px]">只读观察模式</span>
         <Switch
-          isDisabled={disabled}
-          isSelected={eff.view_only}
+          isDisabled={disabled || forcedViewOnly}
+          isSelected={forcedViewOnly || eff.view_only}
           onChange={(v) => applyOverride({ view_only: v })}
           aria-label="只读观察模式"
         >
@@ -528,16 +538,16 @@ export function ControlCenterModal({
         <>
           {(
             [
-              ["enable_audio", "远端音频"],
-              ["enable_clipboard_sync", "剪贴板同步"],
+              ["enable_audio", "远端音频", access?.audio],
+              ["enable_clipboard_sync", "剪贴板同步", access?.clipboard],
             ] as const
-          ).map(([field, label]) => (
+          ).map(([field, label, permitted]) => (
             <div key={field} className="flex items-center justify-between">
               <span className="text-ad-fg text-[13px]">{label}</span>
               <Switch
-                isDisabled={pending}
+                isDisabled={pending || permitted === false}
                 aria-label={label}
-                isSelected={eff[field]}
+                isSelected={permitted !== false && eff[field]}
                 onChange={(value) => void applyOverride({ [field]: value })}
               >
                 <Switch.Content>

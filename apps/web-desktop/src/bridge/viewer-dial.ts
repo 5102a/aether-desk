@@ -9,6 +9,35 @@ import { usePairing } from "./pairing";
 type Pending = { id: string; cancelling: boolean };
 export const useViewerDial = create<{ pending: Pending | null }>(() => ({ pending: null }));
 
+// A successful probe or grant can predate a host-side revocation. Invalidate
+// both when a dial fails or the remote ends an established session, including
+// one suspended in the workbench. Local exits keep the known-good device.
+function forgetReadiness(id: string) {
+  const state = useAetherStore.getState();
+  if (!state.config.saved_hosts.some((host) => host.id === id)) return;
+  if (usePairing.getState()[id] === "accepted") usePairing.setState({ [id]: "failed" });
+  state.upsertHostProbe({
+    id,
+    online: false,
+    rtt_ms: null,
+    os: null,
+    path_mode: null,
+    privacy_active: false,
+  });
+}
+
+export function finishDesktop(reason: string) {
+  const state = useAetherStore.getState();
+  const remote =
+    state.activeViewer?.host_id ??
+    state.suspendedSessions.find((item) => item.kind === "remote")?.hostId;
+  if (reason && reason !== "已主动断开连接" && reason !== "已取消连接") {
+    if (remote) forgetReadiness(remote);
+    state.setViewerError(reason);
+  }
+  state.disconnectViewerSession();
+}
+
 export async function connectDesktop(bridge: RuntimeBridge, host: SavedHost) {
   if (useViewerDial.getState().pending) return;
   const state = useAetherStore.getState();
@@ -24,19 +53,7 @@ export async function connectDesktop(bridge: RuntimeBridge, host: SavedHost) {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message !== "已取消连接" && useViewerDial.getState().pending === attempt) {
-      if (isTauriRuntime()) {
-        // A grant or a successful probe may have been revoked since the last dial.
-        if (usePairing.getState()[host.id] === "accepted")
-          usePairing.setState({ [host.id]: "failed" });
-        state.upsertHostProbe({
-          id: host.id,
-          online: false,
-          rtt_ms: null,
-          os: null,
-          path_mode: null,
-          privacy_active: false,
-        });
-      }
+      if (isTauriRuntime()) forgetReadiness(host.id);
       state.setViewerError(message);
     }
   } finally {

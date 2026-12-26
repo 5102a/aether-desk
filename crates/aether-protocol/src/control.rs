@@ -75,6 +75,46 @@ pub struct TelemetrySnapshot {
     pub bitrate_kbps: u32,
 }
 
+/// Snapshot of the host's desktop policy for this viewer. This only controls
+/// indicators and avoids sending unwanted input. The live host ACL remains
+/// authoritative. No tunnel, agent or other non-desktop grants are disclosed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopAccess {
+    pub input_control: bool,
+    pub audio: bool,
+    pub clipboard: bool,
+    pub privacy_screen: bool,
+}
+
+impl DesktopAccess {
+    /// WelcomeV2 TLV 1, one octet. Readers skip unknown extension types.
+    const TYPE: u16 = 1;
+
+    pub fn extension(self) -> (u16, Vec<u8>) {
+        let flags = u8::from(self.input_control)
+            | (u8::from(self.audio) << 1)
+            | (u8::from(self.clipboard) << 2)
+            | (u8::from(self.privacy_screen) << 3);
+        (Self::TYPE, vec![flags])
+    }
+
+    pub fn from_extensions(extensions: &[(u16, Vec<u8>)]) -> Option<Self> {
+        let mut parts = extensions.iter().filter(|(kind, _)| *kind == Self::TYPE);
+        let [flags] = parts.next()?.1.as_slice() else {
+            return None;
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            input_control: flags & 1 != 0,
+            audio: flags & 2 != 0,
+            clipboard: flags & 4 != 0,
+            privacy_screen: flags & 8 != 0,
+        })
+    }
+}
+
 /// Negotiated capability feature flags exchanged in `HelloV3` / `WelcomeV2` (`u64` bitmask).
 ///
 /// Both Host and Viewer intersect their advertised masks (`host_features & viewer_features`) and

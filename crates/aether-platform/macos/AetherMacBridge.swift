@@ -57,6 +57,75 @@ public typealias AetherMacAudioCallback = @convention(c) (
 // 1. Permissions & Keep-Awake (IOPMAssertion)
 // ============================================================================
 
+// AppKit resets the standard buttons when the window becomes key or sharing
+// changes. Own the overlay geometry here instead of also enabling Wry's
+// trafficLightPosition, which mutates the title bar on each draw.
+@MainActor
+private final class DesktopWindowChrome: NSObject {
+    static let main = DesktopWindowChrome()
+    private weak var window: NSWindow?
+    private var pending = false
+
+    func attach(to window: NSWindow) {
+        let center = NotificationCenter.default
+        center.removeObserver(self)
+        self.window = window
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didResizeNotification, NSWindow.didExitFullScreenNotification] {
+            center.addObserver(self, selector: #selector(schedule), name: name, object: window)
+        }
+        if let close = window.standardWindowButton(.closeButton) {
+            close.postsFrameChangedNotifications = true
+            center.addObserver(self, selector: #selector(schedule),
+                               name: NSView.frameDidChangeNotification, object: close)
+        }
+        schedule()
+    }
+
+    @objc private func schedule() {
+        guard !pending else { return }
+        pending = true
+        DispatchQueue.main.async {
+            self.alignButtons()
+            self.pending = false
+        }
+    }
+
+    private func alignButtons() {
+        guard let window, !window.styleMask.contains(.fullScreen),
+              let close = window.standardWindowButton(.closeButton),
+              let minimize = window.standardWindowButton(.miniaturizeButton),
+              let zoom = window.standardWindowButton(.zoomButton) else { return }
+        // Preserve AppKit's spacing, hit targets and native behaviour. Match
+        // the 36pt shared toolbar and 14pt left inset in window-chrome.ts.
+        let first = close.convert(close.bounds, to: nil)
+        let dx = 14 - first.minX
+        let dy = window.frame.height - 18 - first.midY
+        guard abs(dx) >= 0.5 || abs(dy) >= 0.5 else { return }
+        for button in [close, minimize, zoom] {
+            guard let parent = button.superview else { continue }
+            let frame = button.convert(button.bounds, to: nil).offsetBy(dx: dx, dy: dy)
+            button.setFrameOrigin(parent.convert(frame, from: nil).origin)
+        }
+    }
+}
+
+@MainActor
+@_cdecl("aether_mac_install_window_chrome")
+public func aether_mac_install_window_chrome(_ pointer: UnsafeMutableRawPointer) {
+    DesktopWindowChrome.main.attach(to: Unmanaged<NSWindow>.fromOpaque(pointer).takeUnretainedValue())
+}
+
+// UI status only. Never trigger a system prompt or enumerate windows here.
+@_cdecl("aether_mac_preflight_permissions")
+public func aether_mac_preflight_permissions(
+    outScreenCapture: UnsafeMutablePointer<UInt8>?,
+    outAccessibility: UnsafeMutablePointer<UInt8>?
+) {
+    outScreenCapture?.pointee = CGPreflightScreenCaptureAccess() ? 1 : 0
+    outAccessibility?.pointee = AXIsProcessTrusted() ? 1 : 0
+}
+
 @_cdecl("aether_mac_check_permissions")
 public func aether_mac_check_permissions(
     outScreenCapture: UnsafeMutablePointer<UInt8>?,
