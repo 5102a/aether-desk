@@ -65,7 +65,7 @@ impl<'a> Plane<'a> {
             } else {
                 // P010 samples occupy the high bits of LE u16. Preserve the same
                 // eight display bits as the software BT.709 conversion.
-                out.extend(samples.chunks_exact(2).map(|sample| sample[1]));
+                out.extend(samples.as_chunks::<2>().0.iter().map(|sample| sample[1]));
             }
         }
     }
