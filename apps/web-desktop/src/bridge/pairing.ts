@@ -63,6 +63,10 @@ export function discoverNearby() {
   return invoke<NearbyDevice[]>("discover_nearby");
 }
 
+export function nearbySecondsLeft() {
+  return invoke<number>("nearby_seconds_left");
+}
+
 // A modal can close while "show this device" is still in flight. Apply the
 // final hide after that invocation even if the next dialog is already open.
 let visibilityWrite = Promise.resolve();

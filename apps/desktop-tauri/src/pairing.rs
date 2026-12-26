@@ -47,35 +47,43 @@ pub(super) async fn discover_nearby(
     Ok(nearby::discover(state.secret_key.public()).await)
 }
 
+fn active_endpoint(state: &DesktopBridgeState) -> Option<AetherEndpoint> {
+    state.host_handle.lock().ok()?.as_ref()?.shared_endpoint()
+}
+
 #[tauri::command]
-pub(super) fn set_nearby_visible(
+pub(super) fn nearby_seconds_left(state: State<'_, DesktopBridgeState>) -> u64 {
+    active_endpoint(&state).map_or(0, |ep| ep.nearby_seconds_left())
+}
+
+#[tauri::command]
+pub(super) async fn set_nearby_visible(
     visible: bool,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    let host = state
-        .host_handle
-        .lock()
-        .map_err(|_| "无法读取被控服务状态")?;
-    let Some(endpoint) = host.as_ref().and_then(|h| h.shared_endpoint()) else {
-        return if visible {
-            Err("请先开启本机被控服务".into())
-        } else {
-            Ok(())
-        };
-    };
-    if visible
-        && !matches!(
-            *state
-                .host_status
-                .lock()
-                .map_err(|_| "无法读取被控服务状态")?,
-            super::HostStatus::Listening { .. }
-        )
-    {
-        return Err("请在本机被控服务就绪后重试".into());
+    if !visible {
+        if let Some(ep) = active_endpoint(&state) {
+            ep.set_nearby_visible(false);
+        }
+        return Ok(());
     }
-    endpoint.set_nearby_visible(visible);
-    Ok(())
+    // The user may click immediately after QUIC binds, while Windows is
+    // still enumerating interfaces. Never hold a host lock during the wait.
+    for _ in 0..20 {
+        let ep = active_endpoint(&state).ok_or("请先开启本机被控服务")?;
+        if !matches!(
+            *state.host_status.lock().map_err(|_| "无法读取被控状态")?,
+            super::HostStatus::Listening { .. }
+        ) {
+            return Err("请在本机被控服务就绪后重试".into());
+        }
+        if ep.nearby_ready() {
+            ep.set_nearby_visible(true);
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err("局域网发现不可用，请检查本地网络权限，或复制配对链接。".into())
 }
 
 #[tauri::command]

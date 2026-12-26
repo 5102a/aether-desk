@@ -2,7 +2,12 @@ import { buildPairUri, compactEndpointId } from "@aetherdesk/core";
 import { Button, Card } from "@heroui/react";
 import { MagnifyingGlass } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
-import { discoverNearby, type NearbyDevice, setNearbyVisible } from "../bridge/pairing";
+import {
+  discoverNearby,
+  type NearbyDevice,
+  nearbySecondsLeft,
+  setNearbyVisible,
+} from "../bridge/pairing";
 import { notify } from "./Notifications";
 
 export function NearbyDevices({ onAdd }: { onAdd: (uri: string) => void }) {
@@ -76,7 +81,6 @@ export function NearbyDevices({ onAdd }: { onAdd: (uri: string) => void }) {
 
 export function NearbyVisibility() {
   const [busy, setBusy] = useState(false);
-  const [expires, setExpires] = useState(0);
   const [seconds, setSeconds] = useState(0);
   useEffect(
     () => () => {
@@ -86,22 +90,30 @@ export function NearbyVisibility() {
     },
     [],
   );
+  const showing = seconds > 0;
   useEffect(() => {
-    if (!expires) return;
-    const timer = setInterval(() => {
-      const left = Math.max(0, Math.ceil((expires - Date.now()) / 1000));
+    if (!showing) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const left = await nearbySecondsLeft().catch(() => 0);
+      if (!active) return;
       setSeconds(left);
-      if (!left) setExpires(0);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [expires]);
+      if (left) timer = setTimeout(refresh, 1000);
+      else void setNearbyVisible(false).catch(() => {});
+    };
+    timer = setTimeout(refresh, 1000);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [showing]);
 
   async function toggle() {
     setBusy(true);
     try {
-      await setNearbyVisible(!expires);
-      setExpires(expires ? 0 : Date.now() + 120000);
-      setSeconds(expires ? 0 : 120);
+      await setNearbyVisible(!showing);
+      setSeconds(showing ? 0 : 120);
     } catch (err) {
       notify(String(err), "error");
     } finally {
@@ -111,12 +123,12 @@ export function NearbyVisibility() {
   return (
     <div className="flex items-center justify-between gap-[10px]">
       <p className="text-ad-muted m-0 text-[12px]">
-        {expires
+        {showing
           ? "本机可被发现。关闭此窗口即停止展示，收到申请后请核对设备 ID。"
           : "同一局域网可看到本机名称和设备 ID。新设备需要你手动授权。"}
       </p>
       <Button size="sm" variant="secondary" isPending={busy} onPress={() => void toggle()}>
-        {expires ? `停止发现 · ${seconds}s` : "允许发现 2 分钟"}
+        {showing ? `停止发现 · ${seconds}s` : "允许发现 2 分钟"}
       </Button>
     </div>
   );

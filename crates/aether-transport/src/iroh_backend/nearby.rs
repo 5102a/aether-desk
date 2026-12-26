@@ -10,7 +10,10 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::{net::UdpSocket, task::JoinSet, time::timeout};
@@ -25,13 +28,40 @@ const QUERY_LEN: usize = 192;
 const WINDOW: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Default)]
-pub(super) struct Visibility(Arc<Mutex<Option<Instant>>>);
+pub(super) struct Visibility {
+    until: Arc<Mutex<Option<Instant>>>,
+    listeners: Arc<AtomicUsize>,
+}
+
+struct Listening<'a>(&'a Visibility);
+
+impl Drop for Listening<'_> {
+    fn drop(&mut self) {
+        self.0.listeners.fetch_sub(1, Ordering::Release);
+    }
+}
 
 impl Visibility {
-    fn open(&self) -> bool {
-        self.0
+    fn listening(&self) -> Listening<'_> {
+        self.listeners.fetch_add(1, Ordering::Release);
+        Listening(self)
+    }
+
+    fn ready(&self) -> bool {
+        self.listeners.load(Ordering::Acquire) != 0
+    }
+
+    fn remaining(&self) -> Duration {
+        self.until
             .lock()
-            .is_ok_and(|until| until.is_some_and(|t| t > Instant::now()))
+            .ok()
+            .and_then(|until| *until)
+            .map(|until| until.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+    }
+
+    fn open(&self) -> bool {
+        !self.remaining().is_zero()
     }
 }
 
@@ -188,6 +218,12 @@ fn parse_reply(
 fn socket(local: SocketAddrV4, reuse: bool) -> io::Result<Socket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(reuse)?;
+    // BSD requires SO_REUSEPORT on each listener for multiple local desktop
+    // instances to receive the same multicast. Never enable it on client sockets.
+    #[cfg(target_os = "macos")]
+    if reuse {
+        sock.set_reuse_port(true)?;
+    }
     sock.set_nonblocking(true)?;
     sock.bind(&local.into())?;
     Ok(sock)
@@ -209,6 +245,7 @@ async fn listen(ep: &AetherEndpoint, name: &str, links: &[Network]) -> io::Resul
         return Err(io::ErrorKind::AddrNotAvailable.into());
     }
     let sock = as_udp(sock)?;
+    let _listening = ep.nearby.listening();
     let mut buf = [0u8; QUERY_LEN + 1];
     let mut since = Instant::now();
     let mut budget = 16;
@@ -252,9 +289,27 @@ async fn listen(ep: &AetherEndpoint, name: &str, links: &[Network]) -> io::Resul
 impl AetherEndpoint {
     /// Lasts at most two minutes. The caller can hide immediately on dialog close.
     pub fn set_nearby_visible(&self, visible: bool) {
-        if let Ok(mut until) = self.nearby.0.lock() {
+        if let Ok(mut until) = self.nearby.until.lock() {
             *until = visible.then(|| Instant::now() + WINDOW);
         }
+    }
+
+    /// A discovery window has no effect until a listener has actually joined
+    /// the group. Network changes or cancellation immediately drop that state.
+    pub fn nearby_ready(&self) -> bool {
+        self.nearby.ready()
+            && self
+                .endpoint_addr()
+                .ip_addrs()
+                .any(|ip| matches!(ip, SocketAddr::V4(v4) if v4.ip().is_private()))
+    }
+
+    pub fn nearby_seconds_left(&self) -> u64 {
+        if !self.nearby_ready() {
+            return 0;
+        }
+        let d = self.nearby.remaining();
+        d.as_secs() + u64::from(d.subsec_nanos() > 0)
     }
 
     /// Run only alongside an active desktop host. Dropping this future drops all sockets.
@@ -409,6 +464,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_tracks_the_listener_lifetime_and_expiry() {
+        let visibility = Visibility::default();
+        assert!(!visibility.ready());
+        let listener = visibility.listening();
+        assert!(visibility.ready());
+        assert!(!visibility.open());
+        *visibility.until.lock().unwrap() = Some(Instant::now() + WINDOW);
+        assert!(visibility.open());
+        *visibility.until.lock().unwrap() = Some(Instant::now());
+        assert!(!visibility.open());
+        drop(listener);
+        assert!(!visibility.ready());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn independent_hosts_can_bind_the_same_listener_port() {
+        let first = socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), true).unwrap();
+        let addr = first.local_addr().unwrap().as_socket_ipv4().unwrap();
+        let other = socket(addr, true).unwrap();
+        assert_eq!(other.local_addr().unwrap().as_socket_ipv4(), Some(addr));
+    }
 
     #[test]
     fn refresh_only_replaces_stale_private_hints() {

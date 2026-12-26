@@ -1480,6 +1480,7 @@ fn main() {
             save_app_config,
             pairing::discover_nearby,
             pairing::set_nearby_visible,
+            pairing::nearby_seconds_left,
             pairing::pairing_requests,
             pairing::decide_pairing,
             pairing::request_pairing,
