@@ -11,10 +11,10 @@ const messages = {
   expired: "申请已失效，请重新申请",
 };
 type Verdict = keyof typeof messages;
-type Phase = "saving" | "sending" | "pending" | Verdict | "failed";
+type Phase = "saving" | "sending" | "pending" | "cancelling" | "cancelled" | Verdict | "failed";
 export const usePairing = create<Record<string, Phase>>(() => ({}));
 export function waiting(phase?: Phase) {
-  return phase === "saving" || phase === "sending" || phase === "pending";
+  return phase === "saving" || phase === "sending" || phase === "pending" || phase === "cancelling";
 }
 function saved(id: string) {
   return useAetherStore.getState().config.saved_hosts.some((h) => h.id === id);
@@ -34,16 +34,34 @@ export function afterSave(hosts: readonly { id: string }[], success: boolean) {
     void requestPairing(id);
   }
 }
+export async function cancelPairing(id: string) {
+  if (!isTauriRuntime() || usePairing.getState()[id] !== "pending") return;
+  usePairing.setState({ [id]: "cancelling" });
+  try {
+    await invoke("cancel_pairing", { hostId: id });
+  } catch (err) {
+    if (usePairing.getState()[id] === "cancelling") {
+      usePairing.setState({ [id]: "pending" });
+      notify(String(err), "error");
+    }
+  }
+}
+
 export async function requestPairing(id: string) {
   const phase = usePairing.getState()[id];
-  if (!isTauriRuntime() || !saved(id) || phase === "sending" || phase === "pending") return;
+  if (!isTauriRuntime() || !saved(id) || (waiting(phase) && phase !== "saving")) return;
   const progress = new Channel<string>();
   usePairing.setState({ [id]: "sending" });
   progress.onmessage = () => {
     if (usePairing.getState()[id] === "sending") usePairing.setState({ [id]: "pending" });
   };
   try {
-    const result = await invoke<Verdict>("request_pairing", { hostId: id, progress });
+    const result = await invoke<Verdict | null>("request_pairing", { hostId: id, progress });
+    if (result === null) {
+      usePairing.setState({ [id]: "cancelled" });
+      if (saved(id)) notify("已停止等待。已获得的授权可在对方电脑上撤销。", "info");
+      return;
+    }
     usePairing.setState({ [id]: result });
     if (saved(id)) {
       notify(messages[result], result === "accepted" ? "success" : "info");

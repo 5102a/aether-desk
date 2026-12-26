@@ -177,16 +177,50 @@ pub(super) fn revoke_pairing(
     persist(&state, guard.as_ref(), &cfg)
 }
 
+// The receiver lives exactly as long as the command. Cancelling a request
+// drops only its pending QUIC exchange, never the shared desktop endpoint.
+#[derive(Default)]
+pub(super) struct Outgoing {
+    active: std::sync::Mutex<Option<(String, tokio::sync::watch::Sender<bool>)>>,
+}
+
+impl Outgoing {
+    fn begin(&self, id: &str) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+        let mut slot = self.active.lock().map_err(|_| "配对暂不可用")?;
+        if slot.as_ref().is_some_and(|(_, tx)| !tx.is_closed()) {
+            return Err("请先取消当前授权申请，或等对方处理后再试".into());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *slot = Some((id.into(), tx));
+        Ok(rx)
+    }
+
+    fn cancel(&self, id: &str) -> Result<(), String> {
+        let slot = self.active.lock().map_err(|_| "配对暂不可用")?;
+        if let Some((active, tx)) = slot.as_ref() {
+            if active == id {
+                let _ = tx.send(true);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub(super) fn cancel_pairing(
+    host_id: String,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<(), String> {
+    state.outgoing_pairing.cancel(&host_id)
+}
+
 #[tauri::command]
 pub(super) async fn request_pairing(
     host_id: String,
     progress: tauri::ipc::Channel<String>,
     state: State<'_, DesktopBridgeState>,
-) -> Result<Verdict, String> {
-    static OUTGOING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = OUTGOING
-        .try_lock()
-        .map_err(|_| "请等当前授权申请结束后重试")?;
+) -> Result<Option<Verdict>, String> {
+    let mut cancel = state.outgoing_pairing.begin(&host_id)?;
     let cfg = AppConfig::load_or_default(&state.config_path);
     let host = cfg
         .saved_hosts
@@ -225,11 +259,13 @@ pub(super) async fn request_pairing(
         .await
         .map_err(|_| "无法启动配对连接")?,
     };
-    let result = ep
-        .request_pairing(target, || {
+    let result = tokio::select! {
+        biased;
+        verdict = ep.request_pairing(target, || {
             let _ = progress.send("pending".into());
-        })
-        .await;
+        }) => verdict.map(Some),
+        _ = cancel.changed() => Ok(None),
+    };
     if owned {
         ep.close().await;
     }
@@ -239,6 +275,22 @@ pub(super) async fn request_pairing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outgoing_cancellation_is_scoped_and_resets_after_return() {
+        let outgoing = Outgoing::default();
+        let first = outgoing.begin("one").unwrap();
+        assert!(outgoing.begin("two").is_err());
+        outgoing.cancel("two").unwrap();
+        assert!(!*first.borrow());
+        outgoing.cancel("one").unwrap();
+        assert!(*first.borrow());
+        assert!(outgoing.begin("one").is_err());
+        drop(first);
+        let next = outgoing.begin("two").unwrap();
+        outgoing.cancel("one").unwrap();
+        assert!(!*next.borrow());
+    }
+
     #[test]
     fn view_only_consent_grants_only_the_desktop_stream() {
         let mut cfg = AppConfig::default();

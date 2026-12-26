@@ -273,6 +273,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_application_drops_only_its_request_and_may_retry() {
+        let host = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        host.enable_pairing();
+        let inbox = host.pairing_inbox().unwrap();
+        let listener = host.clone();
+        let accept = tokio::spawn(async move { listener.accept_authorized().await });
+        for _ in 0..2 {
+            let client = viewer.clone();
+            let addr = host.endpoint_addr();
+            let (tx, ready) = oneshot::channel();
+            let request =
+                tokio::spawn(
+                    async move { client.request_pairing(addr, || tx.send(()).unwrap()).await },
+                );
+            timeout(Duration::from_secs(6), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            let ticket = inbox.requests()[0].ticket;
+            request.abort();
+            let _ = request.await;
+            timeout(Duration::from_secs(4), async {
+                while !inbox.requests().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(inbox.decide(ticket, true, |_| panic!()).is_err());
+            assert!(host.allowed_peer_ids.read().unwrap().is_empty());
+            assert!(!accept.is_finished());
+        }
+        accept.abort();
+        host.close().await;
+        viewer.close().await;
+    }
+
+    #[tokio::test]
     async fn standalone_host_reports_allowlist_without_creating_requests() {
         let host = AetherEndpoint::bind(TransportConfig::loopback(), None)
             .await

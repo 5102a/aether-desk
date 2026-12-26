@@ -11,7 +11,7 @@ import {
 } from "@phosphor-icons/react";
 import { useState } from "react";
 import { createDemoSavedHosts, isTauriRuntime, useHostPreview } from "../bridge/desktop-bridge";
-import { requestPairing, usePairing, waiting } from "../bridge/pairing";
+import { cancelPairing, requestPairing, usePairing, waiting } from "../bridge/pairing";
 import { cancelDesktop, connectDesktop, useViewerDial } from "../bridge/viewer-dial";
 import { HostScreenPreview } from "../components/HostScreenPreview";
 import { AetherModal } from "../components/Modals";
@@ -262,7 +262,16 @@ export function WorkbenchView({ bridge, onOpenPairModal, pairingOpen }: Workbenc
                   </div>
 
                   <div className="ml-auto flex flex-wrap justify-end gap-[8px]">
-                    {isTauriRuntime() && !remote && (!ready || waiting(phase)) ? (
+                    {phase === "pending" || phase === "cancelling" ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        isPending={phase === "cancelling"}
+                        onPress={() => void cancelPairing(host.id)}
+                      >
+                        取消申请
+                      </Button>
+                    ) : isTauriRuntime() && !remote && (!ready || waiting(phase)) ? (
                       <Button
                         size="sm"
                         variant="secondary"
@@ -273,11 +282,9 @@ export function WorkbenchView({ bridge, onOpenPairModal, pairingOpen }: Workbenc
                           ? "正在保存…"
                           : phase === "sending"
                             ? "发送申请中…"
-                            : phase === "pending"
-                              ? "等待对方授权"
-                              : phase
-                                ? "重新申请"
-                                : "申请授权"}
+                            : phase
+                              ? "重新申请"
+                              : "申请授权"}
                       </Button>
                     ) : null}
                     {canResume ? (

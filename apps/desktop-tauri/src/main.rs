@@ -119,6 +119,7 @@ struct DesktopBridgeState {
     host_generation: AtomicU64,
     host_status: Mutex<HostStatus>,
     viewer: Mutex<DesktopViewer>,
+    outgoing_pairing: pairing::Outgoing,
     telemetry_history: Mutex<TelemetryHistory>,
     recent_logs: Mutex<Vec<String>>,
 }
@@ -1438,6 +1439,7 @@ fn main() {
         host_generation: AtomicU64::new(0),
         host_status: Mutex::new(HostStatus::Stopped),
         viewer: Mutex::new(DesktopViewer::new()),
+        outgoing_pairing: pairing::Outgoing::default(),
         telemetry_history: Mutex::new(TelemetryHistory::default()),
         recent_logs: Mutex::new(Vec::new()),
     };
@@ -1484,6 +1486,7 @@ fn main() {
             pairing::pairing_requests,
             pairing::decide_pairing,
             pairing::request_pairing,
+            pairing::cancel_pairing,
             pairing::revoke_pairing,
             get_local_identity,
             get_host_status_command,
