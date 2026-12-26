@@ -5359,8 +5359,9 @@ impl TunnelClient {
                 Ok(d) => d,
                 Err(e) => return Some(Err(e)),
             };
-        let _ = send.finish();
-
+        // While waiting for the TCP stream the host treats a control FIN as
+        // cancellation. A small local upload can finish before the host even
+        // accepts that stream. Keep the request open until the commit reply.
         let done: TunnelStatusResponse =
             match read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES).await {
                 Ok(Some(d)) => d,
@@ -5371,6 +5372,7 @@ impl TunnelClient {
                 }
                 Err(e) => return Some(Err(e.into())),
             };
+        let _ = send.finish();
         if !done.ok {
             return Some(Err(CoreError::Tunnel(
                 done.error
