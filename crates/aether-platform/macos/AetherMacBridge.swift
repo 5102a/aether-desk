@@ -1824,6 +1824,7 @@ private final class AetherMacPrivacyCurtain {
     private var windows: [NSWindow] = []
     private var windowIds: Set<CGWindowID> = []
     private var active: Bool = false
+    private var pendingShows = 0
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
 
@@ -1859,8 +1860,18 @@ private final class AetherMacPrivacyCurtain {
     }
 
     func show(spec: PrivacyVisualSpec) -> Bool {
+        // Count queued work until AppKit actually runs it, including a dispatch
+        // whose caller already timed out. A concurrent hide must still queue.
+        lock.lock()
+        pendingShows += 1
+        lock.unlock()
         let ok = runOnMainWithTimeout { [weak self] () -> Bool in
             guard let self = self else { return false }
+            defer {
+                self.lock.lock()
+                self.pendingShows -= 1
+                self.lock.unlock()
+            }
             if NSApp == nil {
                 _ = NSApplication.shared
             }
@@ -1915,6 +1926,12 @@ private final class AetherMacPrivacyCurtain {
     }
 
     func hide() {
+        // Ordinary headless sessions have no AppKit loop and no curtain. Do
+        // not block a runtime worker for the 1.5s dispatch timeout on teardown.
+        lock.lock()
+        let needsTeardown = active || pendingShows > 0 || !windows.isEmpty
+        lock.unlock()
+        guard needsTeardown else { return }
         _ = runOnMainWithTimeout { [weak self] () -> Bool in
             guard let self = self else { return true }
             self.teardownWindowsOnMain()
