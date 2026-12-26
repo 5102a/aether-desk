@@ -70,6 +70,9 @@ pub struct ProbeReport {
     pub path_mode: String,
     pub rtt_ms: f32,
     pub queuing_delay_ms: f32,
+    pub connect_ms: u64,
+    /// Dial through first successful decode, measured on the viewer's monotonic clock.
+    pub first_decoded_frame_ms: Option<u64>,
     pub direct_upgrade_ms: Option<u64>,
     pub dgram_frames: u32,
     pub uni_frames: u32,
@@ -108,6 +111,11 @@ pub struct DisplaySwitchProbeResult {
 pub struct ReconnectProbeResult {
     pub attempted: bool,
     pub reconnect_ms: u64,
+    pub first_decoded_frame_ms: Option<u64>,
+    pub decode_errs: u32,
+    pub path_mode: String,
+    pub video_width: u32,
+    pub video_height: u32,
     pub frames_after_reconnect: u32,
     pub run_elapsed_ms: u64,
 }
@@ -173,6 +181,7 @@ struct DecodeTiming {
 
 #[derive(Default)]
 struct DecodeProbeAccumulator {
+    first_decoded_frame_ms: Option<u64>,
     timings: Vec<DecodeTiming>,
 }
 
@@ -304,7 +313,7 @@ fn build_frame_probe_report(
                 .to_string(),
             "OWD estimate ends at decode completion, not at display scanout or photon emission"
                 .to_string(),
-            "Windows hardware decoder exposes a D3D11 texture and no CPU frame pixels for SSIM"
+            "the timing probe does not compare source and decoded pixel values"
                 .to_string(),
         ],
     }
@@ -362,6 +371,7 @@ struct SingleRunMetrics {
     frame_probe: FrameProbeReport,
     input_probe: InputProbeReport,
     connect_ms: u64,
+    first_decoded_frame_ms: Option<u64>,
 }
 
 async fn run_single_desktop_probe(
@@ -511,6 +521,9 @@ async fn run_single_desktop_probe(
                                 }
                                 out_c.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut guard) = probe_c.lock() {
+                                    guard.first_decoded_frame_ms.get_or_insert_with(|| {
+                                        start_connect.elapsed().as_millis() as u64
+                                    });
                                     guard.timings.push(DecodeTiming {
                                         frame_id: enc.frame_id,
                                         host_timestamp_us: enc.timestamp_us,
@@ -877,12 +890,6 @@ async fn run_single_desktop_probe(
     let queuing_delay_ms = queue_delay_tracker.queuing_delay_ms();
     let elapsed_secs = loop_start.elapsed().as_secs_f32().max(0.001);
     let clock_calibration = build_clock_calibration_report(&clock_samples);
-    let frame_timings = decode_probe
-        .lock()
-        .map(|guard| guard.timings.clone())
-        .unwrap_or_default();
-    let frame_probe = build_frame_probe_report(&frame_timings, clock_calibration.offset_us, 50.0);
-
     drop(reliable_tx);
     drop(pointer_tx);
     drop(ctrl_out_tx);
@@ -894,7 +901,12 @@ async fn run_single_desktop_probe(
     ptr_task.abort();
     conn.close(0, b"probe complete");
     endpoint.close().await;
-    let _ = dec_join.join();
+    dec_join
+        .join()
+        .map_err(|_| anyhow::anyhow!("probe decoder exited unexpectedly"))?;
+    let decoded = decode_probe.lock().unwrap_or_else(|err| err.into_inner());
+    let frame_probe = build_frame_probe_report(&decoded.timings, clock_calibration.offset_us, 50.0);
+    let first_decoded_frame_ms = decoded.first_decoded_frame_ms;
 
     let display_switch = if opts.test_display_switch {
         Some(DisplaySwitchProbeResult {
@@ -954,6 +966,7 @@ async fn run_single_desktop_probe(
         frame_probe,
         input_probe,
         connect_ms,
+        first_decoded_frame_ms,
     })
 }
 
@@ -981,6 +994,11 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
         Some(ReconnectProbeResult {
             attempted: true,
             reconnect_ms: run2.connect_ms,
+            first_decoded_frame_ms: run2.first_decoded_frame_ms,
+            decode_errs: run2.decode_errs,
+            path_mode: format!("{:?}", run2.path_mode),
+            video_width: run2.video_width,
+            video_height: run2.video_height,
             frames_after_reconnect: run2.decoded_frames,
             run_elapsed_ms: t0.elapsed().as_millis() as u64,
         })
@@ -1024,7 +1042,19 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
                 .push("display switch produced 0 decoded frames on secondary display".to_string());
         }
     }
+    if run1.decode_errs > 0 {
+        failures.push(format!("decoder reported {} errors", run1.decode_errs));
+    }
     if let Some(rc) = &reconnect {
+        if rc.decode_errs > 0 {
+            failures.push(format!(
+                "reconnect reported {} decoder errors",
+                rc.decode_errs
+            ));
+        }
+        if opts.expect_direct && rc.path_mode != "DirectP2p" {
+            failures.push(format!("reconnect stayed on {}", rc.path_mode));
+        }
         if rc.frames_after_reconnect == 0 {
             failures.push("reconnect phase decoded 0 frames".to_string());
         }
@@ -1044,6 +1074,8 @@ pub async fn run_probe(opts: ProbeOpts) -> anyhow::Result<i32> {
         path_mode: format!("{:?}", run1.path_mode),
         rtt_ms: run1.rtt_ms,
         queuing_delay_ms: run1.queuing_delay_ms,
+        connect_ms: run1.connect_ms,
+        first_decoded_frame_ms: run1.first_decoded_frame_ms,
         direct_upgrade_ms: run1.direct_upgrade_ms,
         dgram_frames: run1.dgram_frames,
         uni_frames: run1.uni_frames,
