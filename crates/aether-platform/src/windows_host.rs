@@ -3890,6 +3890,7 @@ mod capture_tests {
 
     /// Run on a Windows test desktop with continuous motion. No images are saved.
     #[test]
+    // reason: a real capture device and an interactive Windows desktop are unavailable on CI workers.
     #[ignore = "requires an interactive Windows desktop and a hardware HEVC encoder"]
     fn repeated_live_capture_shutdown() {
         for i in 0..30 {

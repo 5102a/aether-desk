@@ -28,14 +28,16 @@ If an update is interrupted, keep the existing app and data. Verify a fresh desk
 
 ## First connection
 
-When both desktops support workbench approval, enable the host service and copy the host's pairing link under Add Device. Paste it on the viewer and choose Add. For an existing device, choose Request access. The link alone grants no access.
+Mac and Windows desktops can each host or view a session. The same steps work between two Macs or two Windows PCs.
 
-On the host, verify the applicant's full device ID through another trusted channel before choosing Allow or Deny on its workbench card. A pending request expires on disconnect or after ten minutes. Approval grants only screen viewing and keyboard/mouse input until revoked in the host's authorization list. If the reply is interrupted, check that list before retrying. Older clients, mobile apps and headless hosts do not support this card flow.
+1. On the **host**, open Add Device, enable hosting and allow discovery for two minutes. Keep the dialog open. Devices on the same LAN can see your device name and ID.
+2. On the **viewer**, open Add Device, find nearby devices, check the host and choose Add and Request. If discovery is unavailable, expand the pairing link and QR code on the host and paste the link on the viewer.
+3. On the host, verify the viewer’s full device ID through a trusted channel. Choose View Only, Allow Control or Deny. View Only shares the screen. Allow Control also permits keyboard and mouse input. Once authorized, choose Full Screen Control on the viewer.
+4. Connect from the workbench next time. To connect in the opposite direction, approve the other computer separately. Revoke access in the host’s authorization list.
 
-1. Open AetherDesk on both devices. The **host** is the computer you want to reach. The **viewer** controls it. Verify the viewer's Ed25519 endpoint ID through a separate trusted channel before adding it to the host allowlist. An empty allowlist denies access.
-2. Add the host on the viewer, verify its ID and start a session. Grant only the features you need. Input, audio, clipboard, files, terminal access and forwarding can expose data or services to the other device.
-3. If the terminal works but the screen is blank, check capture permissions and the network path. Desktop media over a relay is off by default (`allow_relay_media = false`). A terminal connection can succeed while screen capture waits for a direct path.
-4. To withdraw access, disconnect on the host, remove the viewer from its allowlist and check that it cannot reconnect. Stop screen sharing and revoke unused permissions.
+Closing the dialog stops public discovery. Clients that already know a device ID can still check for an updated LAN address. Discovery, links and saved devices grant no access. Pending requests expire on disconnect or after ten minutes. Granted access lasts until revoked. For older clients, mobile apps or headless hosts, verify the viewer’s Ed25519 ID before adding it to the host allowlist.
+
+For LAN discovery issues, check local network permission, wireless client isolation and the firewall. Cross-network sessions require a reachable path. If the terminal connects but the screen stays blank, check screen recording permission and the direct path. Desktop media over a relay is off by default (`allow_relay_media = false`). After unexpected transport loss the desktop viewer makes up to three cancellable attempts to reconnect. Explicit disconnects and access denials end the session.
 
 ## Build and check locally
 

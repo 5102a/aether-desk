@@ -15,6 +15,7 @@ use aether_desk_runtime::{
 use tokio::sync::mpsc;
 
 #[tokio::test(flavor = "multi_thread")]
+// reason: requires an authorized live viewer, hardware decoder and a controlled host restart.
 #[ignore = "requires an authorized desktop test host and an external transport interruption"]
 async fn viewer_recovers_real_video_after_host_restart() -> anyhow::Result<()> {
     let key = PathBuf::from(env::var("AETHER_TEST_VIEWER_KEY")?);
