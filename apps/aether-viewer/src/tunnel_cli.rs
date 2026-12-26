@@ -1211,7 +1211,17 @@ async fn stop_conflicting_mux_daemon(opts: &TunnelCommonOpts) {
 }
 
 fn tunnel_transport(opts: &TunnelCommonOpts, desk: Option<&DeskConfigPreview>) -> TransportConfig {
-    if opts.loopback {
+    // An explicit local-only dial must not upgrade a working localhost
+    // stream onto a physical adapter. The loopback transport binds IPv4,
+    // so leave mixed candidates, IPv6 and configured relays alone.
+    let local_only = opts.no_auto_config
+        && opts.relay_urls.is_empty()
+        && !opts.direct_addrs.is_empty()
+        && opts
+            .direct_addrs
+            .iter()
+            .all(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST);
+    if opts.loopback || local_only {
         return TransportConfig::loopback();
     }
     let mut transport = TransportConfig::default();
@@ -2582,6 +2592,30 @@ fn encode_key_event(key: KeyEvent) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_localhost_only_stays_local_without_changing_network_dials() {
+        let mut opts = TunnelCommonOpts {
+            direct_addrs: vec!["127.0.0.1:4433".parse().unwrap()],
+            no_auto_config: true,
+            ..Default::default()
+        };
+        let local = tunnel_transport(&opts, None);
+        assert!(local.bind_loopback_only);
+        assert!(!local.allow_relay_fallback && !local.use_default_public_relays);
+        opts.relay_urls.push("https://relay.example".into());
+        assert!(!tunnel_transport(&opts, None).bind_loopback_only);
+        opts.relay_urls.clear();
+        opts.no_auto_config = false;
+        assert!(!tunnel_transport(&opts, None).bind_loopback_only);
+        opts.no_auto_config = true;
+        opts.direct_addrs.push("192.0.2.10:4433".parse().unwrap());
+        assert!(!tunnel_transport(&opts, None).bind_loopback_only);
+        opts.direct_addrs = vec!["[::1]:4433".parse().unwrap()];
+        assert!(!tunnel_transport(&opts, None).bind_loopback_only);
+        opts.direct_addrs.clear();
+        assert!(!tunnel_transport(&opts, None).bind_loopback_only);
+    }
 
     #[test]
     fn tunnel_resolves_the_saved_group_unless_urls_are_explicit() {
