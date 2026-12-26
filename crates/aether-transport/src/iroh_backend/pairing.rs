@@ -42,14 +42,22 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Interactive,
+    AllowlistOnly,
+}
+
 pub struct Inbox {
+    mode: Mode,
     pending: Mutex<Vec<Pending>>,
     slots: Arc<Semaphore>,
 }
 
 impl Inbox {
-    fn new() -> Self {
+    fn new(mode: Mode) -> Self {
         Self {
+            mode,
             pending: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_PENDING + 4)),
         }
@@ -116,7 +124,8 @@ impl Inbox {
             conn.close(0u32.into(), b"busy");
             return;
         };
-        let response = if known {
+        let allowlist_only = self.mode == Mode::AllowlistOnly;
+        let response = if known || allowlist_only {
             None
         } else {
             self.enqueue(conn.remote_id())
@@ -128,6 +137,8 @@ impl Inbox {
             };
             let verdict = if known {
                 Verdict::Accepted
+            } else if allowlist_only {
+                Verdict::Declined
             } else if let Some(wait) = response {
                 if stream.write_all(b"P").await.is_err() {
                     return;
@@ -156,8 +167,18 @@ impl Inbox {
 }
 
 impl AetherEndpoint {
-    /// Only desktop hosts explicitly enable this listener.
+    /// Only interactive desktop hosts may offer new grants.
     pub fn enable_pairing(&self) {
+        self.enable_pairing_mode(Mode::Interactive);
+    }
+
+    /// A visible standalone host can report an existing allowlist entry.
+    /// No dialog exists on that host, so decline unknown peers immediately.
+    pub fn enable_allowlist_pairing(&self) {
+        self.enable_pairing_mode(Mode::AllowlistOnly);
+    }
+
+    fn enable_pairing_mode(&self, mode: Mode) {
         self.pairing.get_or_init(|| {
             let mut protocols = vec![
                 ALPN_AETHER_V1.to_vec(),
@@ -168,7 +189,7 @@ impl AetherEndpoint {
                 protocols.insert(0, ALPN_AETHER_V2.to_vec());
             }
             self.endpoint.set_alpns(protocols);
-            Inbox::new()
+            Inbox::new(mode)
         });
     }
 
@@ -226,7 +247,7 @@ mod tests {
 
     #[test]
     fn expired_and_duplicate_requests_cannot_grant() {
-        let inbox = Inbox::new();
+        let inbox = Inbox::new(Mode::Interactive);
         let id = SecretKey::generate().public();
         let _rx = inbox.enqueue(id).unwrap();
         assert!(inbox.enqueue(id).is_none());
@@ -241,7 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn persistence_failure_never_acknowledges_approval() {
-        let inbox = Inbox::new();
+        let inbox = Inbox::new(Mode::Interactive);
         let rx = inbox.enqueue(SecretKey::generate().public()).unwrap();
         let ticket = inbox.requests()[0].ticket;
         assert!(inbox
@@ -249,6 +270,36 @@ mod tests {
             .is_err());
         assert!(rx.await.is_err());
         assert!(inbox.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn standalone_host_reports_allowlist_without_creating_requests() {
+        let host = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        host.enable_allowlist_pairing();
+        let listener = host.clone();
+        let accept = tokio::spawn(async move { listener.accept_authorized().await });
+        for (ids, expected) in [
+            (vec![], Verdict::Declined),
+            (vec![viewer.endpoint_id().to_string()], Verdict::Accepted),
+            (vec![], Verdict::Declined),
+        ] {
+            host.set_allowed_peer_ids(ids);
+            let result = viewer
+                .request_pairing(host.endpoint_addr(), || panic!("unexpected prompt"))
+                .await
+                .unwrap();
+            assert_eq!(result, expected);
+            assert!(host.pairing_inbox().unwrap().requests().is_empty());
+            assert!(!accept.is_finished());
+        }
+        accept.abort();
+        host.close().await;
+        viewer.close().await;
     }
 
     #[tokio::test]

@@ -410,6 +410,7 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     if cli.nearby {
         let ep = endpoint.clone();
         let name = host_cfg.device_name.clone();
+        ep.enable_allowlist_pairing();
         ep.set_nearby_visible(true);
         responder.spawn(async move { ep.serve_nearby(&name).await });
     }
