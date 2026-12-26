@@ -27,7 +27,7 @@ use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_core::protocol::{ALPN_AETHER_TUNNEL_V1, ALPN_AETHER_V1, PROTOCOL_VERSION};
 use aether_core::session::host_perform_handshake;
 use aether_core::transport::fec::FecFrameDescriptor;
-use aether_core::transport::identity::load_or_generate_secret_key;
+use aether_core::transport::identity::{load_or_generate_secret_key, parse_endpoint_id};
 use aether_core::transport::iroh_backend::{AetherConnection, AetherEndpoint};
 use aether_core::transport::session::TransportConfig;
 use aether_core::tunnel::{audit_peer_tag, serve_tunnel_connection, TunnelHostContext};
@@ -84,7 +84,14 @@ fn parse_args() -> anyhow::Result<CliArgs> {
             "--allow-user-sid" => args.allow_user_sid = Some(next_val(&mut it, &flag)?),
             "--config-dir" => args.config_dir = Some(PathBuf::from(next_val(&mut it, &flag)?)),
             "--key-file" => args.key_file = Some(PathBuf::from(next_val(&mut it, &flag)?)),
-            "--allow-peer" => args.allow_peers.push(next_val(&mut it, &flag)?),
+            "--allow-peer" => {
+                let value = next_val(&mut it, &flag)?;
+                args.allow_peers.push(
+                    parse_endpoint_id(&value)
+                        .map_err(|_| anyhow::anyhow!("--allow-peer requires a valid device ID"))?
+                        .to_string(),
+                );
+            }
             "--relay-url" => args.relay_urls.push(next_val(&mut it, &flag)?),
             "--relay-token" => args.relay_token = Some(next_val(&mut it, &flag)?),
             "--device-name" => args.device_name = Some(next_val(&mut it, &flag)?),
