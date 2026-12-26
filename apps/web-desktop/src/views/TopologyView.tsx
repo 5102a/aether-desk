@@ -2,9 +2,9 @@ import { type RuntimeBridge, useAetherStore } from "@aetherdesk/core";
 import { Button, Card, Chip, Tabs } from "@heroui/react";
 import { Desktop, DeviceMobile, Laptop, Monitor, Robot } from "@phosphor-icons/react";
 import { useState } from "react";
-import { useHostPreview } from "../bridge/desktop-bridge";
+import { isTauriRuntime, useHostPreview } from "../bridge/desktop-bridge";
+import { cancelDesktop, connectDesktop, useViewerDial } from "../bridge/viewer-dial";
 import { BrandLogo } from "../components/BrandLogo";
-import { notify } from "../components/Notifications";
 
 interface TopologyViewProps {
   bridge: RuntimeBridge;
@@ -28,9 +28,9 @@ export function TopologyView({ bridge }: TopologyViewProps) {
   const savedHosts = useAetherStore((s) => s.config.saved_hosts);
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
   const setSelectedHostId = useAetherStore((s) => s.setSelectedHostId);
-  const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
   const remote = useAetherStore((s) => s.suspendedSessions.find((item) => item.kind === "remote"));
-  const [connecting, setConnecting] = useState(false);
+  const pending = useViewerDial((s) => s.pending);
+  const connecting = !!pending;
 
   const agentHub = useAetherStore((s) => s.agentHub);
   const previewFor = useHostPreview();
@@ -56,20 +56,7 @@ export function TopologyView({ bridge }: TopologyViewProps) {
       useAetherStore.getState().resumeViewerSession(activeHost.id);
       return;
     }
-    setConnecting(true);
-
-    try {
-      const session = await bridge.connectViewer(
-        activeHost.id,
-        activeHost.direct_addr,
-        activeHost.viewer_overrides,
-      );
-      setActiveViewer(session);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setConnecting(false);
-    }
+    await connectDesktop(bridge, activeHost);
   };
 
   const activeMeta = activeHost ? previewFor(activeHost) : null;
@@ -316,24 +303,38 @@ export function TopologyView({ bridge }: TopologyViewProps) {
             </div>
           </div>
 
-          <Button
-            size="md"
-            variant="primary"
-            isPending={connecting}
-            isDisabled={
-              connecting || (remote ? remote.hostId !== activeHost.id : !activeMeta.online)
-            }
-            onPress={() => void handleConnectSelected()}
-          >
-            <Monitor size={15} weight="regular" />
-            {remote
-              ? remote.hostId === activeHost.id
-                ? "继续远控"
-                : "请先结束已有会话"
-              : activeMeta.online
-                ? "全屏远控此节点"
-                : "设备离线"}
-          </Button>
+          {pending && isTauriRuntime() ? (
+            <Button
+              size="md"
+              variant="secondary"
+              isPending={pending.cancelling}
+              onPress={() => void cancelDesktop(bridge)}
+            >
+              取消连接
+            </Button>
+          ) : (
+            <Button
+              size="md"
+              variant="primary"
+              isPending={connecting}
+              isDisabled={
+                connecting ||
+                (remote ? remote.hostId !== activeHost.id : !activeMeta.online && !isTauriRuntime())
+              }
+              onPress={() => void handleConnectSelected()}
+            >
+              <Monitor size={15} weight="regular" />
+              {remote
+                ? remote.hostId === activeHost.id
+                  ? "继续远控"
+                  : "请先结束已有会话"
+                : activeMeta.online
+                  ? "全屏远控此节点"
+                  : isTauriRuntime()
+                    ? "尝试连接"
+                    : "设备离线"}
+            </Button>
+          )}
         </Card>
       ) : null}
     </section>

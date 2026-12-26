@@ -26,6 +26,8 @@ import { DEMO_LOCAL_ENDPOINT_ID, isTauriRuntime } from "../bridge/desktop-bridge
 import { queuePairing } from "../bridge/pairing";
 import { notify } from "../components/Notifications";
 import { BrandLogo } from "./BrandLogo";
+import { NearbyDevices, NearbyVisibility } from "./NearbyDevices";
+import { PairingInbox } from "./PairingInbox";
 
 /**
  * Track whether the user is actively navigating via keyboard (Tab / Arrow keys)
@@ -119,7 +121,29 @@ export function AetherModal({ open, onClose, title, children, footer }: AetherMo
   );
 }
 
-export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function PairDeviceModal({
+  open,
+  onClose,
+  bridge,
+}: {
+  open: boolean;
+  onClose: () => void;
+  bridge: RuntimeBridge;
+}) {
+  const native = isTauriRuntime();
+  const [starting, setStarting] = useState(false);
+  const start = async () => {
+    setStarting(true);
+    try {
+      const status = await bridge.startHost();
+      useAetherStore.getState().setHostStatus(status);
+      if (status.state === "error") notify(status.message, "error");
+    } catch (err) {
+      notify(String(err), "error");
+    } finally {
+      setStarting(false);
+    }
+  };
   const deviceName = useAetherStore((s) => s.config.device_name);
   const relayUrl = useAetherStore((s) => s.config.relay_url);
   const setRelayUrl = useAetherStore((s) => s.setRelayUrl);
@@ -135,22 +159,28 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
   const directAddr = hostStatus.state === "listening" ? (hostStatus.direct_addrs[0] ?? "") : "";
 
   const hasValidEndpointId = /^[0-9a-fA-F]{64}$/.test(endpointId);
-  const shareUri = hasValidEndpointId
-    ? buildPairUri({
-        endpoint_id: endpointId,
-        label: deviceName,
-        direct_addr: directAddr,
-        relay_url: relayUrl,
-        mac_address: "",
-      })
-    : "";
+  const shareUri =
+    hasValidEndpointId && hostStatus.state === "listening"
+      ? buildPairUri({
+          endpoint_id: endpointId,
+          label: deviceName,
+          direct_addr: directAddr,
+          relay_url: relayUrl,
+          mac_address: "",
+        })
+      : "";
 
   useEffect(() => {
+    setQrDataUrl("");
     if (!open || !shareUri) return;
     let active = true;
-    void QRCode.toDataURL(shareUri, { width: 128, margin: 1 }).then((url) => {
-      if (active) setQrDataUrl(url);
-    });
+    void QRCode.toDataURL(shareUri, { width: 128, margin: 1 })
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (active) notify("二维码生成失败，请复制配对链接", "error");
+      });
     return () => {
       active = false;
     };
@@ -165,8 +195,8 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
     }
   };
 
-  const handleImportUri = () => {
-    const trimmed = pairInput.trim();
+  const handleImportUri = (uri: string) => {
+    const trimmed = uri.trim();
     if (!trimmed) return;
     try {
       const parsed = parsePairUri(trimmed);
@@ -200,6 +230,7 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
             },
       );
       setSelectedHostId(id);
+      useAetherStore.getState().setActiveTab("workbench");
       setPairInput("");
 
       onClose();
@@ -216,69 +247,92 @@ export function PairDeviceModal({ open, onClose }: { open: boolean; onClose: () 
       title={
         <>
           <QrCode size={17} weight="regular" className="text-ad-accent" />
-          添加设备与扫码共享配对
-        </>
-      }
-      footer={
-        <>
-          <Button size="sm" variant="secondary" isDisabled={!shareUri} onPress={handleCopy}>
-            <Copy size={14} weight="regular" />
-            复制本机配对链接
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            onPress={() => {
-              onClose();
-              blurRestoredPointerFocus();
-            }}
-          >
-            完成
-          </Button>
+          添加设备
         </>
       }
     >
-      <div className="flex items-center gap-[14px]">
-        <Card className="border-ad-border flex h-[116px] w-[116px] shrink-0 items-center justify-center rounded-[14px] border bg-white p-[8px]">
-          {qrDataUrl ? (
-            <img src={qrDataUrl} alt="AetherDesk 本机配对二维码" className="h-full w-full" />
-          ) : (
-            <BrandLogo size={36} />
-          )}
-        </Card>
-        <div className="flex min-w-0 flex-1 flex-col gap-[6px]">
-          <div className="text-ad-fg text-[13.5px] font-semibold">本机零信任共享二维码</div>
-          <p className="text-ad-muted m-0 text-[12px]">
-            开启本机被控服务后，对方在新版桌面端添加链接即可申请。请在工作台核对设备 ID 后授权。
-          </p>
-          <Card
-            variant="secondary"
-            className="tabular-telemetry text-ad-fg-2 rounded-[9px] p-[8px] text-[10.5px] break-all"
-          >
-            {shareUri || "正在读取本机身份…"}
-          </Card>
-        </div>
-      </div>
-
-      <Separator />
-
-      <div className="flex flex-col gap-[8px]">
+      {native && open && <PairingInbox requestsOnly />}
+      {native && open && <NearbyDevices onAdd={handleImportUri} />}
+      <div className="flex flex-col gap-[6px]">
         <label htmlFor="pair-uri-input" className="text-ad-fg text-[12.5px] font-medium">
-          粘贴对方共享链接，添加后自动申请远控授权
+          {native ? "或粘贴对方的配对链接" : "粘贴对方的配对链接"}
         </label>
         <div className="flex items-center gap-[8px]">
           <Input
             id="pair-uri-input"
             value={pairInput}
             onChange={(e) => setPairInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) handleImportUri(pairInput);
+            }}
             placeholder="aether://connect?id=..."
-            className="flex-1"
+            className="min-w-0 flex-1"
           />
-          <Button size="md" variant="primary" onPress={handleImportUri}>
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={!pairInput.trim()}
+            onPress={() => handleImportUri(pairInput)}
+          >
             <Plus size={14} weight="regular" />
-            添加
+            {native ? "添加并申请" : "添加"}
           </Button>
         </div>
+      </div>
+      <Separator />
+      <div className="flex flex-col gap-[8px]">
+        <div className="text-ad-fg text-[13.5px] font-semibold">让对方连接本机</div>
+        {hostStatus.state === "listening" ? (
+          <>
+            {native && open && <NearbyVisibility />}
+            <details className="text-ad-fg-2 text-[12px]">
+              <summary className="cursor-pointer">本机配对链接和二维码</summary>
+              <div className="mt-[8px] flex items-center gap-[12px]">
+                <Card className="border-ad-border flex h-[120px] w-[120px] shrink-0 items-center justify-center rounded-[12px] border bg-white p-[6px]">
+                  {qrDataUrl ? (
+                    <img
+                      src={qrDataUrl}
+                      alt="AetherDesk 本机配对二维码"
+                      className="h-full w-full"
+                    />
+                  ) : (
+                    <BrandLogo size={36} />
+                  )}
+                </Card>
+                <div className="flex min-w-0 flex-1 flex-col items-start gap-[6px]">
+                  <code className="text-[10.5px] break-all select-text">
+                    {shareUri || "正在读取本机身份…"}
+                  </code>
+                  <Button size="sm" variant="secondary" isDisabled={!shareUri} onPress={handleCopy}>
+                    <Copy size={14} weight="regular" />
+                    复制本机配对链接
+                  </Button>
+                </div>
+              </div>
+            </details>
+          </>
+        ) : hostStatus.state === "connected" ? (
+          <p className="text-ad-muted m-0 text-[12px]">本机正在被控，结束当前会话后可再次分享。</p>
+        ) : (
+          <div className="flex items-center justify-between gap-[8px]">
+            <p className="text-ad-muted m-0 text-[12px]">
+              开启后可接收申请。关闭此窗口后被控服务会继续运行。
+            </p>
+            <Button
+              size="sm"
+              variant="secondary"
+              isPending={starting || hostStatus.state === "starting"}
+              onPress={() => void start()}
+            >
+              <Power weight="regular" size={14} />
+              开启本机被控
+            </Button>
+          </div>
+        )}
+        <div className="text-ad-muted text-[11px]">本机设备 ID · 请与对方核对</div>
+        <code className="text-ad-fg-2 text-[11px] break-all select-text">
+          {endpointId || "正在读取本机身份…"}
+        </code>
       </div>
     </AetherModal>
   );

@@ -12,6 +12,7 @@ import {
 import { useState } from "react";
 import { createDemoSavedHosts, isTauriRuntime, useHostPreview } from "../bridge/desktop-bridge";
 import { requestPairing, usePairing, waiting } from "../bridge/pairing";
+import { cancelDesktop, connectDesktop, useViewerDial } from "../bridge/viewer-dial";
 import { HostScreenPreview } from "../components/HostScreenPreview";
 import { AetherModal } from "../components/Modals";
 import { PairingInbox } from "../components/PairingInbox";
@@ -19,6 +20,7 @@ import { PairingInbox } from "../components/PairingInbox";
 interface WorkbenchViewProps {
   bridge: RuntimeBridge;
   onOpenPairModal: () => void;
+  pairingOpen?: boolean;
 }
 
 /**
@@ -27,7 +29,7 @@ interface WorkbenchViewProps {
  * - Click card -> selects host & updates right 3-Tab DeviceInspector.
  * - Click "全屏远控" (or double-click preview) -> full-window app-wide immersive remote takeover.
  */
-export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
+export function WorkbenchView({ bridge, onOpenPairModal, pairingOpen }: WorkbenchViewProps) {
   const pairing = usePairing();
   const savedHosts = useAetherStore((s) => s.config.saved_hosts);
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
@@ -36,12 +38,12 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   const removeSavedHost = useAetherStore((s) => s.removeSavedHost);
   const remote = useAetherStore((s) => s.suspendedSessions.find((item) => item.kind === "remote"));
   const [ending, setEnding] = useState(false);
-  const setActiveViewer = useAetherStore((s) => s.setActiveViewer);
   const agentHub = useAetherStore((s) => s.agentHub);
   const previewFor = useHostPreview();
   const setViewerError = useAetherStore((s) => s.setViewerError);
 
-  const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
+  const pending = useViewerDial((s) => s.pending);
+  const connectingHostId = pending?.id;
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const deleteHost = savedHosts.find((host) => host.id === deleteId);
   const [probing, setProbing] = useState(false);
@@ -92,16 +94,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
     const meta = previewFor(host);
     if (!meta.online && !isTauriRuntime()) return;
     setSelectedHostId(host.id);
-    setViewerError(null);
-    setConnectingHostId(host.id);
-    try {
-      const session = await bridge.connectViewer(host.id, host.direct_addr, host.viewer_overrides);
-      setActiveViewer(session);
-    } catch (err) {
-      setViewerError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setConnectingHostId(null);
-    }
+    await connectDesktop(bridge, host);
   };
 
   return (
@@ -114,7 +107,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
           <p className="text-ad-muted mt-[2px] mb-0 text-[12px]">
             {remote
               ? "结束后台远控后，可连接其他设备或删除当前设备。"
-              : "选中设备查看配置、遥测和 Agent，点击「全屏远控」开始连接。"}
+              : "添加设备并获得授权后，点「全屏远控」开始连接。"}
           </p>
         </div>
 
@@ -137,7 +130,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
         </div>
       </div>
 
-      <PairingInbox />
+      {!pairingOpen && <PairingInbox />}
       {/* Balanced 2-Column Live Preview Cards Grid (or Clean HeroUI EmptyState) */}
       {savedHosts.length === 0 ? (
         <Card className="border-ad-border rounded-[16px] border px-[20px] py-[42px]">
@@ -148,27 +141,28 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
             <div>
               <div className="text-ad-fg text-[15px] font-semibold">尚未添加受控设备</div>
               <p className="text-ad-muted mt-[4px] mb-0 max-w-[420px] text-[12.5px]">
-                扫码或输入节点 ID
-                添加首台设备；如需立即体验双列画面预览、右侧单机配置与全屏远控，可加载演示节点。
+                在两台电脑上打开「添加设备」，一台允许发现，另一台查找附近设备。也可以粘贴配对链接。
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-[8px]">
               <Button size="md" variant="primary" onPress={onOpenPairModal}>
                 <Plus size={16} weight="regular" />
-                扫码 / 添加设备
+                添加第一台电脑
               </Button>
-              <Button
-                size="md"
-                variant="secondary"
-                onPress={() => {
-                  const demos = createDemoSavedHosts();
-                  for (const h of demos) upsertSavedHost(h);
-                  if (demos[0]) setSelectedHostId(demos[0].id);
-                }}
-              >
-                <Sparkle size={15} weight="regular" />
-                载入演示节点体验
-              </Button>
+              {!isTauriRuntime() && (
+                <Button
+                  size="md"
+                  variant="secondary"
+                  onPress={() => {
+                    const demos = createDemoSavedHosts();
+                    for (const h of demos) upsertSavedHost(h);
+                    if (demos[0]) setSelectedHostId(demos[0].id);
+                  }}
+                >
+                  <Sparkle size={15} weight="regular" />
+                  载入演示节点体验
+                </Button>
+              )}
             </div>
           </EmptyState>
         </Card>
@@ -182,6 +176,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
             const agentCount = peer?.agents.length ?? 0;
             const canResume = remote?.hostId === host.id;
             const phase = pairing[host.id];
+            const ready = meta.online || phase === "accepted";
             const canConnect =
               (!waiting(phase) || canResume) &&
               !ending &&
@@ -255,7 +250,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                   </div>
 
                   <div className="ml-auto flex flex-wrap justify-end gap-[8px]">
-                    {isTauriRuntime() && !remote ? (
+                    {isTauriRuntime() && !remote && (!ready || waiting(phase)) ? (
                       <Button
                         size="sm"
                         variant="secondary"
@@ -296,24 +291,35 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                         删除
                       </Button>
                     )}
-                    <Button
-                      size="sm"
-                      variant={meta.online ? "primary" : "secondary"}
-                      isDisabled={!canConnect}
-                      isPending={isConnecting}
-                      onPress={() => void handleEnterRemote(host.id)}
-                    >
-                      <Play size={13} weight="regular" />
-                      {canResume
-                        ? "继续远控"
-                        : isConnecting
-                          ? "连接中…"
-                          : meta.online
-                            ? "全屏远控"
-                            : isTauriRuntime()
-                              ? "尝试连接"
-                              : "离线待机"}
-                    </Button>
+                    {isConnecting && isTauriRuntime() ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        isPending={pending?.cancelling}
+                        onPress={() => void cancelDesktop(bridge)}
+                      >
+                        取消连接
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant={ready ? "primary" : "secondary"}
+                        isDisabled={!canConnect}
+                        isPending={isConnecting}
+                        onPress={() => void handleEnterRemote(host.id)}
+                      >
+                        <Play size={13} weight="regular" />
+                        {canResume
+                          ? "继续远控"
+                          : isConnecting
+                            ? "连接中…"
+                            : ready
+                              ? "全屏远控"
+                              : isTauriRuntime()
+                                ? "尝试连接"
+                                : "离线待机"}
+                      </Button>
+                    )}
                   </div>
                 </Card.Footer>
               </Card>

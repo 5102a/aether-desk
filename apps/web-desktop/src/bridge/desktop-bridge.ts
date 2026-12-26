@@ -254,7 +254,14 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         return invoke<{ endpoint_id: string; device_name: string }>("get_local_identity");
       },
       async startHost() {
-        return invoke<HostStatus>("start_host_command");
+        let status = await invoke<HostStatus>("start_host_command");
+        // Reuse the listening endpoint for startup probes instead of racing two
+        // relay registrations under the same device identity.
+        for (let i = 0; status.state === "starting" && i < 50; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          status = await invoke<HostStatus>("get_host_status_command");
+        }
+        return status;
       },
       async stopHost() {
         return invoke<HostStatus>("stop_host_command");

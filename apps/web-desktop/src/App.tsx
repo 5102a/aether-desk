@@ -8,6 +8,7 @@ import {
   isTauriRuntime,
 } from "./bridge/desktop-bridge";
 import { afterSave } from "./bridge/pairing";
+import { useViewerDial } from "./bridge/viewer-dial";
 import { CommandPalette } from "./components/CommandPalette";
 import { DeviceInspector } from "./components/DeviceInspector";
 import { ControlCenterModal, PairDeviceModal, SafetyOrbModal } from "./components/Modals";
@@ -74,6 +75,7 @@ function AetherShell() {
       onHostStatus: (status) => setHostStatus(status),
       onHostProbe: (probe) => upsertHostProbe(probe),
       onViewerConnected: (info) => {
+        if (useViewerDial.getState().pending?.cancelling) return;
         setViewerError(null);
         setActiveViewer(info);
       },
@@ -164,7 +166,7 @@ function AetherShell() {
         }
         if (isTauriRuntime()) {
           if (cfg.auto_start_host) {
-            void bridge
+            await bridge
               .startHost()
               .then((started) => setHostStatus(started))
               .catch(() => notify("被控服务自动启动失败", "error"));
@@ -277,7 +279,11 @@ function AetherShell() {
 
         <main className="aether-scroll min-w-0 flex-1 overflow-y-auto px-[20px] py-[18px]">
           {normalizedRoute === "workbench" ? (
-            <WorkbenchView bridge={bridge} onOpenPairModal={() => setPairModalOpen(true)} />
+            <WorkbenchView
+              bridge={bridge}
+              pairingOpen={pairModalOpen}
+              onOpenPairModal={() => setPairModalOpen(true)}
+            />
           ) : null}
           {normalizedRoute === "topology" ? <TopologyView bridge={bridge} /> : null}
           {normalizedRoute === "agents" ? <AgentHubView bridge={bridge} /> : null}
@@ -304,7 +310,11 @@ function AetherShell() {
         onQuickDispatchAgent={handleQuickDispatch}
         onOpenPairModal={() => setPairModalOpen(true)}
       />
-      <PairDeviceModal open={pairModalOpen} onClose={() => setPairModalOpen(false)} />
+      <PairDeviceModal
+        bridge={bridge}
+        open={pairModalOpen}
+        onClose={() => setPairModalOpen(false)}
+      />
       <ControlCenterModal
         bridge={bridge}
         open={controlCenterOpen}

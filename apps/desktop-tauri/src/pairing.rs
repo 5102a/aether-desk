@@ -6,6 +6,7 @@ use aether_core::{
     transport::{
         identity::parse_endpoint_id,
         iroh_backend::{
+            nearby::{self, NearbyDevice},
             pairing::{Request, Verdict},
             AetherEndpoint,
         },
@@ -34,6 +35,46 @@ pub(super) fn preserve_native_settings(
     }
     next.relay_token = current.relay_token;
     next.allowed_peers = current.allowed_peers;
+    Ok(())
+}
+
+#[tauri::command]
+pub(super) async fn discover_nearby(
+    state: State<'_, DesktopBridgeState>,
+) -> Result<Vec<NearbyDevice>, String> {
+    static SEARCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SEARCH.try_lock().map_err(|_| "正在查找附近设备")?;
+    Ok(nearby::discover(state.secret_key.public()).await)
+}
+
+#[tauri::command]
+pub(super) fn set_nearby_visible(
+    visible: bool,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<(), String> {
+    let host = state
+        .host_handle
+        .lock()
+        .map_err(|_| "无法读取被控服务状态")?;
+    let Some(endpoint) = host.as_ref().and_then(|h| h.shared_endpoint()) else {
+        return if visible {
+            Err("请先开启本机被控服务".into())
+        } else {
+            Ok(())
+        };
+    };
+    if visible
+        && !matches!(
+            *state
+                .host_status
+                .lock()
+                .map_err(|_| "无法读取被控服务状态")?,
+            super::HostStatus::Listening { .. }
+        )
+    {
+        return Err("请在本机被控服务就绪后重试".into());
+    }
+    endpoint.set_nearby_visible(visible);
     Ok(())
 }
 

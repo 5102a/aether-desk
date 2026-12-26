@@ -14,7 +14,10 @@ mod install_version;
 mod pairing;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 use aether_core::agent_hub::a2a::{build_message_rpc_request, TaskState};
@@ -111,6 +114,7 @@ struct DesktopBridgeState {
     agent_hub: Arc<AgentHubService>,
     agent_gateway: Mutex<Option<AgentHubGatewayHandle>>,
     host_handle: Mutex<Option<HostHandle>>,
+    host_generation: AtomicU64,
     host_status: Mutex<HostStatus>,
     viewer: Mutex<DesktopViewer>,
     telemetry_history: Mutex<TelemetryHistory>,
@@ -461,21 +465,34 @@ fn viewer_event_sender(app: AppHandle, generation: u64) -> RuntimeEventSender {
     })
 }
 
-fn tauri_event_sender(app: AppHandle) -> RuntimeEventSender {
+fn tauri_event_sender(app: AppHandle, generation: Option<u64>) -> RuntimeEventSender {
     RuntimeEventSender::from_fn(move |event| {
         let state = app.state::<DesktopBridgeState>();
         match event {
             RuntimeEvent::HostStateChanged(status) => {
+                // A delayed completion from a stopped listener cannot overwrite its successor.
+                let Ok(mut slot) = state.host_handle.lock() else {
+                    return false;
+                };
+                if generation != Some(state.host_generation.load(Ordering::Relaxed))
+                    || slot.is_none()
+                {
+                    return false;
+                }
                 if let Ok(mut guard) = state.host_status.lock() {
                     *guard = status.clone();
                 }
-                if matches!(status, HostStatus::Listening { .. }) {
-                    if let Ok(hguard) = state.host_handle.lock() {
-                        if let Some(ep) = hguard.as_ref().and_then(|h| h.shared_endpoint()) {
-                            ep.enable_pairing();
+                match status {
+                    HostStatus::Listening { .. } => {
+                        if let Some(ep) = slot.as_ref().and_then(|h| h.shared_endpoint()) {
                             state.agent_hub.set_shared_endpoint(Some(ep));
                         }
                     }
+                    HostStatus::Error(_) | HostStatus::Stopped => {
+                        slot.take();
+                        state.agent_hub.set_shared_endpoint(None);
+                    }
+                    _ => {}
                 }
                 let ui_status = UiHostStatus::from(&status);
                 app.emit("aether://host-status", &ui_status).is_ok()
@@ -561,7 +578,7 @@ fn get_local_identity(
         native_hotpaths: NativeHotpathInfo {
             video_renderer: "aether-desk-runtime-native-decoder-ipc",
             safety_orb_mode: "native-host-controls",
-            zero_copy_media_pipeline: true,
+            zero_copy_media_pipeline: false,
         },
     })
 }
@@ -594,6 +611,10 @@ async fn start_host_command(
     }
     let cfg = AppConfig::load_or_default(&state.config_path);
     let rt = tokio::runtime::Handle::current();
+    let generation = state
+        .host_generation
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
     let handle = start_host_service(
         &rt,
         state.secret_key.clone(),
@@ -602,7 +623,7 @@ async fn start_host_command(
         state.privacy.clone(),
         state.assist_codes.clone(),
         Arc::clone(&state.agent_hub),
-        tauri_event_sender(app),
+        tauri_event_sender(app, Some(generation)),
     );
     *guard = Some(handle);
     if let Ok(mut st) = state.host_status.lock() {
@@ -613,10 +634,10 @@ async fn start_host_command(
 
 #[tauri::command]
 fn stop_host_command(state: State<'_, DesktopBridgeState>) -> Result<UiHostStatus, String> {
-    if let Ok(mut guard) = state.host_handle.lock() {
-        if let Some(handle) = guard.take() {
-            handle.stop();
-        }
+    let mut slot = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
+    state.host_generation.fetch_add(1, Ordering::Relaxed);
+    if let Some(handle) = slot.take() {
+        handle.stop();
     }
     state.agent_hub.set_shared_endpoint(None);
     if let Ok(mut st) = state.host_status.lock() {
@@ -675,7 +696,7 @@ async fn probe_saved_hosts_command(
         state.secret_key.clone(),
         shared_ep,
         cfg,
-        tauri_event_sender(app),
+        tauri_event_sender(app, None),
     );
     Ok(())
 }
@@ -1401,6 +1422,7 @@ fn main() {
         agent_hub,
         agent_gateway: Mutex::new(None),
         host_handle: Mutex::new(None),
+        host_generation: AtomicU64::new(0),
         host_status: Mutex::new(HostStatus::Stopped),
         viewer: Mutex::new(DesktopViewer::new()),
         telemetry_history: Mutex::new(TelemetryHistory::default()),
@@ -1443,6 +1465,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_app_config,
             save_app_config,
+            pairing::discover_nearby,
+            pairing::set_nearby_visible,
             pairing::pairing_requests,
             pairing::decide_pairing,
             pairing::request_pairing,

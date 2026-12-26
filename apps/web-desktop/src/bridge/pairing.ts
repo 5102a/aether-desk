@@ -23,7 +23,7 @@ export function queuePairing(id: string) {
   if (isTauriRuntime() && !waiting(usePairing.getState()[id]))
     usePairing.setState({ [id]: "saving" });
 }
-// Only manually imported links are queued. Existing saved hosts never auto-request.
+// Only explicitly added devices are queued. Existing saved hosts never auto-request.
 export function afterSave(hosts: readonly { id: string }[], success: boolean) {
   for (const { id } of hosts) {
     if (usePairing.getState()[id] !== "saving") continue;
@@ -50,4 +50,19 @@ export async function requestPairing(id: string) {
     usePairing.setState({ [id]: "failed" });
     if (saved(id)) notify(String(err), "error");
   }
+}
+
+export type NearbyDevice = { id: string; label: string; direct_addr: string };
+
+export function discoverNearby() {
+  return invoke<NearbyDevice[]>("discover_nearby");
+}
+
+// A modal can close while "show this device" is still in flight. Apply the
+// final hide after that invocation even if the next dialog is already open.
+let visibilityWrite = Promise.resolve();
+export function setNearbyVisible(visible: boolean) {
+  const write = visibilityWrite.then(() => invoke<void>("set_nearby_visible", { visible }));
+  visibilityWrite = write.catch(() => {});
+  return write;
 }

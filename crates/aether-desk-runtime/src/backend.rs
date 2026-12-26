@@ -39,7 +39,7 @@ use aether_core::session::{host_perform_handshake, viewer_perform_handshake};
 use aether_core::transport::fec::{FecReassembler, ReassembleOutcome};
 use aether_core::transport::identity::parse_endpoint_id;
 use aether_core::transport::iroh_backend::{
-    is_terminal_peer_close, read_uni_channel, AetherConnection, AetherEndpoint,
+    is_terminal_peer_close, nearby, read_uni_channel, AetherConnection, AetherEndpoint,
     DesktopSessionState, IncomingUniChannel,
 };
 use aether_core::transport::{EndpointAddr, RelayUrl, SecretKey};
@@ -344,12 +344,14 @@ async fn run_host_loop(
         *guard = Some(endpoint.clone());
     }
 
-    let mut relay_online = endpoint.wait_online(Duration::from_secs(8)).await;
-    let direct_addrs: Vec<String> = endpoint
-        .endpoint_addr()
-        .ip_addrs()
-        .map(|a| a.to_string())
-        .collect();
+    // A local connection and the consent inbox are usable as soon as QUIC binds.
+    endpoint.enable_pairing();
+    let mut relay_online = endpoint.is_relay_online();
+    let mut direct_addrs = endpoint.direct_hints();
+    let mut discovery = tokio::task::JoinSet::new();
+    let lan = endpoint.clone();
+    let name = host_cfg.device_name.clone();
+    discovery.spawn(async move { lan.serve_nearby(&name).await });
 
     info!(
         endpoint_id = %endpoint.endpoint_id(),
@@ -369,8 +371,7 @@ async fn run_host_loop(
     )));
     if host_cfg.transport.allowed_peer_ids.is_empty() {
         let _ = proxy.send_event(RuntimeEvent::HostLog(
-            "提示：当前授权白名单为空，外部连接将被零信任策略拦截，请先在下方添加主控端 EndpointId。"
-                .to_string(),
+            "尚未授权设备。打开「添加设备」分享链接，或让附近设备找到本机。".to_string(),
         ));
     }
 
@@ -391,7 +392,6 @@ async fn run_host_loop(
             .with_peer_acl(Arc::clone(&peer_acl))
             .with_assist_codes(assist_codes)
             .with_agent_hub(Arc::clone(&agent_hub));
-    agent_hub.set_shared_endpoint(Some(endpoint.clone()));
 
     let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Listening {
         relay_online,
@@ -412,6 +412,15 @@ async fn run_host_loop(
                 continue;
             }
             _ = desktop_auth_tick.tick() => {
+                let fresh = endpoint.direct_hints();
+                if fresh != direct_addrs {
+                    direct_addrs = fresh;
+                    if desktop_sessions.active_session_id().is_none() {
+                        let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Listening {
+                            relay_online, direct_addrs: direct_addrs.clone(),
+                        }));
+                    }
+                }
                 if let Some(rev) = enforce_desktop_authorization_tick(
                     &peer_acl,
                     &desktop_sessions,
@@ -439,11 +448,7 @@ async fn run_host_loop(
             }
             Some(now_online) = endpoint.wait_relay_status_change(relay_online) => {
                 relay_online = now_online;
-                let fresh_addrs: Vec<String> = endpoint
-                    .endpoint_addr()
-                    .ip_addrs()
-                    .map(|a| a.to_string())
-                    .collect();
+                direct_addrs = endpoint.direct_hints();
                 let _ = proxy.send_event(RuntimeEvent::HostLog(if now_online {
                     "私有中继连接已在线（跨网远控就绪）".to_string()
                 } else {
@@ -452,7 +457,7 @@ async fn run_host_loop(
                 if desktop_sessions.active_session_id().is_none() {
                     let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Listening {
                         relay_online,
-                        direct_addrs: if fresh_addrs.is_empty() { direct_addrs.clone() } else { fresh_addrs },
+                        direct_addrs: direct_addrs.clone(),
                     }));
                 }
                 continue;
@@ -559,7 +564,8 @@ async fn run_host_loop(
         let host_cfg_c = host_cfg.clone();
         let host_caps_c = host_caps.clone();
         let proxy_c = proxy.clone();
-        let direct_addrs_c = direct_addrs.clone();
+        let session_endpoint = endpoint.clone();
+        let finished = proxy.clone();
         let gate_c = Arc::clone(&desktop_session_gate);
         let desktop_sessions_c = Arc::clone(&desktop_sessions);
         let policy = HostSessionPolicy {
@@ -586,18 +592,26 @@ async fn run_host_loop(
                     host_caps_c,
                     policy,
                     desk_stop_rx,
-                    relay_online,
-                    direct_addrs_c,
                     proxy_c,
                 )
                 .await;
             },
             move || {
                 desktop_sessions_c.finish_session(session_id);
+                if desktop_sessions_c.active_session_id().is_none() {
+                    let _ = finished.send_event(RuntimeEvent::HostStateChanged(
+                        HostStatus::Listening {
+                            relay_online: session_endpoint.is_relay_online(),
+                            direct_addrs: session_endpoint.direct_hints(),
+                        },
+                    ));
+                }
             },
         ));
     }
 
+    discovery.abort_all();
+    endpoint.set_nearby_visible(false);
     let _ = desktop_sessions.disconnect_active("host_stopped");
     audit_task.abort();
     endpoint.set_allowed_peer_ids(Vec::new());
@@ -656,8 +670,6 @@ async fn run_gui_desktop_host_session(
     host_caps: HostMediaCapabilities,
     mut policy: HostSessionPolicy,
     mut stop_rx: watch::Receiver<DesktopSessionState>,
-    relay_online: bool,
-    direct_addrs: Vec<String>,
     proxy: RuntimeEventSender,
 ) {
     let metrics = conn.link_metrics(0.0);
@@ -731,12 +743,10 @@ async fn run_gui_desktop_host_session(
     let stream_tasks =
         start_host_desktop_stream_with_policy(&conn, session, &displays, policy, on_stream_event);
 
-    let mut stopped_by_host = false;
     tokio::select! {
         _ = conn.closed() => {}
         _ = stop_rx.changed() => {
             let state = *stop_rx.borrow();
-            stopped_by_host = true;
             if state == DesktopSessionState::Replaced {
                 conn.close(state.close_code(), b"session replaced");
             } else {
@@ -751,12 +761,6 @@ async fn run_gui_desktop_host_session(
         "主控端 {} 已断开桌面连接",
         short_id(&peer_id)
     )));
-    if !stopped_by_host {
-        let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Listening {
-            relay_online,
-            direct_addrs,
-        }));
-    }
 }
 
 fn allow_os_input_injection_for_config(cfg: &AppConfig) -> bool {
@@ -996,7 +1000,7 @@ async fn run_viewer_pipeline(
             } else {
                 target_addr.clone()
             };
-            let connect_fut = endpoint.connect(dial_addr);
+            let connect_fut = nearby::dial(dial_addr, |addr| endpoint.connect(addr));
             let dial_timeout = if is_handover {
                 Duration::from_secs(8)
             } else {
@@ -2081,8 +2085,8 @@ pub fn spawn_saved_hosts_online_probe(
                         addr = addr.with_relay_url(r);
                     }
                 }
-                match tokio::time::timeout(Duration::from_secs(6), ep_c.connect_tunnel(addr)).await
-                {
+                let dial = nearby::dial(addr, |hint| ep_c.connect_tunnel(hint));
+                match tokio::time::timeout(Duration::from_secs(6), dial).await {
                     Ok(Ok(conn)) => {
                         let client = aether_core::tunnel::TunnelClient::new(conn);
                         let metrics = client.link_metrics();
@@ -2094,15 +2098,15 @@ pub fn spawn_saved_hosts_online_probe(
                                     Some(format!("{:?}", pong.os)),
                                     pong.privacy_active,
                                 ),
-                                _ => (Some(metrics.rtt_ms), None, false),
+                                _ => (None, None, false),
                             };
                         client.close();
                         let _ = proxy_c.send_event(RuntimeEvent::HostOnlineProbeResult {
                             id: host.id,
-                            online: true,
+                            online: rtt_ms.is_some(),
                             rtt_ms,
                             os,
-                            path_mode: Some(metrics.path_mode),
+                            path_mode: rtt_ms.map(|_| metrics.path_mode),
                             privacy_active,
                         });
                     }

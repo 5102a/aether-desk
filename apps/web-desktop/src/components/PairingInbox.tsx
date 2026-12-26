@@ -9,14 +9,20 @@ import { notify } from "./Notifications";
 
 type Request = { ticket: number; peer: string };
 
-export function PairingInbox() {
+export function PairingInbox({ requestsOnly = false }: { requestsOnly?: boolean }) {
+  const listening = useAetherStore(
+    (s) => s.hostStatus.state === "listening" || s.hostStatus.state === "connected",
+  );
   const peers = useAetherStore((s) => s.config.allowed_peers);
   const [requests, setRequests] = useState<Request[]>([]);
   const [busy, setBusy] = useState(false);
   const [revoke, setRevoke] = useState<string | null>(null);
   const native = isTauriRuntime();
   useEffect(() => {
-    if (!native || busy) return;
+    if (!native || busy || !listening) {
+      if (!listening) setRequests([]);
+      return;
+    }
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     let failed = false;
@@ -45,7 +51,7 @@ export function PairingInbox() {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [native, busy]);
+  }, [native, busy, listening]);
   if (!native) return null;
   async function decide(ticket: number, allow: boolean) {
     if (busy) return;
@@ -109,7 +115,7 @@ export function PairingInbox() {
           </Card.Footer>
         </Card>
       ))}
-      {peers.length > 0 ? (
+      {!requestsOnly && peers.length > 0 ? (
         <details className="text-ad-fg border-ad-border rounded-[12px] border px-[14px] py-[10px] text-[12px]">
           <summary className="cursor-pointer">本机被控授权列表 · {peers.length}</summary>
           {peers.map((p) => (
