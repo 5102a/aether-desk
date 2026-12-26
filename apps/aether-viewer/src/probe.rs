@@ -375,7 +375,7 @@ async fn run_single_desktop_probe(
     let connect_ms = start_connect.elapsed().as_millis() as u64;
 
     let mut viewer_cfg = ViewerConfig::default();
-    viewer_cfg.default_preference.enable_clipboard_sync = true;
+    viewer_cfg.default_preference.enable_clipboard_sync = opts.test_clipboard.is_some();
     viewer_cfg.default_preference.enable_audio = opts.test_audio;
 
     let supported_codecs = if cfg!(target_os = "macos") {

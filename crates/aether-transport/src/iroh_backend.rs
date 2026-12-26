@@ -459,10 +459,17 @@ impl AsyncRead for RecvStream {
     }
 }
 
+// The host selects between accepts, authorization expiry, network changes and stop.
+// Keep in-flight handshakes across cancelled accept futures, with bounded parallelism
+// so one slow peer cannot stall pairing or a reconnect. Tasks never own the host.
+type Handshakes = tokio::task::JoinSet<Result<Connection, TransportError>>;
+const MAX_PENDING_HANDSHAKES: usize = 16;
+
 /// Live Iroh QUIC endpoint configured for AetherDesk Route A2 dual-track transport.
 #[derive(Clone)]
 pub struct AetherEndpoint {
     pairing: Arc<std::sync::OnceLock<pairing::Inbox>>,
+    handshakes: Arc<tokio::sync::Mutex<Handshakes>>,
     endpoint: Endpoint,
     secret_key: SecretKey,
     config: TransportConfig,
@@ -672,6 +679,7 @@ impl AetherEndpoint {
 
         Ok(Self {
             pairing: Arc::default(),
+            handshakes: Arc::default(),
             endpoint,
             secret_key,
             config,
@@ -818,18 +826,33 @@ impl AetherEndpoint {
         }
     }
 
+    async fn next_handshake(&self) -> Result<Connection, TransportError> {
+        let mut pending = self.handshakes.lock().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.endpoint.closed() => return Err(TransportError::EndpointClosed),
+                Some(joined) = pending.join_next(), if !pending.is_empty() => {
+                    return joined.map_err(|e| TransportError::Connection(format!("handshake task stopped: {e}")))?;
+                }
+                incoming = self.endpoint.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
+                    let incoming = incoming.ok_or(TransportError::EndpointClosed)?;
+                    pending.spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(10), async { incoming.await })
+                            .await
+                            .map_err(|_| TransportError::Connection("incoming handshake timed out".into()))?
+                            .map_err(|e| TransportError::Connection(format!("incoming handshake failed: {e}")))
+                    });
+                }
+            }
+        }
+    }
+
     /// Accept the next incoming connection and enforce the Host Ed25519 allowlist.
     /// Returns `Err(TransportError::UnauthorizedPeer)` immediately if the connecting peer is rejected.
     pub async fn accept_once(&self) -> Result<AetherConnection, TransportError> {
         let conn = loop {
-            let incoming = self
-                .endpoint
-                .accept()
-                .await
-                .ok_or(TransportError::EndpointClosed)?;
-            let conn = incoming.await.map_err(|e| {
-                TransportError::Connection(format!("incoming handshake failed: {e}"))
-            })?;
+            let conn = self.next_handshake().await?;
             if conn.alpn() != pairing::ALPN {
                 break conn;
             }
@@ -871,14 +894,16 @@ impl AetherEndpoint {
         ))
     }
 
-    /// Continuously accept incoming connections, automatically rejecting and skipping unauthorized peers.
+    /// A failed handshake or a rejected peer affects only that connection. The listener
+    /// must survive both cases, including while another desktop session is active.
     pub async fn accept_authorized(&self) -> Result<AetherConnection, TransportError> {
         loop {
             match self.accept_once().await {
                 Ok(conn) => return Ok(conn),
-                Err(TransportError::UnauthorizedPeer(peer)) => {
-                    warn!(peer = %peer, "ignored unauthorized peer; continuing accept loop");
-                    continue;
+                Err(TransportError::UnauthorizedPeer(_)) => continue,
+                Err(TransportError::Connection(reason)) => {
+                    debug!(%reason, "discarded failed incoming handshake");
+                    tokio::task::yield_now().await;
                 }
                 Err(err) => return Err(err),
             }
@@ -2702,6 +2727,46 @@ mod tests {
         .expect("tracking must release the last connection");
         viewer.close().await;
         host.close().await;
+    }
+
+    #[tokio::test]
+    async fn listener_survives_incompatible_and_unauthorized_connections() {
+        let key = SecretKey::generate();
+        let mut config = TransportConfig::loopback();
+        config.allowed_peer_ids.push(key.public().to_string());
+        let host = AetherEndpoint::bind(config, None).await.unwrap();
+        let trusted = AetherEndpoint::bind(TransportConfig::loopback(), Some(key))
+            .await
+            .unwrap();
+        let guest = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let addr = host.endpoint_addr();
+        let listener = host.clone();
+        let accept = tokio::spawn(async move { listener.accept_authorized().await });
+        tokio::time::timeout(Duration::from_secs(8), async {
+            assert!(guest
+                .connect_with_alpn(addr.clone(), b"unsupported-version")
+                .await
+                .is_err());
+            let rejected = guest.connect(addr.clone()).await.unwrap();
+            rejected.closed().await;
+            let connected = trusted.connect(addr).await.unwrap();
+            let accepted = accept.await.unwrap().unwrap();
+            assert_eq!(accepted.remote_id(), trusted.endpoint_id());
+            connected.close(0, b"done");
+        })
+        .await
+        .expect("failed peers must not stop the listener");
+        let stopping = host.clone();
+        let stopped = tokio::spawn(async move { stopping.accept_authorized().await });
+        host.close().await;
+        assert!(matches!(
+            stopped.await.unwrap(),
+            Err(TransportError::EndpointClosed)
+        ));
+        guest.close().await;
+        trusted.close().await;
     }
 
     #[tokio::test]

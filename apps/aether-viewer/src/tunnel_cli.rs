@@ -1161,6 +1161,9 @@ pub fn parse_reverse_forward_spec(raw: &str) -> anyhow::Result<ReverseForwardSpe
 }
 
 fn aether_desk_config_dir() -> Option<PathBuf> {
+    if std::env::var("AETHER_CONFIG_DIR").is_ok_and(|dir| !dir.trim().is_empty()) {
+        return Some(aether_core::app_config::DeskAppConfig::config_dir());
+    }
     #[cfg(target_os = "windows")]
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return Some(PathBuf::from(appdata).join("AetherDesk"));

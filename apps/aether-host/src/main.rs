@@ -54,6 +54,7 @@ struct CliArgs {
     device_name: Option<String>,
     print_addr_file: Option<PathBuf>,
     loopback: bool,
+    no_relay: bool,
     demo_frames: u32,
     once: bool,
     virtual_display: Option<(u32, u32)>,
@@ -97,6 +98,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                 args.virtual_display = Some((w.parse()?, h.parse()?));
             }
             "--loopback" => args.loopback = true,
+            "--no-relay" => args.no_relay = true,
             "--once" => args.once = true,
             "--demo-frames" => {
                 let raw = next_val(&mut it, &flag)?;
@@ -118,7 +120,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                      aether-host --win-service [--config-dir PATH]   # Windows SCM Session-0 broker\n  \
                      aether-host [--key-file PATH] [--allow-peer ENDPOINT_ID]... \
                      [--relay-url HTTPS_URL]... [--relay-token TOKEN] [--device-name NAME] \
-                     [--virtual-display WxH] [--loopback] [--demo-frames N] [--once] \
+                     [--virtual-display WxH] [--loopback] [--no-relay] [--demo-frames N] [--once] \
                      [--print-addr-file PATH] [--disable-port-forward] [--allow-lan-forward] \
                      [--disable-terminal] [--disable-file-transfer] [--disable-os-input]"
                 );
@@ -282,6 +284,14 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     } else {
         TransportConfig::default()
     };
+    if cli.no_relay {
+        anyhow::ensure!(
+            cli.relay_urls.is_empty(),
+            "--no-relay conflicts with --relay-url"
+        );
+        transport.allow_relay_fallback = false;
+        transport.use_default_public_relays = false;
+    }
     transport.allowed_peer_ids = cli.allow_peers;
     if !cli.relay_urls.is_empty() {
         transport.relay_urls = cli.relay_urls;
@@ -306,10 +316,6 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     }
 
     let endpoint = AetherEndpoint::bind(transport, secret_key).await?;
-    if !cli.loopback {
-        let online = endpoint.wait_online(Duration::from_secs(5)).await;
-        info!(online, "relay registration status");
-    }
 
     let addr = endpoint.endpoint_addr();
     let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
