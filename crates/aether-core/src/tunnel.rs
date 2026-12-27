@@ -439,7 +439,11 @@ async fn dispatch_host_stream(
             _ = conn.closed() => Ok(()),
             r = handle_host_exec(send, recv, &ctx, peer_tag, peer_perms) => r,
         },
-        TunnelStreamKind::PtyShell => handle_host_pty(send, recv, &ctx, peer_tag, peer_perms).await,
+        TunnelStreamKind::PtyShell => tokio::select! {
+            biased;
+            _ = conn.closed() => Ok(()),
+            r = handle_host_pty(send, recv, &ctx, peer_tag, peer_perms) => r,
+        },
         TunnelStreamKind::FilePush => {
             handle_host_file_push(send, recv, &ctx, peer_tag, peer_perms).await
         }
@@ -2543,11 +2547,19 @@ async fn handle_host_pty(
     };
     drop(pair.slave);
 
-    let mut killer = child.clone_killer();
+    // Also terminate the shell on a failed open acknowledgement or when
+    // revocation cancels a blocked stdin send before normal cleanup.
+    struct KillOnDrop(Box<dyn portable_pty::ChildKiller + Send + Sync>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+        }
+    }
+    let killer = KillOnDrop(child.clone_killer());
     let mut reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(e) => {
-            let _ = killer.kill();
+            drop(killer);
             write_framed_message(
                 &mut send,
                 &TunnelStatusResponse::err(format!("打开 PTY 读取端失败: {e}")),
@@ -2560,7 +2572,7 @@ async fn handle_host_pty(
     let mut writer = match pair.master.take_writer() {
         Ok(w) => w,
         Err(e) => {
-            let _ = killer.kill();
+            drop(killer);
             write_framed_message(
                 &mut send,
                 &TunnelStatusResponse::err(format!("打开 PTY 写入端失败: {e}")),
@@ -2702,7 +2714,7 @@ async fn handle_host_pty(
     }
 
     drop(in_tx);
-    let _ = killer.kill();
+    drop(killer);
     let _ = tokio::time::timeout(Duration::from_secs(2), out_task).await;
     ctx.log_audit(format!("交互式 PTY 终端已关闭 [{peer_tag}]"));
     Ok(())

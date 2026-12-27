@@ -410,7 +410,11 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     if cli.nearby {
         let ep = endpoint.clone();
         let name = host_cfg.device_name.clone();
-        ep.enable_allowlist_pairing();
+        let acl = Arc::clone(&standalone_acl);
+        ep.enable_allowlist_pairing_with_check(move |peer| {
+            acl.read()
+                .is_ok_and(|guard| guard.resolve(peer, now_unix_secs()).is_ok())
+        });
         ep.set_nearby_visible(true);
         responder.spawn(async move { ep.serve_nearby(&name).await });
     }
@@ -450,7 +454,18 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
 
         if conn.is_tunnel() {
             if cli.once {
-                serve_tunnel_connection(conn, tunnel_ctx.clone()).await;
+                run_once_authorized(
+                    async {
+                        serve_tunnel_connection(conn, tunnel_ctx).await;
+                        Ok(())
+                    },
+                    authorization_tick,
+                    &standalone_acl,
+                    &desktop_sessions,
+                    &standalone_audit_logger,
+                    now_unix_secs,
+                )
+                .await;
                 break;
             }
             let ctx = tunnel_ctx.clone();
@@ -502,7 +517,7 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
                 cli.demo_frames,
                 policy,
             );
-            if let Some(rev) = run_once_desktop_session_authorized(
+            if let Some(rev) = run_once_authorized(
                 session,
                 authorization_tick,
                 &standalone_acl,
@@ -630,6 +645,10 @@ impl DaemonRuntimeState {
 
     async fn stop_host(&self) {
         let mut slot = self.host_slot.lock().await;
+        self.stop_locked(&mut slot).await;
+    }
+
+    async fn stop_locked(&self, slot: &mut Option<DaemonHostSlot>) {
         if let Some(active) = slot.take() {
             self.agent_hub.set_shared_endpoint(None);
             let _ = active.desktop_sessions.disconnect_active("host_stopped");
@@ -641,7 +660,10 @@ impl DaemonRuntimeState {
     }
 
     async fn start_host(self: &Arc<Self>) -> Result<(), String> {
-        self.stop_host().await;
+        // Keep binding and publication in one transaction with peer updates.
+        // Otherwise a grant made while binding can miss the new listener.
+        let mut slot = self.host_slot.lock().await;
+        self.stop_locked(&mut slot).await;
 
         let cfg = self
             .config
@@ -840,7 +862,6 @@ impl DaemonRuntimeState {
             cfg.allowed_peers.len()
         ));
 
-        let mut slot = self.host_slot.lock().await;
         *slot = Some(DaemonHostSlot {
             endpoint,
             task,
@@ -1320,10 +1341,9 @@ async fn handle_desktop_session_with_policy(
     Ok(())
 }
 
-/// Run a single-shot (`--once`) desktop session while still ticking the authorization sweep. The
-/// session future is polled alongside the ticker; if the live ACL revokes/expires/narrows the peer,
-/// the registry closes the connection and this helper drops (cancels) the session task immediately.
-async fn run_once_desktop_session_authorized<F>(
+/// In single-shot mode the accept loop no longer runs. Keep the expiry
+/// sweep alive for both desktop and tunnel sessions, including idle streams.
+async fn run_once_authorized<F>(
     session: F,
     mut authorization_tick: tokio::time::Interval,
     acl: &Arc<RwLock<PeerAcl>>,
@@ -1339,18 +1359,20 @@ where
         tokio::select! {
             res = &mut session => {
                 if let Err(e) = res {
-                    warn!(error = %e, "desktop session error");
+                    warn!(error = %e, "single-shot session error");
                 }
                 return None;
             }
             _ = authorization_tick.tick() => {
-                let snapshot = acl
-                    .read()
-                    .map(|guard| guard.clone())
-                    .unwrap_or_default();
+                let now = now_unix();
+                let snapshot = {
+                    let mut guard = acl.write().unwrap_or_else(|p| p.into_inner());
+                    guard.close_revoked_tunnels(now);
+                    guard.clone()
+                };
                 if let Some(rev) = desktop_sessions.enforce_authorization(
                     &snapshot,
-                    now_unix(),
+                    now,
                     Some(audit_logger),
                 ) {
                     return Some(rev);
@@ -1422,7 +1444,7 @@ mod tests {
         let pending_session = std::future::pending::<anyhow::Result<()>>();
         let rev = tokio::time::timeout(
             Duration::from_secs(2),
-            run_once_desktop_session_authorized(
+            run_once_authorized(
                 pending_session,
                 ticker,
                 &acl,
@@ -1444,6 +1466,78 @@ mod tests {
         client_ep.close().await;
         host_ep.close().await;
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn once_tunnel_expires_while_a_forward_is_already_open() {
+        use aether_core::tunnel::TunnelClient;
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::AsyncReadExt;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let host = AetherEndpoint::bind(TransportConfig::loopback(), None)
+                .await
+                .unwrap();
+            let viewer = AetherEndpoint::bind(TransportConfig::loopback(), None)
+                .await
+                .unwrap();
+            let id = viewer.endpoint_id().to_string();
+            host.set_allowed_peer_ids(vec![id.clone()]);
+            let (incoming, outgoing) = tokio::join!(
+                host.accept_once(),
+                viewer.connect_tunnel(host.endpoint_addr())
+            );
+            let client = TunnelClient::new(outgoing.unwrap());
+            let acl = Arc::new(RwLock::new(PeerAcl::default()));
+            let expiry = now_unix_secs() + 3600;
+            let clock = AtomicU64::new(expiry - 1);
+            acl.write()
+                .unwrap()
+                .insert(&id, PeerPermissions::paired(), Some(expiry));
+            let context = TunnelHostContext::new(
+                "once",
+                Arc::new(RwLock::new(TunnelCapabilities::default())),
+                None,
+            )
+            .with_peer_acl(acl.clone());
+            let registry = DesktopSessionRegistry::new();
+            let audit = AuditLogger::new(
+                std::env::temp_dir().join(format!("once-tunnel-{}.jsonl", std::process::id())),
+            );
+            let serve = run_once_authorized(
+                async {
+                    serve_tunnel_connection(incoming.unwrap(), context).await;
+                    Ok(())
+                },
+                tokio::time::interval(Duration::from_millis(10)),
+                &acl,
+                &registry,
+                &audit,
+                || clock.load(Ordering::SeqCst),
+            );
+            let verify = async {
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (mut tx, _rx) = client
+                    .open_tcp_forward_stream("127.0.0.1", tcp.local_addr().unwrap().port())
+                    .await
+                    .unwrap();
+                let (mut socket, _) = tcp.accept().await.unwrap();
+                tx.write_all(b"live").await.unwrap();
+                let mut buf = [0; 4];
+                socket.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"live");
+                clock.store(expiry, Ordering::SeqCst);
+                client.closed().await;
+                assert!(matches!(socket.read(&mut buf).await, Ok(0) | Err(_)));
+                assert!(client.info().await.is_err());
+            };
+            let (revocation, ()) = tokio::join!(serve, verify);
+            assert!(revocation.is_none());
+            viewer.close().await;
+            host.close().await;
+        })
+        .await
+        .expect("single-shot host did not close the expired tunnel");
     }
 
     struct DaemonTestFixture {

@@ -635,24 +635,52 @@ pub fn spawn_reliable_input_sender(
 mod host_runtime {
     use super::*;
 
+    // Host pause, viewer preference and session lifetime are independent.
+    // Remote SetInputMode can only change the viewer preference.
+    #[derive(Clone, Default)]
+    pub(super) struct InputGate {
+        pub(super) viewer_only: Arc<AtomicBool>,
+        pub(super) stopped: Arc<AtomicBool>,
+    }
+
+    impl InputGate {
+        pub(super) fn blocked(&self, host_paused: &AtomicBool) -> bool {
+            self.stopped.load(Ordering::Acquire)
+                || self.viewer_only.load(Ordering::Acquire)
+                || host_paused.load(Ordering::Acquire)
+        }
+    }
+
     /// Active Host-side input & ping-responder task handles (aborted cleanly when session ends).
     pub struct HostInputTasks {
         pub uni_task: JoinHandle<()>,
         pub dg_task: JoinHandle<()>,
         pub view_only: Arc<AtomicBool>,
+        gate: InputGate,
         input_tx: std::sync::mpsc::Sender<ReliableInputEvent>,
         shortcut_tx: Option<std::sync::mpsc::Sender<SystemShortcut>>,
         wake_tx: Option<std::sync::mpsc::SyncSender<()>>,
     }
 
+    impl Drop for HostInputTasks {
+        fn drop(&mut self) {
+            self.abort();
+        }
+    }
+
     impl HostInputTasks {
         pub fn abort(&self) {
+            self.gate.stopped.store(true, Ordering::Release);
+            if let Some(wake) = &self.wake_tx {
+                let _ = wake.try_send(());
+            }
             self.uni_task.abort();
             self.dg_task.abort();
         }
 
         pub fn shortcut_dispatcher(&self) -> Option<HostShortcutDispatcher> {
             Some(HostShortcutDispatcher {
+                gate: self.gate.clone(),
                 input_tx: self.input_tx.clone(),
                 shortcut_tx: self.shortcut_tx.clone()?,
                 wake_tx: self.wake_tx.clone()?,
@@ -663,6 +691,7 @@ mod host_runtime {
     /// Cloneable handle to trigger one-click OS system shortcuts on the dedicated Host input thread.
     #[derive(Clone)]
     pub struct HostShortcutDispatcher {
+        pub(super) gate: InputGate,
         pub(super) input_tx: std::sync::mpsc::Sender<ReliableInputEvent>,
         pub(super) shortcut_tx: std::sync::mpsc::Sender<SystemShortcut>,
         pub(super) wake_tx: std::sync::mpsc::SyncSender<()>,
@@ -698,6 +727,7 @@ mod host_runtime {
         view_only: Arc<AtomicBool>,
         allow_os_input_injection: bool,
     ) -> HostInputTasks {
+        let gate = InputGate::default();
         let (input_reliable_tx, latest_ptr_slot, shortcut_tx, input_wake_tx) = {
             let (rel_tx, rel_rx) = std::sync::mpsc::channel::<ReliableInputEvent>();
             let (sc_tx, sc_rx) = std::sync::mpsc::channel::<SystemShortcut>();
@@ -705,6 +735,10 @@ mod host_runtime {
             let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
             let ptr_slot_thread = Arc::clone(&latest_ptr);
             let vo_thread = Arc::clone(&view_only);
+            let thread_gate = gate.clone();
+            let session = conn.clone();
+            let ended = move || thread_gate.stopped.load(Ordering::Acquire) || session.is_closed();
+            let inject_gate = gate.clone();
             if allow_os_input_injection {
                 let _ = std::thread::Builder::new()
                     .name("aether-host-input".to_string())
@@ -717,9 +751,12 @@ mod host_runtime {
                         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                         let mut injector = aether_platform::linux::LinuxInputInjector::default();
 
-                        while wake_rx.recv().is_ok() {
+                        'input: while wake_rx.recv().is_ok() && !ended() {
                             while let Ok(ev) = rel_rx.try_recv() {
-                                if vo_thread.load(Ordering::Acquire)
+                                if ended() {
+                                    break 'input;
+                                }
+                                if inject_gate.blocked(&vo_thread)
                                     && !matches!(ev, ReliableInputEvent::ReleaseAllKeys)
                                 {
                                     continue;
@@ -729,7 +766,10 @@ mod host_runtime {
                                 }
                             }
                             while let Ok(sc) = sc_rx.try_recv() {
-                                if vo_thread.load(Ordering::Acquire) {
+                                if ended() {
+                                    break 'input;
+                                }
+                                if inject_gate.blocked(&vo_thread) {
                                     continue;
                                 }
                                 if let Err(e) = execute_system_shortcut(sc, &mut injector) {
@@ -737,7 +777,7 @@ mod host_runtime {
                                 }
                             }
                             let maybe_ptr = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
-                            if !vo_thread.load(Ordering::Acquire) {
+                            if !ended() && !inject_gate.blocked(&vo_thread) {
                                 if let Some(ptr) = maybe_ptr {
                                     let _ = injector.inject_pointer(ptr);
                                 }
@@ -751,7 +791,7 @@ mod host_runtime {
                 let _ = std::thread::Builder::new()
                     .name("aether-host-input-disabled".to_string())
                     .spawn(move || {
-                        while wake_rx.recv().is_ok() {
+                        while wake_rx.recv().is_ok() && !ended() {
                             while rel_rx.try_recv().is_ok() {}
                             while sc_rx.try_recv().is_ok() {}
                             let _ = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
@@ -765,23 +805,21 @@ mod host_runtime {
         let rel_tx_uni = input_reliable_tx.clone();
         let wake_uni = input_wake_tx.clone();
         let uni_task = tokio::spawn(async move {
-            let mut readers: Vec<JoinHandle<()>> = Vec::new();
+            let mut readers = tokio::task::JoinSet::new();
             while let Ok(channel) = conn_for_uni.accept_uni_channel().await {
                 if let IncomingUniChannel::ReliableInput(mut rx) = channel {
                     let rel_tx_s = rel_tx_uni.clone();
                     let wake_s = wake_uni.clone();
-                    readers.retain(|h| !h.is_finished());
-                    readers.push(tokio::spawn(async move {
+                    while readers.try_join_next().is_some() {}
+                    readers.spawn(async move {
                         while let Ok(Some(ev)) = rx.recv().await {
                             let _ = rel_tx_s.send(ev);
                             let _ = wake_s.try_send(());
                         }
-                    }));
+                    });
                 }
             }
-            for h in readers {
-                h.abort();
-            }
+            readers.shutdown().await;
             let _ = rel_tx_uni.send(ReliableInputEvent::ReleaseAllKeys);
             let _ = wake_uni.try_send(());
         });
@@ -830,6 +868,7 @@ mod host_runtime {
             uni_task,
             dg_task,
             view_only,
+            gate,
             input_tx: input_reliable_tx,
             shortcut_tx: Some(shortcut_tx),
             wake_tx: Some(input_wake_tx),
@@ -968,7 +1007,11 @@ mod host_runtime {
         pub(super) fn shortcut_allowed(&self, shortcut: SystemShortcut) -> bool {
             self.allow_os_input_injection
                 && self.permissions().input_control
-                && !self.view_only_flag.load(Ordering::Relaxed)
+                && !self.view_only_flag.load(Ordering::Acquire)
+                && self
+                    .shortcut_dispatcher
+                    .as_ref()
+                    .is_none_or(|d| !d.gate.blocked(&self.view_only_flag))
                 && (shortcut != SystemShortcut::LockScreen || self.power_allowed())
         }
 
@@ -993,11 +1036,10 @@ mod host_runtime {
 
         pub(super) fn set_view_only(&self, requested: bool) {
             let blocked = requested || !self.desktop_access().input_control;
-            let was_blocked = self.view_only_flag.swap(blocked, Ordering::AcqRel);
-            if blocked && !was_blocked {
-                // The control stream may overtake the reliable input stream.
-                // Release on the injection thread even if the viewer never sends its reset.
-                if let Some(dispatch) = &self.shortcut_dispatcher {
+            if let Some(dispatch) = &self.shortcut_dispatcher {
+                let was_blocked = dispatch.gate.viewer_only.swap(blocked, Ordering::AcqRel);
+                if blocked && !was_blocked {
+                    // The control stream may overtake the reliable input stream.
                     let _ = dispatch.input_tx.send(ReliableInputEvent::ReleaseAllKeys);
                     let _ = dispatch.wake_tx.try_send(());
                 }
@@ -3180,16 +3222,18 @@ mod tests {
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
         let mut policy = HostSessionPolicy {
             shortcut_dispatcher: Some(HostShortcutDispatcher {
+                gate: Default::default(),
                 input_tx,
                 shortcut_tx,
                 wake_tx,
             }),
             ..HostSessionPolicy::default()
         };
+        let gate = policy.shortcut_dispatcher.as_ref().unwrap().gate.clone();
         policy.peer_permissions.input_control = true;
         policy.set_view_only(true);
         wake_rx.try_recv().unwrap();
-        assert!(policy.view_only_flag.load(Ordering::Acquire));
+        assert!(gate.blocked(&policy.view_only_flag));
         assert_eq!(
             input_rx.try_recv().unwrap(),
             ReliableInputEvent::ReleaseAllKeys
@@ -3197,13 +3241,27 @@ mod tests {
         policy.set_view_only(true);
         assert!(input_rx.try_recv().is_err());
         policy.set_view_only(false);
-        assert!(!policy.view_only_flag.load(Ordering::Acquire));
+        assert!(!gate.blocked(&policy.view_only_flag));
+        policy.view_only_flag.store(true, Ordering::Release);
+        policy.set_view_only(false);
+        assert!(
+            gate.blocked(&policy.view_only_flag),
+            "viewer cannot clear host pause"
+        );
+        policy.view_only_flag.store(false, Ordering::Release);
         policy.peer_permissions.input_control = false;
         policy.set_view_only(false);
-        assert!(policy.view_only_flag.load(Ordering::Acquire));
+        assert!(gate.blocked(&policy.view_only_flag));
         assert_eq!(
             input_rx.try_recv().unwrap(),
             ReliableInputEvent::ReleaseAllKeys
+        );
+        policy.peer_permissions.input_control = true;
+        gate.stopped.store(true, Ordering::Release);
+        policy.set_view_only(false);
+        assert!(
+            gate.blocked(&policy.view_only_flag),
+            "queued input stays blocked after shutdown"
         );
     }
 

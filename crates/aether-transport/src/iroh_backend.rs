@@ -1125,8 +1125,17 @@ impl AetherConnection {
         let notify = Arc::clone(&self.direct_notify);
         let watched = Arc::clone(&arc_link);
         let peer_id = self.conn.remote_id();
+        // The promoted socket is only valid for this baseline connection.
+        // Transport-level removal may close iroh before the ACL sweep runs.
+        let baseline_closed = self.conn.weak_handle().closed();
         tokio::spawn(async move {
-            let reason = watched.conn.closed().await;
+            let reason = tokio::select! {
+                reason = watched.conn.closed() => Some(reason),
+                _ = baseline_closed => {
+                    watched.conn.close(noq::VarInt::from_u32(0), b"session ended");
+                    None
+                }
+            };
             let cleared = if let Ok(mut g) = slot.write() {
                 if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &watched)) {
                     *g = None;
@@ -1264,6 +1273,8 @@ impl AetherConnection {
     }
 
     pub fn close(&self, code: u32, reason: &[u8]) {
+        // Shut admission before taking the slot so a concurrent upgrade cannot reattach.
+        self.conn.close(VarInt::from_u32(code), reason);
         if let Ok(mut g) = self.direct.write() {
             if let Some(d) = g.take() {
                 d.conn.close(noq::VarInt::from_u32(code), reason);
@@ -1271,7 +1282,6 @@ impl AetherConnection {
             }
         }
         self.direct_notify.notify_waiters();
-        self.conn.close(VarInt::from_u32(code), reason);
     }
 
     pub async fn closed(&self) {
@@ -2619,26 +2629,11 @@ mod tests {
     use super::*;
     use crate::fec::{FecReassembler, ReassembleOutcome};
 
-    #[tokio::test]
-    async fn dual_path_direct_upgrade_promotes_and_fails_over_cleanly_to_baseline() {
+    async fn promote_loopback(
+        h_conn: &AetherConnection,
+        v_conn: &AetherConnection,
+    ) -> noq::Connection {
         use crate::direct_p2p::DirectPunchPrepared;
-
-        let host_cfg = TransportConfig::loopback();
-        let viewer_cfg = TransportConfig::loopback();
-        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
-        let viewer = AetherEndpoint::bind(viewer_cfg, None).await.unwrap();
-        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
-
-        let host_addr = host.endpoint_addr();
-        let h_acc = tokio::spawn(async move {
-            let conn = host.accept_once().await.unwrap();
-            (host, conn)
-        });
-        let v_conn = viewer.connect_tunnel(host_addr).await.unwrap();
-        let (host, h_conn) = h_acc.await.unwrap();
-
-        assert!(!h_conn.has_direct_link());
-        assert!(!v_conn.has_direct_link());
 
         // Punch and attach direct Ed25519 RPK QUIC link on both sides.
         let h_prep = DirectPunchPrepared::prepare(&[], true).await.unwrap();
@@ -2664,6 +2659,29 @@ mod tests {
         assert!(v_conn.has_direct_link());
         assert_eq!(v_conn.link_metrics(0.0).path_mode, PathMode::DirectP2p);
 
+        v_direct_conn
+    }
+
+    #[tokio::test]
+    async fn dual_path_direct_upgrade_promotes_and_fails_over_cleanly_to_baseline() {
+        let host_cfg = TransportConfig::loopback();
+        let viewer_cfg = TransportConfig::loopback();
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(viewer_cfg, None).await.unwrap();
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+
+        let host_addr = host.endpoint_addr();
+        let h_acc = tokio::spawn(async move {
+            let conn = host.accept_once().await.unwrap();
+            (host, conn)
+        });
+        let v_conn = viewer.connect_tunnel(host_addr).await.unwrap();
+        let (host, h_conn) = h_acc.await.unwrap();
+
+        assert!(!h_conn.has_direct_link());
+        assert!(!v_conn.has_direct_link());
+
+        let v_direct_conn = promote_loopback(&h_conn, &v_conn).await;
         // Verify bi-stream + datagram flow over the promoted direct link.
         let h_echo = {
             let hc = h_conn.clone();
@@ -2712,6 +2730,23 @@ mod tests {
         vr2.read_exact(&mut got2).await.unwrap();
         assert_eq!(&got2, b"FAILOVER");
         h_echo2.await.unwrap();
+
+        // Re-promote, then remove the peer at the transport layer only. An
+        // already accepted direct stream must close even if immediately re-paired.
+        let direct = promote_loopback(&h_conn, &v_conn).await;
+        let (mut tx, _rx) = v_conn.open_raw_bi().await.unwrap();
+        tx.write_all(b"live").await.unwrap();
+        let (_reply, mut read) = h_conn.accept_raw_bi().await.unwrap();
+        let mut buf = [0; 4];
+        read.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"live");
+        host.set_allowed_peer_ids(Vec::new());
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+        tokio::time::timeout(Duration::from_secs(5), direct.closed())
+            .await
+            .expect("old direct socket survived revocation");
+        assert!(tx.write_all(b"expired").await.is_err());
+        assert!(h_conn.is_closed());
 
         v_conn.close(0, b"done");
         h_conn.close(0, b"done");

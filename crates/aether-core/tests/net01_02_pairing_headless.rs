@@ -1341,6 +1341,8 @@ async fn net01_desktop_registry_revokes_only_current_reconnection() {
             Arc::new(RwLock::new(PeerPermissions::default())),
             PeerPermissions::default(),
         );
+        let old_input_blocked = registry2.active_view_only_flag().unwrap();
+        assert!(!old_input_blocked.load(std::sync::atomic::Ordering::Acquire));
         let (sid2, _stop2, replaced) = registry2.install_session(
             &client_id2,
             host_conn2,
@@ -1349,6 +1351,9 @@ async fn net01_desktop_registry_revokes_only_current_reconnection() {
             PeerPermissions::default(),
         );
         assert_eq!(replaced, Some(sid1));
+        assert!(old_input_blocked.load(std::sync::atomic::Ordering::Acquire));
+        let new_input_blocked = registry2.active_view_only_flag().unwrap();
+        assert!(!new_input_blocked.load(std::sync::atomic::Ordering::Acquire));
         stop1.changed().await.unwrap();
         assert_eq!(
             *stop1.borrow(),
@@ -1369,6 +1374,7 @@ async fn net01_desktop_registry_revokes_only_current_reconnection() {
         let rev2 = registry2
             .enforce_authorization(&acl2, now_unix_secs(), None)
             .expect("removing the peer must close the replacement session");
+        assert!(new_input_blocked.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(rev2.session_id, sid2);
         assert_eq!(rev2.action, "desktop_access_revoked");
         assert!(!registry2.finish_session(sid2));

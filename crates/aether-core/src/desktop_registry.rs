@@ -142,6 +142,9 @@ impl DesktopSessionRegistry {
         };
         let replaced = {
             let mut guard = self.lock_active();
+            if let Some(old) = guard.as_ref() {
+                old.view_only_flag.store(true, Ordering::Release);
+            }
             guard.replace(new_session)
         };
         let replaced_id = replaced.as_ref().map(|old| old.session_id);
@@ -220,7 +223,14 @@ impl DesktopSessionRegistry {
 
     /// Terminate and clear the active session (local user disconnect / host stop).
     pub fn disconnect_active(&self, reason: &str) -> Option<(u64, String)> {
-        let taken = self.lock_active().take();
+        let taken = {
+            let mut guard = self.lock_active();
+            guard
+                .as_ref()?
+                .view_only_flag
+                .store(true, Ordering::Release);
+            guard.take()
+        };
         taken.map(|session| {
             let _ = session.stop_tx.send(DesktopSessionState::Stopped);
             session.conn.close(0, reason.as_bytes());
@@ -236,6 +246,10 @@ impl DesktopSessionRegistry {
                 .as_ref()
                 .is_some_and(|session| session.session_id == session_id)
             {
+                guard
+                    .as_ref()?
+                    .view_only_flag
+                    .store(true, Ordering::Release);
                 guard.take()
             } else {
                 None
@@ -296,6 +310,7 @@ impl DesktopSessionRegistry {
             };
 
             if let Some((action, reason)) = violation {
+                active.view_only_flag.store(true, Ordering::Release);
                 let active = guard.take().expect("active session present");
                 let session_id = active.session_id;
                 let peer_id = active.peer_id.clone();

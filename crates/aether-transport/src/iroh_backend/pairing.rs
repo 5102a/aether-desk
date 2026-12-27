@@ -202,7 +202,14 @@ impl AetherEndpoint {
     /// A visible standalone host can report an existing allowlist entry.
     /// No dialog exists on that host, so decline unknown peers immediately.
     pub fn enable_allowlist_pairing(&self) {
-        self.enable_pairing_mode(Mode::AllowlistOnly, |_| true);
+        self.enable_allowlist_pairing_with_check(|_| true);
+    }
+
+    pub fn enable_allowlist_pairing_with_check(
+        &self,
+        check: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) {
+        self.enable_pairing_mode(Mode::AllowlistOnly, check);
     }
 
     fn enable_pairing_mode(
@@ -357,7 +364,11 @@ mod tests {
         let viewer = AetherEndpoint::bind(TransportConfig::loopback(), None)
             .await
             .unwrap();
-        host.enable_allowlist_pairing();
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check = active.clone();
+        host.enable_allowlist_pairing_with_check(move |_| {
+            check.load(std::sync::atomic::Ordering::Acquire)
+        });
         let listener = host.clone();
         let accept = tokio::spawn(async move { listener.accept_authorized().await });
         for (ids, expected) in [
@@ -374,6 +385,16 @@ mod tests {
             assert!(host.pairing_inbox().unwrap().requests().is_empty());
             assert!(!accept.is_finished());
         }
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+        active.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            viewer
+                .request_pairing(host.endpoint_addr(), || panic!("expired peer"))
+                .await
+                .unwrap(),
+            Verdict::Declined
+        );
+        assert!(host.pairing_inbox().unwrap().requests().is_empty());
         accept.abort();
         host.close().await;
         viewer.close().await;
