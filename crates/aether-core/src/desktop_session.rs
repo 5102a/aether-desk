@@ -638,7 +638,7 @@ mod host_runtime {
     // Host pause, viewer preference and session lifetime are independent.
     // Remote SetInputMode can only change the viewer preference.
     #[derive(Clone, Default)]
-    pub(super) struct InputGate {
+    pub struct InputGate {
         pub(super) viewer_only: Arc<AtomicBool>,
         pub(super) stopped: Arc<AtomicBool>,
     }
@@ -680,7 +680,6 @@ mod host_runtime {
 
         pub fn shortcut_dispatcher(&self) -> Option<HostShortcutDispatcher> {
             Some(HostShortcutDispatcher {
-                gate: self.gate.clone(),
                 input_tx: self.input_tx.clone(),
                 shortcut_tx: self.shortcut_tx.clone()?,
                 wake_tx: self.wake_tx.clone()?,
@@ -691,7 +690,6 @@ mod host_runtime {
     /// Cloneable handle to trigger one-click OS system shortcuts on the dedicated Host input thread.
     #[derive(Clone)]
     pub struct HostShortcutDispatcher {
-        pub(super) gate: InputGate,
         pub(super) input_tx: std::sync::mpsc::Sender<ReliableInputEvent>,
         pub(super) shortcut_tx: std::sync::mpsc::Sender<SystemShortcut>,
         pub(super) wake_tx: std::sync::mpsc::SyncSender<()>,
@@ -727,7 +725,20 @@ mod host_runtime {
         view_only: Arc<AtomicBool>,
         allow_os_input_injection: bool,
     ) -> HostInputTasks {
-        let gate = InputGate::default();
+        spawn_input_with_gate(
+            conn,
+            view_only,
+            allow_os_input_injection,
+            InputGate::default(),
+        )
+    }
+
+    fn spawn_input_with_gate(
+        conn: &AetherConnection,
+        view_only: Arc<AtomicBool>,
+        allow_os_input_injection: bool,
+        gate: InputGate,
+    ) -> HostInputTasks {
         let (input_reliable_tx, latest_ptr_slot, shortcut_tx, input_wake_tx) = {
             let (rel_tx, rel_rx) = std::sync::mpsc::channel::<ReliableInputEvent>();
             let (sc_tx, sc_rx) = std::sync::mpsc::channel::<SystemShortcut>();
@@ -947,6 +958,7 @@ mod host_runtime {
         pub live_permissions: Option<Arc<std::sync::RwLock<PeerPermissions>>>,
         pub audit_logger: Option<AuditLogger>,
         pub view_only_flag: Arc<AtomicBool>,
+        pub input_gate: InputGate,
         pub shortcut_dispatcher: Option<HostShortcutDispatcher>,
         pub allow_virtual_display_match: bool,
         /// Whether desktop video, still-RGB refinement, and audio frames may traverse the Relay
@@ -974,6 +986,19 @@ mod host_runtime {
     }
 
     impl HostSessionPolicy {
+        /// Control messages and the injection thread share a single lifetime and
+        /// viewer preference even when no shortcut dispatcher is installed.
+        pub fn spawn_input(&mut self, conn: &AetherConnection) -> HostInputTasks {
+            let tasks = spawn_input_with_gate(
+                conn,
+                self.view_only_flag.clone(),
+                self.allow_os_input_injection,
+                self.input_gate.clone(),
+            );
+            self.shortcut_dispatcher = tasks.shortcut_dispatcher();
+            tasks
+        }
+
         pub fn permissions(&self) -> PeerPermissions {
             self.live_permissions
                 .as_ref()
@@ -1007,11 +1032,7 @@ mod host_runtime {
         pub(super) fn shortcut_allowed(&self, shortcut: SystemShortcut) -> bool {
             self.allow_os_input_injection
                 && self.permissions().input_control
-                && !self.view_only_flag.load(Ordering::Acquire)
-                && self
-                    .shortcut_dispatcher
-                    .as_ref()
-                    .is_none_or(|d| !d.gate.blocked(&self.view_only_flag))
+                && !self.input_gate.blocked(&self.view_only_flag)
                 && (shortcut != SystemShortcut::LockScreen || self.power_allowed())
         }
 
@@ -1036,9 +1057,9 @@ mod host_runtime {
 
         pub(super) fn set_view_only(&self, requested: bool) {
             let blocked = requested || !self.desktop_access().input_control;
-            if let Some(dispatch) = &self.shortcut_dispatcher {
-                let was_blocked = dispatch.gate.viewer_only.swap(blocked, Ordering::AcqRel);
-                if blocked && !was_blocked {
+            let was_blocked = self.input_gate.viewer_only.swap(blocked, Ordering::AcqRel);
+            if blocked && !was_blocked {
+                if let Some(dispatch) = &self.shortcut_dispatcher {
                     // The control stream may overtake the reliable input stream.
                     let _ = dispatch.input_tx.send(ReliableInputEvent::ReleaseAllKeys);
                     let _ = dispatch.wake_tx.try_send(());
@@ -1059,6 +1080,7 @@ mod host_runtime {
                 live_permissions: None,
                 audit_logger: None,
                 view_only_flag: Arc::new(AtomicBool::new(false)),
+                input_gate: InputGate::default(),
                 shortcut_dispatcher: None,
                 allow_virtual_display_match: true,
                 allow_relay_media: false,
@@ -3222,14 +3244,13 @@ mod tests {
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
         let mut policy = HostSessionPolicy {
             shortcut_dispatcher: Some(HostShortcutDispatcher {
-                gate: Default::default(),
                 input_tx,
                 shortcut_tx,
                 wake_tx,
             }),
             ..HostSessionPolicy::default()
         };
-        let gate = policy.shortcut_dispatcher.as_ref().unwrap().gate.clone();
+        let gate = policy.input_gate.clone();
         policy.peer_permissions.input_control = true;
         policy.set_view_only(true);
         wake_rx.try_recv().unwrap();

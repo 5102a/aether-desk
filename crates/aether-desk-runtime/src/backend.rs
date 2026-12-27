@@ -8,10 +8,9 @@ use aether_core::agent_hub::AgentHubService;
 use aether_core::audit::AuditLogger;
 use aether_core::desktop_registry::DesktopSessionRegistry;
 use aether_core::desktop_session::{
-    enumerate_host_displays, spawn_host_input_tasks_with_guard_and_injection,
-    spawn_pointer_coalescer, spawn_reliable_input_sender, spawn_viewer_direct_upgrade,
-    start_host_desktop_stream_with_policy, HostSessionPolicy, HostStreamEvent, LatestFrameSlot,
-    VideoFrameSequencer,
+    enumerate_host_displays, spawn_pointer_coalescer, spawn_reliable_input_sender,
+    spawn_viewer_direct_upgrade, start_host_desktop_stream_with_policy, HostSessionPolicy,
+    HostStreamEvent, LatestFrameSlot, VideoFrameSequencer,
 };
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use aether_core::media::traits::VideoDecoder;
@@ -650,6 +649,7 @@ async fn run_host_loop(
             live_permissions: Some(live_permissions),
             audit_logger: Some(audit_logger.clone()),
             view_only_flag,
+            input_gate: Default::default(),
             shortcut_dispatcher: None,
             allow_virtual_display_match: cfg.enable_virtual_display || cfg.match_viewer_resolution,
             allow_relay_media: cfg.allow_relay_media,
@@ -787,12 +787,7 @@ async fn run_gui_desktop_host_session(
         delivery_mode: metrics.delivery_mode,
     }));
 
-    let input_tasks = spawn_host_input_tasks_with_guard_and_injection(
-        &conn,
-        Arc::clone(&policy.view_only_flag),
-        policy.allow_os_input_injection,
-    );
-    policy.shortcut_dispatcher = input_tasks.shortcut_dispatcher();
+    let input_tasks = policy.spawn_input(&conn);
     let proxy_ev = proxy.clone();
     let codec_ev = session.negotiated.codec;
     let depth_ev = session.negotiated.bit_depth;

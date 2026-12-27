@@ -14,8 +14,8 @@ use aether_core::daemon_ipc::{
 };
 use aether_core::desktop_registry::DesktopSessionRegistry;
 use aether_core::desktop_session::{
-    enumerate_host_displays, spawn_host_input_tasks_with_guard_and_injection,
-    start_host_desktop_stream_with_policy, HostSessionPolicy, HostStreamEvent,
+    enumerate_host_displays, start_host_desktop_stream_with_policy, HostSessionPolicy,
+    HostStreamEvent,
 };
 use aether_core::negotiation::HostMediaCapabilities;
 use aether_core::peer_acl::PeerAcl;
@@ -835,6 +835,7 @@ impl DaemonRuntimeState {
                     live_permissions: Some(live_permissions),
                     audit_logger: Some(state_bg.audit_logger.clone()),
                     view_only_flag,
+                    input_gate: Default::default(),
                     shortcut_dispatcher: None,
                     allow_virtual_display_match: sess_cfg.enable_virtual_display
                         || sess_cfg.match_viewer_resolution,
@@ -1238,12 +1239,7 @@ async fn handle_desktop_session_with_policy(
         "Route A2 handshake completed"
     );
 
-    let input_tasks = spawn_host_input_tasks_with_guard_and_injection(
-        &conn,
-        Arc::clone(&policy.view_only_flag),
-        policy.allow_os_input_injection,
-    );
-    policy.shortcut_dispatcher = input_tasks.shortcut_dispatcher();
+    let input_tasks = policy.spawn_input(&conn);
 
     if demo_frames > 0 {
         let mut sender = conn.video_sender();
