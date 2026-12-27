@@ -27,10 +27,12 @@ class HostAuthorizationTest {
 
     @Test fun downgradeAndRemovalInvalidateTheSessionEvenIfIdsStayTheSame() {
         val downgraded = HostAuthorization.from(listOf(viewer, controller.copy(inputControl = false)))
-        assertTrue(grants != downgraded)
+        assertFalse(downgraded.onlyRemovesFrom(grants))
         assertFalse(downgraded.canControl(controller.id, 100))
         val revoked = HostAuthorization.from(listOf(viewer, controller.copy(desktopView = false)))
-        assertTrue(grants != revoked)
+        assertTrue(revoked.onlyRemovesFrom(grants))
+        assertFalse(grants.onlyRemovesFrom(revoked))
+        assertTrue(revoked.canView(viewer.id, 100))
         assertFalse(revoked.canView(controller.id, 100))
         assertFalse(revoked.canControl(controller.id, 100))
     }

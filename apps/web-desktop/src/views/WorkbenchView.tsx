@@ -106,7 +106,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
           <p className="text-ad-muted mt-[2px] mb-0 text-[12px]">
             {remote
               ? "结束后台远控后，可连接其他设备或删除当前设备。"
-              : "添加设备并获得授权后，点「全屏远控」开始连接。"}
+              : "添加设备并完成配对后，点「全屏远控」开始连接。"}
           </p>
         </div>
 
@@ -133,7 +133,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
       {isTauriRuntime() && savedHosts.some((host) => pairing[host.id] === "pending") ? (
         <Card className="border-ad-border flex flex-col gap-[6px] rounded-[12px] border px-[14px] py-[10px]">
           <div className="text-ad-fg text-[12.5px] font-medium">
-            已送达，等待对方核对以下设备 ID 并授权
+            已送达，等待对方核对以下设备 ID 并确认配对
           </div>
           <code className="text-ad-fg-2 text-[12px] break-all select-text">
             {agentHub.local_endpoint_id}
@@ -249,7 +249,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                 </Button>
 
                 {phase === "accepted" && !meta.online && (
-                  <div className="text-ad-success text-[12px]">对方已授权，可以连接</div>
+                  <div className="text-ad-success text-[12px]">对方已同意配对，可以连接</div>
                 )}
                 {/* Card Action Footer */}
                 <Card.Footer className="flex-wrap justify-between gap-[8px] pt-[2px]">
@@ -285,7 +285,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                             ? "发送申请中…"
                             : phase
                               ? "重新申请"
-                              : "申请授权"}
+                              : "申请配对"}
                       </Button>
                     ) : null}
                     {canResume ? (

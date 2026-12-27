@@ -234,28 +234,16 @@ export default function MobileConnectScreen() {
     if (Platform.OS !== "android" || !nativeRuntime) return;
     return useAetherStore.subscribe((next, prev) => {
       if (!hydratedRef.current || next.config.allowed_peers === prev.config.allowed_peers) return;
-      if (prev.hostStatus.state !== "listening" && prev.hostStatus.state !== "connected") return;
-      const grants = (peers: typeof config.allowed_peers) =>
-        peers
-          .map((p) =>
-            JSON.stringify([
-              p.id,
-              p.permissions.desktop_view,
-              p.permissions.input_control,
-              p.expires_at_unix,
-              p.bound_nic_mac,
-            ]),
-          )
-          .sort()
-          .join(",");
-      if (grants(next.config.allowed_peers) === grants(prev.config.allowed_peers)) return;
-      void bridge
-        .stopHost()
-        .then((status) => {
-          setHostStatus(status);
-          NativeAlert.alert("白名单已更改", "已停止被控，请重新开启并确认屏幕共享。");
-        })
-        .catch((error) => NativeAlert.alert("停止被控失败，请手动关闭屏幕共享", String(error)));
+      // Native save synchronously updates the live allowlist, including during
+      // startup. A failed revoke must never leave a running share unattended.
+      void bridge.saveConfig(next.config).catch(async (error) => {
+        try {
+          setHostStatus(await bridge.stopHost());
+          NativeAlert.alert("配对更改未保存，已停止被控", String(error));
+        } catch (stopError) {
+          NativeAlert.alert("配对更改未保存，请立即手动关闭屏幕共享", String(stopError));
+        }
+      });
     });
   }, [bridge, nativeRuntime, setHostStatus]);
 
@@ -523,7 +511,7 @@ export default function MobileConnectScreen() {
                     {hostStatus.state === "connected"
                       ? `已连接设备 ${compactEndpointId(hostStatus.peer_id)}`
                       : hostOnline
-                        ? "正在等待白名单设备连接"
+                        ? "正在等待已配对设备连接"
                         : "已关闭，外部无法发起连接"}
                   </Text>
                 </View>
@@ -556,7 +544,7 @@ export default function MobileConnectScreen() {
                   className="h-[30px] rounded-[7px] px-[10px]"
                 >
                   <Button.Label className="text-[11.5px] font-medium">
-                    白名单 ({config.allowed_peers.length})
+                    本机配对 ({config.allowed_peers.length})
                   </Button.Label>
                 </Button>
               </View>
@@ -567,7 +555,7 @@ export default function MobileConnectScreen() {
                 </Alert.Indicator>
                 <Alert.Content>
                   <Alert.Description className="text-[11.5px]">
-                    仅允许白名单设备连接，更改白名单后需重新开启被控
+                    仅允许已配对设备连接，更改配对后需重新开启被控
                   </Alert.Description>
                 </Alert.Content>
               </Alert>

@@ -15,6 +15,9 @@ internal fun epochSeconds() = System.currentTimeMillis() / 1000
 internal data class HostAuthorization(private val grants: Map<String, HostGrant> = emptyMap()) {
     fun viewers(now: Long) = grants.filterValues { it.expiresAt == null || it.expiresAt > now }.keys
 
+    fun onlyRemovesFrom(previous: HostAuthorization) =
+        grants.all { (id, grant) -> previous.grants[id] == grant }
+
     fun hasExpiry(peers: Set<String>) = peers.any { grants[it]?.expiresAt != null }
 
     fun canStart(requested: Set<String>, now: Long) =

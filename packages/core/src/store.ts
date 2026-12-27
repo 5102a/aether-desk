@@ -390,7 +390,9 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
 
   upsertAllowedPeer: (peer) =>
     set((s) => {
-      const idx = s.config.allowed_peers.findIndex((p) => p.id === peer.id);
+      const idx = s.config.allowed_peers.findIndex(
+        (p) => p.id.trim().toLowerCase() === peer.id.trim().toLowerCase(),
+      );
       const next = [...s.config.allowed_peers];
       if (idx >= 0) {
         next[idx] = peer;
@@ -406,7 +408,9 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
     set((s) => ({
       config: {
         ...s.config,
-        allowed_peers: s.config.allowed_peers.filter((p) => p.id !== peerId),
+        allowed_peers: s.config.allowed_peers.filter(
+          (p) => p.id.trim().toLowerCase() !== peerId.trim().toLowerCase(),
+        ),
       },
     })),
 

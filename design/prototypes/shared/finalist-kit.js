@@ -432,7 +432,7 @@
           <div class="mob-set-group">
             ${rowSwitch("broadcast", "允许本机被远程连接", st.mobileOs === "ios" ? "ReplayKit 屏幕共享模式" : "MediaProjection + 无障碍隔离", st.hostListening, "toggle-host")}
             ${rowSwitch("shieldCheck", "被控安全小浮窗", "仅本机物理触控可操作，随时强制断开", st.safetyOrbEnabled, "toggle-safety-orb")}
-            ${rowBtn("key", "授权白名单设备", "仅列表内已授权设备可直连本机", `<span class="mob-set-val">2 台</span>${ic("caretRight", "sm")}`, "open-mobile-sheet", "whitelist")}
+            ${rowBtn("key", "允许连接本机的设备", "核对设备 ID、确认或解除本机配对", `<span class="mob-set-val">2 台</span>${ic("caretRight", "sm")}`, "open-mobile-sheet", "whitelist")}
           </div>
         </div>
 

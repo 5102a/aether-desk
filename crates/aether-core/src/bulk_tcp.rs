@@ -286,6 +286,14 @@ impl BulkTcpHub {
             Ok(std_listener) => TcpListener::from_std(std_listener)?,
             Err(_) => TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await?,
         };
+        Self::start(listener)
+    }
+
+    pub(crate) async fn bind_loopback() -> Result<Arc<Self>, CoreError> {
+        Self::start(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?)
+    }
+
+    fn start(listener: TcpListener) -> Result<Arc<Self>, CoreError> {
         let port = listener.local_addr()?.port();
         let pending: Arc<Mutex<HashMap<[u8; 16], PendingBulkEntry>>> =
             Arc::new(Mutex::new(HashMap::new()));

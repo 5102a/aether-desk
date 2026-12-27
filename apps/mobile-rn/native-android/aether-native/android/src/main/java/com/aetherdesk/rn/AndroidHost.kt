@@ -27,8 +27,8 @@ internal class AndroidHost(
     @Volatile private var authorized = HostAuthorization()
 
     private inner class Share(
-        val peers: Set<String>,
-        val grants: HostAuthorization,
+        var peers: Set<String>,
+        @Volatile var grants: HostAuthorization,
         val relayUrl: String,
         val relayToken: String,
         var pending: Promise?,
@@ -43,9 +43,20 @@ internal class AndroidHost(
         val checkExpiry = object : Runnable {
             override fun run() {
                 if (active !== this@Share) return
-                if (!grants.canStart(peers, epochSeconds())) stop("授权已过期，请重新共享")
-                else main.postDelayed(this, 1000)
+                applyRemovals(grants)
+                if (active === this@Share && grants.hasExpiry(peers)) main.postDelayed(this, 1000)
             }
+        }
+
+        fun applyRemovals(next: HostAuthorization) {
+            val remaining = next.viewers(epochSeconds())
+            if (remaining.isEmpty() || !next.onlyRemovesFrom(grants) || !peers.containsAll(remaining)) {
+                stop("配对已失效或权限已变化，请重新共享")
+                return
+            }
+            if (remaining != peers) session?.setAllowedPeers(remaining.toList())
+            peers = remaining
+            grants = next
         }
 
         var awaitingConsent = true
@@ -211,7 +222,7 @@ internal class AndroidHost(
     fun updatePermissions(grants: HostAuthorization) {
         authorized = grants
         main.post {
-            if (active?.grants?.let { it != grants } == true) stop("授权设备已变化，请重新共享")
+            active?.takeIf { it.grants != grants }?.applyRemovals(grants)
         }
     }
 

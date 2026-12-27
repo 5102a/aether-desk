@@ -58,6 +58,11 @@ pub enum DaemonRequest {
     RestartHost,
     GetConfig,
     UpdateConfig(Box<DeskAppConfig>),
+    ConfirmPairing {
+        id: String,
+        label: String,
+        bound_nic_mac: Option<String>,
+    },
     AddPeer {
         id: String,
         label: String,

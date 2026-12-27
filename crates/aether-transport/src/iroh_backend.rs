@@ -468,6 +468,13 @@ impl AsyncRead for RecvStream {
 type Handshakes = tokio::task::JoinSet<Result<Connection, TransportError>>;
 const MAX_PENDING_HANDSHAKES: usize = 16;
 
+/// Only accepted connections belong here. Outbound sessions can use the same
+/// endpoint and identity without granting the other device inbound access.
+struct InboundPeers {
+    ids: Vec<String>,
+    connections: Vec<iroh::endpoint::WeakConnectionHandle>,
+}
+
 /// Live Iroh QUIC endpoint configured for AetherDesk Route A2 dual-track transport.
 #[derive(Clone)]
 pub struct AetherEndpoint {
@@ -477,7 +484,7 @@ pub struct AetherEndpoint {
     endpoint: Endpoint,
     secret_key: SecretKey,
     config: TransportConfig,
-    allowed_peer_ids: Arc<RwLock<Vec<String>>>,
+    inbound: Arc<RwLock<InboundPeers>>,
     active_relay_status: Arc<RwLock<Option<ActiveRelayStatus>>>,
     relay_switch_tx: broadcast::Sender<RelaySwitchEvent>,
     memory_lookup: MemoryLookup,
@@ -660,7 +667,10 @@ impl AetherEndpoint {
             TransportError::Connection(format!("failed to bind iroh endpoint: {e}"))
         })?;
 
-        let allowed_peer_ids = Arc::new(RwLock::new(config.allowed_peer_ids.clone()));
+        let inbound = Arc::new(RwLock::new(InboundPeers {
+            ids: config.allowed_peer_ids.clone(),
+            connections: Vec::new(),
+        }));
         let active_relay_status = Arc::new(RwLock::new(initial_active_status));
         let (relay_switch_tx, _) = broadcast::channel(16);
         let active_peers = Arc::new(RwLock::new(HashMap::new()));
@@ -688,7 +698,7 @@ impl AetherEndpoint {
             endpoint,
             secret_key,
             config,
-            allowed_peer_ids,
+            inbound,
             active_relay_status,
             relay_switch_tx,
             memory_lookup,
@@ -766,13 +776,23 @@ impl AetherEndpoint {
 
     /// Dynamically replace the Ed25519 peer allowlist without restarting the QUIC endpoint.
     pub fn set_allowed_peer_ids(&self, peers: Vec<String>) {
-        if let Ok(mut guard) = self.allowed_peer_ids.write() {
-            *guard = peers;
-        }
+        let mut guard = self.inbound.write().unwrap_or_else(|p| p.into_inner());
+        guard.connections.retain(|weak| {
+            let Some(conn) = weak.upgrade() else {
+                return false;
+            };
+            let peer = conn.remote_id().to_string();
+            if !peers.iter().any(|id| id.eq_ignore_ascii_case(&peer)) {
+                conn.close(VarInt::from_u32(CLOSE_CODE_UNAUTHORIZED), b"peer removed");
+                return false;
+            }
+            conn.close_reason().is_none()
+        });
+        guard.ids = peers;
     }
 
     pub fn allowed_peer_count(&self) -> usize {
-        self.allowed_peer_ids.read().map(|g| g.len()).unwrap_or(0)
+        self.inbound.read().map(|g| g.ids.len()).unwrap_or(0)
     }
 
     pub fn endpoint_id(&self) -> EndpointId {
@@ -882,9 +902,9 @@ impl AetherEndpoint {
             if let Some(inbox) = self.pairing_inbox() {
                 let peer = conn.remote_id().to_string();
                 let known = self
-                    .allowed_peer_ids
+                    .inbound
                     .read()
-                    .is_ok_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(&peer)));
+                    .is_ok_and(|g| g.ids.iter().any(|id| id.eq_ignore_ascii_case(&peer)));
                 inbox.receive(conn, known);
             } else {
                 conn.close(0u32.into(), b"disabled");
@@ -892,13 +912,13 @@ impl AetherEndpoint {
         };
         let peer_id = conn.remote_id();
 
-        let live_cfg = {
-            let mut cfg = self.config.clone();
-            if let Ok(guard) = self.allowed_peer_ids.read() {
-                cfg.allowed_peer_ids = guard.clone();
-            }
-            cfg
-        };
+        // Serialize admission with removal, including incomplete app handshakes.
+        let mut guard = self
+            .inbound
+            .write()
+            .map_err(|_| TransportError::UnauthorizedPeer(peer_id.to_string()))?;
+        let mut live_cfg = self.config.clone();
+        live_cfg.allowed_peer_ids.clone_from(&guard.ids);
         if let Err(err) = verify_peer_allowed(&live_cfg, &peer_id.to_string()) {
             warn!(peer = %peer_id, "rejecting unauthorized peer connection");
             conn.close(
@@ -908,6 +928,11 @@ impl AetherEndpoint {
             return Err(err);
         }
 
+        guard
+            .connections
+            .retain(|weak| weak.upgrade().is_some_and(|c| c.close_reason().is_none()));
+        guard.connections.push(conn.weak_handle());
+        drop(guard);
         debug!(peer = %peer_id, "accepted authorized peer connection");
         self.track_active_peer(&conn);
         Ok(AetherConnection::new(
@@ -1069,6 +1094,15 @@ impl AetherConnection {
         let arc_link = Arc::new(link);
         let prev = {
             if let Ok(mut g) = self.direct.write() {
+                if self.is_closed() {
+                    arc_link
+                        .conn
+                        .close(noq::VarInt::from_u32(0), b"session ended");
+                    arc_link
+                        .endpoint
+                        .close(noq::VarInt::from_u32(0), b"session ended");
+                    return;
+                }
                 g.replace(Arc::clone(&arc_link))
             } else {
                 None

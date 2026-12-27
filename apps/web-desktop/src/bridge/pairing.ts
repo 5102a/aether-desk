@@ -5,8 +5,8 @@ import { notify } from "../components/Notifications";
 import { isTauriRuntime } from "./desktop-bridge";
 
 const messages = {
-  accepted: "对方已授权，可连接设备",
-  declined: "对方已拒绝授权",
+  accepted: "对方已同意配对，可连接设备",
+  declined: "对方已拒绝配对",
   busy: "对方已有待处理申请或当前繁忙",
   expired: "申请已失效，请重新申请",
 };
@@ -59,7 +59,7 @@ export async function requestPairing(id: string) {
     const result = await invoke<Verdict | null>("request_pairing", { hostId: id, progress });
     if (result === null) {
       usePairing.setState({ [id]: "cancelled" });
-      if (saved(id)) notify("已停止等待。已获得的授权可在对方电脑上撤销。", "info");
+      if (saved(id)) notify("已停止等待。已完成的配对可在对方电脑上解除。", "info");
       return;
     }
     usePairing.setState({ [id]: result });

@@ -648,3 +648,53 @@ async fn sdk04_cli_send_preserves_task_id_and_omits_context_id() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn peer_cli_requires_consent_and_never_falls_back_to_permanent_for_retired_flags() {
+    use aether_core::app_config::DeskAppConfig;
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_aether-viewer"));
+    let id = aether_core::transport::SecretKey::generate()
+        .public()
+        .to_string();
+    let dir = std::env::temp_dir().join(format!("pair-cli-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("app-config.json");
+    let local = DeskAppConfig::load_or_create_device_key(&dir.join("device.key"))
+        .unwrap()
+        .public()
+        .to_string();
+    let run = |args: &[&str]| {
+        Command::new(&exe)
+            .env("AETHER_CONFIG_DIR", &dir)
+            .arg("peer")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec!["add", &id],
+        vec!["add", &id, "--confirm-pairing", "--ttl", "1h"],
+        vec!["add", &id, "--confirm-pairing", "--view-only"],
+        vec!["add", "invalid", "--confirm-pairing"],
+        vec!["add", &local, "--confirm-pairing"],
+    ] {
+        assert!(!run(&args).status.success());
+        assert!(!path.exists());
+    }
+    let guard = DeskAppConfig::pairing_guard(&path).unwrap();
+    assert!(!run(&["add", &id, "--confirm-pairing"]).status.success());
+    drop(guard);
+    assert!(run(&["add", &id, "viewer", "--confirm-pairing"])
+        .status
+        .success());
+    let cfg = DeskAppConfig::load_or_default(&path);
+    assert_eq!(cfg.allowed_peers[0].permissions, PeerPermissions::paired());
+    assert!(cfg.allowed_peers[0].expires_at_unix.is_none());
+    assert!(cfg.saved_hosts.is_empty());
+    assert!(run(&["remove", &id]).status.success());
+    assert!(DeskAppConfig::load_or_default(&path)
+        .allowed_peers
+        .is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

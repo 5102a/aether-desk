@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_core::agent_hub::AgentHubService;
-use aether_core::audit::{AssistCodeManager, AuditLogger};
+use aether_core::audit::AuditLogger;
 use aether_core::desktop_registry::DesktopSessionRegistry;
 use aether_core::desktop_session::{
     enumerate_host_displays, spawn_host_input_tasks_with_guard_and_injection,
@@ -61,7 +61,6 @@ pub struct HostHandle {
     allow_power: Arc<AtomicBool>,
     peer_acl: Arc<RwLock<PeerAcl>>,
     desktop_sessions: Arc<DesktopSessionRegistry>,
-    assist_codes: AssistCodeManager,
     default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
     privacy: PrivacyCurtainController,
     audit_logger: AuditLogger,
@@ -128,19 +127,35 @@ impl HostHandle {
         self.allow_power.store(allow, Ordering::Relaxed);
     }
 
+    /// Installation takes the same ACL lock before registering a desktop.
+    /// A delayed UI status event must never let that desktop approve pairing.
+    pub fn save_local_pairing(
+        &self,
+        cfg: &AppConfig,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let mut acl = self.peer_acl.write().map_err(|_| "无法核对配对状态")?;
+        if self.desktop_sessions.active_session_id().is_some() {
+            return Err("请先结束远控，再在本机确认配对".into());
+        }
+        cfg.save_settings_only(path).map_err(|_| "配对未保存")?;
+        acl.replace_entries(&cfg.allowed_peers);
+        self.set_allowed_peer_ids(cfg.active_allowed_peer_ids());
+        Ok(())
+    }
+
     pub fn set_peer_permissions(&self, peers: &[PeerEntry]) {
         let snapshot = {
             let mut guard = self
                 .peer_acl
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = PeerAcl::from_entries(peers);
+            guard.replace_entries(peers);
             guard.clone()
         };
         if let Some(rev) = self.desktop_sessions.enforce_authorization(
             &snapshot,
             aether_core::app_config::now_unix_secs(),
-            Some(&self.assist_codes),
             Some(&self.audit_logger),
         ) {
             let _ = rev;
@@ -262,16 +277,12 @@ impl ViewerSessionHandle {
     }
 }
 
-// reason: host service startup wires explicit runtime handles and controllers cleanly from main
-// reason: desktop session orchestration passes distinct atomic/channel handles
-#[allow(clippy::too_many_arguments)]
 pub fn start_host_service(
     rt: &Handle,
     secret_key: SecretKey,
     existing_endpoint: Option<AetherEndpoint>,
     cfg: AppConfig,
     privacy: PrivacyCurtainController,
-    assist_codes: AssistCodeManager,
     agent_hub: Arc<AgentHubService>,
     proxy: RuntimeEventSender,
 ) -> HostHandle {
@@ -289,7 +300,6 @@ pub fn start_host_service(
     let default_privacy = Arc::new(RwLock::new(cfg.privacy_screensaver.to_privacy_config(true)));
     let default_privacy_task = Arc::clone(&default_privacy);
     let privacy_task = privacy.clone();
-    let assist_task = assist_codes.clone();
     let audit_logger = AuditLogger::new(AppConfig::audit_log_file_path());
     let audit_logger_task = audit_logger.clone();
 
@@ -306,7 +316,6 @@ pub fn start_host_service(
             desktop_sessions_task,
             default_privacy_task,
             privacy_task,
-            assist_task,
             agent_hub,
             audit_logger_task,
             proxy.clone(),
@@ -330,7 +339,6 @@ pub fn start_host_service(
         allow_power,
         peer_acl,
         desktop_sessions,
-        assist_codes,
         default_privacy,
         privacy,
         audit_logger,
@@ -351,7 +359,6 @@ async fn run_host_loop(
     desktop_sessions: Arc<DesktopSessionRegistry>,
     shared_default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
     privacy: PrivacyCurtainController,
-    assist_codes: AssistCodeManager,
     agent_hub: Arc<AgentHubService>,
     audit_logger: AuditLogger,
     proxy: RuntimeEventSender,
@@ -403,7 +410,13 @@ async fn run_host_loop(
     }
 
     // A local connection and the consent inbox are usable as soon as QUIC binds.
-    endpoint.enable_pairing();
+    let pairing_acl = Arc::clone(&peer_acl);
+    endpoint.enable_pairing_with_check(move |peer| {
+        pairing_acl.read().is_ok_and(|acl| {
+            acl.get(peer)
+                .is_some_and(|(p, expiry)| expiry.is_none() && p.has_all_connections())
+        })
+    });
     let inbox = endpoint.pairing_inbox().context("被控端无法接收授权申请")?;
     let mut last_ticket = 0;
     let mut relay_online = endpoint.is_relay_online();
@@ -443,14 +456,12 @@ async fn run_host_loop(
             let _ = proxy_audit.send_event(RuntimeEvent::HostLog(line));
         }
     });
-    let assist_codes_for_sessions = assist_codes.clone();
     let tunnel_ctx =
         TunnelHostContext::new(host_cfg.device_name.clone(), tunnel_caps, Some(audit_tx))
             .with_privacy(privacy.clone())
             .with_audit_logger(audit_logger.clone())
             .with_allow_power_control(Arc::clone(&allow_power))
             .with_peer_acl(Arc::clone(&peer_acl))
-            .with_assist_codes(assist_codes)
             .with_agent_hub(Arc::clone(&agent_hub));
 
     let _ = proxy.send_event(RuntimeEvent::HostStateChanged(HostStatus::Listening {
@@ -491,7 +502,6 @@ async fn run_host_loop(
                 if let Some(rev) = enforce_desktop_authorization_tick(
                     &peer_acl,
                     &desktop_sessions,
-                    &assist_codes_for_sessions,
                     &audit_logger,
                     aether_core::app_config::now_unix_secs(),
                 ) {
@@ -553,11 +563,7 @@ async fn run_host_loop(
                     .read()
                     .map(|guard| guard.clone())
                     .unwrap_or_default();
-                snapshot.resolve_at(
-                    &incoming_peer,
-                    aether_core::app_config::now_unix_secs(),
-                    Some(&assist_codes_for_sessions),
-                )
+                snapshot.resolve(&incoming_peer, aether_core::app_config::now_unix_secs())
             };
             if let Err(reason) = peer_perm {
                 let action = if reason.contains("expired") {
@@ -586,7 +592,6 @@ async fn run_host_loop(
         let authorized = match desktop_sessions.install_session_authorized(
             &peer_acl,
             aether_core::app_config::now_unix_secs(),
-            Some(&assist_codes_for_sessions),
             &incoming_peer_low,
             conn.clone(),
         ) {
@@ -713,20 +718,17 @@ async fn run_serialized_desktop_session<F, Fut>(
 fn enforce_desktop_authorization_tick(
     peer_acl: &Arc<RwLock<PeerAcl>>,
     desktop_sessions: &DesktopSessionRegistry,
-    assist_codes: &AssistCodeManager,
     audit_logger: &AuditLogger,
     now_unix: u64,
 ) -> Option<aether_core::desktop_registry::DesktopRevocation> {
     let snapshot = peer_acl
-        .read()
-        .map(|guard| guard.clone())
+        .write()
+        .map(|mut guard| {
+            guard.close_revoked_tunnels(now_unix);
+            guard.clone()
+        })
         .unwrap_or_default();
-    desktop_sessions.enforce_authorization(
-        &snapshot,
-        now_unix,
-        Some(assist_codes),
-        Some(audit_logger),
-    )
+    desktop_sessions.enforce_authorization(&snapshot, now_unix, Some(audit_logger))
 }
 
 // reason: desktop session orchestration passes distinct atomic/channel handles
@@ -2375,7 +2377,6 @@ mod tests {
             allow_power: Arc::new(AtomicBool::new(false)),
             peer_acl: Arc::new(RwLock::new(PeerAcl::from_entries(&[]))),
             desktop_sessions: Arc::new(DesktopSessionRegistry::new()),
-            assist_codes: AssistCodeManager::default(),
             default_privacy: Arc::new(RwLock::new(PrivacyScreenConfig::default())),
             privacy: PrivacyCurtainController::new(),
             audit_logger: AuditLogger::new(audit_path.clone()),
@@ -2389,7 +2390,6 @@ mod tests {
             .install_session_authorized(
                 &handle.peer_acl,
                 aether_core::app_config::now_unix_secs(),
-                Some(&handle.assist_codes),
                 &client_id,
                 host_conn,
             )
@@ -2399,6 +2399,14 @@ mod tests {
         assert_eq!(handle.desktop_sessions.active_session_id(), Some(sid));
         assert!(handle.is_active_input_allowed());
 
+        let path = audit_dir.join("config.json");
+        assert!(handle
+            .save_local_pairing(&AppConfig::default(), &path)
+            .is_err());
+        assert!(
+            !path.exists(),
+            "active desktop must not approve even with stale UI status"
+        );
         handle.set_peer_permissions(&[PeerEntry {
             id: client_id.clone(),
             label: "client".into(),
@@ -2458,10 +2466,9 @@ mod tests {
             acl.insert(&client_id, PeerPermissions::default(), Some(1_000));
         }
         let desktop_sessions = DesktopSessionRegistry::new();
-        let assist_codes = AssistCodeManager::default();
         let audit_logger = AuditLogger::new(audit_path.clone());
         let authorized = desktop_sessions
-            .install_session_authorized(&peer_acl, 999, Some(&assist_codes), &client_id, host_conn)
+            .install_session_authorized(&peer_acl, 999, &client_id, host_conn)
             .expect("valid peer installs");
         let mut stop_rx = authorized.stop_rx;
 
@@ -2469,7 +2476,6 @@ mod tests {
         assert!(enforce_desktop_authorization_tick(
             &peer_acl,
             &desktop_sessions,
-            &assist_codes,
             &audit_logger,
             999,
         )
@@ -2478,14 +2484,9 @@ mod tests {
 
         // At the expiry boundary the tick terminates the session, signals stop, and closes the
         // connection so a stalled desktop task cannot keep running.
-        let rev = enforce_desktop_authorization_tick(
-            &peer_acl,
-            &desktop_sessions,
-            &assist_codes,
-            &audit_logger,
-            1_000,
-        )
-        .expect("expired session must be terminated by tick");
+        let rev =
+            enforce_desktop_authorization_tick(&peer_acl, &desktop_sessions, &audit_logger, 1_000)
+                .expect("expired session must be terminated by tick");
         assert_eq!(rev.action, "desktop_access_expired");
         assert!(desktop_sessions.active_session_id().is_none());
         stop_rx.changed().await.unwrap();

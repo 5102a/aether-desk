@@ -112,7 +112,7 @@ describe("web-desktop Final Edition UI Acceptance", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it("keeps view-only consent visible across both viewer layouts and reconnection", async () => {
+  it("keeps legacy read-only access visible across both viewer layouts and reconnection", async () => {
     const bridge = createDesktopRuntimeBridge();
     const host = useAetherStore.getState().config.saved_hosts[0];
     if (!host) throw new Error("missing test host");

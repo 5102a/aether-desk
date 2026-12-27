@@ -475,7 +475,7 @@ export function ControlCenterModal({
       {!supported && <p className="text-ad-muted text-[12px]">当前会话不支持实时调整</p>}
       {forcedViewOnly && (
         <p className="text-ad-fg text-[12px]">
-          对方仅允许查看。需要操作时，请对方检查本机授权和键鼠权限后重新连接。
+          当前只能查看。请对方检查旧配对、远程键鼠开关和系统权限。
         </p>
       )}
       <div className="flex items-center justify-between gap-[8px]">

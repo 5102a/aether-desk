@@ -5,6 +5,12 @@ All notable changes to AetherDesk will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Pair once on the host for all connection services. Update restricted grants explicitly. Unpairing closes that device’s active desktop, terminals and forwards.
+- Retire assist codes and timed or view-only peer creation. Legacy restrictions remain in force. Use `peer add <ID> --confirm-pairing` for headless pairing.
+- Android requires explicit inbound pairing. Devices saved only as outgoing targets must be confirmed in Settings before they can control this phone.
+
 ## [0.8.4] - 2026-12-19
 
 ### Fixed

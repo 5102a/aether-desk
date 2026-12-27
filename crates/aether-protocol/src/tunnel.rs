@@ -63,7 +63,7 @@ pub enum TunnelStreamKind {
     PowerAction = 0x14,
     /// Query recent security audit log entries on Host.
     AuditQuery = 0x15,
-    /// Redeem one-time temporary assist code for ephemeral authorized session.
+    /// Reserved legacy tag. Hosts always deny redemption.
     AssistPair = 0x16,
     /// Query remote Host's exposed A2A Agent Hub catalog (`AgentCardWire` list).
     AgentCatalog = 0x17,
@@ -587,6 +587,32 @@ impl Default for PeerPermissions {
 }
 
 impl PeerPermissions {
+    /// Explicit consent for all connection services. Power actions and audit
+    /// access are separate administrative privileges.
+    pub fn paired() -> Self {
+        Self {
+            desktop_view: true,
+            input_control: true,
+            clipboard: true,
+            audio: true,
+            file_transfer: true,
+            port_forward: true,
+            remote_terminal: true,
+            privacy_screen: true,
+            agent_hub: true,
+            power_control: false,
+            audit_read: false,
+        }
+    }
+
+    pub fn has_all_connections(self) -> bool {
+        Self {
+            power_control: false,
+            audit_read: false,
+            ..self
+        } == Self::paired()
+    }
+
     /// Read-only spectator preset: can observe screen only, zero input/exec/file access.
     pub fn view_only() -> Self {
         Self {

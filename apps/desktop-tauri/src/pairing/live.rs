@@ -4,7 +4,6 @@
 use super::{grant, AetherEndpoint, AppConfig, Verdict};
 use aether_core::{
     agent_hub::AgentHubService,
-    audit::AssistCodeManager,
     platform::privacy::PrivacyCurtainController,
     transport::{session::TransportConfig, SecretKey},
 };
@@ -24,11 +23,7 @@ fn events() -> (RuntimeEventSender, mpsc::UnboundedReceiver<RuntimeEvent>) {
     )
 }
 
-async fn direction(
-    host_key: &SecretKey,
-    viewer_key: &SecretKey,
-    view_only: bool,
-) -> anyhow::Result<()> {
+async fn direction(host_key: &SecretKey, viewer_key: &SecretKey) -> anyhow::Result<()> {
     let rt = Handle::current();
     let host = AetherEndpoint::bind(TransportConfig::loopback(), Some(host_key.clone())).await?;
     let viewer =
@@ -60,7 +55,6 @@ async fn direction(
         Some(host.clone()),
         cfg.clone(),
         PrivacyCurtainController::new(),
-        AssistCodeManager::default(),
         hub,
         tx,
     );
@@ -88,7 +82,7 @@ async fn direction(
             let elapsed = started.elapsed().as_millis();
             inbox
                 .decide(list[0].ticket, allow, |peer| {
-                    grant(&mut cfg, peer, view_only)?;
+                    grant(&mut cfg, peer, false)?;
                     service.set_peer_permissions(&cfg.allowed_peers);
                     service.set_allowed_peer_ids(cfg.active_allowed_peer_ids());
                     Ok(())
@@ -131,16 +125,16 @@ async fn direction(
         match video.recv().await.context("viewer stopped")? {
             RuntimeEvent::ViewerConnected(info) => {
                 let access = info.desktop_access.context("missing desktop access")?;
-                assert!(!access.audio && !access.clipboard && !access.privacy_screen);
-                assert_eq!(access.input_control, !view_only);
+                assert!(
+                    access.audio
+                        && access.clipboard
+                        && access.privacy_screen
+                        && access.input_control
+                );
                 assert_eq!(info.host_id, host.endpoint_id().to_string());
-                if view_only {
-                    service.set_active_input_allowed(true);
-                    assert!(!service.is_active_input_allowed());
-                }
                 connected = true;
                 eprintln!(
-                    "view_only={view_only} size={}x{} codec={:?}",
+                    "size={}x{} codec={:?}",
                     info.display_width, info.display_height, info.codec
                 );
             }
@@ -191,7 +185,7 @@ async fn bidirectional_desktop_consent_stream_and_revoke() -> anyhow::Result<()>
     }
     let a = SecretKey::generate();
     let b = SecretKey::generate();
-    timeout(Duration::from_secs(30), direction(&a, &b, false)).await??;
-    timeout(Duration::from_secs(30), direction(&b, &a, true)).await??;
+    timeout(Duration::from_secs(30), direction(&a, &b)).await??;
+    timeout(Duration::from_secs(30), direction(&b, &a)).await??;
     Ok(())
 }

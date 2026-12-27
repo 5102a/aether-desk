@@ -50,6 +50,7 @@ enum Mode {
 
 pub struct Inbox {
     mode: Mode,
+    already_paired: Box<dyn Fn(&str) -> bool + Send + Sync>,
     pending: Mutex<Vec<Pending>>,
     slots: Arc<Semaphore>,
     changed: Arc<Notify>,
@@ -59,6 +60,7 @@ impl Inbox {
     fn new(mode: Mode) -> Self {
         Self {
             mode,
+            already_paired: Box::new(|_| true),
             pending: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_PENDING + 4)),
             changed: Arc::new(Notify::new()),
@@ -134,6 +136,7 @@ impl Inbox {
             conn.close(0u32.into(), b"busy");
             return;
         };
+        let known = known && (self.already_paired)(&conn.remote_id().to_string());
         let allowlist_only = self.mode == Mode::AllowlistOnly;
         let response = if known || allowlist_only {
             None
@@ -188,16 +191,25 @@ impl Inbox {
 impl AetherEndpoint {
     /// Only interactive desktop hosts may offer new grants.
     pub fn enable_pairing(&self) {
-        self.enable_pairing_mode(Mode::Interactive);
+        self.enable_pairing_with_check(|_| true);
+    }
+
+    /// A legacy, limited allowlist entry must still reach the consent inbox.
+    pub fn enable_pairing_with_check(&self, check: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        self.enable_pairing_mode(Mode::Interactive, check);
     }
 
     /// A visible standalone host can report an existing allowlist entry.
     /// No dialog exists on that host, so decline unknown peers immediately.
     pub fn enable_allowlist_pairing(&self) {
-        self.enable_pairing_mode(Mode::AllowlistOnly);
+        self.enable_pairing_mode(Mode::AllowlistOnly, |_| true);
     }
 
-    fn enable_pairing_mode(&self, mode: Mode) {
+    fn enable_pairing_mode(
+        &self,
+        mode: Mode,
+        check: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) {
         self.pairing.get_or_init(|| {
             let mut protocols = vec![
                 ALPN_AETHER_V1.to_vec(),
@@ -208,7 +220,10 @@ impl AetherEndpoint {
                 protocols.insert(0, ALPN_AETHER_V2.to_vec());
             }
             self.endpoint.set_alpns(protocols);
-            Inbox::new(mode)
+            Inbox {
+                already_paired: Box::new(check),
+                ..Inbox::new(mode)
+            }
         });
     }
 
@@ -326,7 +341,7 @@ mod tests {
                 .unwrap();
             assert!(inbox.requests().is_empty());
             assert!(inbox.decide(ticket, true, |_| panic!()).is_err());
-            assert!(host.allowed_peer_ids.read().unwrap().is_empty());
+            assert_eq!(host.allowed_peer_count(), 0);
             assert!(!accept.is_finished());
         }
         accept.abort();
@@ -390,7 +405,7 @@ mod tests {
                 assert_eq!(list.len(), 1);
                 assert_eq!(list[0].peer, viewer.endpoint_id().to_string());
                 assert!(!accept.is_finished());
-                assert!(host.allowed_peer_ids.read().unwrap().is_empty());
+                assert_eq!(host.allowed_peer_count(), 0);
                 // Even while the peer is visible in the inbox, desktop admission remains closed.
                 let denied = viewer.connect(host.endpoint_addr()).await.unwrap();
                 timeout(Duration::from_secs(3), denied.closed())

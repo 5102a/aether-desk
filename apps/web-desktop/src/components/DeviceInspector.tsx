@@ -28,7 +28,9 @@ import {
   ShieldCheck,
   Sparkle,
 } from "@phosphor-icons/react";
-import { useHostPreview } from "../bridge/desktop-bridge";
+import { isTauriRuntime, useHostPreview } from "../bridge/desktop-bridge";
+
+import { requestPairing, usePairing, waiting } from "../bridge/pairing";
 
 interface DeviceInspectorProps {
   onOpenSafetyOrb: () => void;
@@ -75,6 +77,8 @@ export function DeviceInspector({
   const host =
     config.saved_hosts.find((h) => h.id === selectedHostId) ?? config.saved_hosts[0] ?? null;
 
+  const phase = usePairing((s) => (host ? s[host.id] : undefined));
+  const viewing = useAetherStore((s) => !!s.activeViewer);
   if (!host) {
     return (
       <aside className="border-ad-border bg-ad-chrome flex w-[252px] shrink-0 flex-col items-center justify-center border-l p-[14px]">
@@ -122,6 +126,22 @@ export function DeviceInspector({
           }
         />
       </div>
+
+      {isTauriRuntime() && !viewing && (meta.online || phase === "accepted") && (
+        <details className="text-ad-muted text-[12px]">
+          <summary className="cursor-pointer">设备 ID 与配对</summary>
+          <code className="tabular-telemetry my-[8px] block break-all select-text">{host.id}</code>
+          <p>旧配对缺少文件或终端权限时，请对方在本机确认更新。</p>
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={waiting(phase)}
+            onPress={() => void requestPairing(host.id)}
+          >
+            {waiting(phase) ? "等待对方确认" : "重新申请配对"}
+          </Button>
+        </details>
+      )}
 
       {/* 3-Tab Segmented Switcher — Official HeroUI v3 Tabs */}
       <Tabs

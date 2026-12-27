@@ -333,9 +333,9 @@ export function SettingsView({
                 <div className="flex items-center gap-[8px]">
                   <Broadcast size={17} weight="regular" className="text-ad-success" />
                   <div>
-                    <div className="text-ad-fg text-[14px] font-semibold">本机被控与设备授权</div>
+                    <div className="text-ad-fg text-[14px] font-semibold">本机被控与设备配对</div>
                     <div className="text-ad-muted text-[11.5px]">
-                      仅已授权的设备可以连接本机。反向连接需要对方单独授权。
+                      此处管理谁能连接本机。反向连接需要对方单独确认配对。
                     </div>
                   </div>
                 </div>
@@ -380,7 +380,7 @@ export function SettingsView({
                 <div>
                   <div className="text-[13px]">打开 AD 时启动被控服务</div>
                   <div className="text-ad-muted text-[11.5px]">
-                    下次打开应用后可接收申请，不自动授权新设备。
+                    下次打开应用后可接收申请，新设备仍需确认配对。
                   </div>
                 </div>
                 <Switch

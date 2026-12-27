@@ -27,21 +27,21 @@
     let inner = "";
     if (sheet === "whitelist") {
       inner = `
-        <div class="row-between"><span style="font-size:14px;font-weight:600">${ic("key", "sm")} 被控授权白名单（2 台）</span><button type="button" class="btn btn-sm ghost" data-action="close-mobile-sheet">${ic("x", "sm")}</button></div>
+        <div class="row-between"><span style="font-size:14px;font-weight:600">${ic("key", "sm")} 允许连接本机的设备（2 台）</span><button type="button" class="btn btn-sm ghost" data-action="close-mobile-sheet">${ic("x", "sm")}</button></div>
         <div class="muted-sub">仅以下已验证 Ed25519 公钥的设备可向本机发起远程连接</div>
         <div class="mob-set-group">
           <div class="mob-set-row">
             <span class="mob-set-icon">${ic("laptop", "sm")}</span>
-            <span class="mob-set-text"><span class="mob-set-title">Studio MacBook Pro M4</span><span class="mob-set-sub mono">aeth_9f2a…d391 · 允许远控+文件</span></span>
-            <span class="pill-xs success">已授权</span>
+            <span class="mob-set-text"><span class="mob-set-title">Studio MacBook Pro M4</span><span class="mob-set-sub mono">aeth_9f2a…d391 · 全部连接服务</span></span>
+            <span class="pill-xs success">已配对</span>
           </div>
           <div class="mob-set-row">
             <span class="mob-set-icon">${ic("desktop", "sm")}</span>
-            <span class="mob-set-text"><span class="mob-set-title">Lab-4090 Ubuntu Workstation</span><span class="mob-set-sub mono">aeth_3d81…e512 · 仅允许观察</span></span>
-            <span class="pill-xs accent">只读</span>
+            <span class="mob-set-text"><span class="mob-set-title">Lab-4090 Ubuntu Workstation</span><span class="mob-set-sub mono">aeth_3d81…e512 · 旧授权受限</span></span>
+            <span class="pill-xs accent">待更新</span>
           </div>
         </div>
-        <button type="button" class="btn btn-mobile-lg primary" style="width:100%" data-action="open-dialog" data-dialog="pair">${ic("plus", "md")}扫码新增授权设备</button>
+        <button type="button" class="btn btn-mobile-lg primary" style="width:100%" data-action="open-dialog" data-dialog="pair">${ic("plus", "md")}扫码核对设备</button>
       `;
     } else if (sheet === "more-tools") {
       inner = `

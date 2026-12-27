@@ -336,10 +336,10 @@ export default function MobileSettingsScreen() {
               </ListGroup.ItemPrefix>
               <ListGroup.ItemContent>
                 <ListGroup.ItemTitle className="text-ad-fg text-[13px] font-medium">
-                  授权白名单设备
+                  允许连接本机的设备
                 </ListGroup.ItemTitle>
                 <ListGroup.ItemDescription className="text-ad-muted text-[11px]">
-                  仅已授权公钥设备可直连本机
+                  核对设备 ID、确认或解除本机配对
                 </ListGroup.ItemDescription>
               </ListGroup.ItemContent>
               <ListGroup.ItemSuffix className="flex-row items-center gap-[6px]">

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aether_core::agent_hub::gateway::AgentHubGatewayHandle;
 use aether_core::agent_hub::AgentHubService;
 use aether_core::app_config::{now_unix_secs, short_id, DeskAppConfig};
-use aether_core::audit::{AssistCodeManager, AuditLogger};
+use aether_core::audit::AuditLogger;
 use aether_core::config::HostConfig;
 use aether_core::daemon_ipc::{
     acquire_single_instance, DaemonMode, DaemonRequest, DaemonResponse, DaemonStatusInfo,
@@ -384,14 +384,14 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     };
     // Standalone mode authorizes peers through the CLI `--allow-peer` allowlist; merge any
     // persisted per-peer permissions/expiry from `allowed_peers` so revocation/TTL still apply.
-    // A single `PeerAcl` lock keeps permissions, expiry and assist grants atomic.
+    // A single `PeerAcl` lock keeps permissions and legacy expiry atomic.
     let mut standalone_acl = PeerAcl::from_entries(&standalone_cfg.allowed_peers);
     for id in &host_cfg.transport.allowed_peer_ids {
         let key = id.trim();
         if key.is_empty() || standalone_acl.contains(key) {
             continue;
         }
-        standalone_acl.insert(key, PeerPermissions::default(), None);
+        standalone_acl.insert(key, PeerPermissions::paired(), None);
     }
     let standalone_acl = Arc::new(RwLock::new(standalone_acl));
     let desktop_sessions: Arc<DesktopSessionRegistry> = Arc::new(DesktopSessionRegistry::new());
@@ -420,13 +420,12 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
         let conn = tokio::select! {
             _ = authorization_tick.tick() => {
                 let snapshot = standalone_acl
-                    .read()
-                    .map(|guard| guard.clone())
+                    .write()
+                    .map(|mut guard| { guard.close_revoked_tunnels(now_unix_secs()); guard.clone() })
                     .unwrap_or_default();
                 if let Some(rev) = desktop_sessions.enforce_authorization(
                     &snapshot,
                     now_unix_secs(),
-                    None,
                     Some(&standalone_audit_logger),
                 ) {
                     warn!(
@@ -465,7 +464,6 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
         let authorized = match desktop_sessions.install_session_authorized(
             &standalone_acl,
             now_unix_secs(),
-            None,
             &peer_str,
             conn.clone(),
         ) {
@@ -573,7 +571,6 @@ struct DaemonRuntimeState {
     peer_acl: Arc<RwLock<PeerAcl>>,
     privacy: PrivacyCurtainController,
     audit_logger: AuditLogger,
-    assist_codes: AssistCodeManager,
     agent_hub: Arc<AgentHubService>,
     agent_gateway: tokio::sync::Mutex<Option<AgentHubGatewayHandle>>,
     logs: Mutex<Vec<String>>,
@@ -601,7 +598,7 @@ impl DaemonRuntimeState {
         self.allow_power
             .store(cfg.allow_power_control, Ordering::Relaxed);
         if let Ok(mut g) = self.peer_acl.write() {
-            *g = PeerAcl::from_entries(&cfg.allowed_peers);
+            g.replace_entries(&cfg.allowed_peers);
         }
         self.agent_hub.sync_app_config(cfg);
     }
@@ -680,7 +677,6 @@ impl DaemonRuntimeState {
         .with_audit_logger(self.audit_logger.clone())
         .with_allow_power_control(Arc::clone(&self.allow_power))
         .with_peer_acl(Arc::clone(&self.peer_acl))
-        .with_assist_codes(self.assist_codes.clone())
         .with_agent_hub(Arc::clone(&self.agent_hub));
         self.agent_hub.set_shared_endpoint(Some(endpoint.clone()));
         self.sync_agent_gateway(cfg.agent_hub.enabled).await;
@@ -698,13 +694,12 @@ impl DaemonRuntimeState {
                     _ = authorization_tick.tick() => {
                         let snapshot = state_bg
                             .peer_acl
-                            .read()
-                            .map(|guard| guard.clone())
+                            .write()
+                            .map(|mut guard| { guard.close_revoked_tunnels(now_unix_secs()); guard.clone() })
                             .unwrap_or_default();
                         if let Some(rev) = desktop_sessions_loop.enforce_authorization(
                             &snapshot,
                             now_unix_secs(),
-                            Some(&state_bg.assist_codes),
                             Some(&state_bg.audit_logger),
                         ) {
                             state_bg.push_log(format!(
@@ -731,11 +726,7 @@ impl DaemonRuntimeState {
                             .read()
                             .map(|guard| guard.clone())
                             .unwrap_or_default();
-                        snapshot.resolve_at(
-                            &peer_str,
-                            now_unix_secs(),
-                            Some(&state_bg.assist_codes),
-                        )
+                        snapshot.resolve(&peer_str, now_unix_secs())
                     };
                     if let Err(reason) = peer_perm {
                         let action = if reason.contains("expired") {
@@ -768,7 +759,6 @@ impl DaemonRuntimeState {
                 let authorized = match desktop_sessions_loop.install_session_authorized(
                     &state_bg.peer_acl,
                     now_unix_secs(),
-                    Some(&state_bg.assist_codes),
                     &peer_str,
                     conn.clone(),
                 ) {
@@ -921,6 +911,7 @@ async fn run_single_instance_daemon(
     let _keep_awake = aether_core::platform::linux::LinuxKeepAwakeGuard::acquire();
 
     let config_path = DeskAppConfig::config_file_path();
+    let _pairing_owner = DeskAppConfig::pairing_guard(&config_path)?;
     let key_path = DeskAppConfig::key_file_path();
     let cfg = DeskAppConfig::load_or_default(&config_path);
     let key = DeskAppConfig::load_or_create_device_key(&key_path)?;
@@ -945,7 +936,6 @@ async fn run_single_instance_daemon(
         peer_acl: Arc::new(RwLock::new(PeerAcl::from_entries(&cfg.allowed_peers))),
         privacy: PrivacyCurtainController::new(),
         audit_logger,
-        assist_codes: AssistCodeManager::default(),
         agent_hub,
         agent_gateway: tokio::sync::Mutex::new(None),
         logs: Mutex::new(Vec::new()),
@@ -996,7 +986,6 @@ fn disconnect_revoked_active_desktop(state: &DaemonRuntimeState, slot: Option<&D
     if let Some(rev) = slot.desktop_sessions.enforce_authorization(
         &snapshot,
         now_unix_secs(),
-        Some(&state.assist_codes),
         Some(&state.audit_logger),
     ) {
         state.privacy.disable();
@@ -1030,6 +1019,16 @@ async fn handle_daemon_ipc_request(
             Err(_) => DaemonResponse::Error("config lock poisoned".into()),
         },
         DaemonRequest::UpdateConfig(mut new_cfg) => {
+            // A stale autosave may remove peers but cannot create, widen or renew a grant.
+            let slot = state.host_slot.lock().await;
+            if !state.config.lock().is_ok_and(|cfg| {
+                new_cfg
+                    .allowed_peers
+                    .iter()
+                    .all(|p| cfg.allowed_peers.contains(p))
+            }) {
+                return DaemonResponse::Error("confirm pairing on the host instead".into());
+            }
             if new_cfg.relay_token.trim().is_empty()
                 && (!new_cfg.relay_url.trim().is_empty()
                     || new_cfg
@@ -1050,53 +1049,84 @@ async fn handle_daemon_ipc_request(
                 *g = (*new_cfg).clone();
             }
             state.sync_shared_policies(&new_cfg);
-            state.sync_agent_gateway(new_cfg.agent_hub.enabled).await;
-            let slot = state.host_slot.lock().await;
+
             if let Some(active) = slot.as_ref() {
                 active
                     .endpoint
                     .set_allowed_peer_ids(new_cfg.active_allowed_peer_ids());
             }
             disconnect_revoked_active_desktop(&state, slot.as_ref());
+            drop(slot);
+            state.sync_agent_gateway(new_cfg.agent_hub.enabled).await;
             DaemonResponse::Ok("Config updated".into())
         }
-        DaemonRequest::AddPeer { id, label } => {
-            let updated = {
-                let Ok(mut g) = state.config.lock() else {
-                    return DaemonResponse::Error("config lock poisoned".into());
-                };
-                if !g.add_allowed_peer(&id, &label) {
-                    return DaemonResponse::Error("invalid peer id".into());
-                }
-                if let Err(e) = g.save_to(&state.config_path) {
-                    return DaemonResponse::Error(format!("save config failed: {e}"));
-                }
-                g.clone()
-            };
-            state.sync_shared_policies(&updated);
+        DaemonRequest::AddPeer { .. } => DaemonResponse::Error(
+            "explicit local confirmation required; use peer add --confirm-pairing".into(),
+        ),
+        DaemonRequest::ConfirmPairing {
+            id,
+            label,
+            bound_nic_mac,
+        } => {
             let slot = state.host_slot.lock().await;
+            let Ok(mut config) = state.config.lock() else {
+                return DaemonResponse::Error("config lock poisoned".into());
+            };
+            let Ok(mut acl) = state.peer_acl.write() else {
+                return DaemonResponse::Error("peer lock poisoned".into());
+            };
+            if slot
+                .as_ref()
+                .is_some_and(|h| h.desktop_sessions.active_session_id().is_some())
+            {
+                return DaemonResponse::Error(
+                    "end the remote desktop session before pairing".into(),
+                );
+            }
+            let mut updated = config.clone();
+            let peer = match updated.confirm_pairing(&id, &label) {
+                Ok(peer) => peer.id.clone(),
+                Err(e) => return DaemonResponse::Error(e.into()),
+            };
+            if peer == state.endpoint_id {
+                return DaemonResponse::Error("cannot pair with self".into());
+            }
+            if let Some(mac) = bound_nic_mac {
+                let Ok(mac) = aether_core::app_config::normalize_nic_mac(&mac) else {
+                    return DaemonResponse::Error("invalid NIC".into());
+                };
+                updated.set_peer_bound_nic(&peer, Some(mac));
+            }
+            if let Err(e) = updated.save_settings_only(&state.config_path) {
+                return DaemonResponse::Error(format!("save config failed: {e}"));
+            }
+            acl.replace_entries(&updated.allowed_peers);
             if let Some(active) = slot.as_ref() {
                 active
                     .endpoint
                     .set_allowed_peer_ids(updated.active_allowed_peer_ids());
             }
-            DaemonResponse::Ok(format!("Peer added ({id})"))
+            state.agent_hub.sync_app_config(&updated);
+            *config = updated;
+            DaemonResponse::Ok("Paired".into())
         }
         DaemonRequest::RemovePeer { id_or_label } => {
+            let slot = state.host_slot.lock().await;
             let updated = {
                 let Ok(mut g) = state.config.lock() else {
                     return DaemonResponse::Error("config lock poisoned".into());
                 };
-                if !g.remove_allowed_peer(&id_or_label) {
-                    return DaemonResponse::Error(format!("peer not found: {id_or_label}"));
+                let mut updated = g.clone();
+                if !updated.remove_allowed_peer(&id_or_label) {
+                    return DaemonResponse::Error("peer missing or ambiguous".into());
                 }
-                if let Err(e) = g.save_to(&state.config_path) {
+                if let Err(e) = updated.save_settings_only(&state.config_path) {
                     return DaemonResponse::Error(format!("save config failed: {e}"));
                 }
-                g.clone()
+                *g = updated.clone();
+                updated
             };
             state.sync_shared_policies(&updated);
-            let slot = state.host_slot.lock().await;
             if let Some(active) = slot.as_ref() {
                 active
                     .endpoint
@@ -1321,7 +1351,6 @@ where
                 if let Some(rev) = desktop_sessions.enforce_authorization(
                     &snapshot,
                     now_unix(),
-                    None,
                     Some(audit_logger),
                 ) {
                     return Some(rev);
@@ -1383,7 +1412,7 @@ mod tests {
         let desktop_sessions = DesktopSessionRegistry::new();
         let audit_logger = AuditLogger::new(audit_path.clone());
         let authorized = desktop_sessions
-            .install_session_authorized(&acl, 999, None, &client_id, host_conn)
+            .install_session_authorized(&acl, 999, &client_id, host_conn)
             .expect("valid peer installs for --once test");
         let mut stop_rx = authorized.stop_rx;
         let mut ticker = tokio::time::interval(Duration::from_millis(5));
@@ -1478,7 +1507,6 @@ mod tests {
             peer_acl: Arc::clone(&peer_acl),
             privacy: PrivacyCurtainController::new(),
             audit_logger,
-            assist_codes: AssistCodeManager::default(),
             agent_hub: hub,
             agent_gateway: tokio::sync::Mutex::new(None),
             logs: Mutex::new(Vec::new()),
@@ -1501,13 +1529,7 @@ mod tests {
         let host_conn = host_res.unwrap();
         let client_conn = client_res.unwrap();
         let authorized = desktop_sessions
-            .install_session_authorized(
-                &peer_acl,
-                now_unix_secs(),
-                Some(&state.assist_codes),
-                &client_id,
-                host_conn,
-            )
+            .install_session_authorized(&peer_acl, now_unix_secs(), &client_id, host_conn)
             .expect("fixture peer authorized");
         let host_ep_slot = host_ep.clone();
         *state.host_slot.lock().await = Some(DaemonHostSlot {
@@ -1530,6 +1552,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn daemon_remove_peer_disconnects_active_desktop_session() {
         let mut fixture = daemon_test_fixture("remove-peer").await;
+        let other = SecretKey::generate().public().to_string();
+        let request = DaemonRequest::ConfirmPairing {
+            id: other.clone(),
+            label: "test".into(),
+            bound_nic_mac: None,
+        };
+        let result = handle_daemon_ipc_request(fixture.state.clone(), request.clone()).await;
+        assert!(matches!(result, DaemonResponse::Error(_)));
+        assert!(!fixture.state.peer_acl.read().unwrap().contains(&other));
         let response = handle_daemon_ipc_request(
             Arc::clone(&fixture.state),
             DaemonRequest::RemovePeer {
@@ -1557,6 +1588,12 @@ mod tests {
             .read_recent(20)
             .iter()
             .any(|e| e.action == "desktop_access_revoked" && !e.allowed));
+        let result = handle_daemon_ipc_request(fixture.state.clone(), request).await;
+        assert!(matches!(result, DaemonResponse::Ok(_)));
+        assert_eq!(
+            fixture.state.peer_acl.read().unwrap().get(&other),
+            Some((PeerPermissions::paired(), None))
+        );
         fixture.client_ep.close().await;
         fixture.host_ep.close().await;
         fixture.state.stop_host().await;

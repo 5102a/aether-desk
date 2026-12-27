@@ -1,3 +1,4 @@
+import { PeerEntrySchema, pairingState } from "@aetherdesk/contracts";
 import { useAetherStore } from "@aetherdesk/core";
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, expect, it, vi } from "vitest";
@@ -84,4 +85,28 @@ it("cancels a pending application without granting anything and permits retry", 
   vi.mocked(invoke).mockResolvedValueOnce("declined");
   await requestPairing(id);
   expect(usePairing.getState()[id]).toBe("declined");
+});
+
+it("keeps legacy limits, expiry and management rights distinct from connection pairing", () => {
+  const peer = PeerEntrySchema.parse({ id: "a".repeat(64), label: "test" });
+  expect(pairingState(peer)).toBe("paired");
+  expect(peer.permissions.power_control).toBe(false);
+  expect(peer.permissions.audit_read).toBe(false);
+  for (const key of [
+    "desktop_view",
+    "input_control",
+    "clipboard",
+    "audio",
+    "file_transfer",
+    "port_forward",
+    "remote_terminal",
+    "privacy_screen",
+    "agent_hub",
+  ]) {
+    expect(pairingState({ ...peer, permissions: { ...peer.permissions, [key]: false } })).toBe(
+      "restricted",
+    );
+  }
+  expect(pairingState({ ...peer, expires_at_unix: 100 }, 99)).toBe("restricted");
+  expect(pairingState({ ...peer, expires_at_unix: 100 }, 100)).toBe("expired");
 });

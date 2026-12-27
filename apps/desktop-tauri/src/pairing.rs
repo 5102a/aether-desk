@@ -2,7 +2,6 @@
 use super::{AppConfig, DesktopBridgeState, HostHandle, State};
 use aether_core::{
     app_config::PeerEntry,
-    protocol::tunnel::PeerPermissions,
     transport::{
         identity::parse_endpoint_id,
         iroh_backend::{
@@ -151,79 +150,82 @@ pub(super) fn pairing_requests(
         .unwrap_or_default())
 }
 
-fn grant(cfg: &mut AppConfig, peer: &str, view_only: bool) -> Result<PeerEntry, String> {
-    if cfg.disable_os_input && !view_only {
-        return Err("本机已禁用远程键鼠，请选择仅查看".into());
-    }
-    if cfg
-        .allowed_peers
-        .iter()
-        .any(|p| p.id.eq_ignore_ascii_case(peer))
-    {
-        return Err("该设备已有授权记录，请先核对原有权限".into());
-    }
-    if !cfg.add_allowed_peer(peer, "") {
-        return Err("设备身份无效".into());
-    }
-    let entry = cfg.allowed_peers.last_mut().ok_or("未能添加授权")?;
-    entry.permissions = PeerPermissions {
-        input_control: !view_only,
-        audio: false,
-        ..PeerPermissions::view_only()
-    };
-    Ok(entry.clone())
-}
-
-fn persist(
+fn confirm(
     state: &DesktopBridgeState,
     handle: Option<&HostHandle>,
-    cfg: &AppConfig,
-) -> Result<(), String> {
-    cfg.save_settings_only(&state.config_path)
-        .map_err(|_| "授权变更未保存")?;
-    if let Some(handle) = handle {
-        handle.set_peer_permissions(&cfg.allowed_peers);
-        handle.set_allowed_peer_ids(cfg.active_allowed_peer_ids());
+    peer: &str,
+    upgrade: bool,
+) -> Result<PeerEntry, String> {
+    let status = state.host_status.lock().map_err(|_| "被控状态不可用")?;
+    if !matches!(*status, super::HostStatus::Listening { .. })
+        && !(upgrade && handle.is_none() && matches!(*status, super::HostStatus::Stopped))
+    {
+        return Err("请先结束远控，再在本机确认配对".into());
     }
-    state.agent_hub.sync_app_config(cfg);
-    Ok(())
+    let id = parse_endpoint_id(peer).map_err(|_| "设备身份无效")?;
+    if id == state.secret_key.public() {
+        return Err("无法与本机配对".into());
+    }
+    let _offline = handle
+        .is_none()
+        .then(|| AppConfig::pairing_guard(&state.config_path))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let mut cfg = AppConfig::load_or_default(&state.config_path);
+    let entry = grant(&mut cfg, peer, upgrade)?;
+    if let Some(handle) = handle {
+        handle.save_local_pairing(&cfg, &state.config_path)?;
+    } else {
+        cfg.save_settings_only(&state.config_path)
+            .map_err(|_| "配对未保存")?;
+    }
+    state.agent_hub.sync_app_config(&cfg);
+    Ok(entry)
+}
+
+fn grant(cfg: &mut AppConfig, peer: &str, upgrade: bool) -> Result<PeerEntry, String> {
+    let existing = cfg.allowed_peers.iter().find(|p| p.id == peer);
+    if upgrade {
+        if !existing.is_some_and(|p| p.is_active_at(aether_core::app_config::now_unix_secs())) {
+            return Err("原配对已过期或解除，请对方重新申请".into());
+        }
+    } else if existing
+        .is_some_and(|p| p.expires_at_unix.is_none() && p.permissions.has_all_connections())
+    {
+        return Err("该设备已配对，请在本机设置中管理".into());
+    }
+    cfg.confirm_pairing(peer, "").cloned().map_err(String::from)
 }
 
 #[tauri::command]
 pub(super) fn decide_pairing(
     ticket: u64,
+    peer: String,
     allow: bool,
-    view_only: Option<bool>,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<Option<PeerEntry>, String> {
     let guard = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
     let handle = guard.as_ref().ok_or("被控服务已停止")?;
     let endpoint = handle.shared_endpoint().ok_or("被控服务已停止")?;
-    if allow
-        && !matches!(
-            *state.host_status.lock().map_err(|_| "被控状态不可用")?,
-            super::HostStatus::Listening { .. }
-        )
-    {
-        return Err("请先结束现有远控会话，再授权新设备".into());
-    }
-    // Check before consuming the ticket so the local user can confirm
-    // Accessibility and try again, or choose view-only in the same dialog.
-    #[cfg(target_os = "macos")]
-    if allow
-        && view_only == Some(false)
-        && !aether_core::platform::macos::preflight_permissions().accessibility_granted
-    {
-        return Err("请先在本机允许辅助功能，或选择仅查看".into());
-    }
     let inbox = endpoint.pairing_inbox().ok_or("配对未启用")?;
     let mut result = None;
-    inbox.decide(ticket, allow, |peer| {
-        let mut cfg = AppConfig::load_or_default(&state.config_path);
-        result = Some(grant(&mut cfg, peer, view_only.unwrap_or(true))?);
-        persist(&state, Some(handle), &cfg)
+    inbox.decide(ticket, allow, |authenticated| {
+        if authenticated != peer {
+            return Err("申请设备已变更，请重新核对".into());
+        }
+        result = Some(confirm(&state, Some(handle), authenticated, false)?);
+        Ok(())
     })?;
     Ok(result)
+}
+
+#[tauri::command]
+pub(super) fn upgrade_pairing(
+    peer: String,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<PeerEntry, String> {
+    let guard = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
+    confirm(&state, guard.as_ref(), &peer, true)
 }
 
 #[tauri::command]
@@ -232,14 +234,26 @@ pub(super) fn revoke_pairing(
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
     let guard = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
+    let _offline = guard
+        .is_none()
+        .then(|| AppConfig::pairing_guard(&state.config_path))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut cfg = AppConfig::load_or_default(&state.config_path);
-    let i = cfg
-        .allowed_peers
-        .iter()
-        .position(|p| p.id == peer)
-        .ok_or("未找到该授权")?;
-    cfg.allowed_peers.remove(i);
-    persist(&state, guard.as_ref(), &cfg)
+    let before = cfg.allowed_peers.len();
+    cfg.allowed_peers
+        .retain(|p| !p.id.trim().eq_ignore_ascii_case(peer.trim()));
+    if cfg.allowed_peers.len() == before {
+        return Err("未找到该配对".into());
+    }
+    cfg.save_settings_only(&state.config_path)
+        .map_err(|_| "解除配对未保存")?;
+    if let Some(handle) = guard.as_ref() {
+        handle.set_allowed_peer_ids(cfg.active_allowed_peer_ids());
+        handle.set_peer_permissions(&cfg.allowed_peers);
+    }
+    state.agent_hub.sync_app_config(&cfg);
+    Ok(())
 }
 
 // The receiver lives exactly as long as the command. Cancelling a request
@@ -378,72 +392,62 @@ mod tests {
     }
 
     #[test]
-    fn disabled_input_cannot_be_overridden_by_a_grant_or_stale_autosave() {
+    fn legacy_upgrade_is_explicit_and_does_not_reenable_host_input() {
+        use aether_core::protocol::tunnel::PeerPermissions;
+        let id = aether_core::transport::SecretKey::generate()
+            .public()
+            .to_string();
         let mut cfg = AppConfig {
             disable_os_input: true,
-            ..AppConfig::default()
+            ..Default::default()
         };
-        assert!(grant(&mut cfg, "test-viewer", false).is_err());
-        assert!(cfg.allowed_peers.is_empty());
-        assert!(
-            !grant(&mut cfg, "test-viewer", true)
-                .unwrap()
-                .permissions
-                .input_control
-        );
+        assert!(grant(&mut cfg, &id, true).is_err());
+        assert!(cfg.add_allowed_peer(&id, "Old name"));
+        cfg.allowed_peers[0].permissions = PeerPermissions::view_only();
+        cfg.allowed_peers[0].expires_at_unix = Some(1);
+        assert!(grant(&mut cfg, &id, true).is_err());
+        assert!(!cfg.allowed_peers[0].permissions.remote_terminal);
+        cfg.allowed_peers[0].expires_at_unix = Some(u64::MAX);
+        assert!(grant(&mut cfg.clone(), &id, false).is_ok());
+        let peer = grant(&mut cfg, &id, true).unwrap();
+        assert_eq!(peer.label, "Old name");
+        assert_eq!(peer.expires_at_unix, None);
+        assert_eq!(peer.permissions, PeerPermissions::paired());
         let mut stale = AppConfig::default();
         preserve_native_settings(&mut stale, cfg).unwrap();
         assert!(stale.disable_os_input);
-    }
-
-    #[test]
-    fn view_only_consent_grants_only_the_desktop_stream() {
-        let mut cfg = AppConfig::default();
-        let peer = grant(&mut cfg, "test-viewer", true).unwrap();
-        assert_eq!(
-            peer.permissions,
-            PeerPermissions {
-                desktop_view: true,
-                input_control: false,
-                clipboard: false,
-                audio: false,
-                file_transfer: false,
-                port_forward: false,
-                remote_terminal: false,
-                privacy_screen: false,
-                power_control: false,
-                agent_hub: false,
-                audit_read: false,
-            }
-        );
-        assert!(grant(&mut cfg, "test-viewer", false).is_err());
+        assert_eq!(stale.allowed_peers, vec![peer]);
     }
 
     #[test]
     fn stale_save_cannot_grant_restore_or_erase_consent() {
         let mut cfg = AppConfig::default();
         let mut stale = cfg.clone();
-        let entry = grant(&mut cfg, "test-device", false).unwrap();
+        use aether_core::protocol::tunnel::PeerPermissions;
+        let id = aether_core::transport::SecretKey::generate()
+            .public()
+            .to_string();
+        let entry = grant(&mut cfg, &id, false).unwrap();
         assert_eq!(
             entry.permissions,
             PeerPermissions {
                 desktop_view: true,
                 input_control: true,
-                clipboard: false,
-                audio: false,
-                file_transfer: false,
-                port_forward: false,
-                remote_terminal: false,
-                privacy_screen: false,
+                clipboard: true,
+                audio: true,
+                file_transfer: true,
+                port_forward: true,
+                remote_terminal: true,
+                privacy_screen: true,
                 power_control: false,
-                agent_hub: false,
+                agent_hub: true,
                 audit_read: false
             }
         );
         let roundtrip: AppConfig =
             serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert_eq!(roundtrip.allowed_peers[0].permissions, entry.permissions);
-        assert!(grant(&mut cfg, "test-device", false).is_err());
+        assert!(grant(&mut cfg, &id, false).is_err());
         preserve_native_settings(&mut stale, cfg.clone()).unwrap();
         assert_eq!(stale.allowed_peers, vec![entry]);
         cfg.allowed_peers.clear();

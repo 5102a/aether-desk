@@ -26,7 +26,7 @@ use aether_core::agent_hub::a2a::{build_message_rpc_request, TaskState};
 use aether_core::agent_hub::gateway::AgentHubGatewayHandle;
 use aether_core::agent_hub::{AgentHubService, AgentHubSnapshot};
 use aether_core::app_config::{now_unix_secs, LocalAgentConfig, PerHostViewerOverrides};
-use aether_core::audit::{AssistCodeManager, AuditLogger};
+use aether_core::audit::AuditLogger;
 use aether_core::platform::privacy::PrivacyCurtainController;
 use aether_core::protocol::agent::AgentStreamFrame;
 use aether_core::protocol::control::{
@@ -115,7 +115,6 @@ struct DesktopBridgeState {
     secret_key: SecretKey,
     endpoint_id: String,
     privacy: PrivacyCurtainController,
-    assist_codes: AssistCodeManager,
     agent_hub: Arc<AgentHubService>,
     agent_gateway: Mutex<Option<AgentHubGatewayHandle>>,
     host_handle: Mutex<Option<HostHandle>>,
@@ -583,6 +582,11 @@ fn save_app_config(
     // Webview snapshots can predate a local pairing decision. Only the native
     // decision commands may mutate the allowlist, never a pending UI autosave.
     let guard = state.host_handle.lock().map_err(|_| "被控服务状态不可用")?;
+    let _offline = guard
+        .is_none()
+        .then(|| AppConfig::pairing_guard(&state.config_path))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let current = AppConfig::load_or_default(&state.config_path);
     pairing::preserve_native_settings(&mut config, current)?;
     config
@@ -643,6 +647,7 @@ async fn start_host_command(
             .unwrap_or(UiHostStatus::Starting);
         return Ok(current);
     }
+    let pairing_guard = AppConfig::pairing_guard(&state.config_path).map_err(|e| e.to_string())?;
     let cfg = AppConfig::load_or_default(&state.config_path);
     let rt = tokio::runtime::Handle::current();
     let generation = state
@@ -652,15 +657,18 @@ async fn start_host_command(
     if let Ok(mut viewer) = state.viewer.lock() {
         viewer.probe = None;
     }
+    let events = tauri_event_sender(app, Some(generation));
     let handle = start_host_service(
         &rt,
         state.secret_key.clone(),
         None,
         cfg,
         state.privacy.clone(),
-        state.assist_codes.clone(),
         Arc::clone(&state.agent_hub),
-        tauri_event_sender(app, Some(generation)),
+        RuntimeEventSender::from_fn(move |event| {
+            let _keep_until_host_stops = &pairing_guard;
+            events.send_event(event)
+        }),
     );
     *guard = Some(handle);
     if let Ok(mut st) = state.host_status.lock() {
@@ -1481,7 +1489,6 @@ fn main() {
         secret_key,
         endpoint_id,
         privacy: PrivacyCurtainController::new(),
-        assist_codes: AssistCodeManager::default(),
         agent_hub,
         agent_gateway: Mutex::new(None),
         host_handle: Mutex::new(None),
@@ -1542,6 +1549,7 @@ fn main() {
             pairing::request_mac_access,
             pairing::pairing_requests,
             pairing::decide_pairing,
+            pairing::upgrade_pairing,
             pairing::request_pairing,
             pairing::cancel_pairing,
             pairing::revoke_pairing,
