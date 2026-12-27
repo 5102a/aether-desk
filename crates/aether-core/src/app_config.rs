@@ -249,46 +249,6 @@ pub fn normalize_nic_mac(raw: &str) -> Result<String, CoreError> {
     ))
 }
 
-/// Parse a peer authorization TTL string into optional duration seconds.
-///
-/// Accepts `"permanent"`, `"forever"`, `"infinite"`, `"unlimited"`, `"none"`, or `"0"` for
-/// unlimited authorization (`Ok(None)`), or duration values like `"30m"`, `"1h"`, `"24h"`,
-/// `"7d"`, `"30d"`, `"3600s"`, or raw positive seconds (`Ok(Some(secs))`).
-pub fn parse_grant_ttl(raw: &str) -> Result<Option<u64>, CoreError> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty()
-        || matches!(
-            trimmed.as_str(),
-            "permanent" | "forever" | "infinite" | "unlimited" | "none" | "0"
-        )
-    {
-        return Ok(None);
-    }
-    let (num_part, mult) = if let Some(v) = trimmed.strip_suffix('d') {
-        (v, 86_400u64)
-    } else if let Some(v) = trimmed.strip_suffix('h') {
-        (v, 3_600u64)
-    } else if let Some(v) = trimmed.strip_suffix('m') {
-        (v, 60u64)
-    } else if let Some(v) = trimmed.strip_suffix('s') {
-        (v, 1u64)
-    } else {
-        (trimmed.as_str(), 1u64)
-    };
-    let count: u64 = num_part.trim().parse().map_err(|_| {
-        CoreError::Tunnel(format!(
-            "invalid grant TTL '{raw}' (expected permanent, 30m, 1h, 24h, 7d, 30d, or seconds)"
-        ))
-    })?;
-    if count == 0 {
-        return Ok(None);
-    }
-    let secs = count
-        .checked_mul(mult)
-        .ok_or_else(|| CoreError::Tunnel(format!("grant TTL '{raw}' overflows u64")))?;
-    Ok(Some(secs))
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerEntry {
     pub id: String,
@@ -1107,6 +1067,27 @@ impl DeskAppConfig {
         PathBuf::from("aether-desk-data")
     }
 
+    /// Serialize local peer edits with the active desktop listener. CLI changes
+    /// must not bypass its local consent guard or miss its live revocation path.
+    pub fn pairing_guard(path: &Path) -> Result<std::fs::File, CoreError> {
+        Self::edit_guard(path, "pairing.lock")
+    }
+
+    fn edit_guard(path: &Path, extension: &str) -> Result<std::fs::File, CoreError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension(extension))?;
+        file.try_lock()
+            .map_err(|_| CoreError::Tunnel("请在正在运行的被控端管理配对，或稍后重试".into()))?;
+        Ok(file)
+    }
+
     pub fn config_file_path() -> PathBuf {
         Self::config_dir().join("app-config.json")
     }
@@ -1168,17 +1149,34 @@ impl DeskAppConfig {
 
     /// Persist application state without rewriting the device-bound relay vault.
     pub fn save_settings_only(&self, path: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let _writer = Self::edit_guard(path, "write.lock")?;
+        self.write_settings(path)
+    }
+
+    fn write_settings(&self, path: &Path) -> Result<(), CoreError> {
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| CoreError::Tunnel(format!("serialize config failed: {e}")))?;
-        atomic_write_config_with_backup(path, body.as_bytes())
+        atomic_write_config_with_backup(path, body.as_bytes(), &self.allowed_peers)
+    }
+
+    /// CLI address book, Agent and preference edits may outlive a pairing
+    /// decision in another process. Never publish their stale inbound ACL.
+    pub fn save_without_pairing_changes(&self, path: &Path) -> Result<(), CoreError> {
+        let _writer = Self::edit_guard(path, "write.lock")?;
+        let current = read_config_with_backup(path).unwrap_or_default();
+        if current.allowed_peers != self.allowed_peers {
+            return Err(CoreError::Tunnel("配对已变更，请重新执行设置操作".into()));
+        }
+        self.write_settings(path)?;
+        self.save_relay_credentials(path)
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), CoreError> {
         self.save_settings_only(path)?;
+        self.save_relay_credentials(path)
+    }
 
+    fn save_relay_credentials(&self, path: &Path) -> Result<(), CoreError> {
         // Persist relay credentials ONLY in the separate hardware/device-key-bound sealed vault
         // when this installation already has a `device.key`. `app-config.json` never contains
         // plaintext `relay_token`.
@@ -1325,70 +1323,67 @@ impl DeskAppConfig {
             .is_some_and(|p| p.is_active_at(now_unix))
     }
 
+    /// Insert only. Replaying a legacy AddPeer must never renew or widen a grant.
     pub fn add_allowed_peer(&mut self, id: &str, label: &str) -> bool {
-        self.add_allowed_peer_with_grant(id, label, None, None)
-    }
-
-    pub fn add_allowed_peer_with_grant(
-        &mut self,
-        id: &str,
-        label: &str,
-        expires_at_unix: Option<u64>,
-        bound_nic_mac: Option<String>,
-    ) -> bool {
-        let clean_id = id.trim();
-        if clean_id.is_empty() {
+        let id = id.trim();
+        if id.is_empty()
+            || self
+                .allowed_peers
+                .iter()
+                .any(|p| p.id.trim().eq_ignore_ascii_case(id))
+        {
             return false;
         }
-        let clean_label = if label.trim().is_empty() {
-            short_id(clean_id)
-        } else {
-            label.trim().to_string()
-        };
-        let normalized_nic = bound_nic_mac
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| normalize_nic_mac(s).ok());
-        let now = now_unix_secs();
-        if let Some(existing) = self
-            .allowed_peers
-            .iter_mut()
-            .find(|p| p.id.eq_ignore_ascii_case(clean_id))
-        {
-            existing.label = clean_label;
-            existing.expires_at_unix = expires_at_unix;
-            if normalized_nic.is_some() {
-                existing.bound_nic_mac = normalized_nic;
-            }
-            existing.granted_at_unix = Some(now);
-            return true;
-        }
         self.allowed_peers.push(PeerEntry {
-            id: clean_id.to_string(),
-            label: clean_label,
-            permissions: PeerPermissions::default(),
-            expires_at_unix,
-            bound_nic_mac: normalized_nic,
-            granted_at_unix: Some(now),
+            id: id.to_string(),
+            label: if label.trim().is_empty() {
+                short_id(id)
+            } else {
+                label.trim().into()
+            },
+            permissions: PeerPermissions::paired(),
+            expires_at_unix: None,
+            bound_nic_mac: None,
+            granted_at_unix: Some(now_unix_secs()),
             extra_fields: ExtraConfigFields::new(),
             permissions_extra_fields: ExtraConfigFields::new(),
         });
         true
     }
 
-    pub fn set_peer_grant_expiry(&mut self, id: &str, expires_at_unix: Option<u64>) -> bool {
-        let needle = id.trim();
-        let Some(existing) = self
+    /// Only call after explicit local consent for this exact authenticated identity.
+    pub fn confirm_pairing(&mut self, id: &str, label: &str) -> Result<&PeerEntry, &'static str> {
+        let id = aether_transport::identity::parse_endpoint_id(id.trim())
+            .map_err(|_| "设备身份无效")?
+            .to_string();
+        let mut matches = self
             .allowed_peers
             .iter_mut()
-            .find(|p| p.id.eq_ignore_ascii_case(needle))
-        else {
-            return false;
-        };
-        existing.expires_at_unix = expires_at_unix;
-        existing.granted_at_unix = Some(now_unix_secs());
-        true
+            .filter(|p| p.id.trim().eq_ignore_ascii_case(&id));
+        if let Some(peer) = matches.next() {
+            if matches.next().is_some() {
+                return Err("设备记录重复，请先解除配对");
+            }
+            let mut permissions = PeerPermissions::paired();
+            // Never extend time-limited administrative rights beyond the legacy expiry.
+            if peer.expires_at_unix.is_none() {
+                permissions.power_control = peer.permissions.power_control;
+                permissions.audit_read = peer.permissions.audit_read;
+            }
+            peer.permissions = permissions;
+            peer.id = id.clone();
+            peer.expires_at_unix = None;
+            peer.granted_at_unix = Some(now_unix_secs());
+            if !label.trim().is_empty() {
+                peer.label = label.trim().into();
+            }
+        } else if !self.add_allowed_peer(&id, label) {
+            return Err("无法添加设备");
+        }
+        self.allowed_peers
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or("无法保存配对")
     }
 
     pub fn set_peer_bound_nic(&mut self, id: &str, bound_nic_mac: Option<String>) -> bool {
@@ -1418,11 +1413,32 @@ impl DeskAppConfig {
 
     pub fn remove_allowed_peer(&mut self, id_or_label: &str) -> bool {
         let needle = id_or_label.trim();
-        let before = self.allowed_peers.len();
-        self.allowed_peers.retain(|p| {
-            !p.id.eq_ignore_ascii_case(needle) && !p.label.eq_ignore_ascii_case(needle)
-        });
-        self.allowed_peers.len() != before
+        if needle.is_empty() {
+            return false;
+        }
+        // A label can duplicate another label or even another device ID.
+        let id = if self
+            .allowed_peers
+            .iter()
+            .any(|p| p.id.trim().eq_ignore_ascii_case(needle))
+        {
+            needle.to_owned()
+        } else {
+            let mut matches = self
+                .allowed_peers
+                .iter()
+                .filter(|p| p.label.eq_ignore_ascii_case(needle));
+            let Some(peer) = matches.next() else {
+                return false;
+            };
+            if matches.next().is_some() {
+                return false;
+            }
+            peer.id.trim().to_owned()
+        };
+        self.allowed_peers
+            .retain(|p| !p.id.trim().eq_ignore_ascii_case(&id));
+        true
     }
 
     pub fn upsert_saved_host(&mut self, id: &str, label: &str, direct_addr: &str) {
@@ -1704,11 +1720,22 @@ fn atomic_write_bytes(
     Ok(())
 }
 
-fn atomic_write_config_with_backup(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    if let Ok(prev) = std::fs::read_to_string(path) {
-        if serde_json::from_str::<DeskAppConfig>(&prev).is_ok() {
-            let bak = backup_config_path_for(path);
-            let _ = atomic_write_bytes(&bak, prev.as_bytes(), false);
+fn atomic_write_config_with_backup(
+    path: &Path,
+    bytes: &[u8],
+    peers: &[PeerEntry],
+) -> Result<(), CoreError> {
+    // A recovery copy must never resurrect a removed or more privileged peer.
+    // Write this before publishing the new primary, including when recovering
+    // from a truncated primary. Never add a grant to the backup on a failed save.
+    if let Some(mut previous) = read_config_with_backup(path) {
+        let before = previous.allowed_peers.len();
+        previous.allowed_peers.retain(|p| peers.contains(p));
+        let backup = serde_json::to_vec_pretty(&previous)
+            .map_err(|e| CoreError::Tunnel(format!("serialize backup: {e}")))?;
+        let result = atomic_write_bytes(&backup_config_path_for(path), &backup, false);
+        if previous.allowed_peers.len() != before {
+            result?;
         }
     }
     atomic_write_bytes(path, bytes, false)
@@ -2233,26 +2260,46 @@ mod tests {
     }
 
     #[test]
-    fn peer_grant_ttl_permanent_expiry_and_nic_binding() {
-        assert_eq!(parse_grant_ttl("permanent").unwrap(), None);
-        assert_eq!(parse_grant_ttl("0").unwrap(), None);
-        assert_eq!(parse_grant_ttl("30m").unwrap(), Some(1_800));
-        assert_eq!(parse_grant_ttl("24h").unwrap(), Some(86_400));
-        assert_eq!(parse_grant_ttl("7d").unwrap(), Some(604_800));
-        assert!(parse_grant_ttl("not-a-ttl").is_err());
+    fn stale_address_book_write_cannot_restore_a_revoked_peer() {
+        let dir = unique_temp_dir("stale-address-book");
+        let path = dir.join("app-config.json");
+        let mut cfg = DeskAppConfig::default();
+        cfg.add_allowed_peer("old", "old");
+        cfg.save_settings_only(&path).unwrap();
+        let mut stale = cfg.clone();
+        stale.upsert_saved_host("other", "other", "");
+        cfg.remove_allowed_peer("old");
+        cfg.save_settings_only(&path).unwrap();
+        assert!(stale.save_without_pairing_changes(&path).is_err());
+        assert!(DeskAppConfig::load_or_default(&path)
+            .allowed_peers
+            .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unpair_by_id_wins_over_another_devices_label() {
+        let mut cfg = DeskAppConfig::default();
+        cfg.add_allowed_peer("one", "duplicate");
+        cfg.add_allowed_peer("two", "duplicate");
+        cfg.add_allowed_peer("three", "one");
+        assert!(!cfg.remove_allowed_peer("duplicate"));
+        assert!(cfg.remove_allowed_peer("one"));
+        assert_eq!(cfg.active_allowed_peer_ids(), vec!["two", "three"]);
+    }
+
+    #[test]
+    fn legacy_expiry_and_nic_binding() {
         assert_eq!(
             normalize_nic_mac("aa-bb-cc-dd-ee-ff").unwrap(),
             "AA:BB:CC:DD:EE:FF"
         );
 
         let mut cfg = DeskAppConfig::default();
-        assert!(cfg.add_allowed_peer_with_grant(
-            "peer-perm",
-            "Perm",
-            None,
-            Some("aa:bb:cc:dd:ee:01".into())
-        ));
-        assert!(cfg.add_allowed_peer_with_grant("peer-temp", "Temp", Some(2_000), None));
+        assert!(cfg.add_allowed_peer("peer-perm", "Perm"));
+        assert!(cfg.set_peer_bound_nic("peer-perm", Some("aa:bb:cc:dd:ee:01".into())));
+        assert!(cfg.add_allowed_peer("peer-temp", "Temp"));
+        cfg.allowed_peers[1].expires_at_unix = Some(2_000);
         assert_eq!(
             cfg.allowed_peers[0].bound_nic_mac.as_deref(),
             Some("AA:BB:CC:DD:EE:01")

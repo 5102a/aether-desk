@@ -1,19 +1,21 @@
 //! Atomic per-peer authorization snapshot shared by tunnel dispatch, accept loops, and desktop
-//! session expiry ticks. Keeping permissions, expiry timestamps, and assist-code grant markers in
+//! session expiry ticks. Keeping permissions and legacy expiry timestamps in
 //! one lock prevents torn reads (for example reading new permissions with stale expiries).
 
-use std::collections::{HashMap, HashSet};
+use aether_transport::iroh_backend::AetherConnection;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use aether_protocol::tunnel::PeerPermissions;
 
 use crate::app_config::PeerEntry;
-use crate::audit::AssistCodeManager;
 
 #[derive(Debug, Clone, Default)]
 pub struct PeerAcl {
     permissions: HashMap<String, PeerPermissions>,
     expiries: HashMap<String, Option<u64>>,
-    assist_grants: HashSet<String>,
+    // Weak references do not prolong a tunnel's lifetime.
+    tunnels: Vec<Weak<AetherConnection>>,
 }
 
 impl PeerAcl {
@@ -23,12 +25,9 @@ impl PeerAcl {
         acl
     }
 
-    /// Replace the complete ACL from configuration entries. Assist-code grant markers are cleared
-    /// because configuration entries are explicit grants.
     pub fn replace_entries(&mut self, entries: &[PeerEntry]) {
         self.permissions.clear();
         self.expiries.clear();
-        self.assist_grants.clear();
         for entry in entries {
             let key = entry.id.trim().to_ascii_lowercase();
             if key.is_empty() {
@@ -37,9 +36,38 @@ impl PeerAcl {
             self.permissions.insert(key.clone(), entry.permissions);
             self.expiries.insert(key, entry.expires_at_unix);
         }
+        self.close_revoked_tunnels(crate::app_config::now_unix_secs());
     }
 
-    /// Insert or update an explicit (non-assist) peer grant.
+    pub(crate) fn register_tunnel(
+        &mut self,
+        conn: &Arc<AetherConnection>,
+    ) -> Result<(), &'static str> {
+        self.resolve(
+            &conn.remote_id().to_string(),
+            crate::app_config::now_unix_secs(),
+        )?;
+        self.tunnels.retain(|t| t.strong_count() > 0);
+        self.tunnels.push(Arc::downgrade(conn));
+        Ok(())
+    }
+
+    pub fn close_revoked_tunnels(&mut self, now: u64) {
+        let mut tunnels = std::mem::take(&mut self.tunnels);
+        tunnels.retain(|t| {
+            let Some(conn) = t.upgrade() else {
+                return false;
+            };
+            if self.resolve(&conn.remote_id().to_string(), now).is_err() {
+                conn.close(403, b"peer_access_revoked");
+                return false;
+            }
+            true
+        });
+        self.tunnels = tunnels;
+    }
+
+    /// Insert or update an explicit peer grant.
     pub fn insert(
         &mut self,
         peer_id: &str,
@@ -50,30 +78,11 @@ impl PeerAcl {
         if key.is_empty() {
             return;
         }
-        self.assist_grants.remove(&key);
         self.permissions.insert(key.clone(), permissions);
         self.expiries.insert(key, expires_at_unix);
     }
 
-    /// Insert a grant redeemed from a one-time assist code. The expiry is mandatory (TTL) and the
-    /// grant remains tied to the assist-code manager's ephemeral authorization state so revoking
-    /// the code revokes the grant.
-    pub fn insert_assist_grant(
-        &mut self,
-        peer_id: &str,
-        permissions: PeerPermissions,
-        expires_at_unix: u64,
-    ) {
-        let key = peer_id.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return;
-        }
-        self.permissions.insert(key.clone(), permissions);
-        self.expiries.insert(key.clone(), Some(expires_at_unix));
-        self.assist_grants.insert(key);
-    }
-
-    /// Update permissions for an existing peer without touching its expiry or assist marker.
+    /// Update permissions for an existing peer without touching its expiry.
     pub fn update_permissions(&mut self, peer_id: &str, permissions: PeerPermissions) -> bool {
         let key = peer_id.trim().to_ascii_lowercase();
         if let Some(entry) = self.permissions.get_mut(&key) {
@@ -84,7 +93,7 @@ impl PeerAcl {
         }
     }
 
-    /// Update the expiry for an existing peer without touching its permissions or assist marker.
+    /// Update the expiry for an existing peer without touching its permissions.
     pub fn update_expiry(&mut self, peer_id: &str, expires_at_unix: Option<u64>) -> bool {
         let key = peer_id.trim().to_ascii_lowercase();
         if self.permissions.contains_key(&key) {
@@ -97,9 +106,9 @@ impl PeerAcl {
 
     pub fn remove(&mut self, peer_id: &str) -> bool {
         let key = peer_id.trim().to_ascii_lowercase();
-        self.assist_grants.remove(&key);
         let removed_perm = self.permissions.remove(&key).is_some();
         let removed_exp = self.expiries.remove(&key).is_some();
+        self.close_revoked_tunnels(crate::app_config::now_unix_secs());
         removed_perm || removed_exp
     }
 
@@ -115,12 +124,7 @@ impl PeerAcl {
             .contains_key(&peer_id.trim().to_ascii_lowercase())
     }
 
-    pub fn resolve_at(
-        &self,
-        peer_id: &str,
-        now_unix: u64,
-        assist_codes: Option<&AssistCodeManager>,
-    ) -> Result<PeerPermissions, &'static str> {
+    pub fn resolve(&self, peer_id: &str, now_unix: u64) -> Result<PeerPermissions, &'static str> {
         let key = peer_id.trim().to_ascii_lowercase();
         let perms = self
             .permissions
@@ -136,16 +140,7 @@ impl PeerAcl {
         {
             return Err("peer authorization has expired");
         }
-        if self.assist_grants.contains(&key)
-            && assist_codes.is_some_and(|mgr| !mgr.is_ephemerally_authorized(&key))
-        {
-            return Err("assist authorization has been revoked");
-        }
         Ok(perms)
-    }
-
-    pub fn resolve(&self, peer_id: &str, now_unix: u64) -> Result<PeerPermissions, &'static str> {
-        self.resolve_at(peer_id, now_unix, None)
     }
 
     pub fn is_expired(&self, peer_id: &str, now_unix: u64) -> bool {
@@ -193,40 +188,36 @@ mod tests {
     }
 
     #[test]
-    fn assist_grant_writes_ttl_and_revocation_is_enforced() {
-        let mgr = AssistCodeManager::default();
-        let code = mgr.generate(600, true).code;
-        let (view_only, expires_at) = mgr
-            .redeem_at(&code, "peer-a", std::time::Duration::from_secs(3600), 1_000)
-            .expect("redeem");
-        assert!(view_only);
-        assert_eq!(expires_at, 4_600);
+    fn legacy_snapshot_stays_restricted_until_local_confirmation_then_revokes_by_id() {
+        let mut cfg = crate::app_config::DeskAppConfig::default();
+        let id = aether_transport::SecretKey::generate().public().to_string();
+        let mut old = peer(&id);
+        old.permissions = PeerPermissions::view_only();
+        old.permissions.power_control = true;
+        old.permissions.audit_read = true;
+        old.expires_at_unix = Some(100);
+        cfg.allowed_peers = vec![old.clone(), peer("other")];
+        let mut acl = PeerAcl::from_entries(&cfg.allowed_peers);
+        assert_eq!(acl.resolve(&id, 99), Ok(old.permissions));
+        assert!(acl.resolve(&id, 100).is_err());
+        assert!(!cfg.add_allowed_peer(&id, "auto"));
+        acl.replace_entries(&cfg.allowed_peers);
+        assert!(acl.is_expired(&id, 101));
 
-        let mut acl = PeerAcl::default();
-        acl.insert_assist_grant("peer-a", PeerPermissions::view_only(), expires_at);
-        assert!(acl.resolve_at("peer-a", 1_000, Some(&mgr)).is_ok());
-        assert!(acl.resolve_at("peer-a", 4_599, Some(&mgr)).is_ok());
-        assert_eq!(
-            acl.resolve_at("peer-a", 4_600, Some(&mgr)),
-            Err("peer authorization has expired")
-        );
-
-        let mgr2 = AssistCodeManager::default();
-        let code = mgr2.generate(600, false).code;
-        let (_, expires_at) = mgr2
-            .redeem_at(&code, "peer-b", std::time::Duration::from_secs(3600), 2_000)
-            .expect("redeem");
-        acl.insert_assist_grant("peer-b", PeerPermissions::default(), expires_at);
-        assert!(acl.resolve_at("peer-b", 2_001, Some(&mgr2)).is_ok());
-        mgr2.revoke();
-        assert_eq!(
-            acl.resolve_at("peer-b", 2_001, Some(&mgr2)),
-            Err("assist authorization has been revoked")
-        );
+        cfg.confirm_pairing(&id, "verified").unwrap();
+        acl.replace_entries(&cfg.allowed_peers);
+        let permissions = acl.resolve(&id, u64::MAX).unwrap();
+        assert!(permissions.has_all_connections());
+        assert!(!permissions.power_control);
+        assert!(!permissions.audit_read);
+        assert!(cfg.remove_allowed_peer(&id.to_uppercase()));
+        acl.replace_entries(&cfg.allowed_peers);
+        assert!(acl.resolve(&id, 102).is_err());
+        assert_eq!(acl.resolve("other", 102), Ok(PeerPermissions::default()));
     }
 
     #[test]
-    fn replace_entries_clears_removed_peers_and_assist_markers() {
+    fn replace_entries_clears_removed_peers_and_their_expiries() {
         let mut acl = PeerAcl::from_entries(&[peer("peer-a")]);
         assert!(acl.contains("peer-a"));
         acl.replace_entries(&[peer("peer-b")]);

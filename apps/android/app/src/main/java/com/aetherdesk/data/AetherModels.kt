@@ -82,6 +82,10 @@ data class AppPrefs(
     val showHostFloatingOrb: Boolean = true,
     val extraAllowedPeerIds: List<String> = emptyList(),
 ) {
+    // Saving or importing an outgoing address must never allow incoming connections.
+    fun inboundPeerIds(): List<String> = extraAllowedPeerIds
+        .map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+
     fun tokenFor(device: SavedDevice): String =
         device.relayToken.ifBlank {
             if (device.relayUrl.isBlank() || device.relayUrl == defaultRelayUrl) defaultRelayToken else ""

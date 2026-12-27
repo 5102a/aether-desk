@@ -99,7 +99,7 @@ async fn load_or_build_fallback_hub() -> anyhow::Result<Arc<AgentHubService>> {
 
 async fn save_and_sync_config(cfg: &DeskAppConfig) -> anyhow::Result<()> {
     let cfg_path = DeskAppConfig::config_file_path();
-    cfg.save_to(&cfg_path)?;
+    cfg.save_without_pairing_changes(&cfg_path)?;
     let ipc_path = DeskAppConfig::daemon_ipc_file_path();
     if let Ok(Some(DaemonResponse::Error(err))) = send_daemon_request(
         &ipc_path,

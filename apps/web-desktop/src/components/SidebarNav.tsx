@@ -40,7 +40,7 @@ export function SidebarNav({ bridge, onOpenSafetyOrb }: SidebarNavProps) {
   const hostStarting = hostStatus.state === "starting";
   const hostSummary =
     hostStatus.state === "connected"
-      ? `远端控制中 · ${hostStatus.client_name}`
+      ? `${hostStatus.input_control === false ? "对方仅查看" : "远端控制中"} · ${hostStatus.client_name}`
       : hostStatus.state === "listening"
         ? `监听中 · ${hostStatus.direct_addrs[0] ?? "白名单零信任接入"}`
         : hostStarting

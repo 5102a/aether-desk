@@ -251,10 +251,19 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         await invoke("save_app_config", { config });
       },
       async getLocalIdentity() {
-        return invoke<{ endpoint_id: string; device_name: string }>("get_local_identity");
+        return invoke<{ endpoint_id: string; device_name: string; git_sha?: string }>(
+          "get_local_identity",
+        );
       },
       async startHost() {
-        return invoke<HostStatus>("start_host_command");
+        let status = await invoke<HostStatus>("start_host_command");
+        // Reuse the listening endpoint for startup probes instead of racing two
+        // relay registrations under the same device identity.
+        for (let i = 0; status.state === "starting" && i < 50; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          status = await invoke<HostStatus>("get_host_status_command");
+        }
+        return status;
       },
       async stopHost() {
         return invoke<HostStatus>("stop_host_command");
@@ -278,8 +287,14 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
       async updateSessionOverrides(overrides: PerHostViewerOverrides) {
         await invoke("viewer_update_overrides", { overrides });
       },
-      async takeLatestFrame() {
-        const bytes = await invoke<ArrayBuffer>("take_latest_viewer_frame");
+      async requestViewerKeyframe(displayId: number) {
+        await invoke("viewer_request_keyframe", { displayId });
+      },
+      async takeLatestFrame(displayId?: number, compact = false) {
+        const bytes = await invoke<ArrayBuffer>("take_latest_viewer_frame", {
+          displayId: displayId ?? null,
+          compact,
+        });
         return bytes && bytes.byteLength >= 8 ? bytes : null;
       },
       sendPointerMove(displayId: number, x: number, y: number, dx = 0, dy = 0) {
@@ -379,11 +394,13 @@ export function createDesktopRuntimeBridge(): RuntimeBridge {
         bind<HostStatus>("aether://host-status", handlers.onHostStatus);
         bind<HostOnlineProbe>("aether://host-probe", handlers.onHostProbe);
         bind<ViewerSessionInfo>("aether://viewer-connected", handlers.onViewerConnected);
+        bind<number>("aether://viewer-reconnecting", handlers.onViewerReconnecting);
+        bind<ViewerSessionInfo>("aether://viewer-resumed", handlers.onViewerResumed);
         bind<DisplayDescriptor[]>("aether://viewer-displays", handlers.onViewerDisplays);
         bind<ViewerLiveTelemetry>("aether://viewer-telemetry", handlers.onViewerTelemetry);
         bind("aether://viewer-privacy", handlers.onViewerPrivacy);
         bind("aether://viewer-notice", handlers.onViewerNotice);
-        bind<void>("aether://viewer-frame-ready", () => handlers.onViewerFrameReady?.());
+        bind<void>("aether://viewer-frame-ready", handlers.onViewerFrameReady);
         bind<string>("aether://viewer-disconnected", handlers.onViewerDisconnected);
         bind<{ task_id: string; delta: string }>("aether://agent-delta", (p) =>
           handlers.onAgentDelta?.(p.task_id, p.delta),

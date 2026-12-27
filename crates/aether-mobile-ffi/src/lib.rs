@@ -976,6 +976,8 @@ impl AetherMobileCore {
         callback: Box<dyn MobileHostCallback>,
     ) -> Result<Arc<MobileHostSession>, MobileError> {
         let mut transport = self.transport_config(&relay_url, &relay_token);
+        let desired = Arc::new(Mutex::new(allowed_peer_ids.clone()));
+        let desired_slot = Arc::clone(&desired);
         transport.allowed_peer_ids = allowed_peer_ids;
         let device_name = self
             .device_name
@@ -1020,6 +1022,7 @@ impl AetherMobileCore {
                 h,
                 stop_rx,
                 ep_slot,
+                desired_slot,
                 video_slot,
                 peer_stop_slot,
                 input_flag,
@@ -1037,6 +1040,7 @@ impl AetherMobileCore {
             _runtime: Arc::clone(&self.rt),
             stop_tx,
             shared_endpoint,
+            desired,
             active_video_tx,
             active_peer_stop,
             input_enabled,
@@ -1287,6 +1291,7 @@ pub struct MobileHostSession {
     _runtime: Arc<Runtime>,
     stop_tx: watch::Sender<bool>,
     shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
+    desired: Arc<Mutex<Vec<String>>>,
     active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
     active_peer_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
     input_enabled: Arc<AtomicBool>,
@@ -1341,6 +1346,9 @@ impl MobileHostSession {
     }
 
     pub fn set_allowed_peers(&self, peer_ids: Vec<String>) {
+        // Keep changes made while the endpoint is still binding.
+        let mut desired = self.desired.lock().unwrap_or_else(|p| p.into_inner());
+        desired.clone_from(&peer_ids);
         if let Ok(guard) = self.shared_endpoint.lock() {
             if let Some(ep) = guard.as_ref() {
                 ep.set_allowed_peer_ids(peer_ids);
@@ -1420,6 +1428,7 @@ async fn run_mobile_host_loop(
     screen_h: u32,
     mut stop_rx: watch::Receiver<bool>,
     shared_endpoint: Arc<Mutex<Option<AetherEndpoint>>>,
+    desired: Arc<Mutex<Vec<String>>>,
     active_video_tx: Arc<Mutex<Option<mpsc::Sender<MobileHostOutboundFrame>>>>,
     active_peer_stop: Arc<Mutex<Option<watch::Sender<DesktopSessionState>>>>,
     input_enabled: Arc<AtomicBool>,
@@ -1429,8 +1438,11 @@ async fn run_mobile_host_loop(
     let endpoint = pool
         .acquire(&host_cfg.transport, Role::Host, Some(stop_rx.clone()))
         .await?;
-    if let Ok(mut g) = shared_endpoint.lock() {
-        *g = Some(endpoint.clone());
+    {
+        let peers = desired.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = shared_endpoint.lock().unwrap_or_else(|p| p.into_inner());
+        endpoint.set_allowed_peer_ids(peers.clone());
+        *slot = Some(endpoint.clone());
     }
 
     let relay_online = tokio::select! {
@@ -1617,7 +1629,7 @@ async fn run_mobile_desktop_host_session(
         let Ok(mut active) = active_peer_stop.lock() else {
             return;
         };
-        if shutdown.has_changed().is_err() {
+        if conn.is_closed() || shutdown.has_changed().is_err() {
             conn.close(0, b"mobile host stopped");
             return;
         }
@@ -1627,7 +1639,7 @@ async fn run_mobile_desktop_host_session(
     }
     let _guard = desktop_gate.lock().await;
     let state = *stop_rx.borrow();
-    if state != DesktopSessionState::Running {
+    if conn.is_closed() || state != DesktopSessionState::Running {
         conn.close(state.close_code(), b"mobile host session ended");
         return;
     }
@@ -1873,6 +1885,7 @@ async fn run_mobile_desktop_host_session(
     if let Ok(mut g) = active_video_tx.lock() {
         *g = None;
     }
+    conn.close(0, b"mobile session ended");
     // Hold the desktop gate until every old input callback has returned. A detached
     // stream could otherwise deliver events under the next controller's permissions.
     video_task.abort();
@@ -3539,6 +3552,10 @@ mod tests {
                     1280,
                     rx,
                     shared.clone(),
+                    Arc::new(Mutex::new(vec![
+                        first.endpoint_id().to_string(),
+                        second.endpoint_id().to_string(),
+                    ])),
                     Arc::new(Mutex::new(None)),
                     Arc::new(Mutex::new(None)),
                     Arc::new(AtomicBool::new(true)),
@@ -3616,7 +3633,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(events.recv().await.unwrap(), "4:true");
-                let _replacement = dial(second.clone()).await;
+                let (replacement, _second_session) = dial(second.clone()).await;
                 assert_eq!(events.recv().await.unwrap(), "4:false");
                 assert_eq!(events.recv().await.unwrap(), "stop");
                 assert_eq!(
@@ -3624,9 +3641,24 @@ mod tests {
                     second.endpoint_id().to_string()
                 );
                 assert_eq!(events.recv().await.unwrap(), "start");
+                let listener = shared.lock().unwrap().clone().unwrap();
+                listener.set_allowed_peer_ids(vec![second.endpoint_id().to_string()]);
+                assert!(!replacement.is_closed());
+                let mut keys = replacement.open_reliable_input_stream().await.unwrap();
+                keys.send(&ReliableInputEvent::Key {
+                    hid_usage: 5,
+                    state: KeyState::Pressed,
+                })
+                .await
+                .unwrap();
+                assert_eq!(events.recv().await.unwrap(), "5:true");
+                listener.set_allowed_peer_ids(Vec::new());
+                listener.set_allowed_peer_ids(vec![second.endpoint_id().to_string()]);
+                replacement.closed().await;
+                assert_eq!(events.recv().await.unwrap(), "5:false");
+                assert_eq!(events.recv().await.unwrap(), "stop");
                 stop.send(true).unwrap();
                 host.await.unwrap().unwrap();
-                assert_eq!(events.recv().await.unwrap(), "stop");
                 assert!(events.recv().await.is_none());
             })
             .await
@@ -3641,6 +3673,7 @@ mod tests {
             _runtime: rt.clone(),
             stop_tx: watch::channel(false).0,
             shared_endpoint: Arc::new(Mutex::new(None)),
+            desired: Arc::default(),
             active_video_tx: Arc::new(Mutex::new(None)),
             active_peer_stop: Arc::new(Mutex::new(None)),
             input_enabled: Arc::new(AtomicBool::new(true)),

@@ -1,3 +1,4 @@
+pub mod nearby;
 pub mod pairing;
 
 use std::borrow::Cow;
@@ -262,6 +263,8 @@ pub const CLOSE_CODE_UNAUTHORIZED: u32 = 403;
 
 /// A replacement only authorizes an already prepared handover, never a fresh reconnect.
 pub const CLOSE_CODE_REPLACED: u32 = 0xAE02;
+/// Existing headless hosts send 409 when replacing a registry slot.
+pub const CLOSE_CODE_SESSION_CONFLICT: u32 = 409;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DesktopSessionState {
@@ -292,7 +295,7 @@ impl DesktopSessionState {
 pub fn is_terminal_peer_close(code: u32, replacement_ready: bool) -> bool {
     code == 0
         || code == CLOSE_CODE_UNAUTHORIZED
-        || (code == CLOSE_CODE_REPLACED && !replacement_ready)
+        || (matches!(code, CLOSE_CODE_REPLACED | CLOSE_CODE_SESSION_CONFLICT) && !replacement_ready)
 }
 
 /// QUIC stream reset code used on `RelayFallback` when a newer frame cancels an obsolete frame.
@@ -459,14 +462,29 @@ impl AsyncRead for RecvStream {
     }
 }
 
+// The host selects between accepts, authorization expiry, network changes and stop.
+// Keep in-flight handshakes across cancelled accept futures, with bounded parallelism
+// so one slow peer cannot stall pairing or a reconnect. Tasks never own the host.
+type Handshakes = tokio::task::JoinSet<Result<Connection, TransportError>>;
+const MAX_PENDING_HANDSHAKES: usize = 16;
+
+/// Only accepted connections belong here. Outbound sessions can use the same
+/// endpoint and identity without granting the other device inbound access.
+struct InboundPeers {
+    ids: Vec<String>,
+    connections: Vec<iroh::endpoint::WeakConnectionHandle>,
+}
+
 /// Live Iroh QUIC endpoint configured for AetherDesk Route A2 dual-track transport.
 #[derive(Clone)]
 pub struct AetherEndpoint {
     pairing: Arc<std::sync::OnceLock<pairing::Inbox>>,
+    nearby: nearby::Visibility,
+    handshakes: Arc<tokio::sync::Mutex<Handshakes>>,
     endpoint: Endpoint,
     secret_key: SecretKey,
     config: TransportConfig,
-    allowed_peer_ids: Arc<RwLock<Vec<String>>>,
+    inbound: Arc<RwLock<InboundPeers>>,
     active_relay_status: Arc<RwLock<Option<ActiveRelayStatus>>>,
     relay_switch_tx: broadcast::Sender<RelaySwitchEvent>,
     memory_lookup: MemoryLookup,
@@ -649,7 +667,10 @@ impl AetherEndpoint {
             TransportError::Connection(format!("failed to bind iroh endpoint: {e}"))
         })?;
 
-        let allowed_peer_ids = Arc::new(RwLock::new(config.allowed_peer_ids.clone()));
+        let inbound = Arc::new(RwLock::new(InboundPeers {
+            ids: config.allowed_peer_ids.clone(),
+            connections: Vec::new(),
+        }));
         let active_relay_status = Arc::new(RwLock::new(initial_active_status));
         let (relay_switch_tx, _) = broadcast::channel(16);
         let active_peers = Arc::new(RwLock::new(HashMap::new()));
@@ -672,10 +693,12 @@ impl AetherEndpoint {
 
         Ok(Self {
             pairing: Arc::default(),
+            nearby: nearby::Visibility::default(),
+            handshakes: Arc::default(),
             endpoint,
             secret_key,
             config,
-            allowed_peer_ids,
+            inbound,
             active_relay_status,
             relay_switch_tx,
             memory_lookup,
@@ -753,13 +776,23 @@ impl AetherEndpoint {
 
     /// Dynamically replace the Ed25519 peer allowlist without restarting the QUIC endpoint.
     pub fn set_allowed_peer_ids(&self, peers: Vec<String>) {
-        if let Ok(mut guard) = self.allowed_peer_ids.write() {
-            *guard = peers;
-        }
+        let mut guard = self.inbound.write().unwrap_or_else(|p| p.into_inner());
+        guard.connections.retain(|weak| {
+            let Some(conn) = weak.upgrade() else {
+                return false;
+            };
+            let peer = conn.remote_id().to_string();
+            if !peers.iter().any(|id| id.eq_ignore_ascii_case(&peer)) {
+                conn.close(VarInt::from_u32(CLOSE_CODE_UNAUTHORIZED), b"peer removed");
+                return false;
+            }
+            conn.close_reason().is_none()
+        });
+        guard.ids = peers;
     }
 
     pub fn allowed_peer_count(&self) -> usize {
-        self.allowed_peer_ids.read().map(|g| g.len()).unwrap_or(0)
+        self.inbound.read().map(|g| g.ids.len()).unwrap_or(0)
     }
 
     pub fn endpoint_id(&self) -> EndpointId {
@@ -768,6 +801,24 @@ impl AetherEndpoint {
 
     pub fn endpoint_addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    /// Prefer physical private IPv4 hints over VPN adapters and public addresses in pairing links.
+    pub fn direct_hints(&self) -> Vec<String> {
+        let mut addrs: Vec<_> = self
+            .endpoint_addr()
+            .ip_addrs()
+            .copied()
+            .filter(|a| {
+                self.config.bind_loopback_only || crate::p2p_boost::is_usable_physical_ip(a.ip())
+            })
+            .collect();
+        addrs.sort_by_key(|a| match a.ip() {
+            IpAddr::V4(ip) if ip.is_private() => 0,
+            IpAddr::V4(_) => 1,
+            IpAddr::V6(_) => 2,
+        });
+        addrs.into_iter().map(|a| a.to_string()).collect()
     }
 
     pub fn config(&self) -> &TransportConfig {
@@ -787,7 +838,7 @@ impl AetherEndpoint {
     /// Returns whether at least one home relay connection is currently established.
     pub fn is_relay_online(&self) -> bool {
         if !self.config.allow_relay_fallback {
-            return true;
+            return false;
         }
         let mut watcher = self.endpoint.home_relay_status();
         watcher
@@ -818,27 +869,42 @@ impl AetherEndpoint {
         }
     }
 
+    async fn next_handshake(&self) -> Result<Connection, TransportError> {
+        let mut pending = self.handshakes.lock().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.endpoint.closed() => return Err(TransportError::EndpointClosed),
+                Some(joined) = pending.join_next(), if !pending.is_empty() => {
+                    return joined.map_err(|e| TransportError::Connection(format!("handshake task stopped: {e}")))?;
+                }
+                incoming = self.endpoint.accept(), if pending.len() < MAX_PENDING_HANDSHAKES => {
+                    let incoming = incoming.ok_or(TransportError::EndpointClosed)?;
+                    pending.spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(10), async { incoming.await })
+                            .await
+                            .map_err(|_| TransportError::Connection("incoming handshake timed out".into()))?
+                            .map_err(|e| TransportError::Connection(format!("incoming handshake failed: {e}")))
+                    });
+                }
+            }
+        }
+    }
+
     /// Accept the next incoming connection and enforce the Host Ed25519 allowlist.
     /// Returns `Err(TransportError::UnauthorizedPeer)` immediately if the connecting peer is rejected.
     pub async fn accept_once(&self) -> Result<AetherConnection, TransportError> {
         let conn = loop {
-            let incoming = self
-                .endpoint
-                .accept()
-                .await
-                .ok_or(TransportError::EndpointClosed)?;
-            let conn = incoming.await.map_err(|e| {
-                TransportError::Connection(format!("incoming handshake failed: {e}"))
-            })?;
+            let conn = self.next_handshake().await?;
             if conn.alpn() != pairing::ALPN {
                 break conn;
             }
             if let Some(inbox) = self.pairing_inbox() {
                 let peer = conn.remote_id().to_string();
                 let known = self
-                    .allowed_peer_ids
+                    .inbound
                     .read()
-                    .is_ok_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(&peer)));
+                    .is_ok_and(|g| g.ids.iter().any(|id| id.eq_ignore_ascii_case(&peer)));
                 inbox.receive(conn, known);
             } else {
                 conn.close(0u32.into(), b"disabled");
@@ -846,13 +912,13 @@ impl AetherEndpoint {
         };
         let peer_id = conn.remote_id();
 
-        let live_cfg = {
-            let mut cfg = self.config.clone();
-            if let Ok(guard) = self.allowed_peer_ids.read() {
-                cfg.allowed_peer_ids = guard.clone();
-            }
-            cfg
-        };
+        // Serialize admission with removal, including incomplete app handshakes.
+        let mut guard = self
+            .inbound
+            .write()
+            .map_err(|_| TransportError::UnauthorizedPeer(peer_id.to_string()))?;
+        let mut live_cfg = self.config.clone();
+        live_cfg.allowed_peer_ids.clone_from(&guard.ids);
         if let Err(err) = verify_peer_allowed(&live_cfg, &peer_id.to_string()) {
             warn!(peer = %peer_id, "rejecting unauthorized peer connection");
             conn.close(
@@ -862,6 +928,11 @@ impl AetherEndpoint {
             return Err(err);
         }
 
+        guard
+            .connections
+            .retain(|weak| weak.upgrade().is_some_and(|c| c.close_reason().is_none()));
+        guard.connections.push(conn.weak_handle());
+        drop(guard);
         debug!(peer = %peer_id, "accepted authorized peer connection");
         self.track_active_peer(&conn);
         Ok(AetherConnection::new(
@@ -871,14 +942,16 @@ impl AetherEndpoint {
         ))
     }
 
-    /// Continuously accept incoming connections, automatically rejecting and skipping unauthorized peers.
+    /// A failed handshake or a rejected peer affects only that connection. The listener
+    /// must survive both cases, including while another desktop session is active.
     pub async fn accept_authorized(&self) -> Result<AetherConnection, TransportError> {
         loop {
             match self.accept_once().await {
                 Ok(conn) => return Ok(conn),
-                Err(TransportError::UnauthorizedPeer(peer)) => {
-                    warn!(peer = %peer, "ignored unauthorized peer; continuing accept loop");
-                    continue;
+                Err(TransportError::UnauthorizedPeer(_)) => continue,
+                Err(TransportError::Connection(reason)) => {
+                    debug!(%reason, "discarded failed incoming handshake");
+                    tokio::task::yield_now().await;
                 }
                 Err(err) => return Err(err),
             }
@@ -1021,6 +1094,15 @@ impl AetherConnection {
         let arc_link = Arc::new(link);
         let prev = {
             if let Ok(mut g) = self.direct.write() {
+                if self.is_closed() {
+                    arc_link
+                        .conn
+                        .close(noq::VarInt::from_u32(0), b"session ended");
+                    arc_link
+                        .endpoint
+                        .close(noq::VarInt::from_u32(0), b"session ended");
+                    return;
+                }
                 g.replace(Arc::clone(&arc_link))
             } else {
                 None
@@ -1043,8 +1125,17 @@ impl AetherConnection {
         let notify = Arc::clone(&self.direct_notify);
         let watched = Arc::clone(&arc_link);
         let peer_id = self.conn.remote_id();
+        // The promoted socket is only valid for this baseline connection.
+        // Transport-level removal may close iroh before the ACL sweep runs.
+        let baseline_closed = self.conn.weak_handle().closed();
         tokio::spawn(async move {
-            let reason = watched.conn.closed().await;
+            let reason = tokio::select! {
+                reason = watched.conn.closed() => Some(reason),
+                _ = baseline_closed => {
+                    watched.conn.close(noq::VarInt::from_u32(0), b"session ended");
+                    None
+                }
+            };
             let cleared = if let Ok(mut g) = slot.write() {
                 if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &watched)) {
                     *g = None;
@@ -1182,6 +1273,8 @@ impl AetherConnection {
     }
 
     pub fn close(&self, code: u32, reason: &[u8]) {
+        // Shut admission before taking the slot so a concurrent upgrade cannot reattach.
+        self.conn.close(VarInt::from_u32(code), reason);
         if let Ok(mut g) = self.direct.write() {
             if let Some(d) = g.take() {
                 d.conn.close(noq::VarInt::from_u32(code), reason);
@@ -1189,7 +1282,6 @@ impl AetherConnection {
             }
         }
         self.direct_notify.notify_waiters();
-        self.conn.close(VarInt::from_u32(code), reason);
     }
 
     pub async fn closed(&self) {
@@ -2537,26 +2629,11 @@ mod tests {
     use super::*;
     use crate::fec::{FecReassembler, ReassembleOutcome};
 
-    #[tokio::test]
-    async fn dual_path_direct_upgrade_promotes_and_fails_over_cleanly_to_baseline() {
+    async fn promote_loopback(
+        h_conn: &AetherConnection,
+        v_conn: &AetherConnection,
+    ) -> noq::Connection {
         use crate::direct_p2p::DirectPunchPrepared;
-
-        let host_cfg = TransportConfig::loopback();
-        let viewer_cfg = TransportConfig::loopback();
-        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
-        let viewer = AetherEndpoint::bind(viewer_cfg, None).await.unwrap();
-        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
-
-        let host_addr = host.endpoint_addr();
-        let h_acc = tokio::spawn(async move {
-            let conn = host.accept_once().await.unwrap();
-            (host, conn)
-        });
-        let v_conn = viewer.connect_tunnel(host_addr).await.unwrap();
-        let (host, h_conn) = h_acc.await.unwrap();
-
-        assert!(!h_conn.has_direct_link());
-        assert!(!v_conn.has_direct_link());
 
         // Punch and attach direct Ed25519 RPK QUIC link on both sides.
         let h_prep = DirectPunchPrepared::prepare(&[], true).await.unwrap();
@@ -2582,6 +2659,29 @@ mod tests {
         assert!(v_conn.has_direct_link());
         assert_eq!(v_conn.link_metrics(0.0).path_mode, PathMode::DirectP2p);
 
+        v_direct_conn
+    }
+
+    #[tokio::test]
+    async fn dual_path_direct_upgrade_promotes_and_fails_over_cleanly_to_baseline() {
+        let host_cfg = TransportConfig::loopback();
+        let viewer_cfg = TransportConfig::loopback();
+        let host = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let viewer = AetherEndpoint::bind(viewer_cfg, None).await.unwrap();
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+
+        let host_addr = host.endpoint_addr();
+        let h_acc = tokio::spawn(async move {
+            let conn = host.accept_once().await.unwrap();
+            (host, conn)
+        });
+        let v_conn = viewer.connect_tunnel(host_addr).await.unwrap();
+        let (host, h_conn) = h_acc.await.unwrap();
+
+        assert!(!h_conn.has_direct_link());
+        assert!(!v_conn.has_direct_link());
+
+        let v_direct_conn = promote_loopback(&h_conn, &v_conn).await;
         // Verify bi-stream + datagram flow over the promoted direct link.
         let h_echo = {
             let hc = h_conn.clone();
@@ -2631,6 +2731,23 @@ mod tests {
         assert_eq!(&got2, b"FAILOVER");
         h_echo2.await.unwrap();
 
+        // Re-promote, then remove the peer at the transport layer only. An
+        // already accepted direct stream must close even if immediately re-paired.
+        let direct = promote_loopback(&h_conn, &v_conn).await;
+        let (mut tx, _rx) = v_conn.open_raw_bi().await.unwrap();
+        tx.write_all(b"live").await.unwrap();
+        let (_reply, mut read) = h_conn.accept_raw_bi().await.unwrap();
+        let mut buf = [0; 4];
+        read.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"live");
+        host.set_allowed_peer_ids(Vec::new());
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+        tokio::time::timeout(Duration::from_secs(5), direct.closed())
+            .await
+            .expect("old direct socket survived revocation");
+        assert!(tx.write_all(b"expired").await.is_err());
+        assert!(h_conn.is_closed());
+
         v_conn.close(0, b"done");
         h_conn.close(0, b"done");
         viewer.close().await;
@@ -2671,6 +2788,9 @@ mod tests {
         assert!(!state.replace_if_running());
         assert!(is_terminal_peer_close(state.close_code(), true));
         assert!(is_terminal_peer_close(CLOSE_CODE_UNAUTHORIZED, true));
+        assert!(is_terminal_peer_close(CLOSE_CODE_SESSION_CONFLICT, false));
+        assert!(!is_terminal_peer_close(CLOSE_CODE_SESSION_CONFLICT, true));
+        assert!(!is_terminal_peer_close(1, false));
     }
 
     #[tokio::test]
@@ -2702,6 +2822,46 @@ mod tests {
         .expect("tracking must release the last connection");
         viewer.close().await;
         host.close().await;
+    }
+
+    #[tokio::test]
+    async fn listener_survives_incompatible_and_unauthorized_connections() {
+        let key = SecretKey::generate();
+        let mut config = TransportConfig::loopback();
+        config.allowed_peer_ids.push(key.public().to_string());
+        let host = AetherEndpoint::bind(config, None).await.unwrap();
+        let trusted = AetherEndpoint::bind(TransportConfig::loopback(), Some(key))
+            .await
+            .unwrap();
+        let guest = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let addr = host.endpoint_addr();
+        let listener = host.clone();
+        let accept = tokio::spawn(async move { listener.accept_authorized().await });
+        tokio::time::timeout(Duration::from_secs(8), async {
+            assert!(guest
+                .connect_with_alpn(addr.clone(), b"unsupported-version")
+                .await
+                .is_err());
+            let rejected = guest.connect(addr.clone()).await.unwrap();
+            rejected.closed().await;
+            let connected = trusted.connect(addr).await.unwrap();
+            let accepted = accept.await.unwrap().unwrap();
+            assert_eq!(accepted.remote_id(), trusted.endpoint_id());
+            connected.close(0, b"done");
+        })
+        .await
+        .expect("failed peers must not stop the listener");
+        let stopping = host.clone();
+        let stopped = tokio::spawn(async move { stopping.accept_authorized().await });
+        host.close().await;
+        assert!(matches!(
+            stopped.await.unwrap(),
+            Err(TransportError::EndpointClosed)
+        ));
+        guest.close().await;
+        trusted.close().await;
     }
 
     #[tokio::test]

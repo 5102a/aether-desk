@@ -68,6 +68,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>AetherDesk 使用本地网络查找附近的电脑，并与您选择的设备建立直连。</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>AetherDesk 需要屏幕录制权限以低延迟硬件编码本机画面并传输至您授权的远端设备。</string>
     <key>NSAppleEventsUsageDescription</key>

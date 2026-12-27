@@ -48,6 +48,7 @@ export interface AetherStoreState {
   hostProbes: Record<string, HostOnlineProbe>;
   activeViewer: ViewerSessionInfo | null;
   viewerError: string | null;
+  viewerReconnectAttempt: number;
   suspendedSessions: SuspendedSession[];
   liveTelemetry: ViewerLiveTelemetry | null;
   agentHub: AgentHubSnapshot;
@@ -76,10 +77,12 @@ export interface AetherStoreState {
   setRemoteHudStyle: (style: RemoteHudStyle) => void;
   setShowLiveStatsOverlay: (show: boolean) => void;
   setShowHostFloatingOrb: (show: boolean) => void;
+  setAutoStartHost: (enabled: boolean) => void;
   setHostStatus: (status: HostStatus) => void;
   upsertHostProbe: (probe: HostOnlineProbe) => void;
   setActiveViewer: (session: ViewerSessionInfo | null) => void;
-  updateActiveViewerDisplays: (displays: DisplayDescriptor[]) => void;
+  updateActiveViewerDisplays: (displays: DisplayDescriptor[], resumed?: ViewerSessionInfo) => void;
+  setViewerReconnecting: (attempt: number) => void;
   setViewerError: (error: string | null) => void;
   suspendActiveViewer: () => void;
   resumeViewerSession: (hostId: string) => boolean;
@@ -118,6 +121,7 @@ const initialAgentHub: AgentHubSnapshot = {
 function clearViewer(s: AetherStoreState) {
   return {
     activeViewer: null,
+    viewerReconnectAttempt: 0,
     activeDisplayIndex: 0,
     liveTelemetry: null,
     suspendedSessions: s.suspendedSessions.filter((item) => item.kind !== "remote"),
@@ -139,6 +143,7 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
   hostProbes: {},
   activeViewer: null,
   viewerError: null,
+  viewerReconnectAttempt: 0,
   suspendedSessions: [],
   liveTelemetry: null,
   agentHub: initialAgentHub,
@@ -195,6 +200,8 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
       config: { ...s.config, show_live_stats_overlay },
     })),
 
+  setAutoStartHost: (auto_start_host) => set((s) => ({ config: { ...s.config, auto_start_host } })),
+
   setShowHostFloatingOrb: (show_host_floating_orb) =>
     set((s) => ({
       config: { ...s.config, show_host_floating_orb },
@@ -211,12 +218,24 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
 
   setViewerError: (viewerError) => set({ viewerError }),
 
-  updateActiveViewerDisplays: (displays) =>
+  setViewerReconnecting: (attempt) =>
+    set((s) => {
+      if (!s.activeViewer && !s.suspendedSessions.some((item) => item.kind === "remote")) return s;
+      return {
+        viewerReconnectAttempt: attempt,
+        liveTelemetry: null,
+        suspendedSessions: s.suspendedSessions.map((item) =>
+          item.kind === "remote" ? { ...item, badge: "正在重连", meta: `第 ${attempt} 次` } : item,
+        ),
+      };
+    }),
+
+  updateActiveViewerDisplays: (displays, resumed) =>
     set((s) => {
       const current =
         s.activeViewer ?? s.suspendedSessions.find((item) => item.kind === "remote")?.sessionInfo;
-      if (!current) return s;
-      const sessionInfo = { ...current, displays };
+      if (!current || (resumed && resumed.host_id !== current.host_id)) return s;
+      const sessionInfo = resumed ?? { ...current, displays };
       const id = current.displays[s.activeDisplayIndex]?.id;
       const activeDisplayIndex = Math.max(
         0,
@@ -224,10 +243,22 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
       );
       return {
         activeViewer: s.activeViewer ? sessionInfo : null,
+        viewerReconnectAttempt: resumed ? 0 : s.viewerReconnectAttempt,
         activeDisplayIndex,
         suspendedSessions: s.suspendedSessions.map((item) =>
           item.kind === "remote"
-            ? { ...item, sessionInfo, badge: `远控保活 · 屏${activeDisplayIndex + 1}` }
+            ? {
+                ...item,
+                sessionInfo,
+                badge: `远控保活 · 屏${activeDisplayIndex + 1}`,
+                ...(resumed
+                  ? {
+                      title: resumed.host_name,
+                      meta: "等待画面",
+                      subtitle: `${resumed.codec} HW · ${resumed.display_width}×${resumed.display_height}`,
+                    }
+                  : {}),
+              }
             : item,
         ),
       };
@@ -246,7 +277,10 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
         kind: "remote",
         hostId: activeViewer.host_id,
         title: activeViewer.host_name,
-        badge: `远控保活 · 屏${activeDisplayIndex + 1}`,
+        badge:
+          sameHost && s.viewerReconnectAttempt
+            ? "正在重连"
+            : `远控保活 · 屏${activeDisplayIndex + 1}`,
         subtitle: `${activeViewer.codec} HW · ${activeViewer.display_width}×${activeViewer.display_height}`,
         meta:
           sameHost && s.liveTelemetry
@@ -256,6 +290,7 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
       };
       return {
         activeViewer,
+        viewerReconnectAttempt: sameHost ? s.viewerReconnectAttempt : 0,
         activeDisplayIndex,
         liveTelemetry: sameHost ? s.liveTelemetry : null,
         selectedHostId: activeViewer.host_id,
@@ -275,8 +310,10 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
           item.kind === "remote"
             ? {
                 ...item,
-                badge: `远控保活 · 屏${s.activeDisplayIndex + 1}`,
-                subtitle: "后台保活不断连",
+                badge: s.viewerReconnectAttempt
+                  ? "正在重连"
+                  : `远控保活 · 屏${s.activeDisplayIndex + 1}`,
+                subtitle: s.viewerReconnectAttempt ? "等待网络恢复" : "后台保活不断连",
                 meta: s.liveTelemetry
                   ? `${s.liveTelemetry.rtt_ms.toFixed(1)} ms · ${Math.round(s.liveTelemetry.fps)} fps`
                   : item.meta,
@@ -353,7 +390,9 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
 
   upsertAllowedPeer: (peer) =>
     set((s) => {
-      const idx = s.config.allowed_peers.findIndex((p) => p.id === peer.id);
+      const idx = s.config.allowed_peers.findIndex(
+        (p) => p.id.trim().toLowerCase() === peer.id.trim().toLowerCase(),
+      );
       const next = [...s.config.allowed_peers];
       if (idx >= 0) {
         next[idx] = peer;
@@ -369,7 +408,9 @@ export const useAetherStore = create<AetherStoreState>((set, get) => ({
     set((s) => ({
       config: {
         ...s.config,
-        allowed_peers: s.config.allowed_peers.filter((p) => p.id !== peerId),
+        allowed_peers: s.config.allowed_peers.filter(
+          (p) => p.id.trim().toLowerCase() !== peerId.trim().toLowerCase(),
+        ),
       },
     })),
 

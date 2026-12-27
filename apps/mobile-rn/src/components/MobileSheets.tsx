@@ -1,4 +1,4 @@
-import { PeerPermissionsSchema, type QualityPreset } from "@aetherdesk/contracts";
+import { PeerPermissionsSchema, pairingState, type QualityPreset } from "@aetherdesk/contracts";
 import {
   buildPairUri,
   compactEndpointId,
@@ -40,7 +40,7 @@ import {
   TrashIcon,
 } from "phosphor-react-native";
 import { type ComponentRef, Fragment, type ReactNode, useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, Share, Text, View } from "react-native";
+import { Alert as NativeAlert, Pressable, ScrollView, Share, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { accessLabels, desktopAccess } from "../native/AetherNativeBridge";
 import { MONO_TEXT_STYLE, useMobileTheme } from "../theme/useMobileTheme";
@@ -294,21 +294,56 @@ export function MobileSheetsHost({
     }, 180);
   };
 
-  const handleAddWhitelistPeer = () => {
-    const cleanId = peerIdInput.trim();
-    if (!/^[0-9a-f]{64}$/i.test(cleanId)) {
-      setToolNotice("请输入有效的设备 Endpoint ID（64 位十六进制公钥）");
+  const confirmPeer = (raw: string, label: string) => {
+    const id = raw.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(id) || id === localEndpointId.toLowerCase()) {
+      setToolNotice("请核对对方的 64 位设备 ID");
       return;
     }
-    upsertAllowedPeer({
-      id: cleanId.toLowerCase(),
-      label: peerLabelInput.trim() || `Peer ${cleanId.slice(0, 6)}`,
-      permissions: PeerPermissionsSchema.parse({ desktop_view: true, input_control: true }),
-      granted_at_unix: Math.floor(Date.now() / 1000),
-    });
-    setPeerIdInput("");
-    setPeerLabelInput("");
-    setToolNotice(null);
+    const existing = config.allowed_peers.find((p) => p.id.toLowerCase() === id);
+    if (existing && (pairingState(existing) === "expired" || existing.bound_nic_mac)) {
+      setToolNotice("旧记录已过期或绑定网卡，核对身份并解除原配对后再添加");
+      return;
+    }
+    NativeAlert.alert(
+      "允许此设备连接本机？",
+      id +
+        "\n配对长期有效，允许对方使用本机支持的全部连接服务，包括共享屏幕与操作本机。仍需系统权限，随时可解除。反向连接单独确认。",
+      [
+        { text: "取消", style: "cancel" },
+        {
+          text: "确认配对",
+          onPress: () => {
+            const current = useAetherStore.getState();
+            if (
+              current.hostStatus.state !== "stopped" ||
+              current.config.allowed_peers !== config.allowed_peers
+            ) {
+              setToolNotice("请停止被控并重新核对设备后配对");
+              return;
+            }
+            upsertAllowedPeer({
+              ...existing,
+              id: existing?.id ?? id,
+              label: label.trim() || existing?.label || `Peer ${id.slice(0, 6)}`,
+              permissions: PeerPermissionsSchema.parse(
+                existing && existing.expires_at_unix == null
+                  ? {
+                      power_control: existing.permissions.power_control,
+                      audit_read: existing.permissions.audit_read,
+                    }
+                  : {},
+              ),
+              expires_at_unix: null,
+              granted_at_unix: Math.floor(Date.now() / 1000),
+            });
+            setPeerIdInput("");
+            setPeerLabelInput("");
+            setToolNotice(null);
+          },
+        },
+      ],
+    );
   };
 
   return (
@@ -557,8 +592,8 @@ export function MobileSheetsHost({
       {/* 3. Authorized Whitelist Sheet */}
       <SheetShell
         visible={activeSheet === "whitelist"}
-        title={`被控授权白名单（${config.allowed_peers.length} 台）`}
-        subtitle="新增设备默认允许观看和控制。Android 控制还需开启系统无障碍服务。"
+        title={`允许连接本机的设备（${config.allowed_peers.length} 台）`}
+        subtitle="请先停止被控，再确认配对。Android 触控需要系统无障碍服务。"
         onClose={() => {
           setToolNotice(null);
           onClose();
@@ -590,11 +625,20 @@ export function MobileSheetsHost({
                         {accessLabels[desktopAccess(peer)]}
                       </Chip.Label>
                     </Chip>
+                    {pairingState(peer) === "restricted" && !peer.bound_nic_mac && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onPress={() => confirmPeer(peer.id, peer.label)}
+                      >
+                        <Button.Label>更新配对</Button.Label>
+                      </Button>
+                    )}
                     <Button
                       isIconOnly
                       size="sm"
                       variant="ghost"
-                      aria-label="移除白名单设备"
+                      aria-label="解除配对"
                       onPress={() => removeAllowedPeer(peer.id)}
                       className="h-[28px] w-[28px] rounded-[7px]"
                     >
@@ -618,7 +662,7 @@ export function MobileSheetsHost({
         {config.saved_hosts.some((h) => !config.allowed_peers.some((p) => p.id === h.id)) ? (
           <View className="gap-[6px]">
             <Text className="text-ad-muted px-[4px] text-[11px] font-medium">
-              从已保存设备快速授权
+              从已保存设备选择并核对
             </Text>
             <View className="flex-row flex-wrap gap-[6px]">
               {config.saved_hosts
@@ -628,18 +672,8 @@ export function MobileSheetsHost({
                     key={h.id}
                     size="sm"
                     variant="secondary"
-                    onPress={() =>
-                      upsertAllowedPeer({
-                        id: h.id,
-                        label: h.label,
-                        permissions: PeerPermissionsSchema.parse({
-                          desktop_view: true,
-                          input_control: true,
-                        }),
-                        granted_at_unix: Math.floor(Date.now() / 1000),
-                      })
-                    }
-                    aria-label={`授权设备 ${h.label} ${h.id}`}
+                    onPress={() => confirmPeer(h.id, h.label)}
+                    aria-label={`配对设备 ${h.label} ${h.id}`}
                     className="h-[32px] max-w-full flex-row items-center gap-[6px] rounded-[8px] px-[10px]"
                   >
                     <PlusIcon size={14} weight="regular" color={accentIconColor} />
@@ -680,10 +714,10 @@ export function MobileSheetsHost({
           <Button
             size="md"
             variant="secondary"
-            onPress={handleAddWhitelistPeer}
+            onPress={() => confirmPeer(peerIdInput, peerLabelInput)}
             className="h-[42px] w-full rounded-[10px]"
           >
-            <Button.Label>添加到白名单</Button.Label>
+            <Button.Label>核对并配对</Button.Label>
           </Button>
         </View>
 

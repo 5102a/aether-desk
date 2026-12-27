@@ -81,19 +81,21 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
     ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
-    METransformHaveOutput, METransformNeedInput, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint, MFStartup, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MFSTARTUP_NOSOCKET,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
-    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
+    MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
     MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
@@ -106,6 +108,9 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -274,6 +279,33 @@ impl Drop for WinSingleInstanceGuard {
     }
 }
 
+// GetDesc and GetSystemMetrics use logical coordinates on a DPI-unaware thread.
+// DXGI duplication always yields physical pixels. Restore the caller's context
+// on every return so this does not change WebView or other worker settings.
+struct PhysicalPixels {
+    previous: DPI_AWARENESS_CONTEXT,
+}
+
+impl PhysicalPixels {
+    fn enter() -> Self {
+        Self {
+            previous: unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            },
+        }
+    }
+}
+
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        if !self.previous.0.is_null() {
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(self.previous);
+            }
+        }
+    }
+}
+
 struct DiscoveredDisplay {
     adapter_idx: u32,
     output_idx: u32,
@@ -283,6 +315,7 @@ struct DiscoveredDisplay {
 }
 
 fn enumerate_dxgi_displays_raw() -> Vec<DiscoveredDisplay> {
+    let _dpi = PhysicalPixels::enter();
     let mut found = Vec::new();
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
@@ -494,6 +527,7 @@ impl WinInputInjector {
         ny: f32,
     ) -> (i32, i32, i32, i32) {
         self.sync_input_desktop(false);
+        let _dpi = PhysicalPixels::enter();
         let rect = display_rect_for_id(display_id);
         let disp_w = (rect.right - rect.left).max(1) as f64;
         let disp_h = (rect.bottom - rect.top).max(1) as f64;
@@ -1824,7 +1858,23 @@ fn annex_b_has_keyframe_nal(codec: VideoCodec, data: &[u8]) -> bool {
     false
 }
 
+// Keep the activation alive through the final work-queue callback. Media Foundation
+// requires a matching ShutdownObject, including when a candidate fails partway through setup.
+struct EncoderActivation(IMFActivate);
+
+impl Drop for EncoderActivation {
+    fn drop(&mut self) {
+        unsafe {
+            if let Err(error) = self.0.ShutdownObject() {
+                warn!(%error, "failed to shut down the encoder activation");
+            }
+        }
+    }
+}
+
 struct MfVideoEncoder {
+    // Rust drops struct fields in declaration order, after MfVideoEncoder::drop.
+    _activation: EncoderActivation,
     mft: IMFTransform,
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
@@ -1926,6 +1976,7 @@ impl MfVideoEncoder {
             .ActivateObject()
             .map_err(|e| format!("ActivateObject failed: {e}"))?;
 
+        let activation = EncoderActivation(act.clone());
         let mut is_async = false;
         let mut event_gen: Option<IMFMediaEventGenerator> = None;
         let mut d3d11_zero_copy = false;
@@ -2095,6 +2146,7 @@ impl MfVideoEncoder {
         );
 
         Ok(Self {
+            _activation: activation,
             mft,
             codec_api,
             event_gen,
@@ -2256,6 +2308,9 @@ impl MfVideoEncoder {
         mut out_frames: Vec<(Bytes, bool)>,
         stop_flag: &AtomicBool,
     ) -> Result<Vec<(Bytes, bool)>, String> {
+        if stop_flag.load(Ordering::Relaxed) {
+            return Ok(out_frames);
+        }
         if force_keyframe {
             self.request_keyframe();
         }
@@ -2272,7 +2327,9 @@ impl MfVideoEncoder {
             // without any kernel timer sleep!), then 1ms high-res sleep up to 25ms deadline.
             let out_start = Instant::now();
             let out_deadline = out_start + Duration::from_millis(25);
-            while out_frames.is_empty() && !stop_flag.load(Ordering::Relaxed) {
+            // Cancellation may skip the *next* input, never the bounded wait for a
+            // sample already owned by the asynchronous hardware encoder.
+            while out_frames.is_empty() {
                 self.drain_async_events(&mut out_frames)?;
                 if !out_frames.is_empty() || Instant::now() >= out_deadline {
                     break;
@@ -2352,12 +2409,61 @@ impl MfVideoEncoder {
     }
 }
 
+impl MfVideoEncoder {
+    /// Stop receiving input before releasing D3D surfaces. An asynchronous MFT
+    /// may still own a sample when the session is cancelled mid-encode.
+    unsafe fn finish_async_output(&mut self) -> bool {
+        let Some(events) = self.event_gen.clone() else {
+            return false;
+        };
+        if self
+            .mft
+            .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
+            .is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                Ok(event) => match event.GetType() {
+                    Ok(kind) if kind == METransformDrainComplete.0 as u32 => return true,
+                    Ok(kind) if kind == METransformHaveOutput.0 as u32 => {
+                        if self.read_one_output().is_err() {
+                            return false;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => return false,
+                },
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+}
+
 impl Drop for MfVideoEncoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            if !self.finish_async_output() {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            }
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
+    }
+}
+
+fn next_capture_deadline(previous: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = previous + interval;
+    if next <= now {
+        now + interval
+    } else {
+        next
     }
 }
 
@@ -2571,6 +2677,7 @@ fn run_win_capture_thread(
     ready_tx: mpsc::SyncSender<Result<(u32, u32), MediaError>>,
 ) {
     unsafe {
+        let _dpi = PhysicalPixels::enter();
         let _timer_guard = WinHighResTimerGuard::acquire();
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
@@ -2806,6 +2913,7 @@ fn run_win_capture_thread(
         let mut frame_id = 0u32;
         let mut sample_idx = 0u64;
         let mut last_emit = Instant::now() - frame_interval;
+        let mut next_capture = Instant::now();
         let mut last_keyframe = Instant::now() - Duration::from_secs(10);
         let mut last_desktop_check = Instant::now();
         let mut last_reattach_warn = Instant::now() - Duration::from_secs(10);
@@ -2879,6 +2987,16 @@ fn run_win_capture_thread(
                 }
             }
 
+            // AcquireNextFrame's timeout only bounds how long it waits on an idle
+            // display. Pace busy displays before acquisition so DXGI coalesces changes
+            // without building an encode queue or holding a borrowed texture.
+            let delay = next_capture.saturating_duration_since(Instant::now());
+            if !delay.is_zero() && !force_keyframe_flag.load(Ordering::Relaxed) {
+                thread::sleep(delay);
+            }
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
             let timeout_ms = frame_interval.as_millis().clamp(4, 33) as u32;
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_res: Option<IDXGIResource> = None;
@@ -3240,6 +3358,7 @@ fn run_win_capture_thread(
             }
 
             let enc_start = Instant::now();
+            next_capture = next_capture_deadline(next_capture, enc_start, frame_interval);
             let do_kf = force_keyframe_flag.swap(false, Ordering::Relaxed) || want_keyframe;
             let encode_res = if use_gpu_zero_copy {
                 if let Some(gpu_surf) = &last_gpu_nv12 {
@@ -3287,6 +3406,8 @@ fn run_win_capture_thread(
                 }
             }
         }
+        // Tear down the hardware MFT before dropping the texture ring and its D3D manager.
+        drop(encoder);
     }
 }
 
@@ -3745,5 +3866,46 @@ fn run_wasapi_loopback_thread(
             }
         }
         let _ = client.Stop();
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn capture_pacing_does_not_accumulate_timer_drift_or_burst_after_idle() {
+        let start = Instant::now();
+        let tick = Duration::from_millis(16);
+        assert_eq!(
+            next_capture_deadline(start, start + Duration::from_millis(1), tick),
+            start + tick
+        );
+        let after_idle = start + Duration::from_secs(30);
+        assert_eq!(
+            next_capture_deadline(start, after_idle, tick),
+            after_idle + tick
+        );
+    }
+
+    /// Run on a Windows test desktop with continuous motion. No images are saved.
+    #[test]
+    // reason: a real capture device and an interactive Windows desktop are unavailable on CI workers.
+    #[ignore = "requires an interactive Windows desktop and a hardware HEVC encoder"]
+    fn repeated_live_capture_shutdown() {
+        for i in 0..30 {
+            let pipeline =
+                WinCapturePipeline::start(0, VideoCodec::Hevc, 3840, 2400, 60, 14_000).unwrap();
+            let first = pipeline
+                .video_rx
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap();
+            assert!(!first.payload.is_empty());
+            let deadline = Instant::now() + Duration::from_millis(350 + 11 * i);
+            while Instant::now() < deadline {
+                let _ = pipeline.video_rx.recv_timeout(Duration::from_millis(8));
+            }
+            drop(pipeline);
+        }
     }
 }

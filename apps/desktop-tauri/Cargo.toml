@@ -28,6 +28,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [features]
 default = ["custom-protocol"]

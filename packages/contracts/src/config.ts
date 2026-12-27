@@ -54,6 +54,7 @@ export const PeerPermissionsSchema = z.object({
   remote_terminal: z.boolean().default(true),
   privacy_screen: z.boolean().default(true),
   power_control: z.boolean().default(false),
+  audit_read: z.boolean().default(false),
   agent_hub: z.boolean().default(true),
 });
 export type PeerPermissions = z.infer<typeof PeerPermissionsSchema>;
@@ -67,6 +68,22 @@ export const PeerEntrySchema = z.object({
   granted_at_unix: z.number().int().nonnegative().nullable().optional(),
 });
 export type PeerEntry = z.infer<typeof PeerEntrySchema>;
+
+export function pairingState(peer: PeerEntry, now = Date.now() / 1000) {
+  if (peer.expires_at_unix != null) return now >= peer.expires_at_unix ? "expired" : "restricted";
+  const p = peer.permissions;
+  return p?.desktop_view &&
+    p.input_control &&
+    p.clipboard &&
+    p.audio &&
+    p.file_transfer &&
+    p.remote_terminal &&
+    p.port_forward &&
+    p.privacy_screen &&
+    p.agent_hub
+    ? "paired"
+    : "restricted";
+}
 
 /**
  * Controller-side per-host override record (mirrors Rust `PerHostViewerOverrides`).
@@ -165,6 +182,7 @@ export const DeskAppConfigSchema = z
     virtual_width: z.number().int().default(2560),
     virtual_height: z.number().int().default(1440),
     auto_start_host: z.boolean().default(false),
+    disable_os_input: z.boolean().default(false),
     enable_clipboard_sync: z.boolean().default(true),
     enable_audio: z.boolean().default(true),
     minimize_to_tray_on_close: z.boolean().default(true),

@@ -44,8 +44,8 @@ mod imp {
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-        MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
-        MF_VERSION,
+        MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE,
+        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -154,6 +154,9 @@ mod imp {
         output_format: OutputPixelFormat,
         width: u32,
         height: u32,
+        // Width/height describe storage. The visible picture may exclude
+        // right/bottom codec padding, e.g. 3840x2160 inside 3840x2176.
+        visible: (u32, u32),
         staging_tex: Option<(u32, u32, OutputPixelFormat, ID3D11Texture2D)>,
         /// Reusable grow-only input COM sample + buffer (eliminates 2 COM allocations/frame).
         input_sample_cache: Option<(IMFSample, IMFMediaBuffer, u32)>,
@@ -253,7 +256,7 @@ mod imp {
                     MediaError::Pipeline(format!("SetInputType({codec:?}) failed: {e}"))
                 })?;
 
-                let (output_format, width, height) =
+                let (output_format, width, height, visible) =
                     negotiate_output_type(&mft, preferred_bit_depth)?;
 
                 let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -279,6 +282,7 @@ mod imp {
                     output_format,
                     width,
                     height,
+                    visible,
                     staging_tex: None,
                     input_sample_cache: None,
                 })
@@ -360,12 +364,13 @@ mod imp {
                         return Ok(None);
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        let (fmt, w, h) =
+                        let (fmt, w, h, visible) =
                             negotiate_output_type(&self.mft, self.preferred_bit_depth)?;
-                        debug!(format = ?fmt, width = w, height = h, "MF decoder stream change");
+                        debug!(format = ?fmt, width = w, height = h, ?visible, "MF decoder stream change");
                         self.output_format = fmt;
                         self.width = w;
                         self.height = h;
+                        self.visible = visible;
                         self.staging_tex = None;
                         continue;
                     }
@@ -407,18 +412,22 @@ mod imp {
                 let mut scanline0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 if buf2d.Lock2D(&mut scanline0, &mut pitch).is_ok() {
-                    let stride = pitch.unsigned_abs();
-                    let w = self.width;
-                    let h = self.height;
-                    let y_len = (stride as usize) * (h as usize);
-                    let uv_len = (stride as usize) * ((h / 2) as usize);
-                    let total = std::slice::from_raw_parts(scanline0, y_len + uv_len);
-                    let mut slab = BytesMut::with_capacity(y_len + uv_len);
-                    slab.extend_from_slice(total);
-                    let y_plane = slab.split_to(y_len).freeze();
-                    let uv_plane = slab.freeze();
-                    let _ = buf2d.Unlock2D();
-                    return Ok(self.wrap_planar_frame(w, h, stride, stride, y_plane, uv_plane));
+                    if pitch <= 0 || scanline0.is_null() {
+                        let _ = buf2d.Unlock2D();
+                    } else {
+                        let stride = pitch as u32;
+                        let w = self.width;
+                        let h = self.height;
+                        let y_len = (stride as usize) * (h as usize);
+                        let uv_len = (stride as usize) * ((h / 2) as usize);
+                        let total = std::slice::from_raw_parts(scanline0, y_len + uv_len);
+                        let mut slab = BytesMut::with_capacity(y_len + uv_len);
+                        slab.extend_from_slice(total);
+                        let y_plane = slab.split_to(y_len).freeze();
+                        let uv_plane = slab.freeze();
+                        let _ = buf2d.Unlock2D();
+                        return Ok(self.wrap_planar_frame(w, h, stride, stride, y_plane, uv_plane));
+                    }
                 }
             }
 
@@ -428,6 +437,12 @@ mod imp {
             buffer
                 .Lock(&mut ptr, None, Some(&mut cur_len))
                 .map_err(|e| MediaError::Pipeline(format!("IMFMediaBuffer::Lock failed: {e}")))?;
+            if ptr.is_null() {
+                let _ = buffer.Unlock();
+                return Err(MediaError::Pipeline(
+                    "decoder returned a null buffer".into(),
+                ));
+            }
             let bytes = std::slice::from_raw_parts(ptr, cur_len as usize);
             let bpp = match self.output_format {
                 OutputPixelFormat::Nv12 => 1usize,
@@ -558,6 +573,11 @@ mod imp {
             y_plane: Bytes,
             uv_plane: Bytes,
         ) -> NativeFrameHandle {
+            // Crop *after* locating the UV plane at the storage height.
+            let width = width.min(self.visible.0);
+            let height = height.min(self.visible.1);
+            let y_plane = y_plane.slice(..y_stride as usize * height as usize);
+            let uv_plane = uv_plane.slice(..uv_stride as usize * (height / 2) as usize);
             match self.output_format {
                 OutputPixelFormat::P010 => NativeFrameHandle::CpuP010 {
                     width,
@@ -683,10 +703,49 @@ mod imp {
         )))
     }
 
+    // MFVideoArea stores two fixed-point MFOffsets followed by a signed SIZE.
+    // Accept only origin-aligned 4:2:0 apertures completely inside the buffer.
+    fn origin_aperture(bytes: &[u8; 16], w: u32, h: u32) -> Option<(u32, u32)> {
+        if bytes[..8] != [0; 8] {
+            return None;
+        }
+        let width = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let height = u32::from_le_bytes(bytes[12..].try_into().ok()?);
+        ((2..=w).contains(&width) && (2..=h).contains(&height) && width & 1 == 0 && height & 1 == 0)
+            .then_some((width, height))
+    }
+
+    unsafe fn display_area(mt: &IMFMediaType, w: u32, h: u32) -> (u32, u32) {
+        for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
+            let mut raw = [0u8; 16];
+            let mut written = 0;
+            if mt.GetBlob(&key, &mut raw, Some(&mut written)).is_ok() && written == 16 {
+                if let Some(area) = origin_aperture(&raw, w, h) {
+                    return area;
+                }
+            }
+        }
+        (w, h)
+    }
+
+    #[test]
+    fn decoder_aperture_excludes_padding_without_accepting_invalid_rects() {
+        let mut bytes = [0; 16];
+        bytes[8..12].copy_from_slice(&3840u32.to_le_bytes());
+        bytes[12..].copy_from_slice(&2160u32.to_le_bytes());
+        assert_eq!(origin_aperture(&bytes, 3840, 2176), Some((3840, 2160)));
+        assert_eq!(origin_aperture(&bytes, 3840, 1080), None);
+        bytes[12] |= 1;
+        assert_eq!(origin_aperture(&bytes, 3840, 2176), None);
+        bytes[12] &= !1;
+        bytes[0] = 1;
+        assert_eq!(origin_aperture(&bytes, 3840, 2176), None);
+    }
+
     unsafe fn negotiate_output_type(
         mft: &IMFTransform,
         preferred_bit_depth: BitDepth,
-    ) -> Result<(OutputPixelFormat, u32, u32), MediaError> {
+    ) -> Result<(OutputPixelFormat, u32, u32, (u32, u32)), MediaError> {
         let preferred_order = match preferred_bit_depth {
             BitDepth::Bit10 => [
                 (MFVideoFormat_P010, OutputPixelFormat::P010),
@@ -714,7 +773,8 @@ mod imp {
                             .GetUINT64(&MF_MT_FRAME_SIZE)
                             .map(unpack_u64)
                             .unwrap_or((1920, 1080));
-                        return Ok((fmt, w.max(2), h.max(2)));
+                        let (w, h) = (w.max(2), h.max(2));
+                        return Ok((fmt, w, h, display_area(mt, w, h)));
                     }
                 }
             }

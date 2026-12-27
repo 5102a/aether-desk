@@ -299,7 +299,6 @@ class AetherAppState(private val context: Context) {
         )
         val idx = devices.indexOfFirst { it.id.equals(cleanId, ignoreCase = true) }
         if (!saveDevice(idx, normalized, nextPrefs)) return false
-        syncHostAllowlist()
         probeDevice(normalized)
         return true
     }
@@ -327,8 +326,7 @@ class AetherAppState(private val context: Context) {
         if (selectedDeviceDetailId.equals(deviceId, ignoreCase = true)) {
             selectedDeviceDetailId = null
         }
-        syncHostAllowlist()
-        showToast("已移除设备", ToastTone.INFO)
+        showToast("已移除已保存设备。本机配对请在设置中管理", ToastTone.INFO)
     }
 
     fun effectiveRelayUrl(device: SavedDevice): String =
@@ -1010,15 +1008,32 @@ class AetherAppState(private val context: Context) {
         }
     }
 
-    fun allowedPeerIds(): List<String> {
-        val set = linkedSetOf<String>()
-        devices.forEach { if (it.id.isNotBlank()) set.add(it.id.trim().lowercase()) }
-        prefs.extraAllowedPeerIds.forEach { if (it.isNotBlank()) set.add(it.trim().lowercase()) }
-        return set.toList()
-    }
+    fun allowedPeerIds(): List<String> = prefs.inboundPeerIds()
 
-    fun syncHostAllowlist() {
-        hostSession?.setAllowedPeers(allowedPeerIds())
+    fun setHostPairing(rawId: String, allow: Boolean) {
+        val id = rawId.trim().lowercase()
+        if (allow && (hostSession != null || hostUiState.running)) {
+            showToast("请先关闭被控服务，再在本机确认配对", ToastTone.WARNING)
+            return
+        }
+        if (allow && (!id.matches(Regex("[a-f0-9]{64}")) || id.equals(localEndpointId, true))) {
+            showToast("请核对对方的完整设备 ID", ToastTone.WARNING)
+            return
+        }
+        val ids = allowedPeerIds().toMutableSet()
+        if (allow) ids.add(id) else ids.remove(id)
+        val updated = prefs.copy(extraAllowedPeerIds = ids.toList())
+        if (!saveStore(nextPrefs = updated)) {
+            showToast("配对变更未保存，请重试", ToastTone.ERROR)
+            return
+        }
+        applyPrefs(updated)
+        if (!allow) {
+            val session = hostSession
+            if (session == null || ids.isEmpty()) stopMobileHost(silent = true)
+            else session.setAllowedPeers(ids.toList())
+        }
+        showToast(if (allow) "已配对" else "已解除配对", ToastTone.SUCCESS)
     }
 
     fun refreshHostPermissionsState() {
@@ -1060,7 +1075,7 @@ class AetherAppState(private val context: Context) {
         val gen = ++hostSessionGen
         val peers = allowedPeerIds()
         if (peers.isEmpty()) {
-            if (!silent) showToast("请先添加一台信任电脑后再开启被控", ToastTone.WARNING)
+            if (!silent) showToast("请先在本机设置中确认配对", ToastTone.WARNING)
             return
         }
         val screen = AetherHostProjectionService.displayGeometry(context)

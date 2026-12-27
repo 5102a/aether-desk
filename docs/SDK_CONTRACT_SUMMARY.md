@@ -146,7 +146,7 @@ UI 遥测浮层使用 8 组行展示：`PATH / DELIVERY / CODEC / RTT / FPS / BI
 
 ### 3.2 权限与安全配置
 
-`PeerPermissions` 十项及默认：
+被控端本人确认后，`PeerPermissions::paired()` 在设备层允许九项连接服务。电源与审计为独立管理权限。下表列出新配对的初始值。
 
 | 权限 | 默认 | 说明 |
 | --- | --- | --- |
@@ -159,7 +159,10 @@ UI 遥测浮层使用 8 组行展示：`PATH / DELIVERY / CODEC / RTT / FPS / BI
 | `remote_terminal` | true | 远程终端 |
 | `privacy_screen` | true | 防窥屏控制 |
 | `power_control` | **false** | 远程电源/锁屏/重启/关机 |
-| `agent_hub` | true | Agent Hub 访问 |
+| `agent_hub` | true | 已开放的 Agent Hub 服务，任务审批独立 |
+| `audit_read` | **false** | 安全审计查询 |
+
+仅保留旧授权的 `expires_at_unix` 读取和到期校验。有效旧记录经本机确认可改为长期配对，永久管理权限保留，限时管理权限不续期。旧协议 `AssistPair (0x16)` 一律拒绝，SDK 的 `assist_code` 保留为空，分享链接忽略旧 `code`。待确认请求的十分钟时限、运行时只读及 HITL 一次性审批均独立。
 
 `TunnelCapabilities` 默认：`allow_port_forward=true`、`allow_lan_forward_targets=false`、`allow_remote_terminal=true`、`allow_file_transfer=true`。`PeerEntry` 还支持 `id / label / permissions / expires_at_unix / bound_nic_mac / granted_at_unix`。
 

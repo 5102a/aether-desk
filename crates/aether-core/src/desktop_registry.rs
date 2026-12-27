@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use aether_protocol::tunnel::PeerPermissions;
-use aether_transport::iroh_backend::{AetherConnection, DesktopSessionState};
+use aether_transport::iroh_backend::{
+    AetherConnection, DesktopSessionState, CLOSE_CODE_SESSION_CONFLICT,
+};
 use tokio::sync::watch;
 
-use crate::audit::{AssistCodeManager, AuditLogger};
+use crate::audit::AuditLogger;
 use crate::peer_acl::PeerAcl;
 
 pub struct ActiveDesktopSession {
@@ -72,18 +74,16 @@ impl DesktopSessionRegistry {
         &self,
         acl: &Arc<RwLock<PeerAcl>>,
         now_unix: u64,
-        assist_codes: Option<&AssistCodeManager>,
         peer_id: &str,
         conn: AetherConnection,
     ) -> Result<AuthorizedDesktopSession, &'static str> {
-        self.install_session_authorized_with_hook(acl, now_unix, assist_codes, peer_id, conn, || {})
+        self.install_session_authorized_with_hook(acl, now_unix, peer_id, conn, || {})
     }
 
     fn install_session_authorized_with_hook<F: FnOnce()>(
         &self,
         acl: &Arc<RwLock<PeerAcl>>,
         now_unix: u64,
-        assist_codes: Option<&AssistCodeManager>,
         peer_id: &str,
         conn: AetherConnection,
         after_resolve: F,
@@ -91,7 +91,7 @@ impl DesktopSessionRegistry {
         let acl_guard = acl
             .read()
             .map_err(|_| "peer authorization state unavailable")?;
-        let permissions = acl_guard.resolve_at(peer_id, now_unix, assist_codes)?;
+        let permissions = acl_guard.resolve(peer_id, now_unix)?;
         if !permissions.desktop_view {
             return Err("peer lacks desktop_view permission");
         }
@@ -142,6 +142,9 @@ impl DesktopSessionRegistry {
         };
         let replaced = {
             let mut guard = self.lock_active();
+            if let Some(old) = guard.as_ref() {
+                old.view_only_flag.store(true, Ordering::Release);
+            }
             guard.replace(new_session)
         };
         let replaced_id = replaced.as_ref().map(|old| old.session_id);
@@ -149,7 +152,8 @@ impl DesktopSessionRegistry {
             let _ = old
                 .stop_tx
                 .send_if_modified(DesktopSessionState::replace_if_running);
-            old.conn.close(409, b"desktop_session_replaced");
+            old.conn
+                .close(CLOSE_CODE_SESSION_CONFLICT, b"desktop_session_replaced");
         }
         (session_id, stop_rx, replaced_id)
     }
@@ -200,6 +204,9 @@ impl DesktopSessionRegistry {
     pub fn set_active_input_allowed(&self, allowed: bool) -> bool {
         let guard = self.lock_active();
         if let Some(session) = guard.as_ref() {
+            if allowed && !session.applied_permissions.input_control {
+                return false;
+            }
             session.view_only_flag.store(!allowed, Ordering::Relaxed);
             true
         } else {
@@ -216,7 +223,14 @@ impl DesktopSessionRegistry {
 
     /// Terminate and clear the active session (local user disconnect / host stop).
     pub fn disconnect_active(&self, reason: &str) -> Option<(u64, String)> {
-        let taken = self.lock_active().take();
+        let taken = {
+            let mut guard = self.lock_active();
+            guard
+                .as_ref()?
+                .view_only_flag
+                .store(true, Ordering::Release);
+            guard.take()
+        };
         taken.map(|session| {
             let _ = session.stop_tx.send(DesktopSessionState::Stopped);
             session.conn.close(0, reason.as_bytes());
@@ -232,6 +246,10 @@ impl DesktopSessionRegistry {
                 .as_ref()
                 .is_some_and(|session| session.session_id == session_id)
             {
+                guard
+                    .as_ref()?
+                    .view_only_flag
+                    .store(true, Ordering::Release);
                 guard.take()
             } else {
                 None
@@ -251,14 +269,13 @@ impl DesktopSessionRegistry {
         &self,
         acl: &PeerAcl,
         now_unix: u64,
-        assist_codes: Option<&AssistCodeManager>,
         audit_logger: Option<&AuditLogger>,
     ) -> Option<DesktopRevocation> {
         let mut revocation: Option<DesktopRevocation> = None;
         {
             let mut guard = self.lock_active();
             let active = guard.as_ref()?;
-            let resolved = acl.resolve_at(&active.peer_id, now_unix, assist_codes);
+            let resolved = acl.resolve(&active.peer_id, now_unix);
             let (effective, violation) = match resolved {
                 Err(reason) => {
                     let action = if reason.contains("expired") {
@@ -293,6 +310,7 @@ impl DesktopSessionRegistry {
             };
 
             if let Some((action, reason)) = violation {
+                active.view_only_flag.store(true, Ordering::Release);
                 let active = guard.take().expect("active session present");
                 let session_id = active.session_id;
                 let peer_id = active.peer_id.clone();
@@ -404,6 +422,24 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn a_local_session_toggle_cannot_elevate_a_view_only_grant() {
+        let (host, viewer, connection, _client, id) = loopback_pair().await;
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        acl.write()
+            .unwrap()
+            .insert(&id, PeerPermissions::view_only(), None);
+        let registry = DesktopSessionRegistry::new();
+        registry
+            .install_session_authorized(&acl, 0, &id, connection)
+            .unwrap();
+        assert!(!registry.set_active_input_allowed(true));
+        assert!(!registry.is_active_input_allowed());
+        registry.disconnect_active("done");
+        host.close().await;
+        viewer.close().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn install_session_authorized_rechecks_acl_and_never_installs_revoked_peer() {
         let (host_ep, client_ep, host_conn, _client_conn, client_id) = loopback_pair().await;
@@ -416,7 +452,7 @@ mod tests {
 
         // Expired at the exact boundary must be refused before any session is installed.
         let err = registry
-            .install_session_authorized(&acl, 1_000, None, &client_id, host_conn.clone())
+            .install_session_authorized(&acl, 1_000, &client_id, host_conn.clone())
             .err()
             .expect("expired peer must not install");
         assert_eq!(err, "peer authorization has expired");
@@ -424,7 +460,7 @@ mod tests {
 
         // Unknown peer is fail-closed.
         let err = registry
-            .install_session_authorized(&acl, 999, None, "unknown-peer", host_conn.clone())
+            .install_session_authorized(&acl, 999, "unknown-peer", host_conn.clone())
             .err()
             .expect("unknown peer must not install");
         assert_eq!(err, "peer is not in the authorized peer list");
@@ -443,7 +479,7 @@ mod tests {
             );
         }
         let err = registry
-            .install_session_authorized(&acl, 999, None, &client_id, host_conn.clone())
+            .install_session_authorized(&acl, 999, &client_id, host_conn.clone())
             .err()
             .expect("desktop_view=false must not install");
         assert_eq!(err, "peer lacks desktop_view permission");
@@ -472,7 +508,7 @@ mod tests {
         let client_c = client_id.clone();
         let conn_c = host_conn.clone();
         let installer = tokio::spawn(async move {
-            registry_ref.install_session_authorized(&acl_c, 999, None, &client_c, conn_c)
+            registry_ref.install_session_authorized(&acl_c, 999, &client_c, conn_c)
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!installer.is_finished());
@@ -511,7 +547,7 @@ mod tests {
                 guard.remove(&client_w);
             }
             let snapshot = acl_w.read().unwrap().clone();
-            registry_w.enforce_authorization(&snapshot, 1_000, None, None);
+            registry_w.enforce_authorization(&snapshot, 1_000, None);
             writer_done_w.store(true, Ordering::SeqCst);
         });
 
@@ -524,7 +560,6 @@ mod tests {
             registry_i.install_session_authorized_with_hook(
                 &acl_i,
                 999,
-                None,
                 &client_i,
                 conn_i,
                 move || {

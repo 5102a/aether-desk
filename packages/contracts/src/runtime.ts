@@ -20,6 +20,7 @@ export const HostStatusSchema = z.discriminatedUnion("state", [
     peer_id: z.string(),
     client_name: z.string(),
     client_os: z.string(),
+    input_control: z.boolean().optional(),
     path_mode: PathModeSchema,
     delivery_mode: VideoDeliveryModeSchema,
   }),
@@ -41,6 +42,14 @@ export type DisplayDescriptor = z.infer<typeof DisplayDescriptorSchema>;
 
 export const ViewerSessionInfoSchema = z.object({
   host_name: z.string(),
+  desktop_access: z
+    .object({
+      input_control: z.boolean(),
+      audio: z.boolean(),
+      clipboard: z.boolean(),
+      privacy_screen: z.boolean(),
+    })
+    .nullish(),
   host_id: z.string(),
   codec: VideoCodecSchema,
   bit_depth: BitDepthSchema,

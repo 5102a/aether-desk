@@ -8,10 +8,12 @@ import {
   isTauriRuntime,
 } from "./bridge/desktop-bridge";
 import { afterSave } from "./bridge/pairing";
+import { finishDesktop, useViewerDial } from "./bridge/viewer-dial";
 import { CommandPalette } from "./components/CommandPalette";
 import { DeviceInspector } from "./components/DeviceInspector";
 import { ControlCenterModal, PairDeviceModal, SafetyOrbModal } from "./components/Modals";
 import { dismiss, Notifications, notify } from "./components/Notifications";
+import { PairingInbox, usePairingInbox } from "./components/PairingInbox";
 import { SidebarNav } from "./components/SidebarNav";
 import { TitleBar } from "./components/TitleBar";
 import { AgentHubView } from "./views/AgentHubView";
@@ -22,7 +24,7 @@ import { WorkbenchView } from "./views/WorkbenchView";
 
 const queryClient = new QueryClient();
 
-function AetherShell() {
+function AetherShell({ approving }: { approving: boolean }) {
   const [privacyActive, setPrivacyActive] = useState<boolean | null>(null);
   const bridge = useMemo(() => createDesktopRuntimeBridge(), []);
   const config = useAetherStore((s) => s.config);
@@ -44,7 +46,6 @@ function AetherShell() {
   const setAgentHubSnapshot = useAetherStore((s) => s.setAgentHubSnapshot);
   const appendTaskStreamDelta = useAetherStore((s) => s.appendTaskStreamDelta);
   const enqueueToolApproval = useAetherStore((s) => s.enqueueToolApproval);
-  const disconnectViewerSession = useAetherStore((s) => s.disconnectViewerSession);
   const viewerError = useAetherStore((s) => s.viewerError);
   const updateProgress = useAetherStore((s) => s.updateProgress);
   useEffect(() => {
@@ -61,6 +62,7 @@ function AetherShell() {
   const setUpdateProgress = useAetherStore((s) => s.setUpdateProgress);
   const saveNotice = useRef<number | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [revision, setRevision] = useState<string>();
   const saveQueue = useRef(Promise.resolve());
   const previousHosts = useRef(config.saved_hosts);
   const [retrySave, setRetrySave] = useState(0);
@@ -74,9 +76,16 @@ function AetherShell() {
       onHostStatus: (status) => setHostStatus(status),
       onHostProbe: (probe) => upsertHostProbe(probe),
       onViewerConnected: (info) => {
+        if (useViewerDial.getState().pending?.cancelling) return;
         setViewerError(null);
         setActiveViewer(info);
       },
+      onViewerReconnecting: (attempt) => {
+        setPrivacyActive(null);
+        setControlCenterOpen(false);
+        useAetherStore.getState().setViewerReconnecting(attempt);
+      },
+      onViewerResumed: (info) => updateActiveViewerDisplays(info.displays, info),
       onViewerPrivacy: (status) => {
         setPrivacyActive(status.active);
         notify(
@@ -89,15 +98,15 @@ function AetherShell() {
           status.error ? "error" : "info",
         );
       },
-      onViewerNotice: ({ message }) => notify(message),
+      onViewerNotice: ({ message }) => {
+        if (message.trim()) notify(message);
+      },
       onViewerDisplays: (displays) => updateActiveViewerDisplays(displays),
       onViewerTelemetry: (telemetry) => setLiveTelemetry(telemetry),
       onViewerDisconnected: (reason) => {
         setPrivacyActive(null);
-        disconnectViewerSession();
         setControlCenterOpen(false);
-        if (reason && reason !== "已主动断开连接" && reason !== "已取消连接")
-          setViewerError(reason);
+        finishDesktop(reason);
       },
       onUpdateProgress: (progress) => setUpdateProgress(progress),
     });
@@ -109,7 +118,6 @@ function AetherShell() {
     setActiveViewer,
     updateActiveViewerDisplays,
     setLiveTelemetry,
-    disconnectViewerSession,
     setViewerError,
     setUpdateProgress,
   ]);
@@ -153,6 +161,7 @@ function AetherShell() {
           if (meta) meta.content = cfg.theme_mode;
         }
         const localId = await bridge.getLocalIdentity?.();
+        if (localId?.git_sha && localId.git_sha !== "unknown") setRevision(localId.git_sha);
         if (localId?.endpoint_id) {
           setAgentHubSnapshot({
             ...useAetherStore.getState().agentHub,
@@ -162,7 +171,7 @@ function AetherShell() {
         }
         if (isTauriRuntime()) {
           if (cfg.auto_start_host) {
-            void bridge
+            await bridge
               .startHost()
               .then((started) => setHostStatus(started))
               .catch(() => notify("被控服务自动启动失败", "error"));
@@ -235,7 +244,7 @@ function AetherShell() {
       <>
         <ImmersiveRemoteView
           privacyActive={privacyActive}
-          inputBlocked={controlCenterOpen || safetyOrbOpen}
+          inputBlocked={controlCenterOpen || safetyOrbOpen || approving}
           bridge={bridge}
           onOpenControlCenter={() => setControlCenterOpen(true)}
           onOpenSafetyOrb={() => setSafetyOrbOpen(true)}
@@ -281,6 +290,7 @@ function AetherShell() {
           {normalizedRoute === "agents" ? <AgentHubView bridge={bridge} /> : null}
           {normalizedRoute === "settings" ? (
             <SettingsView
+              revision={revision}
               bridge={bridge}
               onOpenPairModal={() => setPairModalOpen(true)}
               onOpenSafetyOrb={() => setSafetyOrbOpen(true)}
@@ -302,7 +312,11 @@ function AetherShell() {
         onQuickDispatchAgent={handleQuickDispatch}
         onOpenPairModal={() => setPairModalOpen(true)}
       />
-      <PairDeviceModal open={pairModalOpen} onClose={() => setPairModalOpen(false)} />
+      <PairDeviceModal
+        bridge={bridge}
+        open={pairModalOpen}
+        onClose={() => setPairModalOpen(false)}
+      />
       <ControlCenterModal
         bridge={bridge}
         open={controlCenterOpen}
@@ -319,9 +333,11 @@ function AetherShell() {
 }
 
 export function App() {
+  const inbox = usePairingInbox();
   return (
     <QueryClientProvider client={queryClient}>
-      <AetherShell />
+      <AetherShell approving={inbox.open} />
+      <PairingInbox {...inbox} />
       <Notifications />
     </QueryClientProvider>
   );

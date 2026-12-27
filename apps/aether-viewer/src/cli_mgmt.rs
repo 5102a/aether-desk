@@ -7,9 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use aether_core::app_config::{
-    normalize_nic_mac, now_unix_secs, parse_grant_ttl, short_id, DeskAppConfig,
-};
+use aether_core::app_config::{normalize_nic_mac, now_unix_secs, short_id, DeskAppConfig};
 use aether_core::audit::{read_recent_audit_entries, send_wol_magic_packet, PairInvite};
 use aether_core::daemon_ipc::{send_daemon_request, DaemonRequest, DaemonResponse};
 use aether_core::platform::privacy::encode_image_file_to_privacy_qoi;
@@ -17,7 +15,6 @@ use aether_core::protocol::control::{
     PrivacyScreenConfig, PrivacyScreenFit, PrivacyScreenMode, RemotePowerAction,
 };
 use aether_core::protocol::media::QualityPreset;
-use aether_core::protocol::tunnel::PeerPermissions;
 use aether_core::service_install::{
     install_host_service, query_host_service_status, uninstall_host_service,
 };
@@ -46,6 +43,7 @@ pub fn is_mgmt_subcommand(arg: &str) -> bool {
             | "privacy"
             | "power"
             | "audit"
+            | "nearby"
             | "pair-uri"
             | "pair-import"
     )
@@ -75,6 +73,20 @@ pub async fn run_mgmt_subcommand(args: &[String]) -> anyhow::Result<i32> {
         "privacy" => run_privacy(rest).await,
         "power" => run_power(rest).await,
         "audit" => run_audit(rest).await,
+        "nearby" => {
+            anyhow::ensure!(rest.iter().all(|flag| flag == "--json"), "nearby [--json]");
+            let local = DeskAppConfig::load_or_create_device_key(&DeskAppConfig::key_file_path())?;
+            let devices =
+                aether_core::transport::iroh_backend::nearby::discover(local.public()).await;
+            if rest.is_empty() {
+                for device in devices {
+                    println!("{}\t{}\t{}", device.label, device.id, device.direct_addr);
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&devices)?);
+            }
+            Ok(0)
+        }
         "pair-uri" => run_pair_uri(rest),
         "pair-import" => run_pair_import(rest).await,
         other => bail!("unknown management subcommand: {other}"),
@@ -293,7 +305,7 @@ async fn run_daemon_cmd(rest: &[String]) -> anyhow::Result<i32> {
 
 async fn save_config_and_sync_daemon(cfg: &DeskAppConfig) -> anyhow::Result<()> {
     let cfg_path = DeskAppConfig::config_file_path();
-    cfg.save_to(&cfg_path)?;
+    cfg.save_without_pairing_changes(&cfg_path)?;
     let ipc_path = DeskAppConfig::daemon_ipc_file_path();
     let _ = send_daemon_request(
         &ipc_path,
@@ -303,18 +315,34 @@ async fn save_config_and_sync_daemon(cfg: &DeskAppConfig) -> anyhow::Result<()> 
     Ok(())
 }
 
+async fn persist_pairing(
+    cfg: &DeskAppConfig,
+    request: DaemonRequest,
+    offline: bool,
+) -> anyhow::Result<()> {
+    let ipc = DeskAppConfig::daemon_ipc_file_path();
+    if offline {
+        cfg.save_settings_only(&DeskAppConfig::config_file_path())?;
+        return Ok(());
+    }
+    match send_daemon_request(&ipc, request).await? {
+        Some(DaemonResponse::Ok(_)) => Ok(()),
+        Some(DaemonResponse::Error(err)) => bail!("{err}"),
+        _ => bail!("Pairing not confirmed by the running host. Check its version and status."),
+    }
+}
+
 async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
     let mut json = false;
-    let mut view_only = false;
-    let mut ttl_raw: Option<String> = None;
+    let mut confirm = false;
     let mut nic_raw: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => json = true,
-            "--view-only" => view_only = true,
-            "--ttl" => ttl_raw = Some(next_val(&mut it, "--ttl")?),
+            "--confirm-pairing" => confirm = true,
+            "--view-only" | "--ttl" => bail!("retired peer option {arg}: no access was granted"),
             "--nic" => nic_raw = Some(next_val(&mut it, "--nic")?),
             _ if arg.starts_with('-') => bail!("unknown option for `peer`: {arg}"),
             _ => pos.push(arg.clone()),
@@ -322,6 +350,10 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
     }
     let action = pos.first().map(String::as_str).unwrap_or("list");
     let cfg_path = DeskAppConfig::config_file_path();
+    let offline = !DeskAppConfig::daemon_ipc_file_path().exists();
+    let _guard = (offline && action != "list")
+        .then(|| DeskAppConfig::pairing_guard(&cfg_path))
+        .transpose()?;
     let mut cfg = DeskAppConfig::load_or_default(&cfg_path);
 
     match action {
@@ -333,12 +365,10 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
             } else {
                 let now = now_unix_secs();
                 for p in &cfg.allowed_peers {
-                    let mode = if !p.permissions.input_control {
-                        "view-only"
-                    } else if p.permissions.power_control {
-                        "full+power"
+                    let mode = if p.permissions.has_all_connections() {
+                        "all connections"
                     } else {
-                        "standard"
+                        "legacy restricted"
                     };
                     let validity = p.cli_validity_tag_at(now);
                     let nic_note = p
@@ -354,49 +384,38 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
         "add" => {
             let id = pos
                 .get(1)
-                .map(String::as_str)
-                .context(
-                    "Usage: peer add <ENDPOINT_ID> [LABEL] [--view-only] [--ttl 1h|24h|7d|30d|permanent] [--nic AA:BB:CC:DD:EE:FF]",
-                )?;
+                .context("Usage: peer add <ENDPOINT_ID> [LABEL] --confirm-pairing [--nic MAC]")?;
+            let id = aether_core::transport::identity::parse_endpoint_id(id)?.to_string();
+            anyhow::ensure!(pos.len() <= 3 && confirm,
+                "Verify {id} on this host. Re-run with --confirm-pairing to allow screen, input, audio, clipboard, files, terminal, forwarding, privacy and exposed agents until removed. Reverse access is separate.");
             let label = pos.get(2).map(String::as_str).unwrap_or("");
-            let expires_at = match ttl_raw.as_deref() {
-                Some(raw) => parse_grant_ttl(raw)?.map(|secs| now_unix_secs().saturating_add(secs)),
-                None => None,
-            };
-            let bound_nic = match nic_raw.as_deref() {
-                Some(raw) => Some(normalize_nic_mac(raw)?),
-                None => None,
-            };
-            if !cfg.add_allowed_peer_with_grant(id, label, expires_at, bound_nic.clone()) {
-                bail!("invalid peer EndpointId");
+            let key = DeskAppConfig::key_file_path();
+            if offline && key.is_file() {
+                anyhow::ensure!(
+                    DeskAppConfig::load_or_create_device_key(&key)?
+                        .public()
+                        .to_string()
+                        != id,
+                    "cannot pair with self"
+                );
             }
-            if view_only {
-                if let Some(p) = cfg
-                    .allowed_peers
-                    .iter_mut()
-                    .find(|p| p.id.eq_ignore_ascii_case(id))
-                {
-                    p.permissions = PeerPermissions::view_only();
-                }
+            cfg.confirm_pairing(&id, label)
+                .map_err(anyhow::Error::msg)?;
+            let bound_nic_mac = nic_raw.as_deref().map(normalize_nic_mac).transpose()?;
+            if bound_nic_mac.is_some() {
+                cfg.set_peer_bound_nic(&id, bound_nic_mac.clone());
             }
-            save_config_and_sync_daemon(&cfg).await?;
-            let ttl_desc = match expires_at {
-                Some(ts) => format!("expires_at={ts}"),
-                None => "permanent".to_string(),
-            };
-            let nic_desc = bound_nic
-                .as_deref()
-                .map(|m| format!(", nic={m}"))
-                .unwrap_or_default();
-            println!(
-                "Authorized peer '{}' ({}) [{ttl_desc}{nic_desc}]",
-                if label.is_empty() {
-                    short_id(id)
-                } else {
-                    label.to_string()
+            persist_pairing(
+                &cfg,
+                DaemonRequest::ConfirmPairing {
+                    id: id.clone(),
+                    label: label.to_owned(),
+                    bound_nic_mac,
                 },
-                id
-            );
+                offline,
+            )
+            .await?;
+            println!("Paired {id} for inbound connections until removed");
             Ok(0)
         }
         "remove" | "rm" => {
@@ -405,9 +424,16 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                 .map(String::as_str)
                 .context("Usage: peer remove <ID_OR_LABEL>")?;
             if !cfg.remove_allowed_peer(needle) {
-                bail!("peer '{needle}' not found");
+                bail!("peer '{needle}' missing or ambiguous, specify its device ID");
             }
-            save_config_and_sync_daemon(&cfg).await?;
+            persist_pairing(
+                &cfg,
+                DaemonRequest::RemovePeer {
+                    id_or_label: needle.to_owned(),
+                },
+                offline,
+            )
+            .await?;
             println!("Removed peer '{needle}'");
             Ok(0)
         }

@@ -28,14 +28,18 @@ If an update is interrupted, keep the existing app and data. Verify a fresh desk
 
 ## First connection
 
-When both desktops support workbench approval, enable the host service and copy the host's pairing link under Add Device. Paste it on the viewer and choose Add. For an existing device, choose Request access. The link alone grants no access.
+Mac and Windows desktops can each host or view a session. The same steps work between two Macs or two Windows PCs.
 
-On the host, verify the applicant's full device ID through another trusted channel before choosing Allow or Deny on its workbench card. A pending request expires on disconnect or after ten minutes. Approval grants only screen viewing and keyboard/mouse input until revoked in the host's authorization list. If the reply is interrupted, check that list before retrying. Older clients, mobile apps and headless hosts do not support this card flow.
+1. On the **host**, open Add Device, enable hosting and allow discovery for two minutes. Keep the dialog open. During that window the host announces its name, ID and local address on the LAN.
+2. On the **viewer**, open Add Device, find nearby devices, check the host and choose Add and Request. If discovery is unavailable, expand the pairing link and QR code on the host and paste the link on the viewer.
+3. On the **host**, verify the viewer’s full device ID through a trusted channel. Choose **Confirm pairing** or **Reject**. Pair only with a fully trusted device. It can view the desktop, control input, sync audio and clipboard, read and write files, run terminal commands, forward ports, use the privacy screen and access exposed agents.
+4. Connect from the viewer’s workbench. Pairing persists across reconnects and restarts. Unpair in the host settings to disconnect that device’s desktop and tunnels. Reverse access requires separate consent on the other device. Removing an address book entry affects only outgoing connections and preferences.
 
-1. Open AetherDesk on both devices. The **host** is the computer you want to reach. The **viewer** controls it. Verify the viewer's Ed25519 endpoint ID through a separate trusted channel before adding it to the host allowlist. An empty allowlist denies access.
-2. Add the host on the viewer, verify its ID and start a session. Grant only the features you need. Input, audio, clipboard, files, terminal access and forwarding can expose data or services to the other device.
-3. If the terminal works but the screen is blank, check capture permissions and the network path. Desktop media over a relay is off by default (`allow_relay_media = false`). A terminal connection can succeed while screen capture waits for a direct path.
-4. To withdraw access, disconnect on the host, remove the viewer from its allowlist and check that it cannot reconnect. Stop screen sharing and revoke unused permissions.
+Closing the dialog ends discovery. Discovery, links and saved targets grant no access. Pending requests expire on disconnect or after ten minutes. End remote control before approving locally. Pairing leaves system permissions, host service switches, LAN target rules, read-only mode and task approvals intact. It starts no forward or gateway and grants no new power or audit privileges.
+
+Legacy grants keep their limits and expiry. Use **Update pairing** on the host for a restricted device or send a new request. Expired or removed devices need fresh consent. For headless hosts, verify the ID locally and use `aether-viewer peer add <ID> --confirm-pairing` or `aether-viewer peer remove <ID>`. Manage an active desktop host in its UI. A dedicated `cli.key` is a separate identity. Use `--use-device-key` explicitly to select a paired desktop identity and avoid concurrent relay registrations under the same ID.
+
+For LAN discovery issues, check local network permission, wireless client isolation and the firewall. Cross-network sessions require a reachable path. If the terminal connects but the screen stays blank, check screen recording permission and the direct path. Desktop media over a relay is off by default (`allow_relay_media = false`). After unexpected transport loss the desktop viewer makes up to three cancellable attempts to reconnect. Explicit disconnects and access denials end the session.
 
 ## Build and check locally
 

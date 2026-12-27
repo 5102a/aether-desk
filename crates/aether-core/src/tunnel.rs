@@ -32,7 +32,7 @@ use aether_protocol::control::{
     DirectPunchOffer, PathMode, PrivacyScreenConfig, PrivacyScreenStatus, RemotePowerAction,
 };
 use aether_protocol::tunnel::{
-    is_valid_operation_id, AssistPairRequest, AssistPairResponse, AuditLogEntry, AuditQueryRequest,
+    is_valid_operation_id, AssistPairResponse, AuditLogEntry, AuditQueryRequest,
     AuditQueryResponse, BulkChannelOffer, BulkChannelPurpose, BulkChannelRequest, ExecEvent,
     ExecRequest, FileHashAlg, FilePullHeader, FilePullRequest, FilePushRequest, FileRawPullHeader,
     FileRawPullRequest, FileRawPushRequest, FileStreamFrame, FsEntry, FsListRequest,
@@ -64,7 +64,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, OnceCell};
 use tracing::{debug, info, warn};
 
-use crate::audit::{sha256_hex, AssistCodeManager, AuditLogger};
+use crate::audit::{sha256_hex, AuditLogger};
 use crate::bulk_tcp::{
     build_bulk_tcp_candidates, dial_bulk_tcp, generate_bulk_crypto, pipe_tcp_and_bulk_tcp,
     recv_file_from_bulk_tcp, split_aead_tcp, stream_file_to_bulk_tcp, BulkTcpHub,
@@ -92,9 +92,8 @@ pub struct TunnelHostContext {
     pub privacy: PrivacyCurtainController,
     pub audit_logger: Option<AuditLogger>,
     pub allow_power_control: Arc<AtomicBool>,
-    /// Atomic per-peer authorization snapshot (permissions + expiries + assist grant markers).
+    /// Atomic per-peer authorization snapshot (permissions + expiries).
     pub peer_acl: Arc<RwLock<PeerAcl>>,
-    pub assist_codes: AssistCodeManager,
     pub agent_hub: Option<Arc<crate::agent_hub::AgentHubService>>,
     operation_ledger: OperationLedger,
     pub power_executor: Arc<dyn PowerActionExecutor>,
@@ -116,7 +115,6 @@ impl TunnelHostContext {
             audit_logger: None,
             allow_power_control: Arc::new(AtomicBool::new(false)),
             peer_acl: Arc::new(RwLock::new(PeerAcl::default())),
-            assist_codes: AssistCodeManager::default(),
             agent_hub: None,
             operation_ledger: OperationLedger::new(),
             power_executor: Arc::new(SystemPowerExecutor),
@@ -150,11 +148,6 @@ impl TunnelHostContext {
         self.operation_ledger.clone()
     }
 
-    pub fn with_assist_codes(mut self, assist_codes: AssistCodeManager) -> Self {
-        self.assist_codes = assist_codes;
-        self
-    }
-
     pub fn with_agent_hub(mut self, agent_hub: Arc<crate::agent_hub::AgentHubService>) -> Self {
         self.agent_hub = Some(agent_hub);
         self
@@ -165,9 +158,15 @@ impl TunnelHostContext {
         self
     }
 
-    async fn ensure_bulk_hub(&self) -> Result<Arc<BulkTcpHub>, CoreError> {
+    async fn ensure_bulk_hub(&self, loopback: bool) -> Result<Arc<BulkTcpHub>, CoreError> {
         self.bulk_hub
-            .get_or_try_init(BulkTcpHub::bind)
+            .get_or_try_init(|| async {
+                if loopback {
+                    BulkTcpHub::bind_loopback().await
+                } else {
+                    BulkTcpHub::bind().await
+                }
+            })
             .await
             .cloned()
     }
@@ -177,7 +176,7 @@ impl TunnelHostContext {
     }
 
     /// Resolve the peer's live authorization against the atomic ACL snapshot. Missing peers are
-    /// denied (fail-closed), expired grants are rejected, and revoked assist grants are denied.
+    /// denied (fail-closed), as are expired legacy grants.
     pub fn peer_authorization(&self, peer_id: &str) -> Result<PeerPermissions, &'static str> {
         self.peer_authorization_at(peer_id, crate::app_config::now_unix_secs())
     }
@@ -191,7 +190,7 @@ impl TunnelHostContext {
             .peer_acl
             .read()
             .map_err(|_| "peer authorization state unavailable")?;
-        acl.resolve_at(peer_id, now_unix, Some(&self.assist_codes))
+        acl.resolve(peer_id, now_unix)
     }
 
     pub fn is_peer_expired(&self, peer_id: &str) -> bool {
@@ -200,35 +199,6 @@ impl TunnelHostContext {
             Err(_) => return true,
         };
         acl.is_expired(peer_id, crate::app_config::now_unix_secs())
-    }
-
-    /// Redeem a one-time assist code and atomically persist both the granted permissions and the
-    /// TTL expiry (`now_unix + session_ttl`) into the shared ACL. The peer must already be
-    /// authorized (membership + not expired) before redemption; unknown peers never fall through.
-    pub fn redeem_assist_code_at(
-        &self,
-        code: &str,
-        peer_id: &str,
-        session_ttl: Duration,
-        now_unix: u64,
-    ) -> Result<bool, String> {
-        let mut acl = self
-            .peer_acl
-            .write()
-            .map_err(|_| "peer authorization state unavailable".to_string())?;
-        let _current = acl
-            .resolve_at(peer_id, now_unix, Some(&self.assist_codes))
-            .map_err(str::to_string)?;
-        let (view_only, expires_at_unix) =
-            self.assist_codes
-                .redeem_at(code, peer_id, session_ttl, now_unix)?;
-        let granted = if view_only {
-            PeerPermissions::view_only()
-        } else {
-            PeerPermissions::default()
-        };
-        acl.insert_assist_grant(peer_id, granted, expires_at_unix);
-        Ok(view_only)
     }
 
     pub fn record_structured_audit(
@@ -369,6 +339,14 @@ fn tunnel_stream_kind_label(kind: TunnelStreamKind) -> &'static str {
 pub async fn serve_tunnel_connection(conn: AetherConnection, ctx: TunnelHostContext) {
     // Compute the canonical privacy-safe audit tag once per connection. Dispatch and every stream
     // handler share this same `peer#<hash>` value; full endpoint ids stay in memory only.
+    let conn = Arc::new(conn);
+    // Remember an admission failure even across a later re-pair. The dispatch
+    // gate can still audit the attempted stream type without reading its payload.
+    let admission = ctx
+        .peer_acl
+        .write()
+        .map_err(|_| "peer authorization state unavailable")
+        .and_then(|mut acl| acl.register_tunnel(&conn));
     let peer_tag = audit_peer_tag(&conn.remote_id().to_string());
     ctx.log_audit(format!("已接入无画面隧道客户端 {peer_tag}"));
 
@@ -381,12 +359,12 @@ pub async fn serve_tunnel_connection(conn: AetherConnection, ctx: TunnelHostCont
             }
         };
 
-        let conn_clone = conn.clone();
+        let conn_clone = conn.as_ref().clone();
         let ctx_clone = ctx.clone();
         let peer_tag = peer_tag.clone();
         tokio::spawn(async move {
             if let Err(err) =
-                dispatch_host_stream(conn_clone, send, recv, ctx_clone, &peer_tag).await
+                dispatch_host_stream(conn_clone, send, recv, ctx_clone, &peer_tag, admission).await
             {
                 debug!(peer = %peer_tag, error = %err, "tunnel stream ended with error");
             }
@@ -402,6 +380,7 @@ async fn dispatch_host_stream(
     mut recv: RecvStream,
     ctx: TunnelHostContext,
     peer_tag: &str,
+    admission: Result<(), &'static str>,
 ) -> Result<(), CoreError> {
     let mut tag = [0u8; 1];
     recv.read_exact(&mut tag)
@@ -422,17 +401,12 @@ async fn dispatch_host_stream(
             return Err(err.into());
         }
     };
-    // Every request is re-authorized against the live atomic ACL snapshot so revoking a peer,
-    // letting its grant expire, or revoking an assist grant immediately blocks further streams on
-    // an already-established connection. AssistPair is not exempt: unknown/expired/revoked peers
-    // are denied here before any handler runs (no implicit bootstrap allow).
-    // Snapshot boundary: this check gates every new stream, including on an already-established
-    // tunnel connection. Long-lived streams that already passed this point keep their start
-    // snapshot until they finish or the connection closes; revocation blocks all subsequent
-    // streams. A stream-level cancellation registry for already-running streams is a known
-    // follow-up and intentionally not implemented in this slice.
+    // Recheck the live ACL even for streams on an existing connection.
     let peer_full = conn.remote_id().to_string();
-    let peer_perms = match ctx.peer_authorization(&peer_full) {
+    if conn.is_closed() {
+        return Err(CoreError::PermissionDenied("connection closed".into()));
+    }
+    let peer_perms = match admission.and_then(|()| ctx.peer_authorization(&peer_full)) {
         Ok(perms) => perms,
         Err(reason) => {
             ctx.record_structured_audit(
@@ -448,7 +422,11 @@ async fn dispatch_host_stream(
     match kind {
         TunnelStreamKind::Info => handle_host_info(&mut send, &ctx).await,
         TunnelStreamKind::TcpForward => {
-            handle_host_tcp_forward(send, recv, &ctx, peer_tag, peer_perms).await
+            tokio::select! {
+                biased;
+                _ = conn.closed() => Ok(()),
+                r = handle_host_tcp_forward(send, recv, &ctx, peer_tag, peer_perms) => r,
+            }
         }
         TunnelStreamKind::ReverseForwardBind => {
             handle_host_reverse_bind(conn, send, recv, &ctx, peer_tag, peer_perms).await
@@ -456,8 +434,16 @@ async fn dispatch_host_stream(
         TunnelStreamKind::ReverseForwardAccept => Err(CoreError::Tunnel(
             "unexpected client-initiated ReverseForwardAccept".into(),
         )),
-        TunnelStreamKind::Exec => handle_host_exec(send, recv, &ctx, peer_tag, peer_perms).await,
-        TunnelStreamKind::PtyShell => handle_host_pty(send, recv, &ctx, peer_tag, peer_perms).await,
+        TunnelStreamKind::Exec => tokio::select! {
+            biased;
+            _ = conn.closed() => Ok(()),
+            r = handle_host_exec(send, recv, &ctx, peer_tag, peer_perms) => r,
+        },
+        TunnelStreamKind::PtyShell => tokio::select! {
+            biased;
+            _ = conn.closed() => Ok(()),
+            r = handle_host_pty(send, recv, &ctx, peer_tag, peer_perms) => r,
+        },
         TunnelStreamKind::FilePush => {
             handle_host_file_push(send, recv, &ctx, peer_tag, peer_perms).await
         }
@@ -471,7 +457,12 @@ async fn dispatch_host_stream(
             handle_host_file_pull_raw(send, recv, &ctx, peer_tag, peer_perms).await
         }
         TunnelStreamKind::BulkChannelNegotiate => {
-            handle_host_bulk_negotiate(conn, send, recv, &ctx, peer_tag, peer_perms).await
+            // The encrypted TCP socket can outlive QUIC unless explicitly scoped to it.
+            tokio::select! {
+                biased;
+                _ = conn.closed() => Ok(()),
+                r = handle_host_bulk_negotiate(conn.clone(), send, recv, &ctx, peer_tag, peer_perms) => r,
+            }
         }
         TunnelStreamKind::DirectUpgrade => {
             handle_host_direct_upgrade(conn, send, recv, &ctx, peer_tag).await
@@ -509,7 +500,20 @@ async fn dispatch_host_stream(
             handle_host_approval_status(conn, send, recv, &ctx, peer_tag, peer_perms).await
         }
         TunnelStreamKind::AssistPair => {
-            handle_host_assist_pair(conn, send, recv, &ctx, peer_tag, peer_perms).await
+            // Keep the wire tag reserved. Never redeem a legacy code or mutate the ACL.
+            ctx.record_structured_audit(peer_tag, "assist_pair", "retired", false);
+            write_framed_message(
+                &mut send,
+                &AssistPairResponse {
+                    ok: false,
+                    host_name: String::new(),
+                    expires_in_secs: 0,
+                    error: Some("Pair on the host device instead".into()),
+                },
+            )
+            .await?;
+            let _ = send.finish();
+            Ok(())
         }
         TunnelStreamKind::AgentCatalog => {
             handle_host_agent_catalog(conn, send, recv, &ctx, peer_tag, peer_perms).await
@@ -1563,56 +1567,6 @@ async fn handle_host_audit_query(
     Ok(())
 }
 
-async fn handle_host_assist_pair(
-    conn: AetherConnection,
-    mut send: SendStream,
-    mut recv: RecvStream,
-    ctx: &TunnelHostContext,
-    peer_tag: &str,
-    _peer_perms: PeerPermissions,
-) -> Result<(), CoreError> {
-    let req: AssistPairRequest = read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
-        .await?
-        .ok_or_else(|| CoreError::Tunnel("EOF before AssistPairRequest".into()))?;
-    let peer_id = conn.remote_id().to_string();
-    let resp = match ctx.redeem_assist_code_at(
-        &req.code,
-        &peer_id,
-        Duration::from_secs(3600),
-        crate::app_config::now_unix_secs(),
-    ) {
-        Ok(view_only) => {
-            ctx.record_structured_audit(
-                peer_tag,
-                "assist_pair",
-                format!(
-                    "client={} view_only={view_only}",
-                    audit_value_summary("client", &req.client_device_name)
-                ),
-                true,
-            );
-            AssistPairResponse {
-                ok: true,
-                host_name: ctx.device_name.clone(),
-                expires_in_secs: 3600,
-                error: None,
-            }
-        }
-        Err(err) => {
-            ctx.record_structured_audit(peer_tag, "assist_pair", &err, false);
-            AssistPairResponse {
-                ok: false,
-                host_name: ctx.device_name.clone(),
-                expires_in_secs: 0,
-                error: Some(err),
-            }
-        }
-    };
-    write_framed_message(&mut send, &resp).await?;
-    let _ = send.finish();
-    Ok(())
-}
-
 async fn handle_host_version(send: &mut SendStream) -> Result<(), CoreError> {
     let resp = TunnelVersionResponse {
         app_version: crate::version::APP_VERSION.to_string(),
@@ -1899,7 +1853,10 @@ async fn handle_host_reverse_bind(
                     }
                     let tx = Arc::new(AtomicU64::new(0));
                     let rx = Arc::new(AtomicU64::new(0));
-                    pipe_tcp_and_quic(tcp, bi_send, bi_recv, tx, rx).await;
+                    tokio::select! {
+                        _ = conn_c.closed() => {}
+                        _ = pipe_tcp_and_quic(tcp, bi_send, bi_recv, tx, rx) => {}
+                    }
                 });
             }
         }
@@ -1963,6 +1920,7 @@ async fn handle_host_exec(
     ctx.log_audit(format!("远端命令 [{peer_tag}]: {summary}"));
 
     let mut cmd = build_exec_command(&req);
+    cmd.kill_on_drop(true);
     if let Some(cwd) = &req.cwd {
         let trimmed = cwd.trim();
         if !trimmed.is_empty() {
@@ -2589,11 +2547,19 @@ async fn handle_host_pty(
     };
     drop(pair.slave);
 
-    let mut killer = child.clone_killer();
+    // Also terminate the shell on a failed open acknowledgement or when
+    // revocation cancels a blocked stdin send before normal cleanup.
+    struct KillOnDrop(Box<dyn portable_pty::ChildKiller + Send + Sync>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+        }
+    }
+    let killer = KillOnDrop(child.clone_killer());
     let mut reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(e) => {
-            let _ = killer.kill();
+            drop(killer);
             write_framed_message(
                 &mut send,
                 &TunnelStatusResponse::err(format!("打开 PTY 读取端失败: {e}")),
@@ -2606,7 +2572,7 @@ async fn handle_host_pty(
     let mut writer = match pair.master.take_writer() {
         Ok(w) => w,
         Err(e) => {
-            let _ = killer.kill();
+            drop(killer);
             write_framed_message(
                 &mut send,
                 &TunnelStatusResponse::err(format!("打开 PTY 写入端失败: {e}")),
@@ -2748,7 +2714,7 @@ async fn handle_host_pty(
     }
 
     drop(in_tx);
-    let _ = killer.kill();
+    drop(killer);
     let _ = tokio::time::timeout(Duration::from_secs(2), out_task).await;
     ctx.log_audit(format!("交互式 PTY 终端已关闭 [{peer_tag}]"));
     Ok(())
@@ -3690,7 +3656,7 @@ async fn handle_host_bulk_negotiate(
         let _ = send.finish();
         return Ok(());
     }
-    let hub = match ctx.ensure_bulk_hub().await {
+    let hub = match ctx.ensure_bulk_hub(conn.is_loopback_only()).await {
         Ok(h) => h,
         Err(e) => {
             write_framed_message(
@@ -4273,6 +4239,7 @@ impl TunnelClient {
                     break;
                 };
                 let table_stream = Arc::clone(&table_bg);
+                let reverse_conn = conn_bg.clone();
                 tokio::spawn(async move {
                     let mut tag = [0u8; 1];
                     if recv.read_exact(&mut tag).await.is_err() {
@@ -4309,14 +4276,17 @@ impl TunnelClient {
                     let _ = tcp.set_nodelay(true);
                     entry.active_conns.fetch_add(1, Ordering::Relaxed);
                     entry.total_conns.fetch_add(1, Ordering::Relaxed);
-                    pipe_tcp_and_quic(
+                    let pipe = pipe_tcp_and_quic(
                         tcp,
                         send,
                         recv,
                         Arc::clone(&entry.bytes_tx),
                         Arc::clone(&entry.bytes_rx),
-                    )
-                    .await;
+                    );
+                    tokio::select! {
+                        _ = reverse_conn.closed() => {}
+                        _ = pipe => {}
+                    }
                     entry.active_conns.fetch_sub(1, Ordering::Relaxed);
                 });
             }
@@ -4649,29 +4619,6 @@ impl TunnelClient {
             .await?
             .ok_or_else(|| CoreError::Tunnel("host closed AuditQuery stream".into()))?;
         Ok(resp.entries)
-    }
-
-    /// Redeem a one-time temporary assist code on Host.
-    pub async fn redeem_assist_code(
-        &self,
-        code: String,
-        client_device_name: String,
-    ) -> Result<AssistPairResponse, CoreError> {
-        let (mut send, mut recv) = self
-            .open_tagged_stream(TunnelStreamKind::AssistPair)
-            .await?;
-        write_framed_message(
-            &mut send,
-            &AssistPairRequest {
-                code,
-                client_device_name,
-            },
-        )
-        .await?;
-        let _ = send.finish();
-        read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES)
-            .await?
-            .ok_or_else(|| CoreError::Tunnel("host closed AssistPair stream".into()))
     }
 
     /// Query exposed A2A Agent Hub catalog on the remote Host (`TunnelStreamKind::AgentCatalog`).
@@ -5026,7 +4973,7 @@ impl TunnelClient {
                                                 ) {
                                                     active_s.fetch_add(1, Ordering::Relaxed);
                                                     total_s.fetch_add(1, Ordering::Relaxed);
-                                                    pipe_tcp_and_bulk_tcp(tcp, bw, br, tx_s, rx_s).await;
+                                                    tokio::select! { _ = client_s.closed() => {}, _ = pipe_tcp_and_bulk_tcp(tcp, bw, br, tx_s, rx_s) => {} }
                                                     active_s.fetch_sub(1, Ordering::Relaxed);
                                                     let _ = ctrl_send.finish();
                                                     return;
@@ -5059,7 +5006,7 @@ impl TunnelClient {
                             }
                             active_s.fetch_add(1, Ordering::Relaxed);
                             total_s.fetch_add(1, Ordering::Relaxed);
-                            pipe_tcp_and_quic(tcp, send, recv, tx_s, rx_s).await;
+                            tokio::select! { _ = client_s.closed() => {}, _ = pipe_tcp_and_quic(tcp, send, recv, tx_s, rx_s) => {} }
                             active_s.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
@@ -5359,8 +5306,9 @@ impl TunnelClient {
                 Ok(d) => d,
                 Err(e) => return Some(Err(e)),
             };
-        let _ = send.finish();
-
+        // While waiting for the TCP stream the host treats a control FIN as
+        // cancellation. A small local upload can finish before the host even
+        // accepts that stream. Keep the request open until the commit reply.
         let done: TunnelStatusResponse =
             match read_framed_message(&mut recv, MAX_TUNNEL_FRAME_BYTES).await {
                 Ok(Some(d)) => d,
@@ -5371,6 +5319,7 @@ impl TunnelClient {
                 }
                 Err(e) => return Some(Err(e.into())),
             };
+        let _ = send.finish();
         if !done.ok {
             return Some(Err(CoreError::Tunnel(
                 done.error

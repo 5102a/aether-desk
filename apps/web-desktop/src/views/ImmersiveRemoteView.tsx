@@ -14,12 +14,12 @@ import {
   Monitor,
   Power,
   SlidersHorizontal,
-  TerminalWindow,
 } from "@phosphor-icons/react";
 import { useLayoutEffect, useRef, useState } from "react";
+import { type FrameState, startViewerFrames } from "../bridge/viewer-frames";
 import { bindViewerInput } from "../bridge/viewer-hid";
+import { windowChrome } from "../bridge/window-chrome";
 import { BrandLogo } from "../components/BrandLogo";
-import { notify } from "../components/Notifications";
 import { TelemetryOverlay } from "../components/TelemetryOverlay";
 
 interface ImmersiveRemoteViewProps {
@@ -56,13 +56,24 @@ export function ImmersiveRemoteView({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [hasLiveFrame, setHasLiveFrame] = useState(false);
+  const [frameState, setFrameState] = useState<FrameState>("waiting");
+  const [retry, setRetry] = useState(0);
+  const [drawFps, setDrawFps] = useState<number>();
+  const reconnecting = useAetherStore((s) => s.viewerReconnectAttempt);
+  const hasLiveFrame = !reconnecting && frameState === "live";
 
   const savedHost = viewer ? config.saved_hosts.find((h) => h.id === viewer.host_id) : undefined;
   const effective = resolveEffectiveViewerSettings(
     extractDefaultViewerSettings(config),
     savedHost?.viewer_overrides,
   );
+  const remoteViewOnly = viewer?.desktop_access?.input_control === false;
+  const viewOnly = effective.view_only || remoteViewOnly;
+  const mode = viewOnly ? (
+    <Chip size="sm" variant="soft" color="warning" className="shrink-0 text-amber-200">
+      {remoteViewOnly ? "对方仅允许查看" : "只读观察"}
+    </Chip>
+  ) : null;
   const hasOverride = hasAnyHostOverride(savedHost?.viewer_overrides);
   const currentDisplay = viewer
     ? (viewer.displays[activeDisplayIndex] ?? viewer.displays[0])
@@ -72,60 +83,30 @@ export function ImmersiveRemoteView({
   const displayId = currentDisplay?.id;
 
   useLayoutEffect(() => {
-    setHasLiveFrame(false);
-
-    if (hostId == null || !bridge.takeLatestFrame) return;
-    let disposed = false;
-    let draining = false;
-    let unsub: (() => void) | undefined;
-    let timer: number | undefined;
-    const drainLatestFrame = async () => {
-      if (draining || !bridge.takeLatestFrame) return;
-      draining = true;
-      try {
-        const buf = await bridge.takeLatestFrame();
-        if (disposed || !buf || buf.byteLength < 8) return;
-        const header = new DataView(buf, 0, 8);
-        const width = header.getUint32(0, true);
-        const height = header.getUint32(4, true);
-        if (width === 0 || height === 0 || buf.byteLength < 8 + width * height * 4) return;
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        if (canvas.width !== width || canvas.height !== height) {
-          canvas.width = width;
-          canvas.height = height;
-        }
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        const rgba = new Uint8ClampedArray(buf, 8, width * height * 4);
-        ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-        setHasLiveFrame(true);
-      } finally {
-        draining = false;
-      }
-    };
-    async function start() {
-      if (displayId != null) await bridge.selectDisplay?.(displayId);
-      if (disposed) return;
-      unsub = bridge.subscribeEvents?.({ onViewerFrameReady: drainLatestFrame });
-      timer = window.setInterval(drainLatestFrame, 33);
+    setFrameState("waiting");
+    setDrawFps(undefined);
+    const canvas = canvasRef.current;
+    if (!hostId || !bridge.takeLatestFrame || !canvas) return;
+    if (reconnecting) {
+      // Release the previous frame and the input bindings until the fresh
+      // handshake and a matching picture have both been received.
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
     }
-    void start().catch(() => {
-      if (!disposed) notify("切换屏幕失败", "error");
+    if (retry > 0 && displayId != null) {
+      void bridge.requestViewerKeyframe?.(displayId).catch(() => {});
+    }
+    return startViewerFrames(bridge, canvas, displayId, setFrameState, (fps) => {
+      if (useAetherStore.getState().config.show_live_stats_overlay) setDrawFps(fps);
     });
-    return () => {
-      disposed = true;
-      unsub?.();
-      window.clearInterval(timer);
-    };
-  }, [hostId, displayId, bridge]);
+  }, [hostId, displayId, bridge, retry, reconnecting]);
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !hasLiveFrame || inputBlocked || effective.view_only || displayId == null)
-      return;
+    if (!canvas || !hasLiveFrame || inputBlocked || viewOnly || displayId == null) return;
     return bindViewerInput(canvas, bridge, displayId);
-  }, [bridge, displayId, effective.view_only, hasLiveFrame, inputBlocked, hostId]);
+  }, [bridge, displayId, viewOnly, hasLiveFrame, inputBlocked, hostId]);
 
   if (!viewer) return null;
 
@@ -140,7 +121,7 @@ export function ImmersiveRemoteView({
       {!immersiveMinimalDot ? (
         <header
           data-tauri-drag-region
-          className="flex h-[36px] shrink-0 items-center justify-between gap-[8px] border-b border-white/12 bg-[#080d18]/95 px-[10px] select-none"
+          className={`flex h-[36px] shrink-0 items-center justify-between gap-[8px] border-b border-white/12 bg-[#080d18]/95 pr-[10px] select-none ${windowChrome().inset}`}
         >
           <div className="flex items-center gap-[8px]">
             <Button
@@ -160,6 +141,7 @@ export function ImmersiveRemoteView({
             >
               {viewer.host_name}
             </span>
+            {mode}
           </div>
 
           {/* Multi-Screen Switcher Tabs (HeroUI Buttons) */}
@@ -264,6 +246,7 @@ export function ImmersiveRemoteView({
               <ArrowLeft size={12} weight="regular" />
               返回
             </Button>
+            {mode}
             <Separator orientation="vertical" className="h-[12px] bg-white/15" />
             {viewer.displays.map((disp, idx) => (
               <Button
@@ -308,60 +291,48 @@ export function ImmersiveRemoteView({
           </Card>
         ) : null}
 
-        {/* Shown while awaiting the first decoded IDR keyframe or in browser preview */}
         {!hasLiveFrame ? (
-          <div className="grid w-full max-w-[960px] grid-cols-1 gap-[14px] p-[24px] md:grid-cols-2">
-            <Card className="rounded-[14px] border border-white/12 bg-slate-950/75 p-[18px]">
-              <div className="flex items-center justify-between gap-[8px]">
-                <span className="flex min-w-0 items-center gap-[6px] text-[13.5px] font-semibold text-white">
-                  <Monitor size={15} weight="regular" className="text-sky-400" />
-                  <span className="truncate" title={viewer.host_name}>
-                    全应用沉浸远控中 · {viewer.host_name}
-                  </span>
-                </span>
-                <Chip size="sm" variant="soft" color={privacyActive ? "warning" : "default"}>
-                  {privacyActive === null
-                    ? "防窥状态未确认"
-                    : privacyActive
-                      ? "防窥已开启"
-                      : "防窥已关闭"}
+          <Card className="mx-[18px] flex w-full max-w-[440px] flex-col gap-[12px] rounded-[14px] border border-white/12 bg-slate-950/75 p-[18px]">
+            <div className="flex items-center gap-[8px] text-[15px] font-semibold text-white">
+              <Monitor size={18} weight="regular" className="shrink-0 text-sky-400" />
+              <span className="truncate">{viewer.host_name}</span>
+              {privacyActive ? (
+                <Chip size="sm" variant="soft" color="warning">
+                  防窥已开启
                 </Chip>
+              ) : null}
+            </div>
+            <div role="status" className="text-[13px] leading-[1.55] text-slate-200">
+              {reconnecting
+                ? `连接中断，正在自动重连（${reconnecting}/3）…`
+                : frameState === "timeout"
+                  ? "已连接，但还没有画面。请检查对方的显示器是否可用，Mac 还需要允许屏幕录制。"
+                  : frameState === "recovering"
+                    ? "正在重新请求画面…"
+                    : "已连接，正在等待首帧…"}
+            </div>
+            <div className="tabular-telemetry text-[11.5px] text-slate-400">
+              {currentDisplay?.name} · {viewer.display_width}×{viewer.display_height} ·{" "}
+              {viewer.codec}
+              {bridge.platform === "web" ? (
+                <span> · top_inset_px: {immersiveMinimalDot ? "0" : "36"}</span>
+              ) : null}
+            </div>
+            {reconnecting ? (
+              <Button size="sm" variant="secondary" onPress={() => void handleExit()}>
+                取消重连
+              </Button>
+            ) : frameState === "timeout" ? (
+              <div className="flex gap-[8px]">
+                <Button size="sm" variant="primary" onPress={() => setRetry((value) => value + 1)}>
+                  重试画面
+                </Button>
+                <Button size="sm" variant="secondary" onPress={() => void handleExit()}>
+                  断开连接
+                </Button>
               </div>
-              <div className="tabular-telemetry text-[11.5px] text-sky-300">
-                {currentDisplay?.name} · {viewer.codec} {viewer.bit_depth} {viewer.chroma}
-              </div>
-              <p className="m-0 text-[12px] leading-[1.55] text-slate-300">
-                已建立端到端加密远控通道，正在等待远端首帧 IDR
-                关键帧渲染；支持多屏顶栏切换与「收起顶栏」极简悬浮微点模式。
-              </p>
-              <div className="flex flex-wrap gap-[6px]">
-                <Chip size="sm" variant="soft" color="default" className="tabular-telemetry">
-                  画质：{effective.quality_preset} · {effective.target_fps}fps
-                </Chip>
-                <Chip size="sm" variant="soft" color="success" className="tabular-telemetry">
-                  top_inset_px: {immersiveMinimalDot ? "0" : "36"}
-                </Chip>
-              </div>
-            </Card>
-
-            <Card className="rounded-[14px] border border-white/12 bg-slate-950/75 p-[18px]">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-[6px] text-[13px] font-semibold text-white">
-                  <TerminalWindow size={15} weight="regular" className="text-emerald-400" />
-                  原生解码与输入通道
-                </span>
-                <span className="tabular-telemetry text-[10.5px] text-slate-400">
-                  {viewer.display_width}×{viewer.display_height}
-                </span>
-              </div>
-              <pre className="tabular-telemetry m-0 overflow-x-auto text-[11px] leading-[1.6] text-emerald-300">
-                {`BACKEND  ${bridge.platform}\n`}
-                {`VIDEO    ${viewer.codec} ${viewer.bit_depth} · Waiting First IDR\n`}
-                {`HID      ${effective.view_only ? "Read-Only Spectator" : "Mouse + USB HID Passthrough"}\n`}
-                {`CRYPTO   Noise_IK E2EE · QUIC P2P`}
-              </pre>
-            </Card>
-          </div>
+            ) : null}
+          </Card>
         ) : null}
 
         {/* 46pt Host Safety Orb Trigger — HeroUI Icon Button */}
@@ -378,7 +349,7 @@ export function ImmersiveRemoteView({
         ) : null}
 
         {/* Bottom-Right 8-Line Pointer-Events-None Telemetry Overlay */}
-        <TelemetryOverlay />
+        <TelemetryOverlay drawFps={drawFps} />
       </main>
     </div>
   );

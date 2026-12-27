@@ -83,6 +83,8 @@ export interface RuntimeBridgeEventHandlers {
   onHostStatus?: (status: HostStatus) => void;
   onHostProbe?: (probe: HostOnlineProbe) => void;
   onViewerConnected?: (info: ViewerSessionInfo) => void;
+  onViewerReconnecting?: (attempt: number) => void;
+  onViewerResumed?: (info: ViewerSessionInfo) => void;
   onViewerDisplays?: (displays: DisplayDescriptor[]) => void;
   onViewerTelemetry?: (telemetry: ViewerLiveTelemetry) => void;
   onViewerPrivacy?: (status: {
@@ -108,7 +110,7 @@ export interface RuntimeBridge {
   readonly platform: "desktop-tauri" | "mobile-rn" | "web";
   loadConfig(): Promise<DeskAppConfig>;
   saveConfig(config: DeskAppConfig): Promise<void>;
-  getLocalIdentity?(): Promise<{ endpoint_id: string; device_name: string }>;
+  getLocalIdentity?(): Promise<{ endpoint_id: string; device_name: string; git_sha?: string }>;
   startHost(): Promise<HostStatus>;
   stopHost(): Promise<HostStatus>;
   probeHosts?(): Promise<void>;
@@ -120,7 +122,8 @@ export interface RuntimeBridge {
   disconnectViewer(): Promise<void>;
   selectDisplay?(displayId: number): Promise<void>;
   updateSessionOverrides?(overrides: PerHostViewerOverrides): Promise<void>;
-  takeLatestFrame?(): Promise<ArrayBuffer | null>;
+  requestViewerKeyframe?(displayId: number): Promise<void>;
+  takeLatestFrame?(displayId?: number, compact?: boolean): Promise<ArrayBuffer | null>;
   sendPointerMove?(displayId: number, x: number, y: number, dx?: number, dy?: number): void;
   sendMouseButton?(
     displayId: number,

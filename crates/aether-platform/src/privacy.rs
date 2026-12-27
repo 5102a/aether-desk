@@ -1300,6 +1300,17 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn headless_disconnect_without_curtain_never_waits_for_appkit() {
+        let controller = PrivacyCurtainController::new();
+        assert!(!controller.is_active());
+        let start = std::time::Instant::now();
+        controller.disable();
+        drop(controller);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
     #[test]
     fn encodes_custom_png_wallpaper_into_privacy_qoi_and_summarizes_modes() {
         let tmp =

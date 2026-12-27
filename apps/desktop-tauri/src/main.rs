@@ -8,20 +8,25 @@
 //! - Hot-paths kept native: hardware video decode (`aether-desk-runtime` / `aether-media`),
 //!   binary IPC frame drain (`tauri::ipc::Response`), real QUIC Host/Viewer/A2A Agent Hub.
 
+mod frame_ipc;
 #[cfg(windows)]
 mod install_version;
 mod pairing;
+#[cfg(windows)]
+mod shared_frames;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 use aether_core::agent_hub::a2a::{build_message_rpc_request, TaskState};
 use aether_core::agent_hub::gateway::AgentHubGatewayHandle;
 use aether_core::agent_hub::{AgentHubService, AgentHubSnapshot};
 use aether_core::app_config::{now_unix_secs, LocalAgentConfig, PerHostViewerOverrides};
-use aether_core::audit::{AssistCodeManager, AuditLogger};
-use aether_core::media::traits::NativeFrameHandle;
+use aether_core::audit::AuditLogger;
 use aether_core::platform::privacy::PrivacyCurtainController;
 use aether_core::protocol::agent::AgentStreamFrame;
 use aether_core::protocol::control::{
@@ -53,6 +58,7 @@ struct ViewerSlot<H, W> {
     generation: u64,
     handle: Option<H>,
     waiter: Option<W>,
+    probe: Option<oneshot::Sender<()>>,
 }
 
 impl<H, W> ViewerSlot<H, W> {
@@ -61,6 +67,7 @@ impl<H, W> ViewerSlot<H, W> {
             generation: 0,
             handle: None,
             waiter: None,
+            probe: None,
         }
     }
 
@@ -72,6 +79,7 @@ impl<H, W> ViewerSlot<H, W> {
         if self.handle.is_some() {
             return Err("已有远控会话或正在连接，请先断开".to_string());
         }
+        self.probe = None;
         self.generation = self.generation.wrapping_add(1);
         self.handle = Some(launch(self.generation)?);
         self.waiter = Some(waiter);
@@ -107,12 +115,13 @@ struct DesktopBridgeState {
     secret_key: SecretKey,
     endpoint_id: String,
     privacy: PrivacyCurtainController,
-    assist_codes: AssistCodeManager,
     agent_hub: Arc<AgentHubService>,
     agent_gateway: Mutex<Option<AgentHubGatewayHandle>>,
     host_handle: Mutex<Option<HostHandle>>,
+    host_generation: AtomicU64,
     host_status: Mutex<HostStatus>,
     viewer: Mutex<DesktopViewer>,
+    outgoing_pairing: pairing::Outgoing,
     telemetry_history: Mutex<TelemetryHistory>,
     recent_logs: Mutex<Vec<String>>,
 }
@@ -130,6 +139,7 @@ enum UiHostStatus {
         peer_id: String,
         client_name: String,
         client_os: String,
+        input_control: bool,
         path_mode: PathMode,
         delivery_mode: VideoDeliveryMode,
     },
@@ -154,12 +164,14 @@ impl From<&HostStatus> for UiHostStatus {
                 peer_id,
                 client_name,
                 client_os,
+                input_control,
                 path_mode,
                 delivery_mode,
             } => Self::Connected {
                 peer_id: peer_id.clone(),
                 client_name: client_name.clone(),
                 client_os: client_os.clone(),
+                input_control: *input_control,
                 path_mode: *path_mode,
                 delivery_mode: *delivery_mode,
             },
@@ -195,6 +207,7 @@ impl From<&DisplayDescriptor> for UiDisplayDescriptor {
 struct UiViewerSessionInfo {
     host_name: String,
     host_id: String,
+    desktop_access: Option<aether_core::protocol::control::DesktopAccess>,
     codec: VideoCodec,
     bit_depth: BitDepth,
     chroma: ChromaSubsampling,
@@ -209,6 +222,7 @@ impl From<&ViewerSessionInfo> for UiViewerSessionInfo {
         Self {
             host_name: info.host_name.clone(),
             host_id: info.host_id.clone(),
+            desktop_access: info.desktop_access,
             codec: info.codec,
             bit_depth: info.bit_depth,
             chroma: info.chroma,
@@ -357,6 +371,7 @@ struct LocalIdentityPayload {
     os: &'static str,
     arch: &'static str,
     app_version: &'static str,
+    git_sha: &'static str,
     native_hotpaths: NativeHotpathInfo,
 }
 
@@ -407,143 +422,6 @@ fn extract_a2a_text(raw_json: &str) -> Option<String> {
     }
 }
 
-/// Convert a decoded `NativeFrameHandle` into `[width: u32 LE][height: u32 LE][RGBA8 bytes]`.
-fn encode_rgba_ipc_frame(handle: NativeFrameHandle) -> Option<Vec<u8>> {
-    match handle {
-        NativeFrameHandle::CpuBgra {
-            width,
-            height,
-            stride,
-            data,
-        } => {
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let w = width as usize;
-            let h = height as usize;
-            let row_stride = (stride as usize).max(w * 4);
-            let mut out = Vec::with_capacity(8 + w * h * 4);
-            out.extend_from_slice(&width.to_le_bytes());
-            out.extend_from_slice(&height.to_le_bytes());
-            for y in 0..h {
-                let row_start = y * row_stride;
-                if row_start + w * 4 > data.len() {
-                    return None;
-                }
-                let row = &data[row_start..row_start + w * 4];
-                for px in row.as_chunks::<4>().0 {
-                    out.push(px[2]); // R
-                    out.push(px[1]); // G
-                    out.push(px[0]); // B
-                    out.push(255); // A
-                }
-            }
-            Some(out)
-        }
-        NativeFrameHandle::CpuNv12 {
-            width,
-            height,
-            y_stride,
-            uv_stride,
-            y_plane,
-            uv_plane,
-        } => {
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let w = width as usize;
-            let h = height as usize;
-            let ys = (y_stride as usize).max(w);
-            let uvs = (uv_stride as usize).max(w);
-            let mut out = Vec::with_capacity(8 + w * h * 4);
-            out.extend_from_slice(&width.to_le_bytes());
-            out.extend_from_slice(&height.to_le_bytes());
-            for row in 0..h {
-                let y_row_idx = row * ys;
-                let uv_row_idx = (row >> 1) * uvs;
-                if y_row_idx + w > y_plane.len() || uv_row_idx + (w & !1) + 2 > uv_plane.len() + 2 {
-                    break;
-                }
-                for col in 0..w {
-                    let y_val = y_plane[y_row_idx + col] as i32;
-                    let uv_idx = uv_row_idx + (col & !1);
-                    let u_val = uv_plane.get(uv_idx).copied().unwrap_or(128) as i32 - 128;
-                    let v_val = uv_plane.get(uv_idx + 1).copied().unwrap_or(128) as i32 - 128;
-                    // BT.709 limited-range YUV -> RGB integer math
-                    let c = (y_val - 16).max(0) * 298;
-                    let r = ((c + 459 * v_val + 128) >> 8).clamp(0, 255) as u8;
-                    let g = ((c - 55 * u_val - 136 * v_val + 128) >> 8).clamp(0, 255) as u8;
-                    let b = ((c + 541 * u_val + 128) >> 8).clamp(0, 255) as u8;
-                    out.push(r);
-                    out.push(g);
-                    out.push(b);
-                    out.push(255);
-                }
-            }
-            if out.len() == 8 + w * h * 4 {
-                Some(out)
-            } else {
-                None
-            }
-        }
-        NativeFrameHandle::CpuP010 {
-            width,
-            height,
-            y_stride,
-            uv_stride,
-            y_plane,
-            uv_plane,
-        } => {
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let w = width as usize;
-            let h = height as usize;
-            let ys = (y_stride as usize).max(w * 2);
-            let uvs = (uv_stride as usize).max(w * 2);
-            let mut out = Vec::with_capacity(8 + w * h * 4);
-            out.extend_from_slice(&width.to_le_bytes());
-            out.extend_from_slice(&height.to_le_bytes());
-            for row in 0..h {
-                let y_row_idx = row * ys;
-                let uv_row_idx = (row >> 1) * uvs;
-                if y_row_idx + w * 2 > y_plane.len() {
-                    break;
-                }
-                for col in 0..w {
-                    // P010 stores 10-bit samples in the top bits of u16 LE -> MSB byte is 8-bit sample
-                    let y_val = y_plane[y_row_idx + col * 2 + 1] as i32;
-                    let uv_pair = (col & !1) * 2;
-                    let u_val = uv_plane
-                        .get(uv_row_idx + uv_pair + 1)
-                        .copied()
-                        .unwrap_or(128) as i32
-                        - 128;
-                    let v_val = uv_plane
-                        .get(uv_row_idx + uv_pair + 3)
-                        .copied()
-                        .unwrap_or(128) as i32
-                        - 128;
-                    let c = (y_val - 16).max(0) * 298;
-                    let r = ((c + 459 * v_val + 128) >> 8).clamp(0, 255) as u8;
-                    let g = ((c - 55 * u_val - 136 * v_val + 128) >> 8).clamp(0, 255) as u8;
-                    let b = ((c + 541 * u_val + 128) >> 8).clamp(0, 255) as u8;
-                    out.push(r);
-                    out.push(g);
-                    out.push(b);
-                    out.push(255);
-                }
-            }
-            if out.len() == 8 + w * h * 4 {
-                Some(out)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 fn viewer_event_sender(app: AppHandle, generation: u64) -> RuntimeEventSender {
     RuntimeEventSender::from_fn(move |event| {
         let state = app.state::<DesktopBridgeState>();
@@ -564,6 +442,12 @@ fn viewer_event_sender(app: AppHandle, generation: u64) -> RuntimeEventSender {
                 }
                 app.emit("aether://viewer-connected", &ui_info).is_ok()
             }
+            RuntimeEvent::ViewerReconnecting(attempt) => {
+                app.emit("aether://viewer-reconnecting", attempt).is_ok()
+            }
+            RuntimeEvent::ViewerResumed(info) => app
+                .emit("aether://viewer-resumed", UiViewerSessionInfo::from(&info))
+                .is_ok(),
             RuntimeEvent::ViewerVideoFrameReady => {
                 app.emit("aether://viewer-frame-ready", ()).is_ok()
             }
@@ -589,7 +473,8 @@ fn viewer_event_sender(app: AppHandle, generation: u64) -> RuntimeEventSender {
                 .is_ok(),
             RuntimeEvent::ViewerDisconnected(reason) => {
                 if let Some((_, Some(tx))) = viewer.finish(generation) {
-                    let _ = tx.send(Err(reason.clone()));
+                    // Initial failure is reported by the outstanding command.
+                    return tx.send(Err(reason)).is_ok();
                 }
                 app.emit("aether://viewer-disconnected", &reason).is_ok()
             }
@@ -598,24 +483,51 @@ fn viewer_event_sender(app: AppHandle, generation: u64) -> RuntimeEventSender {
     })
 }
 
-fn tauri_event_sender(app: AppHandle) -> RuntimeEventSender {
+fn tauri_event_sender(app: AppHandle, generation: Option<u64>) -> RuntimeEventSender {
     RuntimeEventSender::from_fn(move |event| {
         let state = app.state::<DesktopBridgeState>();
         match event {
             RuntimeEvent::HostStateChanged(status) => {
+                // A delayed completion from a stopped listener cannot overwrite its successor.
+                let Ok(mut slot) = state.host_handle.lock() else {
+                    return false;
+                };
+                if generation != Some(state.host_generation.load(Ordering::Relaxed))
+                    || slot.is_none()
+                {
+                    return false;
+                }
                 if let Ok(mut guard) = state.host_status.lock() {
                     *guard = status.clone();
                 }
-                if matches!(status, HostStatus::Listening { .. }) {
-                    if let Ok(hguard) = state.host_handle.lock() {
-                        if let Some(ep) = hguard.as_ref().and_then(|h| h.shared_endpoint()) {
-                            ep.enable_pairing();
+                match status {
+                    HostStatus::Listening { .. } => {
+                        if let Some(ep) = slot.as_ref().and_then(|h| h.shared_endpoint()) {
                             state.agent_hub.set_shared_endpoint(Some(ep));
                         }
                     }
+                    HostStatus::Error(_) | HostStatus::Stopped => {
+                        slot.take();
+                        state.agent_hub.set_shared_endpoint(None);
+                    }
+                    _ => {}
                 }
                 let ui_status = UiHostStatus::from(&status);
                 app.emit("aether://host-status", &ui_status).is_ok()
+            }
+            RuntimeEvent::HostPairingChanged { arriving } => {
+                if generation != Some(state.host_generation.load(Ordering::Relaxed)) {
+                    return false;
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    if arriving && matches!(window.is_focused(), Ok(false)) {
+                        let _ = window
+                            .request_user_attention(Some(tauri::UserAttentionType::Informational));
+                    }
+                    // No peer data in the event. The window reads the current local inbox.
+                    return window.emit("aether://pairing-changed", ()).is_ok();
+                }
+                false
             }
             RuntimeEvent::HostLog(line) => {
                 if let Ok(mut logs) = state.recent_logs.lock() {
@@ -670,6 +582,11 @@ fn save_app_config(
     // Webview snapshots can predate a local pairing decision. Only the native
     // decision commands may mutate the allowlist, never a pending UI autosave.
     let guard = state.host_handle.lock().map_err(|_| "被控服务状态不可用")?;
+    let _offline = guard
+        .is_none()
+        .then(|| AppConfig::pairing_guard(&state.config_path))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let current = AppConfig::load_or_default(&state.config_path);
     pairing::preserve_native_settings(&mut config, current)?;
     config
@@ -695,10 +612,11 @@ fn get_local_identity(
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         app_version: aether_core::version::APP_VERSION,
+        git_sha: aether_core::version::GIT_SHA,
         native_hotpaths: NativeHotpathInfo {
             video_renderer: "aether-desk-runtime-native-decoder-ipc",
             safety_orb_mode: "native-host-controls",
-            zero_copy_media_pipeline: true,
+            zero_copy_media_pipeline: false,
         },
     })
 }
@@ -729,17 +647,28 @@ async fn start_host_command(
             .unwrap_or(UiHostStatus::Starting);
         return Ok(current);
     }
+    let pairing_guard = AppConfig::pairing_guard(&state.config_path).map_err(|e| e.to_string())?;
     let cfg = AppConfig::load_or_default(&state.config_path);
     let rt = tokio::runtime::Handle::current();
+    let generation = state
+        .host_generation
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    if let Ok(mut viewer) = state.viewer.lock() {
+        viewer.probe = None;
+    }
+    let events = tauri_event_sender(app, Some(generation));
     let handle = start_host_service(
         &rt,
         state.secret_key.clone(),
         None,
         cfg,
         state.privacy.clone(),
-        state.assist_codes.clone(),
         Arc::clone(&state.agent_hub),
-        tauri_event_sender(app),
+        RuntimeEventSender::from_fn(move |event| {
+            let _keep_until_host_stops = &pairing_guard;
+            events.send_event(event)
+        }),
     );
     *guard = Some(handle);
     if let Ok(mut st) = state.host_status.lock() {
@@ -750,10 +679,10 @@ async fn start_host_command(
 
 #[tauri::command]
 fn stop_host_command(state: State<'_, DesktopBridgeState>) -> Result<UiHostStatus, String> {
-    if let Ok(mut guard) = state.host_handle.lock() {
-        if let Some(handle) = guard.take() {
-            handle.stop();
-        }
+    let mut slot = state.host_handle.lock().map_err(|_| "被控服务不可用")?;
+    state.host_generation.fetch_add(1, Ordering::Relaxed);
+    if let Some(handle) = slot.take() {
+        handle.stop();
     }
     state.agent_hub.set_shared_endpoint(None);
     if let Ok(mut st) = state.host_status.lock() {
@@ -807,12 +736,24 @@ async fn probe_saved_hosts_command(
         .ok()
         .and_then(|g| g.as_ref().and_then(|h| h.shared_endpoint()));
     let rt = tokio::runtime::Handle::current();
-    spawn_saved_hosts_online_probe(
+    let mut viewer = state.viewer.lock().map_err(|_| "远控会话不可用")?;
+    let shared_ep = shared_ep.or_else(|| {
+        viewer
+            .handle
+            .as_ref()
+            .and_then(ViewerSessionHandle::shared_endpoint)
+    });
+    if shared_ep.is_none() && (viewer.handle.is_some() || state.outgoing_pairing.busy()) {
+        // Binding a second endpoint here would evict a foreground dial.
+        return Ok(());
+    }
+    viewer.probe = None;
+    viewer.probe = spawn_saved_hosts_online_probe(
         &rt,
         state.secret_key.clone(),
         shared_ep,
         cfg,
-        tauri_event_sender(app),
+        tauri_event_sender(app, None),
     );
     Ok(())
 }
@@ -885,7 +826,7 @@ async fn connect_viewer_command(
             .map_err(|e| e.to_string())
         })?;
 
-    // The runtime allows 25s for the initial dial, followed by the application handshake.
+    // Outer guard for endpoint startup, initial dial and application handshake.
     let outcome = tokio::time::timeout(Duration::from_secs(45), rx).await;
     let mut viewer = state
         .viewer
@@ -941,17 +882,25 @@ fn disconnect_viewer_command(
     Ok(())
 }
 
-#[tauri::command]
-fn take_latest_viewer_frame(state: State<'_, DesktopBridgeState>) -> tauri::ipc::Response {
+#[tauri::command(async)]
+fn take_latest_viewer_frame(
+    display_id: Option<u32>,
+    compact: Option<bool>,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<tauri::ipc::Response, String> {
     let frame = state
         .viewer
         .lock()
-        .ok()
-        .and_then(|g| g.handle.as_ref().and_then(|h| h.take_latest_frame()));
-    match frame.and_then(encode_rgba_ipc_frame) {
-        Some(bytes) => tauri::ipc::Response::new(bytes),
-        None => tauri::ipc::Response::new(Vec::<u8>::new()),
-    }
+        .map_err(|_| "远控会话不可用")?
+        .handle
+        .as_ref()
+        .and_then(|h| h.take_display_frame(display_id));
+    let bytes = match frame {
+        Some(frame) => frame_ipc::encode(frame, compact.unwrap_or(false))
+            .ok_or("无法读取解码画面，请尝试重新连接")?,
+        None => Vec::new(),
+    };
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -1077,15 +1026,27 @@ fn viewer_select_display(
     display_id: u32,
     state: State<'_, DesktopBridgeState>,
 ) -> Result<(), String> {
-    if let Ok(guard) = state.viewer.lock() {
-        if let Some(h) = guard.handle.as_ref() {
-            h.send_control(ControlMessage::SelectDisplay { display_id });
-            h.send_control(ControlMessage::RequestKeyframe {
-                display_id,
-                reason: KeyframeReason::DisplayChanged,
-            });
-        }
-    }
+    let guard = state.viewer.lock().map_err(|_| "远控会话不可用")?;
+    let h = guard.handle.as_ref().ok_or("远控已断开")?;
+    h.send_control(ControlMessage::SelectDisplay { display_id });
+    h.send_control(ControlMessage::RequestKeyframe {
+        display_id,
+        reason: KeyframeReason::DisplayChanged,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn viewer_request_keyframe(
+    display_id: u32,
+    state: State<'_, DesktopBridgeState>,
+) -> Result<(), String> {
+    let guard = state.viewer.lock().map_err(|_| "远控会话不可用")?;
+    let h = guard.handle.as_ref().ok_or("远控已断开")?;
+    h.send_control(ControlMessage::RequestKeyframe {
+        display_id,
+        reason: KeyframeReason::PacketLoss,
+    });
     Ok(())
 }
 
@@ -1143,8 +1104,10 @@ fn viewer_send_power_action(
 ) -> Result<(), String> {
     if let Ok(guard) = state.viewer.lock() {
         if let Some(h) = guard.handle.as_ref() {
-            h.send_control(ControlMessage::PowerAction(action));
-            return Ok(());
+            return h
+                .send_control(ControlMessage::PowerAction(action))
+                .then_some(())
+                .ok_or_else(|| "连接已中断，未发送电源操作".to_string());
         }
     }
     Err("当前未建立远控会话".to_string())
@@ -1157,7 +1120,9 @@ fn viewer_send_system_shortcut(
 ) -> Result<(), String> {
     if let Ok(guard) = state.viewer.lock() {
         if let Some(h) = guard.handle.as_ref() {
-            h.send_control(ControlMessage::SendSystemShortcut(shortcut));
+            if !h.send_control(ControlMessage::SendSystemShortcut(shortcut)) {
+                return Err("连接已中断，未发送快捷键".to_string());
+            }
         }
     }
     Ok(())
@@ -1494,6 +1459,16 @@ fn main() {
         )
         .init();
 
+    #[cfg(target_os = "macos")]
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let access = aether_core::platform::macos::preflight_permissions();
+        tracing::debug!(
+            revision = aether_core::version::GIT_SHA,
+            screen = access.screen_capture_granted,
+            keyboard = access.accessibility_granted,
+            "desktop permission preflight"
+        );
+    }
     let config_path = AppConfig::config_file_path();
     let key_path = AppConfig::key_file_path();
     let cfg = AppConfig::load_or_default(&config_path);
@@ -1514,12 +1489,13 @@ fn main() {
         secret_key,
         endpoint_id,
         privacy: PrivacyCurtainController::new(),
-        assist_codes: AssistCodeManager::default(),
         agent_hub,
         agent_gateway: Mutex::new(None),
         host_handle: Mutex::new(None),
+        host_generation: AtomicU64::new(0),
         host_status: Mutex::new(HostStatus::Stopped),
         viewer: Mutex::new(DesktopViewer::new()),
+        outgoing_pairing: pairing::Outgoing::default(),
         telemetry_history: Mutex::new(TelemetryHistory::default()),
         recent_logs: Mutex::new(Vec::new()),
     };
@@ -1538,6 +1514,12 @@ fn main() {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            if let Some(main) = app.get_webview_window("main") {
+                // SAFETY: setup runs on the AppKit thread and the window is alive
+                // for the duration of this call. No ownership is transferred.
+                unsafe { aether_core::platform::macos::install_window_chrome(main.ns_window()?) };
+            }
             #[cfg(windows)]
             if let Err(error) = install_version::sync() {
                 tracing::warn!(%error, "could not refresh per-user installation version");
@@ -1560,9 +1542,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_app_config,
             save_app_config,
+            pairing::discover_nearby,
+            pairing::set_nearby_visible,
+            pairing::nearby_seconds_left,
+            pairing::mac_host_access,
+            pairing::request_mac_access,
             pairing::pairing_requests,
             pairing::decide_pairing,
+            pairing::upgrade_pairing,
             pairing::request_pairing,
+            pairing::cancel_pairing,
             pairing::revoke_pairing,
             get_local_identity,
             get_host_status_command,
@@ -1575,12 +1564,17 @@ fn main() {
             connect_viewer_command,
             disconnect_viewer_command,
             take_latest_viewer_frame,
+            #[cfg(windows)]
+            shared_frames::take_shared_viewer_frame,
+            #[cfg(windows)]
+            shared_frames::release_shared_viewer_frame,
             viewer_send_pointer_move,
             viewer_send_mouse_button,
             viewer_send_mouse_wheel,
             viewer_send_key,
             viewer_release_all_keys,
             viewer_select_display,
+            viewer_request_keyframe,
             viewer_update_overrides,
             viewer_send_power_action,
             viewer_send_system_shortcut,
@@ -1600,6 +1594,23 @@ fn main() {
 #[cfg(test)]
 mod viewer_generation_tests {
     use super::ViewerSlot;
+
+    #[test]
+    fn foreground_dial_cancels_the_background_probe_before_launch() {
+        let mut viewer = ViewerSlot::new();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        viewer.probe = Some(tx);
+        viewer
+            .start(1, |_| {
+                assert_eq!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                );
+                Ok("viewer")
+            })
+            .unwrap();
+        assert!(viewer.probe.is_none());
+    }
 
     #[test]
     fn duplicate_connect_cannot_replace_pending_or_connected_viewer() {

@@ -4,6 +4,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { createDesktopRuntimeBridge, createInitialDemoApprovals } from "./bridge/desktop-bridge";
+import * as chrome from "./bridge/window-chrome";
+import { MacAccessStatus } from "./components/MacHostAccess";
 
 /**
  * Production UI Acceptance Test Suite verifying AetherDesk Final Edition Design System invariants
@@ -66,6 +68,78 @@ describe("web-desktop Final Edition UI Acceptance", () => {
     expect(html).toContain("覆写");
     expect(html).toContain("遥测");
     expect(html).toContain("单机覆写生效中");
+  });
+
+  it("keeps both 36px headers clear of native macOS window buttons", async () => {
+    const bridge = createDesktopRuntimeBridge();
+    const host = useAetherStore.getState().config.saved_hosts[0];
+    if (!host) throw new Error("missing test host");
+    const session = await bridge.connectViewer(host.id, host.direct_addr, host.viewer_overrides);
+    vi.spyOn(chrome, "windowChrome").mockReturnValue({
+      native: true,
+      mac: true,
+      windows: false,
+      inset: "pl-[88px]",
+    });
+    for (const activeViewer of [null, session]) {
+      useAetherStore.setState({ activeViewer });
+      const header = renderToStaticMarkup(<App />).match(/<header[^>]*>/)?.[0];
+      expect(header).toContain("h-[36px]");
+      expect(header).toContain("pl-[88px]");
+    }
+  });
+
+  it("shows missing Mac permissions without requesting them on render or during control", () => {
+    const request = vi.fn(async () => {});
+    const access = { screen: true, keyboard: false };
+    const hint = renderToStaticMarkup(<MacAccessStatus access={access} request={request} />);
+    expect(hint).toContain("申请辅助功能");
+    expect(hint).not.toContain("申请屏幕录制");
+    const active = renderToStaticMarkup(
+      <MacAccessStatus access={access} request={request} canRequest={false} />,
+    );
+    expect(active).not.toContain("申请辅助功能");
+    expect(active).toContain("辅助功能待确认");
+    expect(
+      renderToStaticMarkup(
+        <MacAccessStatus
+          access={{ screen: true, keyboard: true }}
+          request={request}
+          warningsOnly
+        />,
+      ),
+    ).toBe("");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("keeps legacy read-only access visible across both viewer layouts and reconnection", async () => {
+    const bridge = createDesktopRuntimeBridge();
+    const host = useAetherStore.getState().config.saved_hosts[0];
+    if (!host) throw new Error("missing test host");
+    const session = await bridge.connectViewer(host.id);
+    useAetherStore.getState().setActiveViewer({
+      ...session,
+      desktop_access: {
+        input_control: false,
+        audio: false,
+        clipboard: false,
+        privacy_screen: false,
+      },
+    });
+    for (const minimal of [false, true]) {
+      useAetherStore.getState().setImmersiveMinimalDot(minimal);
+      expect(renderToStaticMarkup(<App />)).toContain("对方仅允许查看");
+    }
+    useAetherStore.getState().updateActiveViewerDisplays(session.displays, {
+      ...session,
+      desktop_access: {
+        input_control: true,
+        audio: false,
+        clipboard: false,
+        privacy_screen: false,
+      },
+    });
+    expect(renderToStaticMarkup(<App />)).not.toContain("对方仅允许查看");
   });
 
   it("renders Topology with smooth Bezier routing curves and keeps right Inspector visible", () => {

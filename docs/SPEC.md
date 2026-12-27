@@ -182,6 +182,7 @@
   2. Host 立即校验对端 `EndpointId` 是否命中本地 `allowed_peer_ids` 白名单（空白名单默认全拒）；
   3. Viewer 在 `ALPN_AETHER_V2` 上发送 `ControlMessage::HelloV3`（携带 `min_protocol_version..=max_protocol_version`、`feature_bits`、OS、支持编解码、色度采样、位深 `Bit8/Bit10`、`supports_still_rgb_refinement`、最大分辨率/帧率、可选 `auth_proof`、`initial_preference` 与 TLV `extensions`）；若连向旧版 `ALPN_AETHER_V1` Host，则透明回退为 `HelloV2`（`protocol_version = 1`），Host 亦兼容历史 `Hello` + `UpdatePreference` 两步握手；
   4. Host 按版本区间与硬件能力交集协商最优组合，返回 `ControlMessage::WelcomeV2`（含 `negotiated_protocol_version`、`negotiated_features`、`host_app_version`、显示器列表、协商后的 `codec` + `chroma` + `bit_depth` + `still_rgb_refinement_enabled`）；版本或权限不兼容时返回 `ControlMessage::RejectV2`（或 v1 下的 `ControlMessage::Reject`）。
+     - `WelcomeV2.extensions` 可携带类型为 `1` 的单字节桌面权限快照。位 0 到位 3 依次表示允许键鼠控制、音频、剪贴板和隐私屏。未提供、重复或长度异常时，Viewer 按旧版本处理。该提示只用于呈现授权范围和抑制无效操作，Host 始终按当前 ACL 和本机策略执行鉴权。v1 线格式保持不变。
   5. 若使用早期两步 `Hello` 握手，Viewer 继续发送 `ControlMessage::UpdatePreference(SessionPreference)` 启动推流与实时遥测循环（`HelloV2`/`HelloV3` 为 1-RTT 握手，已内嵌初始偏好）。
 
 ---

@@ -1,12 +1,12 @@
 //! P3 Zero-Trust Security Audit Log (`audit.jsonl`), One-Time Temporary Assist Codes,
 //! Short Pairing URIs (`aether://pair?...`), and LAN Wake-on-LAN magic packet sender.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_protocol::approval::{
     AuditChainAnchor, AuditLogEntryV2, AuditManifest, AuditShardInfo, CallerKind, HitlErrorCode,
@@ -14,7 +14,6 @@ use aether_protocol::approval::{
     AUDIT_MAX_SHARD_BYTES, AUDIT_PREVIEW_MAX_CHARS,
 };
 use aether_protocol::tunnel::AuditLogEntry;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -1410,136 +1409,10 @@ pub fn read_recent_audit_entries(path: &Path, limit: usize) -> Vec<AuditLogEntry
     entries
 }
 
-/// One-time temporary assist code with expiration (lets a helper connect once without permanent ACL).
-#[derive(Debug, Clone)]
-pub struct ActiveAssistCode {
-    pub code: String,
-    pub created_at: Instant,
-    pub ttl: Duration,
-    pub view_only: bool,
-}
-
-impl ActiveAssistCode {
-    pub fn remaining_secs(&self) -> u64 {
-        self.ttl.saturating_sub(self.created_at.elapsed()).as_secs()
-    }
-
-    pub fn is_expired(&self) -> bool {
-        self.created_at.elapsed() >= self.ttl
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct AssistCodeManager {
-    inner: Arc<Mutex<AssistState>>,
-}
-
-#[derive(Default)]
-struct AssistState {
-    active_code: Option<ActiveAssistCode>,
-    /// Temporarily authorized peer IDs redeemed via one-time assist code (auto-expire).
-    ephemeral_peers: HashMap<String, Instant>,
-}
-
-impl AssistCodeManager {
-    /// Generate a fresh 8-character human-friendly one-time code (e.g. `A7K4-M9P2`).
-    pub fn generate(&self, ttl_secs: u64, view_only: bool) -> ActiveAssistCode {
-        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        let mut raw = [0u8; 8];
-        let _ = SystemRandom::new().fill(&mut raw);
-        let chars: Vec<char> = raw
-            .iter()
-            .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
-            .collect();
-        let code = format!(
-            "{}{}{}{}-{}{}{}{}",
-            chars[0], chars[1], chars[2], chars[3], chars[4], chars[5], chars[6], chars[7]
-        );
-        let active = ActiveAssistCode {
-            code,
-            created_at: Instant::now(),
-            ttl: Duration::from_secs(ttl_secs.clamp(60, 3600)),
-            view_only,
-        };
-        if let Ok(mut g) = self.inner.lock() {
-            g.active_code = Some(active.clone());
-        }
-        active
-    }
-
-    pub fn current(&self) -> Option<ActiveAssistCode> {
-        let mut g = self.inner.lock().ok()?;
-        if g.active_code.as_ref().is_some_and(|c| c.is_expired()) {
-            g.active_code = None;
-        }
-        g.active_code.clone()
-    }
-
-    pub fn revoke(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.active_code = None;
-            g.ephemeral_peers.clear();
-        }
-    }
-
-    /// Consume the one-time assist code and grant `peer_id` temporary access for `session_ttl`.
-    pub fn redeem(&self, code: &str, peer_id: &str, session_ttl: Duration) -> Result<bool, String> {
-        self.redeem_at(
-            code,
-            peer_id,
-            session_ttl,
-            crate::app_config::now_unix_secs(),
-        )
-        .map(|(view_only, _)| view_only)
-    }
-
-    /// Redeem a one-time assist code using an explicit clock (seconds since Unix epoch). Returns
-    /// `(view_only, expires_at_unix)` so callers can persist the same TTL into the peer ACL.
-    pub fn redeem_at(
-        &self,
-        code: &str,
-        peer_id: &str,
-        session_ttl: Duration,
-        now_unix: u64,
-    ) -> Result<(bool, u64), String> {
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| "assist state lock poisoned".to_string())?;
-        let Some(active) = g.active_code.as_ref() else {
-            return Err("no active temporary assist code on host".into());
-        };
-        if active.is_expired() {
-            g.active_code = None;
-            return Err("temporary assist code has expired".into());
-        }
-        let norm_input = code.trim().replace('-', "").to_ascii_uppercase();
-        let norm_expected = active.code.replace('-', "").to_ascii_uppercase();
-        if norm_input != norm_expected {
-            return Err("invalid temporary assist code".into());
-        }
-        let view_only = active.view_only;
-        g.active_code = None;
-        g.ephemeral_peers
-            .insert(peer_id.to_ascii_lowercase(), Instant::now() + session_ttl);
-        Ok((view_only, now_unix.saturating_add(session_ttl.as_secs())))
-    }
-
-    pub fn is_ephemerally_authorized(&self, peer_id: &str) -> bool {
-        let Ok(mut g) = self.inner.lock() else {
-            return false;
-        };
-        let now = Instant::now();
-        g.ephemeral_peers.retain(|_, exp| *exp > now);
-        g.ephemeral_peers
-            .contains_key(&peer_id.trim().to_ascii_lowercase())
-    }
-}
-
 /// Compact pairing / share-connect URI for one-scan QR or one-click URL connection.
 ///
 /// Supports both legacy `aether://pair?id=...&name=...&relay=...` and extended
-/// `aether://connect?id=...&name=...&relay=...&token=...&direct=...&code=...&os=...&auto=1`
+/// `aether://connect?id=...&name=...&relay=...&token=...&direct=...&os=...&auto=1`
 /// as well as web-wrapped HTTPS share links containing `?id=...` / `#id=...`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PairInvite {
@@ -1550,6 +1423,7 @@ pub struct PairInvite {
     pub relay_token: String,
     pub direct_addr: String,
     pub mac_address: String,
+    /// Reserved SDK field. Legacy codes are ignored on import and omitted on export.
     pub assist_code: String,
     pub os_hint: String,
     pub auto_connect: bool,
@@ -1623,10 +1497,6 @@ impl PairInvite {
             out.push_str("&mac=");
             out.push_str(&url_encode_simple(self.mac_address.trim()));
         }
-        if !self.assist_code.trim().is_empty() {
-            out.push_str("&code=");
-            out.push_str(&url_encode_simple(self.assist_code.trim()));
-        }
         if !self.os_hint.trim().is_empty() {
             out.push_str("&os=");
             out.push_str(&url_encode_simple(self.os_hint.trim()));
@@ -1672,7 +1542,6 @@ impl PairInvite {
                     "token" => invite.relay_token = val,
                     "direct" => invite.direct_addr = val,
                     "mac" => invite.mac_address = val,
-                    "code" => invite.assist_code = val,
                     "os" => invite.os_hint = val,
                     "auto" => invite.auto_connect = val == "1" || val.eq_ignore_ascii_case("true"),
                     _ => {}
@@ -2243,26 +2112,20 @@ mod tests {
     }
 
     #[test]
-    fn assist_code_redeems_once_and_authorizes_peer() {
-        let mgr = AssistCodeManager::default();
-        let active = mgr.generate(300, true);
-        assert_eq!(active.code.len(), 9);
-        assert!(mgr
-            .redeem("WRONG-CODE", "peer-a", Duration::from_secs(60))
-            .is_err());
-        let view_only = mgr
-            .redeem(
-                &active.code.to_lowercase(),
-                "peer-a",
-                Duration::from_secs(60),
-            )
-            .expect("valid redeem");
-        assert!(view_only);
-        assert!(mgr.is_ephemerally_authorized("peer-a"));
-        // Single-use: second redeem fails.
-        assert!(mgr
-            .redeem(&active.code, "peer-b", Duration::from_secs(60))
-            .is_err());
+    fn legacy_code_is_ignored_and_never_shared() {
+        let id = "a".repeat(64);
+        for scheme in ["pair", "connect"] {
+            let uri = format!("aether://{scheme}?id={id}&code=obsolete&name=Viewer&code=expired");
+            let mut invite = PairInvite::parse_uri(&uri).unwrap();
+            assert_eq!(invite.endpoint_id, id);
+            assert_eq!(invite.device_name, "Viewer");
+            assert!(invite.assist_code.is_empty());
+            assert!(invite.relay_token.is_empty());
+            invite.assist_code = "obsolete".into();
+            assert!(!invite.to_uri().contains("code="));
+            assert!(!invite.to_share_uri().contains("code="));
+            assert!(PairInvite::parse_uri(&format!("aether://{scheme}?code=obsolete")).is_err());
+        }
     }
 
     #[test]
@@ -2299,7 +2162,7 @@ mod tests {
             relay_token: "tok123".into(),
             direct_addr: "192.0.2.10:4100".into(),
             mac_address: "AA:BB:CC:DD:EE:FF".into(),
-            assist_code: "ABCD-1234".into(),
+            assist_code: String::new(),
             os_hint: "Android".into(),
             auto_connect: true,
         };

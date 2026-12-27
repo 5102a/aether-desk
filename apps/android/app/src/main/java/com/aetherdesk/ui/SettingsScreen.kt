@@ -206,6 +206,34 @@ fun SettingsScreen(
             }
         }
 
+        item {
+            GlassBentoCard(modifier = Modifier.fillMaxWidth(), padding = AetherSpacing.CardPadLg) {
+                SectionHeader("允许连接本机的设备", PhIcon.SHIELD)
+                Text(
+                    "请核对完整设备 ID。配对后对方可以查看本机屏幕并操作本机，直至解除配对。仍需系统共享与无障碍权限。保存设备不会授权反向连接。",
+                    color = c.textSecondary, fontSize = 12.sp,
+                )
+                val paired = state.allowedPeerIds()
+                val saved = state.devices.map { it.id.trim().lowercase() }
+                if (hostUi.running) {
+                    Text("新增配对请先关闭被控。解除配对会断开该设备，名单清空时停止被控。", color = c.warning, fontSize = 12.sp)
+                }
+                if (paired.isEmpty() && saved.isEmpty()) {
+                    Text("请先在设备页添加对方，再回来确认配对。", color = c.textSecondary, fontSize = 12.sp)
+                }
+                (paired + saved).distinct().forEach { id ->
+                    val trusted = id in paired
+                    Spacer(Modifier.height(10.dp))
+                    Text(id, fontFamily = AetherMonoFont, color = c.textPrimary, fontSize = 12.sp)
+                    SecondaryGlassButton(
+                        text = if (trusted) "解除配对" else "确认配对",
+                        enabled = trusted || !hostUi.running,
+                        onClick = { state.setHostPairing(id, !trusted) },
+                    )
+                }
+            }
+        }
+
         // Section 1: Local Mobile Identity (for desktop trust allowlist)
         item {
             GlassBentoCard(modifier = Modifier.fillMaxWidth(), padding = AetherSpacing.CardPadLg) {

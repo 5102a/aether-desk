@@ -1,7 +1,15 @@
+import { PeerEntrySchema, pairingState } from "@aetherdesk/contracts";
 import { useAetherStore } from "@aetherdesk/core";
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, expect, it, vi } from "vitest";
-import { afterSave, queuePairing, usePairing } from "./pairing";
+import {
+  afterSave,
+  cancelPairing,
+  queuePairing,
+  requestPairing,
+  usePairing,
+  waiting,
+} from "./pairing";
 
 vi.mock("./desktop-bridge", () => ({ isTauriRuntime: () => true }));
 vi.mock("../components/Notifications", () => ({ notify: vi.fn() }));
@@ -40,4 +48,65 @@ it("does not auto-request on startup or failed saves, and submits exactly once a
   expect(invoke).toHaveBeenCalledTimes(1);
   expect(usePairing.getState()[id]).toBe("declined");
   expect(useAetherStore.getState().config.allowed_peers).toHaveLength(0);
+});
+
+it("cancels a pending application without granting anything and permits retry", async () => {
+  const id = "b".repeat(64);
+  useAetherStore.getState().upsertSavedHost({
+    id,
+    label: "fixture",
+    direct_addr: "",
+    mac_address: "",
+    last_os: "",
+    viewer_overrides: {},
+    agent_discovery_enabled: false,
+  });
+  let finish = () => {};
+  vi.mocked(invoke).mockImplementation(async (name, args) => {
+    if (name === "cancel_pairing") return;
+    (args as { progress: { onmessage: () => void } }).progress.onmessage();
+    return new Promise<null>((resolve) => {
+      finish = () => resolve(null);
+    });
+  });
+  const pending = requestPairing(id);
+  await cancelPairing("other");
+  expect(usePairing.getState()[id]).toBe("pending");
+  await cancelPairing(id);
+  expect(invoke).toHaveBeenCalledWith("cancel_pairing", { hostId: id });
+  expect(waiting(usePairing.getState()[id])).toBe(true);
+  await requestPairing(id);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  finish();
+  await pending;
+  expect(usePairing.getState()[id]).toBe("cancelled");
+  expect(waiting(usePairing.getState()[id])).toBe(false);
+  expect(useAetherStore.getState().config.allowed_peers).toHaveLength(0);
+  vi.mocked(invoke).mockResolvedValueOnce("declined");
+  await requestPairing(id);
+  expect(usePairing.getState()[id]).toBe("declined");
+});
+
+it("keeps legacy limits, expiry and management rights distinct from connection pairing", () => {
+  const peer = PeerEntrySchema.parse({ id: "a".repeat(64), label: "test" });
+  expect(pairingState(peer)).toBe("paired");
+  expect(peer.permissions.power_control).toBe(false);
+  expect(peer.permissions.audit_read).toBe(false);
+  for (const key of [
+    "desktop_view",
+    "input_control",
+    "clipboard",
+    "audio",
+    "file_transfer",
+    "port_forward",
+    "remote_terminal",
+    "privacy_screen",
+    "agent_hub",
+  ]) {
+    expect(pairingState({ ...peer, permissions: { ...peer.permissions, [key]: false } })).toBe(
+      "restricted",
+    );
+  }
+  expect(pairingState({ ...peer, expires_at_unix: 100 }, 99)).toBe("restricted");
+  expect(pairingState({ ...peer, expires_at_unix: 100 }, 100)).toBe("expired");
 });

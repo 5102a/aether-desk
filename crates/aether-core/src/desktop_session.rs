@@ -293,7 +293,7 @@ fn combined_queue_delay_ms(viewer_queue_delay_ms: f32, local_queue_delay_ms: f32
 /// `CVPixelBuffer`s back to VideoToolbox's pool without ever entering the OS event queue).
 #[derive(Clone, Default)]
 pub struct LatestFrameSlot {
-    inner: Arc<Mutex<Option<NativeFrameHandle>>>,
+    inner: Arc<Mutex<Option<(u32, NativeFrameHandle)>>>,
 }
 
 impl LatestFrameSlot {
@@ -301,31 +301,51 @@ impl LatestFrameSlot {
         Self::default()
     }
 
-    /// Store `frame` as the newest pending frame. Returns `true` only when transitioning from
-    /// empty -> occupied so the caller wakes the UI event loop at most once per frame drain.
     pub fn push(&self, frame: NativeFrameHandle) -> bool {
-        match self.inner.lock() {
-            Ok(mut guard) => {
-                let was_empty = guard.is_none();
-                *guard = Some(frame);
-                was_empty
-            }
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                let was_empty = guard.is_none();
-                *guard = Some(frame);
-                was_empty
-            }
-        }
+        self.push_display(0, frame)
     }
 
-    /// Take the latest pending frame for GPU upload/import.
-    pub fn take(&self) -> Option<NativeFrameHandle> {
-        match self.inner.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        }
+    /// Wake the consumer only on empty -> occupied. Keep the display ID and pixels in
+    /// the same slot so a delayed decoder output cannot be shown against a new input map.
+    pub fn push_display(&self, display_id: u32, frame: NativeFrameHandle) -> bool {
+        let previous = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((display_id, frame));
+        previous.is_none()
     }
+
+    pub fn take(&self) -> Option<NativeFrameHandle> {
+        self.take_display(None)
+    }
+
+    /// Drain even on mismatch, so the first matching frame will wake the consumer.
+    pub fn take_display(&self, expected: Option<u32>) -> Option<NativeFrameHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|(id, _)| expected.is_none_or(|target| *id == target))
+            .map(|(_, frame)| frame)
+    }
+}
+
+#[test]
+fn switching_display_drops_stale_pixels_and_rearms_frame_events() {
+    let slot = LatestFrameSlot::new();
+    let frame = NativeFrameHandle::CpuBgra {
+        width: 1,
+        height: 1,
+        stride: 4,
+        data: vec![0; 4].into(),
+    };
+    assert!(slot.push_display(7, frame.clone()));
+    assert!(!slot.push_display(7, frame.clone()));
+    assert!(slot.take_display(Some(9)).is_none());
+    assert!(slot.push_display(9, frame));
+    assert!(slot.take_display(Some(9)).is_some());
+    assert!(slot.take().is_none());
 }
 
 /// Output of [`VideoFrameSequencer::push`] ready to be fed straight into the hardware video decoder.
@@ -615,18 +635,45 @@ pub fn spawn_reliable_input_sender(
 mod host_runtime {
     use super::*;
 
+    // Host pause, viewer preference and session lifetime are independent.
+    // Remote SetInputMode can only change the viewer preference.
+    #[derive(Clone, Default)]
+    pub struct InputGate {
+        pub(super) viewer_only: Arc<AtomicBool>,
+        pub(super) stopped: Arc<AtomicBool>,
+    }
+
+    impl InputGate {
+        pub(super) fn blocked(&self, host_paused: &AtomicBool) -> bool {
+            self.stopped.load(Ordering::Acquire)
+                || self.viewer_only.load(Ordering::Acquire)
+                || host_paused.load(Ordering::Acquire)
+        }
+    }
+
     /// Active Host-side input & ping-responder task handles (aborted cleanly when session ends).
     pub struct HostInputTasks {
         pub uni_task: JoinHandle<()>,
         pub dg_task: JoinHandle<()>,
         pub view_only: Arc<AtomicBool>,
+        gate: InputGate,
         input_tx: std::sync::mpsc::Sender<ReliableInputEvent>,
         shortcut_tx: Option<std::sync::mpsc::Sender<SystemShortcut>>,
         wake_tx: Option<std::sync::mpsc::SyncSender<()>>,
     }
 
+    impl Drop for HostInputTasks {
+        fn drop(&mut self) {
+            self.abort();
+        }
+    }
+
     impl HostInputTasks {
         pub fn abort(&self) {
+            self.gate.stopped.store(true, Ordering::Release);
+            if let Some(wake) = &self.wake_tx {
+                let _ = wake.try_send(());
+            }
             self.uni_task.abort();
             self.dg_task.abort();
         }
@@ -678,6 +725,20 @@ mod host_runtime {
         view_only: Arc<AtomicBool>,
         allow_os_input_injection: bool,
     ) -> HostInputTasks {
+        spawn_input_with_gate(
+            conn,
+            view_only,
+            allow_os_input_injection,
+            InputGate::default(),
+        )
+    }
+
+    fn spawn_input_with_gate(
+        conn: &AetherConnection,
+        view_only: Arc<AtomicBool>,
+        allow_os_input_injection: bool,
+        gate: InputGate,
+    ) -> HostInputTasks {
         let (input_reliable_tx, latest_ptr_slot, shortcut_tx, input_wake_tx) = {
             let (rel_tx, rel_rx) = std::sync::mpsc::channel::<ReliableInputEvent>();
             let (sc_tx, sc_rx) = std::sync::mpsc::channel::<SystemShortcut>();
@@ -685,6 +746,10 @@ mod host_runtime {
             let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
             let ptr_slot_thread = Arc::clone(&latest_ptr);
             let vo_thread = Arc::clone(&view_only);
+            let thread_gate = gate.clone();
+            let session = conn.clone();
+            let ended = move || thread_gate.stopped.load(Ordering::Acquire) || session.is_closed();
+            let inject_gate = gate.clone();
             if allow_os_input_injection {
                 let _ = std::thread::Builder::new()
                     .name("aether-host-input".to_string())
@@ -697,9 +762,12 @@ mod host_runtime {
                         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                         let mut injector = aether_platform::linux::LinuxInputInjector::default();
 
-                        while wake_rx.recv().is_ok() {
+                        'input: while wake_rx.recv().is_ok() && !ended() {
                             while let Ok(ev) = rel_rx.try_recv() {
-                                if vo_thread.load(Ordering::Acquire)
+                                if ended() {
+                                    break 'input;
+                                }
+                                if inject_gate.blocked(&vo_thread)
                                     && !matches!(ev, ReliableInputEvent::ReleaseAllKeys)
                                 {
                                     continue;
@@ -709,7 +777,10 @@ mod host_runtime {
                                 }
                             }
                             while let Ok(sc) = sc_rx.try_recv() {
-                                if vo_thread.load(Ordering::Acquire) {
+                                if ended() {
+                                    break 'input;
+                                }
+                                if inject_gate.blocked(&vo_thread) {
                                     continue;
                                 }
                                 if let Err(e) = execute_system_shortcut(sc, &mut injector) {
@@ -717,7 +788,7 @@ mod host_runtime {
                                 }
                             }
                             let maybe_ptr = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
-                            if !vo_thread.load(Ordering::Acquire) {
+                            if !ended() && !inject_gate.blocked(&vo_thread) {
                                 if let Some(ptr) = maybe_ptr {
                                     let _ = injector.inject_pointer(ptr);
                                 }
@@ -731,7 +802,7 @@ mod host_runtime {
                 let _ = std::thread::Builder::new()
                     .name("aether-host-input-disabled".to_string())
                     .spawn(move || {
-                        while wake_rx.recv().is_ok() {
+                        while wake_rx.recv().is_ok() && !ended() {
                             while rel_rx.try_recv().is_ok() {}
                             while sc_rx.try_recv().is_ok() {}
                             let _ = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
@@ -745,23 +816,21 @@ mod host_runtime {
         let rel_tx_uni = input_reliable_tx.clone();
         let wake_uni = input_wake_tx.clone();
         let uni_task = tokio::spawn(async move {
-            let mut readers: Vec<JoinHandle<()>> = Vec::new();
+            let mut readers = tokio::task::JoinSet::new();
             while let Ok(channel) = conn_for_uni.accept_uni_channel().await {
                 if let IncomingUniChannel::ReliableInput(mut rx) = channel {
                     let rel_tx_s = rel_tx_uni.clone();
                     let wake_s = wake_uni.clone();
-                    readers.retain(|h| !h.is_finished());
-                    readers.push(tokio::spawn(async move {
+                    while readers.try_join_next().is_some() {}
+                    readers.spawn(async move {
                         while let Ok(Some(ev)) = rx.recv().await {
                             let _ = rel_tx_s.send(ev);
                             let _ = wake_s.try_send(());
                         }
-                    }));
+                    });
                 }
             }
-            for h in readers {
-                h.abort();
-            }
+            readers.shutdown().await;
             let _ = rel_tx_uni.send(ReliableInputEvent::ReleaseAllKeys);
             let _ = wake_uni.try_send(());
         });
@@ -810,6 +879,7 @@ mod host_runtime {
             uni_task,
             dg_task,
             view_only,
+            gate,
             input_tx: input_reliable_tx,
             shortcut_tx: Some(shortcut_tx),
             wake_tx: Some(input_wake_tx),
@@ -888,6 +958,7 @@ mod host_runtime {
         pub live_permissions: Option<Arc<std::sync::RwLock<PeerPermissions>>>,
         pub audit_logger: Option<AuditLogger>,
         pub view_only_flag: Arc<AtomicBool>,
+        pub input_gate: InputGate,
         pub shortcut_dispatcher: Option<HostShortcutDispatcher>,
         pub allow_virtual_display_match: bool,
         /// Whether desktop video, still-RGB refinement, and audio frames may traverse the Relay
@@ -915,11 +986,34 @@ mod host_runtime {
     }
 
     impl HostSessionPolicy {
+        /// Control messages and the injection thread share a single lifetime and
+        /// viewer preference even when no shortcut dispatcher is installed.
+        pub fn spawn_input(&mut self, conn: &AetherConnection) -> HostInputTasks {
+            let tasks = spawn_input_with_gate(
+                conn,
+                self.view_only_flag.clone(),
+                self.allow_os_input_injection,
+                self.input_gate.clone(),
+            );
+            self.shortcut_dispatcher = tasks.shortcut_dispatcher();
+            tasks
+        }
+
         pub fn permissions(&self) -> PeerPermissions {
             self.live_permissions
                 .as_ref()
                 .and_then(|live| live.read().ok().map(|guard| *guard))
                 .unwrap_or(self.peer_permissions)
+        }
+
+        pub fn desktop_access(&self) -> aether_protocol::control::DesktopAccess {
+            let perms = self.permissions();
+            aether_protocol::control::DesktopAccess {
+                input_control: self.allow_os_input_injection && perms.input_control,
+                audio: perms.audio,
+                clipboard: perms.clipboard,
+                privacy_screen: perms.privacy_screen,
+            }
         }
 
         pub(super) fn restrict_preference(
@@ -936,8 +1030,9 @@ mod host_runtime {
         }
 
         pub(super) fn shortcut_allowed(&self, shortcut: SystemShortcut) -> bool {
-            self.permissions().input_control
-                && !self.view_only_flag.load(Ordering::Relaxed)
+            self.allow_os_input_injection
+                && self.permissions().input_control
+                && !self.input_gate.blocked(&self.view_only_flag)
                 && (shortcut != SystemShortcut::LockScreen || self.power_allowed())
         }
 
@@ -961,12 +1056,11 @@ mod host_runtime {
         }
 
         pub(super) fn set_view_only(&self, requested: bool) {
-            let blocked = requested || !self.permissions().input_control;
-            let was_blocked = self.view_only_flag.swap(blocked, Ordering::AcqRel);
+            let blocked = requested || !self.desktop_access().input_control;
+            let was_blocked = self.input_gate.viewer_only.swap(blocked, Ordering::AcqRel);
             if blocked && !was_blocked {
-                // The control stream may overtake the reliable input stream.
-                // Release on the injection thread even if the viewer never sends its reset.
                 if let Some(dispatch) = &self.shortcut_dispatcher {
+                    // The control stream may overtake the reliable input stream.
                     let _ = dispatch.input_tx.send(ReliableInputEvent::ReleaseAllKeys);
                     let _ = dispatch.wake_tx.try_send(());
                 }
@@ -986,6 +1080,7 @@ mod host_runtime {
                 live_permissions: None,
                 audit_logger: None,
                 view_only_flag: Arc::new(AtomicBool::new(false)),
+                input_gate: InputGate::default(),
                 shortcut_dispatcher: None,
                 allow_virtual_display_match: true,
                 allow_relay_media: false,
@@ -1296,7 +1391,7 @@ mod host_runtime {
         } = session;
         let peer_supports_host_notice =
             (negotiated_features & aether_protocol::control::features::HOST_NOTICE) != 0;
-        if !policy.permissions().input_control {
+        if !policy.desktop_access().input_control {
             policy.view_only_flag.store(true, Ordering::Relaxed);
         }
         let observed_loss_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -1317,6 +1412,12 @@ mod host_runtime {
         let (capture_ctrl_tx, capture_ctrl_rx) =
             tokio::sync::watch::channel::<Option<PlatformCaptureControl>>(None);
         let (notice_tx, notice_rx) = mpsc::channel::<ControlMessage>(16);
+        if peer_supports_host_notice && !policy.desktop_access().input_control {
+            let _ = notice_tx.try_send(ControlMessage::HostNotice {
+                level: 0,
+                message: "仅查看模式，对方未开放键鼠控制".into(),
+            });
+        }
         let stream_task_slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
         let initial_capture_attempted = Arc::new(AtomicBool::new(false));
         let initial_capture_notify = Arc::new(Notify::new());
@@ -2062,7 +2163,12 @@ mod host_runtime {
             // `DirectUpgradeOffer` for OS-kernel TUN-bypass P2P hole-punching.
             let mut last_applied_kbps = initial_bitrate_kbps;
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            let mut active_display_id: Option<u32> = None;
+            // Initial capture uses the first advertised display. A returning UI may
+            // reselect it while the same stream is still running.
+            let mut active_display_id = display_switch_rt
+                .as_ref()
+                .and_then(|rt| rt.displays.first())
+                .map(|d| d.display_id);
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             let mut pending_display_switch: Option<u32> = None;
             #[cfg(target_os = "macos")]
@@ -2524,6 +2630,15 @@ mod host_runtime {
                     ControlMessage::SelectDisplay { display_id } => {
                         #[cfg(any(target_os = "windows", target_os = "macos"))]
                         {
+                            // Restarting the same capture resets frame IDs without changing
+                            // display epochs. The sequencer would discard the new frames as
+                            // stale until the counter caught up. Preserve any pending retry.
+                            if active_display_id == Some(display_id) {
+                                if let Some(ctrl) = capture_ctrl_rx.borrow().as_ref() {
+                                    ctrl.force_keyframe();
+                                }
+                                continue;
+                            }
                             active_display_id = Some(display_id);
                             pending_display_switch = Some(display_id);
                             #[cfg(target_os = "macos")]
@@ -3038,6 +3153,9 @@ mod tests {
         assert!(!pref.enable_clipboard_sync);
         assert!(!pref.enable_audio);
         assert!(!policy.permissions().input_control);
+        assert!(!policy.desktop_access().input_control);
+        assert!(!policy.desktop_access().audio);
+        assert!(!policy.desktop_access().clipboard);
         assert!(!policy.power_allowed());
         assert!(!policy.shortcut_allowed(SystemShortcut::ShowDesktop));
         policy.set_view_only(false);
@@ -3132,10 +3250,11 @@ mod tests {
             }),
             ..HostSessionPolicy::default()
         };
+        let gate = policy.input_gate.clone();
         policy.peer_permissions.input_control = true;
         policy.set_view_only(true);
         wake_rx.try_recv().unwrap();
-        assert!(policy.view_only_flag.load(Ordering::Acquire));
+        assert!(gate.blocked(&policy.view_only_flag));
         assert_eq!(
             input_rx.try_recv().unwrap(),
             ReliableInputEvent::ReleaseAllKeys
@@ -3143,13 +3262,27 @@ mod tests {
         policy.set_view_only(true);
         assert!(input_rx.try_recv().is_err());
         policy.set_view_only(false);
-        assert!(!policy.view_only_flag.load(Ordering::Acquire));
+        assert!(!gate.blocked(&policy.view_only_flag));
+        policy.view_only_flag.store(true, Ordering::Release);
+        policy.set_view_only(false);
+        assert!(
+            gate.blocked(&policy.view_only_flag),
+            "viewer cannot clear host pause"
+        );
+        policy.view_only_flag.store(false, Ordering::Release);
         policy.peer_permissions.input_control = false;
         policy.set_view_only(false);
-        assert!(policy.view_only_flag.load(Ordering::Acquire));
+        assert!(gate.blocked(&policy.view_only_flag));
         assert_eq!(
             input_rx.try_recv().unwrap(),
             ReliableInputEvent::ReleaseAllKeys
+        );
+        policy.peer_permissions.input_control = true;
+        gate.stopped.store(true, Ordering::Release);
+        policy.set_view_only(false);
+        assert!(
+            gate.blocked(&policy.view_only_flag),
+            "queued input stays blocked after shutdown"
         );
     }
 

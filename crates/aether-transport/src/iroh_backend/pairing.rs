@@ -7,7 +7,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio::time::timeout;
 
 pub(super) const ALPN: &[u8] = b"aether-pair/1";
@@ -42,17 +42,35 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Interactive,
+    AllowlistOnly,
+}
+
 pub struct Inbox {
+    mode: Mode,
+    already_paired: Box<dyn Fn(&str) -> bool + Send + Sync>,
     pending: Mutex<Vec<Pending>>,
     slots: Arc<Semaphore>,
+    changed: Arc<Notify>,
 }
 
 impl Inbox {
-    fn new() -> Self {
+    fn new(mode: Mode) -> Self {
         Self {
+            mode,
+            already_paired: Box::new(|_| true),
             pending: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_PENDING + 4)),
+            changed: Arc::new(Notify::new()),
         }
+    }
+
+    /// Single host event loop. Multiple changes can be coalesced, so consumers
+    /// always re-read the live requests, never authorize from an event payload.
+    pub async fn changed(&self) {
+        self.changed.notified().await;
     }
 
     pub fn requests(&self) -> Vec<Request> {
@@ -80,6 +98,7 @@ impl Inbox {
                 .ok_or("申请已失效")?;
             items.remove(i)
         };
+        self.changed.notify_one();
         if allow {
             grant(&item.request.peer)?;
         }
@@ -108,6 +127,7 @@ impl Inbox {
             since: Instant::now(),
             reply,
         });
+        self.changed.notify_one();
         Some(rx)
     }
 
@@ -116,18 +136,23 @@ impl Inbox {
             conn.close(0u32.into(), b"busy");
             return;
         };
-        let response = if known {
+        let known = known && (self.already_paired)(&conn.remote_id().to_string());
+        let allowlist_only = self.mode == Mode::AllowlistOnly;
+        let response = if known || allowlist_only {
             None
         } else {
             self.enqueue(conn.remote_id())
         };
-        tokio::spawn(async move {
+        let changed = response.is_some().then(|| self.changed.clone());
+        let respond = async move {
             let _slot = slot;
             let Ok(Ok(mut stream)) = timeout(Duration::from_secs(4), conn.open_uni()).await else {
                 return;
             };
             let verdict = if known {
                 Verdict::Accepted
+            } else if allowlist_only {
+                Verdict::Declined
             } else if let Some(wait) = response {
                 if stream.write_all(b"P").await.is_err() {
                     return;
@@ -151,13 +176,47 @@ impl Inbox {
             if stream.write_all(&[code]).await.is_ok() && stream.finish().is_ok() {
                 let _ = timeout(Duration::from_secs(3), stream.stopped()).await;
             }
+        };
+        tokio::spawn(async move {
+            respond.await;
+            // The receiver has dropped even on cancellation, timeout or a failed
+            // first write. Notify after that so requests() can prune it.
+            if let Some(changed) = changed {
+                changed.notify_one();
+            }
         });
     }
 }
 
 impl AetherEndpoint {
-    /// Only desktop hosts explicitly enable this listener.
+    /// Only interactive desktop hosts may offer new grants.
     pub fn enable_pairing(&self) {
+        self.enable_pairing_with_check(|_| true);
+    }
+
+    /// A legacy, limited allowlist entry must still reach the consent inbox.
+    pub fn enable_pairing_with_check(&self, check: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        self.enable_pairing_mode(Mode::Interactive, check);
+    }
+
+    /// A visible standalone host can report an existing allowlist entry.
+    /// No dialog exists on that host, so decline unknown peers immediately.
+    pub fn enable_allowlist_pairing(&self) {
+        self.enable_allowlist_pairing_with_check(|_| true);
+    }
+
+    pub fn enable_allowlist_pairing_with_check(
+        &self,
+        check: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) {
+        self.enable_pairing_mode(Mode::AllowlistOnly, check);
+    }
+
+    fn enable_pairing_mode(
+        &self,
+        mode: Mode,
+        check: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) {
         self.pairing.get_or_init(|| {
             let mut protocols = vec![
                 ALPN_AETHER_V1.to_vec(),
@@ -168,7 +227,10 @@ impl AetherEndpoint {
                 protocols.insert(0, ALPN_AETHER_V2.to_vec());
             }
             self.endpoint.set_alpns(protocols);
-            Inbox::new()
+            Inbox {
+                already_paired: Box::new(check),
+                ..Inbox::new(mode)
+            }
         });
     }
 
@@ -191,9 +253,7 @@ impl AetherEndpoint {
             None => target,
         };
         let (conn, mut stream, mut code) = timeout(Duration::from_secs(15), async {
-            let conn = self
-                .endpoint
-                .connect(target, ALPN)
+            let conn = super::nearby::dial(target, |addr| self.endpoint.connect(addr, ALPN))
                 .await
                 .map_err(|_| failed())?;
             let mut stream = conn.accept_uni().await.map_err(|_| failed())?;
@@ -228,7 +288,7 @@ mod tests {
 
     #[test]
     fn expired_and_duplicate_requests_cannot_grant() {
-        let inbox = Inbox::new();
+        let inbox = Inbox::new(Mode::Interactive);
         let id = SecretKey::generate().public();
         let _rx = inbox.enqueue(id).unwrap();
         assert!(inbox.enqueue(id).is_none());
@@ -243,7 +303,7 @@ mod tests {
 
     #[tokio::test]
     async fn persistence_failure_never_acknowledges_approval() {
-        let inbox = Inbox::new();
+        let inbox = Inbox::new(Mode::Interactive);
         let rx = inbox.enqueue(SecretKey::generate().public()).unwrap();
         let ticket = inbox.requests()[0].ticket;
         assert!(inbox
@@ -251,6 +311,93 @@ mod tests {
             .is_err());
         assert!(rx.await.is_err());
         assert!(inbox.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_application_drops_only_its_request_and_may_retry() {
+        let host = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        host.enable_pairing();
+        let inbox = host.pairing_inbox().unwrap();
+        let listener = host.clone();
+        let accept = tokio::spawn(async move { listener.accept_authorized().await });
+        for _ in 0..2 {
+            let client = viewer.clone();
+            let addr = host.endpoint_addr();
+            let (tx, ready) = oneshot::channel();
+            let request =
+                tokio::spawn(
+                    async move { client.request_pairing(addr, || tx.send(()).unwrap()).await },
+                );
+            timeout(Duration::from_secs(6), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(1), inbox.changed())
+                .await
+                .unwrap();
+            let ticket = inbox.requests()[0].ticket;
+            request.abort();
+            let _ = request.await;
+            timeout(Duration::from_secs(4), inbox.changed())
+                .await
+                .unwrap();
+            assert!(inbox.requests().is_empty());
+            assert!(inbox.decide(ticket, true, |_| panic!()).is_err());
+            assert_eq!(host.allowed_peer_count(), 0);
+            assert!(!accept.is_finished());
+        }
+        accept.abort();
+        host.close().await;
+        viewer.close().await;
+    }
+
+    #[tokio::test]
+    async fn standalone_host_reports_allowlist_without_creating_requests() {
+        let host = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let viewer = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check = active.clone();
+        host.enable_allowlist_pairing_with_check(move |_| {
+            check.load(std::sync::atomic::Ordering::Acquire)
+        });
+        let listener = host.clone();
+        let accept = tokio::spawn(async move { listener.accept_authorized().await });
+        for (ids, expected) in [
+            (vec![], Verdict::Declined),
+            (vec![viewer.endpoint_id().to_string()], Verdict::Accepted),
+            (vec![], Verdict::Declined),
+        ] {
+            host.set_allowed_peer_ids(ids);
+            let result = viewer
+                .request_pairing(host.endpoint_addr(), || panic!("unexpected prompt"))
+                .await
+                .unwrap();
+            assert_eq!(result, expected);
+            assert!(host.pairing_inbox().unwrap().requests().is_empty());
+            assert!(!accept.is_finished());
+        }
+        host.set_allowed_peer_ids(vec![viewer.endpoint_id().to_string()]);
+        active.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            viewer
+                .request_pairing(host.endpoint_addr(), || panic!("expired peer"))
+                .await
+                .unwrap(),
+            Verdict::Declined
+        );
+        assert!(host.pairing_inbox().unwrap().requests().is_empty());
+        accept.abort();
+        host.close().await;
+        viewer.close().await;
     }
 
     #[tokio::test]
@@ -279,7 +426,7 @@ mod tests {
                 assert_eq!(list.len(), 1);
                 assert_eq!(list[0].peer, viewer.endpoint_id().to_string());
                 assert!(!accept.is_finished());
-                assert!(host.allowed_peer_ids.read().unwrap().is_empty());
+                assert_eq!(host.allowed_peer_count(), 0);
                 // Even while the peer is visible in the inbox, desktop admission remains closed.
                 let denied = viewer.connect(host.endpoint_addr()).await.unwrap();
                 timeout(Duration::from_secs(3), denied.closed())
