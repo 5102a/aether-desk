@@ -8,8 +8,9 @@
 //! 2. Pairing / connect: open the E2EE QUIC tunnel and read the peer's `info()`.
 //! 3. Status query: live tunnel metrics plus the remote Agent Hub catalog.
 //! 4. File round-trip: push, list the remote directory, pull, and verify SHA-256.
-//! 5. Agent A2A call: T2 `message/send` -> HITL v2 approval challenge -> ticket -> result and
-//!    audit anchor.
+//! 5. Agent A2A call: T2 `message/send` -> HITL v2 approval challenge -> Host-local physical
+//!    confirmation (the remote peer never receives the signed ticket) -> identical ticket-less
+//!    retry that consumes the Host-held ticket once -> result and audit anchor.
 //!
 //! stdout is always a single structured JSON document; any failure exits non-zero.
 
@@ -18,8 +19,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use aether_mobile_ffi::{
-    parse_pair_uri, protocol_version, sdk_version, AetherMobileCore, MobileApprovalTicket,
-    MobilePairInvite, MobileTunnelSession,
+    parse_pair_uri, protocol_version, sdk_version, AetherMobileCore, MobilePairInvite,
+    MobileTunnelSession,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -445,7 +446,7 @@ fn run_connected_steps(
         }),
     );
 
-    // Step 5: Agent A2A call with HITL v2 approval challenge -> ticket -> result.
+    // Step 5: Agent A2A call with HITL v2 approval challenge -> Host-held ticket -> result.
     let agent_id = resolve_agent_id(args.agent_id.as_deref(), &catalog.agents)?;
     let rpc_body = json!({
         "jsonrpc": "2.0",
@@ -532,13 +533,18 @@ fn run_connected_steps(
             }
         }
     };
-    let ticket: MobileApprovalTicket = approved.ticket.clone().ok_or_else(|| {
-        StepError::new(
+    // OKR6: a remote peer never receives the signed ticket over 0x1D; the Host keeps it and
+    // releases it only to its local user. Seeing a ticket here would mean the security boundary
+    // was breached, so fail loudly rather than using it.
+    if approved.ticket.is_some() {
+        return Err(StepError::new(
             "agent_a2a",
-            "approved status did not include an approval ticket",
-        )
-    })?;
+            "approved status unexpectedly carried a signed ticket for a remote peer",
+        ));
+    }
 
+    // Retry the exact original request without a ticket: the Host consumes its own held ticket,
+    // bound to this peer, method, canonical args, tier, request id, and task id.
     let second = tunnel
         .call_agent_rpc_v2(
             agent_id.clone(),
@@ -547,7 +553,7 @@ fn run_connected_steps(
             Some(RPC_TRACE_ID.to_string()),
             Some(RPC_REQUEST_ID.to_string()),
             1,
-            Some(ticket.clone()),
+            None,
         )
         .map_err(|e| {
             StepError::new(
@@ -623,9 +629,8 @@ fn run_connected_steps(
             "requires_physical_confirm": challenge.requires_physical_confirm,
             "challenge_state": challenge.state,
             "approval_state": approved.state,
-            "ticket_id": ticket.ticket_id,
-            "ticket_mode": ticket.mode,
-            "ticket_channel": ticket.channel,
+            "remote_ticket_withheld": true,
+            "retry_without_ticket": true,
             "response_ok": second.ok,
             "task_state": task_state,
             "result_text": result_text,

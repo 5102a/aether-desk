@@ -669,8 +669,9 @@ fn negative_remote_approval_injection(fx: &Fixture, spec: &TierSpec) {
     }
     assert_eq!(fx.status(&ch, OWNER).unwrap().state, ApprovalState::Pending);
     assert_eq!(fx.exec(), 0);
-    // Symmetry: a remote approval aimed at an unknown challenge is a bypass (-32011), never a
-    // mere "not found" (-32007).
+    // Symmetry: a remote approval aimed at an unknown challenge is a bypass (-32011) with the
+    // same public message as any other remote approval attempt, never a "not found" (-32007).
+    let rejected_before = fx.audit("approval_decision_rejected").len();
     let mut unknown = Fixture::decision(
         &ch,
         ApprovalMode::ApproveOnce,
@@ -682,11 +683,20 @@ fn negative_remote_approval_injection(fx: &Fixture, spec: &TierSpec) {
         .decide_for_peer(unknown, OWNER)
         .expect_err("unknown remote approval");
     assert_eq!(err.code, HitlErrorCode::ApprovalBypassRejected);
+    assert_eq!(
+        err.message,
+        "remote peer may only deny or cancel without physical confirmation"
+    );
     assert_eq!(fx.gate.audit_write_failures(), 0);
-    assert!(fx
-        .audit("approval_decision_rejected")
-        .iter()
-        .any(|e| e.decision == "remote_approve_rejected"));
+    let rejected = fx.audit("approval_decision_rejected");
+    assert_eq!(
+        rejected.len(),
+        rejected_before + 1,
+        "the unknown-challenge rejection adds exactly one audit entry"
+    );
+    assert!(rejected
+        .last()
+        .is_some_and(|e| e.decision == "remote_approve_rejected" && !e.allowed));
 }
 
 /// Negative: a non-owner remote (even with Approve tier semantics at the gate) cannot decide or
@@ -1048,6 +1058,25 @@ fn negative_audit_unavailable_at_consume(fx: &Fixture, spec: &TierSpec) {
         consumed, 0,
         "no consume record may exist for a failed consume"
     );
+    // Same fail-closed guarantee on the no-ticket (Host-held) path.
+    let err = fx
+        .attempt(fx.request(
+            "req-auditc",
+            "task-auditc",
+            OWNER,
+            CallerKind::RemotePeer,
+            spec,
+            None,
+        ))
+        .expect_err("Host-held consume without audit fails closed");
+    assert_eq!(err.code, HitlErrorCode::AuditSinkUnavailable);
+    assert_eq!(
+        fx.gate.issued_ticket_count(),
+        1,
+        "Host-held ticket survives the audit failure"
+    );
+    assert_eq!(fx.exec(), 0);
+    assert_eq!(fx.audit("ticket_consume").len(), 0);
     fx.fail.store(false, Ordering::SeqCst);
     fx.attempt(fx.request(
         "req-auditc",
@@ -1422,18 +1451,14 @@ fn hitl02_t2_t3_gate_matrix_normal_and_negative() {
                 !fx.audit("approval_challenge").is_empty(),
                 "{name}: challenge audited"
             );
-            assert!(
-                fx.logger.verify_chain().is_ok(),
-                "{name}: audit chain verifies"
-            );
+            let chain = fx.logger.verify_chain().expect("audit chain result");
+            assert!(chain.valid, "{name}: audit chain valid: {:?}", chain.error);
         }
         for (name, case) in NEGATIVE_CASES {
             let fx = Fixture::new(name);
             case(&fx, &spec);
-            assert!(
-                fx.logger.verify_chain().is_ok(),
-                "{name}: audit chain verifies"
-            );
+            let chain = fx.logger.verify_chain().expect("audit chain result");
+            assert!(chain.valid, "{name}: audit chain valid: {:?}", chain.error);
         }
     }
 }

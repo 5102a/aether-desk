@@ -19,6 +19,7 @@ use aether_core::audit::{read_recent_audit_entries, AuditLogger, PairInvite};
 use aether_core::peer_acl::PeerAcl;
 use aether_core::protocol::approval::{
     ApprovalDecisionPayload, ApprovalMode, ApprovalState, ApprovalStatusEvent, ConfirmationChannel,
+    RiskTier,
 };
 use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_core::transport::iroh_backend::AetherEndpoint;
@@ -501,7 +502,8 @@ async fn sdk01_thirdparty_sample_roundtrip_with_loopback_peer() {
         Some(expected_file_bytes.len() as u64)
     );
 
-    // Agent A2A call: T2 challenge -> host physical approval -> ticket -> completed result.
+    // Agent A2A call: T2 challenge -> host physical approval (ticket stays on the Host) ->
+    // identical ticket-less retry -> completed result.
     let a2a = &steps["agent_a2a"];
     assert_eq!(a2a["ok"], Value::Bool(true));
     assert_eq!(a2a["agent_id"].as_str(), Some(AGENT_ID));
@@ -511,13 +513,20 @@ async fn sdk01_thirdparty_sample_roundtrip_with_loopback_peer() {
     assert_eq!(a2a["risk_tier"].as_str(), Some("T2"));
     assert_eq!(a2a["requires_physical_confirm"], Value::Bool(true));
     assert_eq!(a2a["approval_state"].as_str(), Some("approved"));
-    assert_eq!(a2a["ticket_mode"].as_str(), Some("approve_once"));
-    assert_eq!(a2a["ticket_channel"].as_str(), Some("physical_confirm"));
+    // OKR6: 0x1D never hands a signed ticket to a remote peer; the sample reports the withheld
+    // state and retries the identical request without any ticket.
+    assert_eq!(a2a["remote_ticket_withheld"], Value::Bool(true));
+    assert_eq!(a2a["retry_without_ticket"], Value::Bool(true));
+    assert!(
+        a2a.get("ticket_id").is_none(),
+        "client must not report a ticket id"
+    );
+    assert!(a2a.get("ticket_mode").is_none());
+    assert!(a2a.get("ticket_channel").is_none());
     assert_eq!(a2a["response_ok"], Value::Bool(true));
     assert_eq!(a2a["task_state"].as_str(), Some("completed"));
     let expected_reply = format!("sdk01-echo:{SAMPLE_TEXT}");
     assert_eq!(a2a["result_text"].as_str(), Some(expected_reply.as_str()));
-    assert!(a2a["ticket_id"].as_str().is_some_and(|v| !v.is_empty()));
     assert!(a2a["challenge_id"].as_str().is_some_and(|v| !v.is_empty()));
     let audit_anchor = a2a["audit_anchor_hash"]
         .as_str()
@@ -535,11 +544,21 @@ async fn sdk01_thirdparty_sample_roundtrip_with_loopback_peer() {
         .clone()
         .expect("approval event recorded");
     assert_eq!(approval_state.state, ApprovalState::Approved);
-    let issued_ticket = approval_state.ticket.expect("peer issued ticket");
+    // The Host-local approval event still mints the signed ticket; only the local Host can see
+    // it, and the ticket attributes are verified through this Host-side receipt.
+    let issued_ticket = approval_state
+        .ticket
+        .expect("peer issued ticket for the Host");
+    assert!(!issued_ticket.ticket_id.is_empty());
     assert_eq!(
-        issued_ticket.ticket_id.as_str(),
-        a2a["ticket_id"].as_str().unwrap_or_default()
+        issued_ticket.challenge_id,
+        a2a["challenge_id"].as_str().unwrap_or_default()
     );
+    assert_eq!(issued_ticket.request_id, SAMPLE_REQUEST_ID);
+    assert_eq!(issued_ticket.task_id, SAMPLE_REQUEST_ID);
+    assert_eq!(issued_ticket.caller_peer, client_id);
+    assert_eq!(issued_ticket.method, "message/send");
+    assert_eq!(issued_ticket.risk_tier, RiskTier::T2RemoteControl);
     assert_eq!(issued_ticket.channel, ConfirmationChannel::PhysicalConfirm);
     assert_eq!(issued_ticket.mode, ApprovalMode::ApproveOnce);
 
@@ -686,11 +705,44 @@ async fn sdk01_thirdparty_sample_roundtrip_with_loopback_peer() {
             .any(|e| e.action == "approval_decision" && e.allowed),
         "missing approval_decision audit entry: {entries:?}"
     );
+    // The Host consumed exactly its own held ticket for the sample's single execution.
+    let consumes: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == "ticket_consume")
+        .collect();
+    assert_eq!(
+        consumes.len(),
+        1,
+        "exactly one ticket_consume entry: {entries:?}"
+    );
+    let consume = consumes[0];
+    assert!(
+        consume.allowed,
+        "consume entry must be allowed: {consume:?}"
+    );
+    assert_eq!(consume.peer_id, client_id);
+    assert_eq!(
+        consume.detail,
+        format!("ticket={}", issued_ticket.ticket_id),
+        "Host consumed the ticket it minted for this peer"
+    );
+    // Remote 0x1D never leaked the ticket; the withheld release is audited on the Host.
+    assert!(
+        entries.iter().any(|e| {
+            e.action == "approval_ticket_withheld"
+                && !e.allowed
+                && e.peer_id == client_id
+                && e.detail
+                    .contains(&format!("challenge={}", issued_ticket.challenge_id))
+        }),
+        "missing approval_ticket_withheld audit entry: {entries:?}"
+    );
     assert!(
         entries
             .iter()
-            .any(|e| e.action == "ticket_consume" && e.allowed),
-        "missing ticket_consume audit entry: {entries:?}"
+            .all(|e| !(e.action == "approval_decision_rejected"
+                || e.action == "ticket_bypass_rejected")),
+        "no rejected decision or bypass expected on the happy path: {entries:?}"
     );
     assert!(
         tunnel_lines
