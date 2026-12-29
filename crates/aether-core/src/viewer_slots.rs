@@ -7,8 +7,12 @@
 //! input. Every input route is validated against the slot binding
 //! `(slot_id, device_id, display_uid, epoch, display_generation)` plus focus state, lease
 //! validity, revocation state and granted input capabilities.
+//!
+//! Lazy expiration triggered inside `open_slot`, `renew_lease`, `request_focus` or
+//! `route_input` never drops side effects: actions are queued in `pending_actions` and
+//! surfaced first by the next action-returning call or `drain_actions`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
@@ -18,6 +22,9 @@ pub type SlotId = u64;
 /// Monotonic lease deadline in caller-supplied ticks (same clock unit as `now`).
 /// A slot is expired once `now >= lease_expiry`.
 pub type LeaseExpiry = u64;
+
+/// Hard cap applied to negotiated `MultiSlotV2` concurrency.
+pub const MAX_MULTI_SLOTS: u16 = 16;
 
 /// Capability flags granted to a viewer slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -42,6 +49,11 @@ impl SlotCapabilities {
         (self.0 & other.0) == other.0
     }
 
+    /// True when every bit in `self` is also present in `current` (no privilege escalation).
+    pub const fn is_subset_of(self, current: Self) -> bool {
+        (self.0 & !current.0) == 0
+    }
+
     pub const fn remove(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
@@ -55,7 +67,8 @@ impl SlotCapabilities {
     }
 }
 
-/// Immutable binding for one viewer slot.
+/// Immutable binding for one viewer slot. `peer_id` and `device_id` are stored normalized
+/// (`trim().to_ascii_lowercase()`), matching `peer_acl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotBinding {
     pub slot_id: SlotId,
@@ -129,6 +142,14 @@ pub enum SlotError {
     EmptyCapabilities,
     #[error("max_slots must be >= 1")]
     InvalidMaxSlots,
+    #[error("capability reduction may not add grant bits")]
+    CapabilityEscalationDenied,
+    #[error("lease expiry must be strictly after now")]
+    InvalidLeaseExpiry,
+    #[error("device is revoked")]
+    DeviceRevoked,
+    #[error("peer is revoked")]
+    PeerRevoked,
 }
 
 /// Capability negotiation mode for the slot protocol.
@@ -169,21 +190,42 @@ pub struct SlotNegotiation {
     pub effective_max_slots: u16,
 }
 
-/// Negotiate slot mode. `MultiSlotV2` requires both sides; otherwise the pair degrades to
-/// `LegacySingleSlot` with an effective limit of 1 slot (zero cross-control).
+/// Negotiate slot mode. `MultiSlotV2` requires both sides and a non-zero slot count; a zero
+/// offer or any legacy side degrades safely to `LegacySingleSlot` with an effective limit
+/// of 1 slot (zero cross-control). Multi-slot limits are clamped to [`MAX_MULTI_SLOTS`].
 pub fn negotiate_slot_capabilities(
     local: SlotCapabilityOffer,
     remote: SlotCapabilityOffer,
 ) -> SlotNegotiation {
     match (local.mode, remote.mode) {
-        (SlotCapabilityMode::MultiSlotV2, SlotCapabilityMode::MultiSlotV2) => SlotNegotiation {
-            mode: SlotCapabilityMode::MultiSlotV2,
-            effective_max_slots: local.max_slots.min(remote.max_slots).max(1),
-        },
+        (SlotCapabilityMode::MultiSlotV2, SlotCapabilityMode::MultiSlotV2)
+            if local.max_slots > 0 && remote.max_slots > 0 =>
+        {
+            SlotNegotiation {
+                mode: SlotCapabilityMode::MultiSlotV2,
+                effective_max_slots: local.max_slots.min(remote.max_slots).min(MAX_MULTI_SLOTS),
+            }
+        }
         _ => SlotNegotiation {
             mode: SlotCapabilityMode::LegacySingleSlot,
             effective_max_slots: 1,
         },
+    }
+}
+
+/// Which input capability a frame requires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    Keyboard,
+    Pointer,
+}
+
+impl InputKind {
+    pub const fn required(self) -> SlotCapabilities {
+        match self {
+            Self::Keyboard => SlotCapabilities::INPUT_KEYBOARD,
+            Self::Pointer => SlotCapabilities::INPUT_POINTER,
+        }
     }
 }
 
@@ -245,11 +287,11 @@ pub struct SlotMetrics {
     pub rejected_wrong_target: u64,
     /// Rejected because the slot was closed, expired or revoked.
     pub rejected_inactive: u64,
-    /// Rejected because the slot lacked keyboard/pointer capability.
+    /// Rejected because the slot lacked the required keyboard or pointer capability.
     pub rejected_no_capability: u64,
-    /// Focus handoffs executed.
+    /// Real slot-to-slot focus handoffs executed (initial `None -> Some` focus is not counted).
     pub focus_handoffs: u64,
-    /// Focus releases executed (includes releasing on close/revocation).
+    /// `ReleaseInput` actions emitted (returned or queued), never dropped.
     pub input_releases: u64,
     /// Stuck-key violations observed by the invariant checker.
     pub stuck_key_violations: u64,
@@ -264,6 +306,11 @@ struct SlotRecord {
     state: SlotState,
 }
 
+/// Normalize an identifier for binding and revocation matching (same rule as `peer_acl`).
+fn normalize_id(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
+}
+
 /// Multi-viewer slot registry with at most one crisp input-focus lease.
 #[derive(Debug)]
 pub struct ViewerSlotManager {
@@ -272,6 +319,14 @@ pub struct ViewerSlotManager {
     focus: Option<SlotId>,
     /// Highest epoch observed per slot id, so stale re-open epochs are rejected.
     epoch_high_water: BTreeMap<SlotId, u64>,
+    /// Monotonic clock guard: ticks never move backwards.
+    last_now: u64,
+    /// Lazily produced actions not yet surfaced to the caller.
+    pending_actions: Vec<SlotAction>,
+    /// Normalized device ids denied for slot creation until explicitly re-authorized.
+    revoked_devices: BTreeSet<String>,
+    /// Normalized peer ids denied for slot creation until explicitly re-authorized.
+    revoked_peers: BTreeSet<String>,
     metrics: SlotMetrics,
 }
 
@@ -285,8 +340,17 @@ impl ViewerSlotManager {
             slots: BTreeMap::new(),
             focus: None,
             epoch_high_water: BTreeMap::new(),
+            last_now: 0,
+            pending_actions: Vec::new(),
+            revoked_devices: BTreeSet::new(),
+            revoked_peers: BTreeSet::new(),
             metrics: SlotMetrics::default(),
         })
+    }
+
+    fn effective_now(&mut self, now: u64) -> u64 {
+        self.last_now = self.last_now.max(now);
+        self.last_now
     }
 
     pub fn max_slots(&self) -> usize {
@@ -299,6 +363,16 @@ impl ViewerSlotManager {
 
     pub fn focus_owner(&self) -> Option<SlotId> {
         self.focus
+    }
+
+    /// Number of lazily emitted actions awaiting delivery.
+    pub fn pending_action_count(&self) -> usize {
+        self.pending_actions.len()
+    }
+
+    /// Take all queued lazy actions in emission order.
+    pub fn drain_actions(&mut self) -> Vec<SlotAction> {
+        std::mem::take(&mut self.pending_actions)
     }
 
     pub fn active_count(&self) -> usize {
@@ -333,32 +407,65 @@ impl ViewerSlotManager {
         }
     }
 
-    /// Open a new slot. Rejects duplicate active ids, capacity overflow, empty capabilities,
-    /// non-monotonic epochs for a reused slot id, and slots whose lease is already expired
-    /// at `now`.
-    pub fn open_slot(&mut self, binding: SlotBinding, now: u64) -> Result<SlotId, SlotError> {
+    pub fn is_device_revoked(&self, device_id: &str) -> bool {
+        self.revoked_devices.contains(&normalize_id(device_id))
+    }
+
+    pub fn is_peer_revoked(&self, peer_id: &str) -> bool {
+        self.revoked_peers.contains(&normalize_id(peer_id))
+    }
+
+    /// Explicitly lift a device revocation so new slots may open for it again.
+    pub fn clear_device_revocation(&mut self, device_id: &str) -> bool {
+        self.revoked_devices.remove(&normalize_id(device_id))
+    }
+
+    /// Explicitly lift a peer revocation so new slots may open for it again.
+    pub fn clear_peer_revocation(&mut self, peer_id: &str) -> bool {
+        self.revoked_peers.remove(&normalize_id(peer_id))
+    }
+
+    /// Open a new slot. Normalizes `peer_id`/`device_id`, reaps expired slots first, then
+    /// rejects revoked peers/devices, empty capabilities, duplicate active ids, stale epochs,
+    /// already-expired leases, and capacity overflow.
+    pub fn open_slot(&mut self, mut binding: SlotBinding, now: u64) -> Result<SlotId, SlotError> {
+        let now = self.effective_now(now);
+        binding.peer_id = normalize_id(&binding.peer_id);
+        binding.device_id = normalize_id(&binding.device_id);
+
+        // Lazy expiry runs before duplicate check so an expired slot can be reopened.
+        // Queued actions stay in `pending_actions` for the next drain.
+        self.reap_into_pending(now);
         let id = binding.slot_id;
-        if binding.capabilities.is_empty() {
-            return Err(SlotError::EmptyCapabilities);
-        }
-        if let Some(record) = self.slots.get(&id) {
-            if record.state == SlotState::Active {
-                return Err(SlotError::DuplicateSlot(id));
+        let result = (|| -> Result<SlotId, SlotError> {
+            if self.revoked_peers.contains(&binding.peer_id) {
+                return Err(SlotError::PeerRevoked);
             }
-        }
-        if let Some(&high) = self.epoch_high_water.get(&id) {
-            if binding.epoch <= high {
-                return Err(SlotError::StaleEpoch(id, high));
+            if self.revoked_devices.contains(&binding.device_id) {
+                return Err(SlotError::DeviceRevoked);
             }
-        }
-        if now >= binding.lease_expiry {
-            return Err(SlotError::SlotExpired(id));
-        }
-        // Reap expired active slots to free capacity before deciding the cap is hit.
-        let _ = self.reap_expired(now);
-        if self.active_count() >= self.max_slots {
-            return Err(SlotError::CapacityReached(self.max_slots));
-        }
+            if binding.capabilities.is_empty() {
+                return Err(SlotError::EmptyCapabilities);
+            }
+            if let Some(record) = self.slots.get(&id) {
+                if record.state == SlotState::Active {
+                    return Err(SlotError::DuplicateSlot(id));
+                }
+            }
+            if let Some(&high) = self.epoch_high_water.get(&id) {
+                if binding.epoch <= high {
+                    return Err(SlotError::StaleEpoch(id, high));
+                }
+            }
+            if now >= binding.lease_expiry {
+                return Err(SlotError::SlotExpired(id));
+            }
+            if self.active_count() >= self.max_slots {
+                return Err(SlotError::CapacityReached(self.max_slots));
+            }
+            Ok(id)
+        })();
+        result?;
         self.epoch_high_water.insert(id, binding.epoch);
         self.slots.insert(
             id,
@@ -370,42 +477,70 @@ impl ViewerSlotManager {
         Ok(id)
     }
 
-    /// Renew a slot lease (must be active and its binding unchanged).
+    /// Renew a slot lease. Rejects non-future expiries (`new_lease_expiry <= now`) and
+    /// lazily expires already-expired slots into `pending_actions`.
     pub fn renew_lease(
         &mut self,
         slot_id: SlotId,
         lease_expiry: LeaseExpiry,
         now: u64,
     ) -> Result<(), SlotError> {
-        let record = self
-            .slots
-            .get_mut(&slot_id)
-            .ok_or(SlotError::SlotNotFound(slot_id))?;
-        match record.state {
-            SlotState::Closed(_) => return Err(SlotError::SlotClosed(slot_id)),
-            SlotState::Active => {}
-        }
-        if now >= record.binding.lease_expiry {
-            let _ = self.close_slot(slot_id, SlotCloseReason::LeaseExpired, now);
+        let now = self.effective_now(now);
+        let current_expiry = {
+            let record = self
+                .slots
+                .get(&slot_id)
+                .ok_or(SlotError::SlotNotFound(slot_id))?;
+            match record.state {
+                SlotState::Closed(_) => return Err(SlotError::SlotClosed(slot_id)),
+                SlotState::Active => record.binding.lease_expiry,
+            }
+        };
+        if now >= current_expiry {
+            self.lazy_expire_slot(slot_id);
             return Err(SlotError::SlotExpired(slot_id));
         }
-        record.binding.lease_expiry = lease_expiry;
+        if lease_expiry <= now {
+            return Err(SlotError::InvalidLeaseExpiry);
+        }
+        if let Some(record) = self.slots.get_mut(&slot_id) {
+            record.binding.lease_expiry = lease_expiry;
+        }
         Ok(())
     }
 
-    /// Reap all active slots whose lease expired at `now`, emitting the ordered actions.
+    /// Reap all active slots whose lease expired at `now` and return the ordered actions.
     pub fn reap_expired(&mut self, now: u64) -> Vec<SlotAction> {
+        let now = self.effective_now(now);
+        let mut actions = self.drain_actions();
+        self.reap_expired_into(now, &mut actions);
+        actions
+    }
+
+    fn reap_expired_into(&mut self, now: u64, actions: &mut Vec<SlotAction>) {
         let expired: Vec<SlotId> = self
             .slots
             .iter()
             .filter(|(_, r)| r.state == SlotState::Active && now >= r.binding.lease_expiry)
             .map(|(id, _)| *id)
             .collect();
-        let mut actions = Vec::new();
         for id in expired {
-            self.close_into(id, SlotCloseReason::LeaseExpired, &mut actions);
+            self.close_into(id, SlotCloseReason::LeaseExpired, actions);
         }
-        actions
+    }
+
+    /// Close all expired active slots, queueing their actions in `pending_actions`.
+    fn reap_into_pending(&mut self, now: u64) {
+        let mut actions = Vec::new();
+        self.reap_expired_into(now, &mut actions);
+        self.pending_actions.extend(actions);
+    }
+
+    /// Lazily expire one slot, queueing its actions in `pending_actions`.
+    fn lazy_expire_slot(&mut self, slot_id: SlotId) {
+        let mut actions = Vec::new();
+        self.close_into(slot_id, SlotCloseReason::LeaseExpired, &mut actions);
+        self.pending_actions.extend(actions);
     }
 
     /// Close one slot (local close, disconnect, capability reduction, etc.). Only that slot
@@ -416,10 +551,10 @@ impl ViewerSlotManager {
         reason: SlotCloseReason,
         now: u64,
     ) -> Vec<SlotAction> {
-        // Expired-but-not-yet-reaped slots still report lease expiry semantics to callers
-        // through `reap_expired`; explicit close keeps the caller's reason.
-        let _ = now;
-        let mut actions = Vec::new();
+        let _ = self.effective_now(now);
+        let mut actions = self.drain_actions();
+        // Expired-but-not-yet-reaped slots still close with the caller's explicit reason
+        // here; callers wanting lease-expiry semantics use `reap_expired`.
         self.close_into(slot_id, reason, &mut actions);
         actions
     }
@@ -456,26 +591,38 @@ impl ViewerSlotManager {
         });
     }
 
-    /// Grant or reduce capabilities on one slot. Reducing below any input capability while
-    /// the slot holds focus releases its keys and clears focus; other slots untouched.
+    /// Strictly narrow capabilities on one slot. Rejects escalation (any bit outside the
+    /// current grant). Lazily expires an expired slot and returns `SlotExpired`. An empty
+    /// subset closes the slot; dropping input capability releases its keys and clears focus.
     pub fn reduce_capabilities(
         &mut self,
         slot_id: SlotId,
         capabilities: SlotCapabilities,
+        now: u64,
     ) -> Result<Vec<SlotAction>, SlotError> {
-        let record = self
-            .slots
-            .get_mut(&slot_id)
-            .ok_or(SlotError::SlotNotFound(slot_id))?;
-        match record.state {
-            SlotState::Closed(reason) => {
-                let _ = reason;
-                return Err(SlotError::SlotClosed(slot_id));
+        let now = self.effective_now(now);
+        let current = {
+            let record = self
+                .slots
+                .get(&slot_id)
+                .ok_or(SlotError::SlotNotFound(slot_id))?;
+            match record.state {
+                SlotState::Closed(_) => return Err(SlotError::SlotClosed(slot_id)),
+                SlotState::Active => record.binding.capabilities,
             }
-            SlotState::Active => {}
+        };
+        let expiry = self.slots[&slot_id].binding.lease_expiry;
+        if now >= expiry {
+            self.lazy_expire_slot(slot_id);
+            return Err(SlotError::SlotExpired(slot_id));
         }
-        record.binding.capabilities = capabilities;
-        let mut actions = Vec::new();
+        if !capabilities.is_subset_of(current) {
+            return Err(SlotError::CapabilityEscalationDenied);
+        }
+        let mut actions = self.drain_actions();
+        if let Some(record) = self.slots.get_mut(&slot_id) {
+            record.binding.capabilities = capabilities;
+        }
         if capabilities.is_empty() {
             self.close_into(slot_id, SlotCloseReason::CapabilityReduced, &mut actions);
             return Ok(actions);
@@ -492,31 +639,40 @@ impl ViewerSlotManager {
         Ok(actions)
     }
 
-    /// Device-level revocation: close every active slot bound to `device_id` and release
-    /// input first if any of them held focus. Unrelated devices are untouched.
+    /// Device-level revocation: normalize the id, add it to the denylist, close every active
+    /// slot bound to it and release input first if one held focus. Unrelated devices untouched.
     pub fn revoke_device(&mut self, device_id: &str) -> Vec<SlotAction> {
+        let key = normalize_id(device_id);
+        if !key.is_empty() {
+            self.revoked_devices.insert(key.clone());
+        }
         let affected: Vec<SlotId> = self
             .slots
             .iter()
-            .filter(|(_, r)| r.state == SlotState::Active && r.binding.device_id == device_id)
+            .filter(|(_, r)| r.state == SlotState::Active && r.binding.device_id == key)
             .map(|(id, _)| *id)
             .collect();
-        let mut actions = Vec::new();
+        let mut actions = self.drain_actions();
         for id in affected {
             self.close_into(id, SlotCloseReason::RevokedByDevice, &mut actions);
         }
         actions
     }
 
-    /// Peer-level revocation: close every active slot bound to `peer_id`.
+    /// Peer-level revocation: normalize the id, add it to the denylist, close every active
+    /// slot bound to it.
     pub fn revoke_peer(&mut self, peer_id: &str) -> Vec<SlotAction> {
+        let key = normalize_id(peer_id);
+        if !key.is_empty() {
+            self.revoked_peers.insert(key.clone());
+        }
         let affected: Vec<SlotId> = self
             .slots
             .iter()
-            .filter(|(_, r)| r.state == SlotState::Active && r.binding.peer_id == peer_id)
+            .filter(|(_, r)| r.state == SlotState::Active && r.binding.peer_id == key)
             .map(|(id, _)| *id)
             .collect();
-        let mut actions = Vec::new();
+        let mut actions = self.drain_actions();
         for id in affected {
             self.close_into(id, SlotCloseReason::RevokedByPeer, &mut actions);
         }
@@ -526,35 +682,43 @@ impl ViewerSlotManager {
     /// Request focus handoff to `target_slot_id`.
     ///
     /// Emits, in exact order:
+    /// - any queued lazy actions first (`ReleaseInput(old)` -> `FocusChanged(old -> None)` ->
+    ///   `SlotClosed(old)`), then
     /// - if another slot holds focus: `ReleaseInput(old)` then `FocusChanged{old -> target}`
-    /// - if target was not focused: `ActivateFocus(target)`
+    /// - `ActivateFocus(target)`
     ///
-    /// Re-focusing the same slot is a no-op (`Ok(vec![])`).
+    /// Re-focusing the same slot returns only queued lazy actions (or empty).
     pub fn request_focus(
         &mut self,
         target_slot_id: SlotId,
         now: u64,
     ) -> Result<Vec<SlotAction>, SlotError> {
-        let target = self
-            .slots
-            .get(&target_slot_id)
-            .ok_or(SlotError::SlotNotFound(target_slot_id))?;
-        match target.state {
-            SlotState::Closed(_) => return Err(SlotError::SlotClosed(target_slot_id)),
-            SlotState::Active => {}
-        }
-        if now >= target.binding.lease_expiry {
-            let _ = self.close_slot(target_slot_id, SlotCloseReason::LeaseExpired, now);
+        let now = self.effective_now(now);
+        let expired = {
+            let target = self
+                .slots
+                .get(&target_slot_id)
+                .ok_or(SlotError::SlotNotFound(target_slot_id))?;
+            match target.state {
+                SlotState::Closed(_) => return Err(SlotError::SlotClosed(target_slot_id)),
+                SlotState::Active => now >= target.binding.lease_expiry,
+            }
+        };
+        if expired {
+            self.lazy_expire_slot(target_slot_id);
             return Err(SlotError::SlotExpired(target_slot_id));
         }
-        if !target.binding.capabilities.has_input() {
+        // Reap any other expired slot first so a focus-holding expired slot always
+        // surfaces its `ReleaseInput` before the new focus is activated.
+        self.reap_into_pending(now);
+        if !self.slots[&target_slot_id].binding.capabilities.has_input() {
             return Err(SlotError::NoInputCapability(target_slot_id));
         }
+        let mut actions = self.drain_actions();
         if self.focus == Some(target_slot_id) {
-            return Ok(Vec::new());
+            return Ok(actions);
         }
 
-        let mut actions = Vec::new();
         let old = self.focus;
         if let Some(old_id) = old {
             actions.push(SlotAction::ReleaseInput { slot_id: old_id });
@@ -563,6 +727,7 @@ impl ViewerSlotManager {
                 from: Some(old_id),
                 to: Some(target_slot_id),
             });
+            self.metrics.focus_handoffs += 1;
         } else {
             actions.push(SlotAction::FocusChanged {
                 from: None,
@@ -570,31 +735,107 @@ impl ViewerSlotManager {
             });
         }
         self.focus = Some(target_slot_id);
-        self.metrics.focus_handoffs += 1;
         actions.push(SlotAction::ActivateFocus {
             slot_id: target_slot_id,
         });
         Ok(actions)
     }
 
-    /// Clear the current focus (if any), emitting `ReleaseInput` then `FocusChanged{..->None}`.
+    /// Clear the current focus (if any), emitting queued lazy actions first, then
+    /// `ReleaseInput` and `FocusChanged{..->None}`.
     pub fn clear_focus(&mut self) -> Vec<SlotAction> {
+        let mut actions = self.drain_actions();
         let Some(old_id) = self.focus.take() else {
-            return Vec::new();
+            return actions;
         };
         self.metrics.input_releases += 1;
-        vec![
-            SlotAction::ReleaseInput { slot_id: old_id },
-            SlotAction::FocusChanged {
-                from: Some(old_id),
-                to: None,
-            },
-        ]
+        actions.push(SlotAction::ReleaseInput { slot_id: old_id });
+        actions.push(SlotAction::FocusChanged {
+            from: Some(old_id),
+            to: None,
+        });
+        actions
     }
 
     /// Validate and route an input frame. Increments rejection counters and returns a decision.
+    /// Lazily expired slots are closed and their `ReleaseInput` actions queued in
+    /// `pending_actions`.
     pub fn route_input(&mut self, key: &InputRouteKey, now: u64) -> InputRouteDecision {
-        let reject = |this: &mut Self, reason: InputRejectReason| {
+        let decision = self.route_input_precheck(key, now);
+        match decision {
+            Ok(()) => {
+                let has_input = self
+                    .slots
+                    .get(&key.slot_id)
+                    .map(|r| r.binding.capabilities.has_input())
+                    .unwrap_or(false);
+                if !has_input {
+                    self.metrics.input_rejected += 1;
+                    self.metrics.rejected_no_capability += 1;
+                    return InputRouteDecision::Reject {
+                        slot_id: key.slot_id,
+                        reason: InputRejectReason::MissingInputCapability,
+                    };
+                }
+                self.metrics.input_allowed += 1;
+                InputRouteDecision::Allow {
+                    slot_id: key.slot_id,
+                }
+            }
+            Err(reason) => InputRouteDecision::Reject {
+                slot_id: key.slot_id,
+                reason,
+            },
+        }
+    }
+    /// Route an input frame requiring a specific `kind` (keyboard or pointer capability).
+    /// Shares validation semantics with [`route_input`] but enforces the exact capability bit.
+    pub fn route_input_kind(
+        &mut self,
+        key: &InputRouteKey,
+        kind: InputKind,
+        now: u64,
+    ) -> InputRouteDecision {
+        // Validate everything except capability through the shared path, then check the kind.
+        // A rejected frame already consumed its rejection counter there.
+        let decision = self.route_input_precheck(key, now);
+        match decision {
+            Ok(()) => {
+                let has_kind = self
+                    .slots
+                    .get(&key.slot_id)
+                    .map(|r| r.binding.capabilities.contains(kind.required()))
+                    .unwrap_or(false);
+                if !has_kind {
+                    self.metrics.input_rejected += 1;
+                    self.metrics.rejected_no_capability += 1;
+                    return InputRouteDecision::Reject {
+                        slot_id: key.slot_id,
+                        reason: InputRejectReason::MissingInputCapability,
+                    };
+                }
+                self.metrics.input_allowed += 1;
+                InputRouteDecision::Allow {
+                    slot_id: key.slot_id,
+                }
+            }
+            Err(reason) => InputRouteDecision::Reject {
+                slot_id: key.slot_id,
+                reason,
+            },
+        }
+    }
+
+    /// Shared structural validation for `route_input` / `route_input_kind`: performs expiry,
+    /// focus, binding epoch/generation/display/device checks and counts rejections. Does not
+    /// check capability bits or count acceptance.
+    fn route_input_precheck(
+        &mut self,
+        key: &InputRouteKey,
+        now: u64,
+    ) -> Result<(), InputRejectReason> {
+        let now = self.effective_now(now);
+        let reject_count = |this: &mut Self, reason: InputRejectReason| {
             this.metrics.input_rejected += 1;
             match reason {
                 InputRejectReason::NotFocused => this.metrics.rejected_non_focus += 1,
@@ -612,14 +853,10 @@ impl ViewerSlotManager {
                     this.metrics.rejected_no_capability += 1
                 }
             }
-            InputRouteDecision::Reject {
-                slot_id: key.slot_id,
-                reason,
-            }
         };
-
         let Some(record) = self.slots.get(&key.slot_id) else {
-            return reject(self, InputRejectReason::UnknownSlot);
+            reject_count(self, InputRejectReason::UnknownSlot);
+            return Err(InputRejectReason::UnknownSlot);
         };
         match record.state {
             SlotState::Closed(reason) => {
@@ -630,37 +867,38 @@ impl ViewerSlotManager {
                     SlotCloseReason::LeaseExpired => InputRejectReason::SlotExpired,
                     _ => InputRejectReason::SlotClosed,
                 };
-                return reject(self, mapped);
+                reject_count(self, mapped);
+                return Err(mapped);
             }
             SlotState::Active => {}
         }
         if now >= record.binding.lease_expiry {
-            let _ = self.close_slot(key.slot_id, SlotCloseReason::LeaseExpired, now);
-            return reject(self, InputRejectReason::SlotExpired);
+            self.lazy_expire_slot(key.slot_id);
+            reject_count(self, InputRejectReason::SlotExpired);
+            return Err(InputRejectReason::SlotExpired);
         }
         if self.focus != Some(key.slot_id) {
-            return reject(self, InputRejectReason::NotFocused);
+            reject_count(self, InputRejectReason::NotFocused);
+            return Err(InputRejectReason::NotFocused);
         }
-        let b = &record.binding;
-        if b.device_id != key.device_id {
-            return reject(self, InputRejectReason::DeviceMismatch);
+        let b = &self.slots[&key.slot_id].binding;
+        if b.device_id != normalize_id(&key.device_id) {
+            reject_count(self, InputRejectReason::DeviceMismatch);
+            return Err(InputRejectReason::DeviceMismatch);
         }
         if b.display_uid != key.display_uid {
-            return reject(self, InputRejectReason::DisplayMismatch);
+            reject_count(self, InputRejectReason::DisplayMismatch);
+            return Err(InputRejectReason::DisplayMismatch);
         }
-        if b.epoch != key.epoch || key.epoch < b.epoch {
-            return reject(self, InputRejectReason::StaleEpoch);
+        if key.epoch != b.epoch {
+            reject_count(self, InputRejectReason::StaleEpoch);
+            return Err(InputRejectReason::StaleEpoch);
         }
         if key.display_generation != b.display_generation {
-            return reject(self, InputRejectReason::StaleGeneration);
+            reject_count(self, InputRejectReason::StaleGeneration);
+            return Err(InputRejectReason::StaleGeneration);
         }
-        if !b.capabilities.has_input() {
-            return reject(self, InputRejectReason::MissingInputCapability);
-        }
-        self.metrics.input_allowed += 1;
-        InputRouteDecision::Allow {
-            slot_id: key.slot_id,
-        }
+        Ok(())
     }
 
     /// Records a detected stuck-key violation (for invariant audits).
@@ -675,7 +913,8 @@ impl ViewerSlotManager {
 }
 
 /// Applies emitted actions to a simulated focus state and checks ordering invariants:
-/// keys are released before focus changes, and at most one slot is activated at a time.
+/// keys are released before focus changes, at most one slot is activated at a time, and
+/// `FocusChanged.from` matches the previously tracked owner.
 #[derive(Debug, Default)]
 pub struct FocusActionAudit {
     pub focused: Option<SlotId>,
@@ -696,15 +935,28 @@ impl FocusActionAudit {
                 self.keys_held.remove(slot_id);
                 true
             }
-            SlotAction::FocusChanged { from: _, to } => {
+            SlotAction::FocusChanged { from, to } => {
+                let mut ok = true;
+                if *from != self.focused {
+                    self.misdeliveries += 1;
+                    ok = false;
+                }
                 // Any slot still holding keys other than `to` is a stuck-key violation.
-                for &held in self.keys_held.keys() {
-                    if Some(held) != *to {
-                        self.stuck_key_violations += 1;
+                let stale: Vec<SlotId> = self
+                    .keys_held
+                    .keys()
+                    .copied()
+                    .filter(|held| Some(*held) != *to)
+                    .collect();
+                if !stale.is_empty() {
+                    self.stuck_key_violations += stale.len() as u64;
+                    for id in stale {
+                        self.keys_held.remove(&id);
                     }
+                    ok = false;
                 }
                 self.focused = *to;
-                true
+                ok
             }
             SlotAction::ActivateFocus { slot_id } => {
                 if self.focused != Some(*slot_id) {
@@ -718,6 +970,7 @@ impl FocusActionAudit {
                 self.keys_held.remove(slot_id);
                 if self.focused == Some(*slot_id) {
                     self.stuck_key_violations += 1;
+                    return false;
                 }
                 true
             }
