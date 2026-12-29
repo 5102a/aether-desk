@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -144,47 +145,145 @@ pub fn peer_grants_all(permissions: &PeerPermissions, required: &[PeerCapability
     required.iter().all(|capability| capability.granted_by(permissions))
 }
 
-/// Pairing-inbox authorization decision: the peer must be present, carry no expiry, and hold every
-/// connection capability.
-pub fn pairing_request_allowed(acl: &PeerAcl, peer_id: &str) -> bool {
+/// Whether `peer_id` already holds a permanent, complete pairing grant, so the pairing responder
+/// may answer `Verdict::Accepted` immediately and bypass the local consent inbox.
+///
+/// Returns `true` only when the peer is present in the ACL, carries no expiry, and holds every
+/// connection capability. Any other peer must still go through local consent.
+pub fn peer_already_permanently_paired(acl: &PeerAcl, peer_id: &str) -> bool {
     acl.get(peer_id).is_some_and(|(permissions, expiry)| {
         expiry.is_none() && peer_grants_all(&permissions, PAIRING_CONNECTION_CAPABILITIES)
     })
 }
 
-/// Host-side release handle for one installed desktop session: aborting its input tasks blocks
-/// further input and makes the OS injector thread release every held key/button.
+/// Host-side release handle for one installed desktop session: it blocks further input and waits
+/// until the OS injector thread released every held key/button.
 type SessionInputRelease = Arc<dyn Fn() + Send + Sync>;
+
+/// Bounded tombstones for retirements that arrive before a token reserved its slot.
+const MAX_EARLY_RELEASE_REQUESTS: usize = 256;
+
+enum ReleaseSlot {
+    /// Pre-occupied before the session spawns its input tasks.
+    Reserved,
+    /// A live release handle is registered.
+    Ready(SessionInputRelease),
+    /// A retire landed before registration; registering must release immediately.
+    ReleaseRequested,
+}
+
+#[derive(Default)]
+struct ReleaseTable {
+    slots: HashMap<DesktopSessionToken, ReleaseSlot>,
+    early_requests: VecDeque<DesktopSessionToken>,
+}
+
+impl ReleaseTable {
+    fn take_early_request(&mut self, token: DesktopSessionToken) -> bool {
+        match self.early_requests.iter().position(|known| *known == token) {
+            Some(idx) => {
+                self.early_requests.remove(idx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn push_early_request(&mut self, token: DesktopSessionToken) {
+        if self.early_requests.contains(&token) {
+            return;
+        }
+        if self.early_requests.len() >= MAX_EARLY_RELEASE_REQUESTS {
+            self.early_requests.pop_front();
+        }
+        self.early_requests.push_back(token);
+    }
+}
 
 /// Token-keyed table of per-session input release handles.
 ///
 /// The registry's retire hook releases input for the *exact* retiring token, so a takeover,
 /// revocation or narrowing can never release (or leave stuck) another session's keyboard/mouse
-/// state, and a stale task can never release a newer slot.
+/// state, and a stale task can never release a newer slot. A slot is reserved before the session
+/// spawns its input tasks, so a retire inside that window cannot be missed.
 #[derive(Clone, Default)]
 struct HostInputReleases {
-    entries: Arc<Mutex<Vec<(DesktopSessionToken, SessionInputRelease)>>>,
+    table: Arc<Mutex<ReleaseTable>>,
 }
 
 impl HostInputReleases {
-    fn register(&self, token: DesktopSessionToken, release: SessionInputRelease) {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|(known, _)| *known != token);
-        guard.push((token, release));
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReleaseTable> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Release held input for exactly `token`, at most once. Returns whether a live session owned it.
-    fn release(&self, token: DesktopSessionToken) -> bool {
-        let entry = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .position(|(known, _)| *known == token)
-                .map(|idx| guard.swap_remove(idx))
+    /// Pre-occupy the release slot for `token` before the session spawns its input tasks.
+    fn reserve(&self, token: DesktopSessionToken) {
+        let mut guard = self.lock();
+        if guard.slots.contains_key(&token) {
+            return;
+        }
+        let requested = guard.take_early_request(token);
+        guard.slots.insert(
+            token,
+            if requested {
+                ReleaseSlot::ReleaseRequested
+            } else {
+                ReleaseSlot::Reserved
+            },
+        );
+    }
+
+    /// Register the live handle. If this token was already retired, release synchronously now and
+    /// report `true`; otherwise store the handle and report `false`.
+    fn register(&self, token: DesktopSessionToken, release: SessionInputRelease) -> bool {
+        let immediate = {
+            let mut guard = self.lock();
+            match guard.slots.remove(&token) {
+                Some(ReleaseSlot::ReleaseRequested) => true,
+                Some(_) => {
+                    guard.slots.insert(token, ReleaseSlot::Ready(Arc::clone(&release)));
+                    false
+                }
+                None => {
+                    if guard.take_early_request(token) {
+                        true
+                    } else {
+                        guard.slots.insert(token, ReleaseSlot::Ready(Arc::clone(&release)));
+                        false
+                    }
+                }
+            }
         };
-        match entry {
-            Some((_, release)) => {
-                release();
+        if immediate {
+            release();
+        }
+        immediate
+    }
+
+    /// Release held input for exactly `token`, at most once. Returns whether a registered handle
+    /// was actually released.
+    fn release(&self, token: DesktopSessionToken) -> bool {
+        let handle = {
+            let mut guard = self.lock();
+            match guard.slots.remove(&token) {
+                Some(ReleaseSlot::Ready(handle)) => Some(handle),
+                Some(ReleaseSlot::Reserved) => {
+                    guard.slots.insert(token, ReleaseSlot::ReleaseRequested);
+                    None
+                }
+                Some(ReleaseSlot::ReleaseRequested) => {
+                    guard.slots.insert(token, ReleaseSlot::ReleaseRequested);
+                    None
+                }
+                None => {
+                    guard.push_early_request(token);
+                    None
+                }
+            }
+        };
+        match handle {
+            Some(handle) => {
+                handle();
                 true
             }
             None => false,
@@ -192,27 +291,22 @@ impl HostInputReleases {
     }
 
     fn forget(&self, token: DesktopSessionToken) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(known, _)| *known != token);
+        let mut guard = self.lock();
+        guard.slots.remove(&token);
+        guard.early_requests.retain(|known| *known != token);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.lock().slots.len()
     }
 }
 
-/// Install the registry retire hook that releases held input for the retiring token.
+/// Install the registry retire hook that releases held input for the retiring token. The hook
+/// reports whether a registered handle was actually released.
 fn install_input_release_hook(registry: &DesktopSessionRegistry, releases: &HostInputReleases) {
     let table = releases.clone();
-    registry.set_input_release_hook(Arc::new(move |token| {
-        table.release(token);
-    }));
+    registry.set_input_release_hook(Arc::new(move |token| table.release(token)));
 }
 
 pub struct HostHandle {
@@ -580,7 +674,7 @@ async fn run_host_loop(
     endpoint.enable_pairing_with_check(move |peer| {
         pairing_acl
             .read()
-            .is_ok_and(|acl| pairing_request_allowed(&acl, peer))
+            .is_ok_and(|acl| peer_already_permanently_paired(&acl, peer))
     });
     let inbox = endpoint.pairing_inbox().context("被控端无法接收授权申请")?;
     let mut last_ticket = 0;
@@ -962,11 +1056,16 @@ async fn run_gui_desktop_host_session(
         delivery_mode: metrics.delivery_mode,
     }));
 
+    // Pre-occupy this token's release slot *before* spawning input, so a takeover, revocation or
+    // narrowing that lands inside the spawn/register window still releases this session's held
+    // keys (zero miss). `register` releases synchronously when the slot was already retired.
+    input_releases.reserve(session_token);
     let input_tasks = Arc::new(policy.spawn_input(&conn));
-    // A takeover, revocation or narrowing retires this slot through the registry hook: release
-    // held keys/buttons for exactly this token before control stops.
     let release_tasks = Arc::clone(&input_tasks);
-    input_releases.register(session_token, Arc::new(move || release_tasks.abort()));
+    input_releases.register(
+        session_token,
+        Arc::new(move || release_tasks.release_and_abort()),
+    );
     let proxy_ev = proxy.clone();
     let codec_ev = session.negotiated.codec;
     let depth_ev = session.negotiated.bit_depth;
@@ -1013,7 +1112,7 @@ async fn run_gui_desktop_host_session(
     }
 
     stream_tasks.abort();
-    input_tasks.abort();
+    input_tasks.release_and_abort();
     input_releases.forget(session_token);
     let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
         "主控端 {} 已断开桌面连接",
@@ -2248,9 +2347,10 @@ async fn run_viewer_single_connection(
         }
     }
 
-    // Immediately detach input channels and stop the decoder thread so no stale input or video
-    // frames from this connection can leak into a subsequent session or handover connection.
-    routes.detach();
+    // Immediately detach input channels (guard drop) and only then wait for teardown, so no stale
+    // input or video frames from this connection can leak into a subsequent session or handover
+    // connection, and no input can queue behind the teardown waits.
+    drop(_route_attachment);
     decoder_stop.store(true, Ordering::Release);
     drop(decode_tx);
     let _ = tokio::task::spawn_blocking(move || {
@@ -2778,11 +2878,24 @@ mod tests {
     fn capability_table_matches_persisted_permission_fields() {
         let full = PeerPermissions::default();
         for capability in PeerCapability::ALL {
-            assert!(
-                capability.granted_by(&full) || matches!(capability, PeerCapability::AuditRead),
-                "{} must be granted by the default grant",
-                capability.name()
-            );
+            // Power control and audit read stay separate administrative privileges: the default
+            // grant must not hand them out.
+            if matches!(
+                capability,
+                PeerCapability::PowerControl | PeerCapability::AuditRead
+            ) {
+                assert!(
+                    !capability.granted_by(&full),
+                    "{} must stay a separate administrative privilege",
+                    capability.name()
+                );
+            } else {
+                assert!(
+                    capability.granted_by(&full),
+                    "{} must be granted by the default grant",
+                    capability.name()
+                );
+            }
         }
         let view_only = PeerPermissions::view_only();
         assert!(peer_grants_all(
@@ -2806,19 +2919,81 @@ mod tests {
     }
 
     #[test]
-    fn pairing_request_requires_every_connection_capability_and_no_expiry() {
+    fn peer_already_permanently_paired_requires_every_connection_capability_and_no_expiry() {
         let mut acl = PeerAcl::default();
         acl.insert("peer-a", PeerPermissions::paired(), None);
-        assert!(pairing_request_allowed(&acl, "peer-a"));
+        assert!(peer_already_permanently_paired(&acl, "peer-a"));
 
         acl.insert("peer-expired", PeerPermissions::paired(), Some(10));
-        assert!(!pairing_request_allowed(&acl, "peer-expired"));
+        assert!(!peer_already_permanently_paired(&acl, "peer-expired"));
 
         let mut narrowed = PeerPermissions::paired();
         narrowed.file_transfer = false;
         acl.insert("peer-narrow", narrowed, None);
-        assert!(!pairing_request_allowed(&acl, "peer-narrow"));
-        assert!(!pairing_request_allowed(&acl, "unknown-peer"));
+        assert!(!peer_already_permanently_paired(&acl, "peer-narrow"));
+        assert!(!peer_already_permanently_paired(&acl, "unknown-peer"));
+    }
+
+    /// A retire that lands between `reserve` and `register` (or before `reserve`) must still
+    /// release this session's held input: registration releases synchronously, zero miss.
+    #[test]
+    fn release_requested_before_registration_is_applied_immediately() {
+        let releases = HostInputReleases::default();
+        let fired = Arc::new(AtomicU64::new(0));
+
+        let reserved = DesktopSessionToken {
+            session_id: 7,
+            epoch: 1,
+        };
+        releases.reserve(reserved);
+        assert!(
+            !releases.release(reserved),
+            "a reserved slot has no handle to release yet"
+        );
+        let counter = Arc::clone(&fired);
+        assert!(
+            releases.register(
+                reserved,
+                Arc::new(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                })
+            ),
+            "registration after a retire must release immediately"
+        );
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+        assert_eq!(releases.len(), 0);
+
+        let early = DesktopSessionToken {
+            session_id: 8,
+            epoch: 1,
+        };
+        assert!(!releases.release(early));
+        releases.reserve(early);
+        let counter = Arc::clone(&fired);
+        assert!(releases.register(
+            early,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })
+        ));
+        assert_eq!(fired.load(Ordering::Relaxed), 2);
+
+        let live = DesktopSessionToken {
+            session_id: 9,
+            epoch: 1,
+        };
+        releases.reserve(live);
+        let counter = Arc::clone(&fired);
+        assert!(!releases.register(
+            live,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })
+        ));
+        assert_eq!(fired.load(Ordering::Relaxed), 2, "a live slot waits for a retire");
+        assert!(releases.release(live));
+        assert_eq!(fired.load(Ordering::Relaxed), 3);
+        assert!(!releases.release(live), "a token is released at most once");
     }
 
     /// ≥100-round synthetic preemption/takeover/narrowing replay on the runtime Host path:
@@ -2897,18 +3072,22 @@ mod tests {
             let flag = Arc::clone(&installed.view_only_flag);
             let log = Arc::clone(&released);
             let late = Arc::clone(&late_release);
-            input_releases.register(
-                token,
-                Arc::new(move || {
-                    // Release must happen after input is blocked and before the stop signal.
-                    if !flag.load(Ordering::Acquire) {
-                        late.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if *release_stop_rx.borrow() != DesktopSessionState::Running {
-                        late.fetch_add(1, Ordering::Relaxed);
-                    }
-                    log.lock().unwrap().push(token);
-                }),
+            input_releases.reserve(token);
+            assert!(
+                !input_releases.register(
+                    token,
+                    Arc::new(move || {
+                        // Release must happen after input is blocked and before the stop signal.
+                        if !flag.load(Ordering::Acquire) {
+                            late.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if *release_stop_rx.borrow() != DesktopSessionState::Running {
+                            late.fetch_add(1, Ordering::Relaxed);
+                        }
+                        log.lock().unwrap().push(token);
+                    })
+                ),
+                "round {round}: a live slot must not release before its retire"
             );
 
             // Stale cleanup work from older slots must never touch the new slot.
