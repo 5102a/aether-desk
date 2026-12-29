@@ -19,14 +19,40 @@ use tokio::sync::watch;
 use crate::audit::AuditLogger;
 use crate::peer_acl::PeerAcl;
 
+/// Explicit single-slot ownership token: the installed session id plus the registry slot
+/// generation (`epoch`) that produced it. Cleanup and re-validation paths must present the exact
+/// pair, so a task or timer left over from an older slot can never clear, revive or claim a newer
+/// slot — including a same-peer reconnect that reuses the peer id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DesktopSessionToken {
+    pub session_id: u64,
+    pub epoch: u64,
+}
+
+/// Host hook invoked for a retiring session *after* its input is blocked and *before* its stop
+/// signal and connection close, so keyboard/mouse state is released before control stops.
+pub type DesktopInputReleaseHook = Arc<dyn Fn(DesktopSessionToken) + Send + Sync>;
+
 pub struct ActiveDesktopSession {
     pub session_id: u64,
+    /// Registry slot generation that installed this session.
+    pub epoch: u64,
     pub peer_id: String,
     pub conn: AetherConnection,
     pub stop_tx: watch::Sender<DesktopSessionState>,
     pub view_only_flag: Arc<AtomicBool>,
     pub live_permissions: Arc<RwLock<PeerPermissions>>,
     pub applied_permissions: PeerPermissions,
+}
+
+impl ActiveDesktopSession {
+    /// Ownership token of this installed session.
+    pub fn token(&self) -> DesktopSessionToken {
+        DesktopSessionToken {
+            session_id: self.session_id,
+            epoch: self.epoch,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +68,8 @@ pub struct DesktopRevocation {
 /// ACL read lock, so an accept-time authorization cannot race an ACL update.
 pub struct AuthorizedDesktopSession {
     pub session_id: u64,
+    /// Ownership token of the installed session (session id + slot generation).
+    pub token: DesktopSessionToken,
     pub stop_rx: watch::Receiver<DesktopSessionState>,
     pub replaced_session_id: Option<u64>,
     pub permissions: PeerPermissions,
@@ -53,11 +81,30 @@ pub struct AuthorizedDesktopSession {
 pub struct DesktopSessionRegistry {
     active: Mutex<Option<ActiveDesktopSession>>,
     next_id: AtomicU64,
+    epoch: AtomicU64,
+    release_hook: Mutex<Option<DesktopInputReleaseHook>>,
+    release_count: AtomicU64,
 }
 
 impl DesktopSessionRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Install the host hook that releases held keyboard/mouse state for a retiring session.
+    /// The hook runs after the session's input is blocked and before its stop signal and
+    /// connection close, and it receives the exact retiring ownership token so it can never
+    /// release a newer session's input.
+    pub fn set_input_release_hook(&self, hook: DesktopInputReleaseHook) {
+        *self
+            .release_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    /// Number of input-release hook invocations (retirements) observed by this registry.
+    pub fn input_release_count(&self) -> u64 {
+        self.release_count.load(Ordering::Relaxed)
     }
 
     fn lock_active(&self) -> std::sync::MutexGuard<'_, Option<ActiveDesktopSession>> {
@@ -98,7 +145,7 @@ impl DesktopSessionRegistry {
         after_resolve();
         let view_only_flag = Arc::new(AtomicBool::new(!permissions.input_control));
         let live_permissions = Arc::new(RwLock::new(permissions));
-        let (session_id, stop_rx, replaced_session_id) = self.install_session(
+        let (token, stop_rx, replaced_session_id) = self.install_session_token(
             peer_id,
             conn,
             Arc::clone(&view_only_flag),
@@ -107,7 +154,8 @@ impl DesktopSessionRegistry {
         );
         drop(acl_guard);
         Ok(AuthorizedDesktopSession {
-            session_id,
+            session_id: token.session_id,
+            token,
             stop_rx,
             replaced_session_id,
             permissions,
@@ -126,13 +174,41 @@ impl DesktopSessionRegistry {
         live_permissions: Arc<RwLock<PeerPermissions>>,
         applied_permissions: PeerPermissions,
     ) -> (u64, watch::Receiver<DesktopSessionState>, Option<u64>) {
+        let (token, stop_rx, replaced_id) = self.install_session_token(
+            peer_id,
+            conn,
+            view_only_flag,
+            live_permissions,
+            applied_permissions,
+        );
+        (token.session_id, stop_rx, replaced_id)
+    }
+
+    /// Same as [`Self::install_session`], returning the full ownership token (session id + slot
+    /// generation) of the installed session.
+    fn install_session_token(
+        &self,
+        peer_id: &str,
+        conn: AetherConnection,
+        view_only_flag: Arc<AtomicBool>,
+        live_permissions: Arc<RwLock<PeerPermissions>>,
+        applied_permissions: PeerPermissions,
+    ) -> (
+        DesktopSessionToken,
+        watch::Receiver<DesktopSessionState>,
+        Option<u64>,
+    ) {
         let session_id = self
             .next_id
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
+        // Independent slot generation: even a wrapped/reused session id cannot let an older
+        // task, timer or release hook address a newer slot.
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let (stop_tx, stop_rx) = watch::channel(DesktopSessionState::Running);
         let new_session = ActiveDesktopSession {
             session_id,
+            epoch,
             peer_id: peer_id.trim().to_ascii_lowercase(),
             conn,
             stop_tx,
@@ -140,8 +216,11 @@ impl DesktopSessionRegistry {
             live_permissions,
             applied_permissions,
         };
+        let token = new_session.token();
         let replaced = {
             let mut guard = self.lock_active();
+            // Explicit takeover: the outgoing Viewer loses input authority in the same critical
+            // section that installs the new slot, before any release/stop/close work runs.
             if let Some(old) = guard.as_ref() {
                 old.view_only_flag.store(true, Ordering::Release);
             }
@@ -149,17 +228,54 @@ impl DesktopSessionRegistry {
         };
         let replaced_id = replaced.as_ref().map(|old| old.session_id);
         if let Some(old) = replaced {
-            let _ = old
+            self.retire_session(
+                old,
+                DesktopSessionState::Replaced,
+                CLOSE_CODE_SESSION_CONFLICT,
+                b"desktop_session_replaced",
+            );
+        }
+        (token, stop_rx, replaced_id)
+    }
+
+    /// Retire one session in the only safe order: block input, release held keyboard/mouse state
+    /// through the host hook, then signal stop and close the connection.
+    fn retire_session(
+        &self,
+        session: ActiveDesktopSession,
+        stop_state: DesktopSessionState,
+        close_code: u32,
+        reason: &[u8],
+    ) {
+        session.view_only_flag.store(true, Ordering::Release);
+        self.release_input(session.token());
+        if stop_state == DesktopSessionState::Replaced {
+            let _ = session
                 .stop_tx
                 .send_if_modified(DesktopSessionState::replace_if_running);
-            old.conn
-                .close(CLOSE_CODE_SESSION_CONFLICT, b"desktop_session_replaced");
+        } else {
+            let _ = session.stop_tx.send(stop_state);
         }
-        (session_id, stop_rx, replaced_id)
+        session.conn.close(close_code, reason);
+    }
+
+    fn release_input(&self, token: DesktopSessionToken) {
+        let hook = self
+            .release_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            self.release_count.fetch_add(1, Ordering::Relaxed);
+            hook(token);
+        }
     }
 
     /// Clear the slot only if it still belongs to `session_id` (compare-and-clear). An old task
     /// finishing after a same-peer reconnect must not clear the new session.
+    ///
+    /// New call sites should use [`Self::finish_session_token`], which also pins the slot
+    /// generation.
     pub fn finish_session(&self, session_id: u64) -> bool {
         let mut guard = self.lock_active();
         if guard
@@ -171,6 +287,30 @@ impl DesktopSessionRegistry {
         } else {
             false
         }
+    }
+
+    /// Compare-and-clear on the full ownership token. An async cleanup task, reconnect timer or
+    /// release hook left over from an older slot can never clear a newer slot.
+    pub fn finish_session_token(&self, token: DesktopSessionToken) -> bool {
+        let mut guard = self.lock_active();
+        if guard.as_ref().is_some_and(|session| session.token() == token) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ownership token of the currently installed slot, if any.
+    pub fn active_token(&self) -> Option<DesktopSessionToken> {
+        self.lock_active().as_ref().map(|session| session.token())
+    }
+
+    /// Whether `token` still owns the single slot.
+    pub fn is_token_active(&self, token: DesktopSessionToken) -> bool {
+        self.lock_active()
+            .as_ref()
+            .is_some_and(|session| session.token() == token)
     }
 
     pub fn active_session_id(&self) -> Option<u64> {
@@ -232,9 +372,9 @@ impl DesktopSessionRegistry {
             guard.take()
         };
         taken.map(|session| {
-            let _ = session.stop_tx.send(DesktopSessionState::Stopped);
-            session.conn.close(0, reason.as_bytes());
-            (session.session_id, session.peer_id)
+            let retired = (session.session_id, session.peer_id.clone());
+            self.retire_session(session, DesktopSessionState::Stopped, 0, reason.as_bytes());
+            retired
         })
     }
 
@@ -256,9 +396,35 @@ impl DesktopSessionRegistry {
             }
         };
         taken.map(|session| {
-            let _ = session.stop_tx.send(DesktopSessionState::Stopped);
-            session.conn.close(403, reason.as_bytes());
-            (session.session_id, session.peer_id)
+            let retired = (session.session_id, session.peer_id.clone());
+            self.retire_session(session, DesktopSessionState::Stopped, 403, reason.as_bytes());
+            retired
+        })
+    }
+
+    /// Terminate exactly the slot owned by `token`. A stale token (older session id or older slot
+    /// generation) can never terminate a newer session.
+    pub fn terminate_session_token(
+        &self,
+        token: DesktopSessionToken,
+        reason: &str,
+    ) -> Option<(u64, String)> {
+        let taken = {
+            let mut guard = self.lock_active();
+            if guard.as_ref().is_some_and(|session| session.token() == token) {
+                guard
+                    .as_ref()?
+                    .view_only_flag
+                    .store(true, Ordering::Release);
+                guard.take()
+            } else {
+                None
+            }
+        };
+        taken.map(|session| {
+            let retired = (session.session_id, session.peer_id.clone());
+            self.retire_session(session, DesktopSessionState::Stopped, 403, reason.as_bytes());
+            retired
         })
     }
 
@@ -314,8 +480,10 @@ impl DesktopSessionRegistry {
                 let active = guard.take().expect("active session present");
                 let session_id = active.session_id;
                 let peer_id = active.peer_id.clone();
-                let _ = active.stop_tx.send(DesktopSessionState::Stopped);
-                active.conn.close(403, reason.as_bytes());
+                drop(guard);
+                // Revocation/narrowing: input is already blocked, held keys are released by the
+                // host hook, and only then does control stop.
+                self.retire_session(active, DesktopSessionState::Stopped, 403, reason.as_bytes());
                 revocation = Some(DesktopRevocation {
                     session_id,
                     peer_id,
@@ -600,5 +768,313 @@ mod tests {
             assert_eq!(first_narrowed_permission(&full, &next), Some(name));
         }
         assert_eq!(first_narrowed_permission(&full, &full), None);
+    }
+
+    /// Bookkeeping shared by the synthetic race replays below: which token was retired, and
+    /// whether the retire hook observed the pre-stop invariant (input already blocked, stop not
+    /// yet signalled).
+    #[derive(Default)]
+    struct RetireLog {
+        released: Mutex<Vec<DesktopSessionToken>>,
+        violations: AtomicU64,
+        sessions: Mutex<Vec<(
+            DesktopSessionToken,
+            watch::Receiver<DesktopSessionState>,
+            Arc<AtomicBool>,
+        )>>,
+    }
+
+    impl RetireLog {
+        fn hook(self: &Arc<Self>) -> DesktopInputReleaseHook {
+            let log = Arc::clone(self);
+            Arc::new(move |token: DesktopSessionToken| {
+                let mut guard = log.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let mut violations = 0u64;
+                for (known, stop_rx, view_only) in guard.iter() {
+                    if *known == token {
+                        if *stop_rx.borrow() != DesktopSessionState::Running {
+                            violations += 1;
+                        }
+                        if !view_only.load(Ordering::Acquire) {
+                            violations += 1;
+                        }
+                    }
+                }
+                guard.retain(|(known, _, _)| *known != token);
+                drop(guard);
+                log.released
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(token);
+                if violations > 0 {
+                    log.violations.fetch_add(violations, Ordering::Relaxed);
+                }
+            })
+        }
+
+        fn remember(
+            &self,
+            token: DesktopSessionToken,
+            stop_rx: watch::Receiver<DesktopSessionState>,
+            view_only: Arc<AtomicBool>,
+        ) {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((token, stop_rx, view_only));
+        }
+
+        fn released(&self) -> Vec<DesktopSessionToken> {
+            self.released
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn count(&self, token: DesktopSessionToken) -> usize {
+            self.released().iter().filter(|t| **t == token).count()
+        }
+    }
+
+    /// ≥100-round synthetic takeover replay: after every explicit takeover, *all* stale cleanup
+    /// tasks and stale terminations from older slots run against the registry. None of them may
+    /// clear, terminate or release the newer slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stress_128_takeovers_never_clear_terminate_or_release_a_newer_slot() {
+        const ROUNDS: usize = 128;
+        let (host_ep, client_ep, host_conn, _client_conn, client_id) = loopback_pair().await;
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        acl.write()
+            .unwrap()
+            .insert(&client_id, PeerPermissions::default(), None);
+        let registry = Arc::new(DesktopSessionRegistry::new());
+        let log = Arc::new(RetireLog::default());
+        registry.set_input_release_hook(log.hook());
+
+        let mut retired: Vec<DesktopSessionToken> = Vec::new();
+        let mut stale_clears = 0usize;
+        let mut stale_terminations = 0usize;
+        for round in 0..ROUNDS {
+            let installed = registry
+                .install_session_authorized(&acl, 0, &client_id, host_conn.clone())
+                .expect("authorized peer installs a desktop session");
+            log.remember(
+                installed.token,
+                installed.stop_rx.clone(),
+                Arc::clone(&installed.view_only_flag),
+            );
+            assert!(
+                installed.token.session_id > retired.last().map_or(0, |t| t.session_id),
+                "session ids stay monotonic"
+            );
+            assert!(
+                installed.token.epoch > retired.last().map_or(0, |t| t.epoch),
+                "slot generations stay monotonic"
+            );
+
+            // Stale cleanup from every older slot races the takeover from another thread.
+            let registry_c = Arc::clone(&registry);
+            let stale = retired.clone();
+            let (clears, terminations) = tokio::task::spawn_blocking(move || {
+                let mut clears = 0usize;
+                let mut terminations = 0usize;
+                for token in stale {
+                    if registry_c.finish_session_token(token) {
+                        clears += 1;
+                    }
+                    if registry_c.terminate_session_token(token, "stale").is_some() {
+                        terminations += 1;
+                    }
+                    assert!(!registry_c.is_token_active(token));
+                }
+                (clears, terminations)
+            })
+            .await
+            .unwrap();
+            stale_clears += clears;
+            stale_terminations += terminations;
+
+            assert_eq!(
+                registry.active_token(),
+                Some(installed.token),
+                "round {round}: takeover must own the slot"
+            );
+            assert!(registry.is_token_active(installed.token));
+            retired.push(installed.token);
+        }
+
+        assert_eq!(stale_clears, 0, "a stale task must never clear a newer slot");
+        assert_eq!(
+            stale_terminations, 0,
+            "a stale token must never terminate a newer slot"
+        );
+        let released = log.released();
+        assert_eq!(released.len(), ROUNDS - 1, "one release per retired slot");
+        for token in &retired[..ROUNDS - 1] {
+            assert_eq!(log.count(*token), 1, "each retired slot releases exactly once");
+        }
+        assert_eq!(
+            log.count(retired[ROUNDS - 1]),
+            0,
+            "the newest slot is never released by stale work"
+        );
+        assert_eq!(log.violations.load(Ordering::Relaxed), 0);
+        assert_eq!(registry.input_release_count() as usize, ROUNDS - 1);
+
+        registry.disconnect_active("done");
+        host_ep.close().await;
+        client_ep.close().await;
+    }
+
+    /// ≥100-round synthetic revocation/narrowing replay: capability narrowing and full revocation
+    /// must stop control immediately, release input before the stop signal, never deliver a
+    /// release to another slot, and never touch an unrelated authorized peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stress_128_revocations_stop_control_before_release_and_never_misdeliver() {
+        const ROUNDS: usize = 128;
+        let (host_ep, client_ep, host_conn, _client_conn, client_id) = loopback_pair().await;
+        let bystander = "bystander-peer";
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        {
+            let mut guard = acl.write().unwrap();
+            guard.insert(&client_id, PeerPermissions::default(), None);
+            guard.insert(bystander, PeerPermissions::default(), None);
+        }
+        let registry = DesktopSessionRegistry::new();
+        let log = Arc::new(RetireLog::default());
+        registry.set_input_release_hook(log.hook());
+
+        for round in 0..ROUNDS {
+            let installed = registry
+                .install_session_authorized(&acl, 0, &client_id, host_conn.clone())
+                .expect("authorized peer installs a desktop session");
+            log.remember(
+                installed.token,
+                installed.stop_rx.clone(),
+                Arc::clone(&installed.view_only_flag),
+            );
+            let token = installed.token;
+            let mut stop_rx = installed.stop_rx;
+
+            let snapshot = {
+                let mut guard = acl.write().unwrap();
+                if round % 2 == 0 {
+                    // Capability narrowing: desktop stays, input control is revoked.
+                    let mut narrowed = PeerPermissions::default();
+                    narrowed.input_control = false;
+                    assert!(guard.update_permissions(&client_id, narrowed));
+                } else {
+                    // Full revocation.
+                    assert!(guard.remove(&client_id));
+                }
+                guard.clone()
+            };
+
+            let rev = registry
+                .enforce_authorization(&snapshot, 0, None)
+                .expect("narrowing/revocation must terminate the desktop session");
+            assert_eq!(rev.session_id, token.session_id);
+            assert_eq!(rev.peer_id, client_id.to_ascii_lowercase());
+            assert!(registry.active_token().is_none());
+            assert!(!registry.is_token_active(token));
+            assert_eq!(log.count(token), 1, "round {round}: released exactly once");
+            assert!(
+                installed.view_only_flag.load(Ordering::Acquire),
+                "input must be blocked before control stops"
+            );
+            stop_rx.changed().await.unwrap();
+            assert_eq!(*stop_rx.borrow(), DesktopSessionState::Stopped);
+
+            // An unrelated authorized peer is never harmed by another peer's revocation.
+            assert!(snapshot.resolve(bystander, 0).is_ok());
+            assert!(!registry.active_peer_id().is_some_and(|p| p == bystander));
+
+            // Restore the grant for the next round.
+            acl.write()
+                .unwrap()
+                .insert(&client_id, PeerPermissions::default(), None);
+        }
+
+        assert_eq!(log.violations.load(Ordering::Relaxed), 0);
+        assert_eq!(registry.input_release_count() as usize, ROUNDS);
+        for token in log.released() {
+            assert_eq!(
+                token.epoch, token.session_id,
+                "each round installs exactly one generation"
+            );
+        }
+        host_ep.close().await;
+        client_ep.close().await;
+    }
+
+    /// ≥100-round synthetic disconnect race replay: a host-side disconnect races stale cleanup and
+    /// stale termination for the same token. Whichever wins, the slot ends empty, the token is
+    /// released at most once, and no other slot is touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stress_128_disconnect_races_leave_no_slot_and_release_at_most_once() {
+        const ROUNDS: usize = 128;
+        let (host_ep, client_ep, host_conn, _client_conn, client_id) = loopback_pair().await;
+        let acl = Arc::new(RwLock::new(PeerAcl::default()));
+        acl.write()
+            .unwrap()
+            .insert(&client_id, PeerPermissions::default(), None);
+        let registry = Arc::new(DesktopSessionRegistry::new());
+        let log = Arc::new(RetireLog::default());
+        registry.set_input_release_hook(log.hook());
+
+        let mut stale_clears = 0usize;
+        let mut stale_terminations = 0usize;
+        let mut retired: Vec<DesktopSessionToken> = Vec::new();
+        for round in 0..ROUNDS {
+            let installed = registry
+                .install_session_authorized(&acl, 0, &client_id, host_conn.clone())
+                .expect("authorized peer installs a desktop session");
+            log.remember(
+                installed.token,
+                installed.stop_rx.clone(),
+                Arc::clone(&installed.view_only_flag),
+            );
+            let token = installed.token;
+
+            // The host-side disconnect races cleanup work left over from every older slot.
+            let registry_a = Arc::clone(&registry);
+            let disconnect =
+                tokio::task::spawn_blocking(move || registry_a.disconnect_active("race"));
+            let registry_b = Arc::clone(&registry);
+            let stale_tokens = retired.clone();
+            let stale = tokio::task::spawn_blocking(move || {
+                let mut clears = 0usize;
+                let mut terminations = 0usize;
+                for old in stale_tokens {
+                    if registry_b.finish_session_token(old) {
+                        clears += 1;
+                    }
+                    if registry_b.terminate_session_token(old, "race").is_some() {
+                        terminations += 1;
+                    }
+                }
+                (clears, terminations)
+            });
+            let disconnected = disconnect.await.unwrap();
+            let (clears, terminations) = stale.await.unwrap();
+            stale_clears += clears;
+            stale_terminations += terminations;
+
+            let disconnected = disconnected.expect("the active slot is disconnected");
+            assert_eq!(disconnected.0, token.session_id);
+            assert!(
+                registry.active_token().is_none(),
+                "round {round}: no slot may survive a disconnect race"
+            );
+            assert_eq!(log.count(token), 1, "round {round}: released exactly once");
+            retired.push(token);
+        }
+
+        assert_eq!(stale_clears, 0);
+        assert_eq!(stale_terminations, 0);
+        assert_eq!(log.violations.load(Ordering::Relaxed), 0);
+        assert_eq!(registry.input_release_count() as usize, ROUNDS);
+        host_ep.close().await;
+        client_ep.close().await;
     }
 }

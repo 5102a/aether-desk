@@ -135,6 +135,38 @@ mod tests {
     }
 
     #[test]
+    fn stale_timers_never_fire_across_128_cancel_and_takeover_cycles() {
+        const ROUNDS: u32 = 128;
+        let mut gate = ReconnectGate::new();
+        let mut stale_fires = 0u32;
+        let mut live_fires = 0u32;
+        for round in 0..ROUNDS {
+            let stale = gate.schedule();
+            if round % 3 == 0 {
+                // Manual disconnect / successful connect cancels the pending timer.
+                gate.invalidate();
+                assert!(!gate.is_pending());
+            } else {
+                // Takeover or a newer disconnect event supersedes the pending timer.
+                let newer = gate.schedule();
+                assert_ne!(newer, stale);
+                assert!(gate.is_pending());
+            }
+            if gate.accept(stale) {
+                stale_fires += 1;
+            }
+        }
+        assert_eq!(stale_fires, 0, "a superseded or cancelled timer must never fire");
+
+        let fresh = gate.schedule();
+        if gate.accept(fresh) {
+            live_fires += 1;
+        }
+        assert_eq!(live_fires, 1, "the newest timer still fires exactly once");
+        assert!(!gate.accept(fresh), "a timer never fires twice");
+    }
+
+    #[test]
     fn generation_wraparound_never_reuses_zero() {
         let mut gate = ReconnectGate {
             next_generation: u64::MAX,
