@@ -1058,8 +1058,10 @@ mod tests {
                 let mut guard = acl.write().unwrap();
                 if round % 2 == 0 {
                     // Capability narrowing: desktop stays, input control is revoked.
-                    let mut narrowed = PeerPermissions::default();
-                    narrowed.input_control = false;
+                    let narrowed = PeerPermissions {
+                        input_control: false,
+                        ..Default::default()
+                    };
                     assert!(guard.update_permissions(&client_id, narrowed));
                 } else {
                     // Full revocation.

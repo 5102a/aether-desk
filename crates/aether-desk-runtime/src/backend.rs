@@ -3238,7 +3238,7 @@ mod route_tests {
 
             // The retired connection's receiver keeps only its own input; nothing leaks forward.
             while let Ok(msg) = previous.try_recv() {
-                if msg >= round + 1 {
+                if msg > round {
                     replayed_stale_input += 1;
                 }
             }
