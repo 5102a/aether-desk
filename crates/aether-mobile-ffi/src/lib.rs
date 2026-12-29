@@ -3,7 +3,7 @@
 //! pairing URI parser, mobile touch-to-pointer gesture mapper, and 4G/5G profile) to Android
 //! (Kotlin) and iOS/iPadOS (Swift) via UniFFI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -468,6 +468,16 @@ pub fn generate_qr_matrix(content: String) -> Result<MobileQrMatrix, MobileError
     })
 }
 
+// A NaN sample survives `f32::clamp`, so sanitize before it can reach the wire: a NaN
+// normalized point has no defined position on the remote desktop.
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value
+    }
+}
+
 /// Map a touch point inside a letterboxed mobile viewport to clamped `[0.0, 1.0]` remote coordinates.
 #[uniffi::export]
 pub fn map_touch_to_remote_point(
@@ -479,15 +489,18 @@ pub fn map_touch_to_remote_point(
     video_h: f32,
 ) -> MobileNormalizedPoint {
     let pt = aether_core::platform::input_map::normalize_cursor_point_in_letterbox(
-        touch_x as f64,
-        touch_y as f64,
+        finite_or_zero(touch_x) as f64,
+        finite_or_zero(touch_y) as f64,
         viewport_w.max(1.0) as f64,
         viewport_h.max(1.0) as f64,
         video_w.max(1.0) as f64,
         video_h.max(1.0) as f64,
         0,
     );
-    MobileNormalizedPoint { x: pt.x, y: pt.y }
+    MobileNormalizedPoint {
+        x: finite_or_zero(pt.x),
+        y: finite_or_zero(pt.y),
+    }
 }
 
 /// Return the USB HID key sequence for a mobile virtual toolbar shortcut (`esc`, `tab`, `ctrl_c`,
@@ -847,6 +860,8 @@ impl AetherMobileCore {
         let (stop_tx, stop_rx) = watch::channel(false);
         let view_only_flag = Arc::new(AtomicBool::new(view_only));
         let view_only_task = Arc::clone(&view_only_flag);
+        let known_displays = Arc::new(Mutex::new(None));
+        let known_displays_task = Arc::clone(&known_displays);
         let pool = Arc::clone(&self.pool);
         let cb: Arc<dyn MobileViewerCallback> = Arc::from(callback);
 
@@ -859,6 +874,7 @@ impl AetherMobileCore {
                 pointer_rx,
                 ctrl_cmd_rx,
                 view_only_task,
+                known_displays_task,
                 stop_rx,
                 Arc::clone(&cb),
             )
@@ -876,6 +892,7 @@ impl AetherMobileCore {
             pointer_tx,
             ctrl_cmd_tx,
             view_only: view_only_flag,
+            known_displays,
             stop_tx,
         }))
     }
@@ -1917,13 +1934,42 @@ pub struct MobileViewerSession {
     pointer_tx: mpsc::UnboundedSender<PointerMoveDatagram>,
     ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
     view_only: Arc<AtomicBool>,
+    // Display ids the Host announced for the live connection; `None` until the first
+    // handshake, so a stale UI state can never aim pointer input at a wrong screen.
+    known_displays: Arc<Mutex<Option<HashSet<u32>>>>,
     stop_tx: watch::Sender<bool>,
+}
+
+impl MobileViewerSession {
+    /// Reject pointer input that cannot address a real remote pixel: a NaN coordinate, or a
+    /// display the Host never announced. Both would otherwise land on an arbitrary screen.
+    fn accepts_point(&self, display_id: u32, x: f32, y: f32) -> bool {
+        if x.is_nan() || y.is_nan() {
+            return false;
+        }
+        match self.known_displays.lock() {
+            Ok(known) => match known.as_ref() {
+                Some(ids) => ids.is_empty() || ids.contains(&display_id),
+                None => true,
+            },
+            Err(_) => false,
+        }
+    }
+}
+
+fn publish_known_displays(
+    slot: &Arc<Mutex<Option<HashSet<u32>>>>,
+    displays: &[DisplayDescriptor],
+) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(displays.iter().map(|d| d.display_id).collect());
+    }
 }
 
 #[uniffi::export]
 impl MobileViewerSession {
     pub fn send_pointer_move(&self, display_id: u32, x: f32, y: f32, dx: i16, dy: i16) {
-        if self.view_only.load(Ordering::Relaxed) {
+        if self.view_only.load(Ordering::Relaxed) || !self.accepts_point(display_id, x, y) {
             return;
         }
         let _ = self.pointer_tx.send(PointerMoveDatagram {
@@ -1945,7 +1991,7 @@ impl MobileViewerSession {
         button: String,
         pressed: bool,
     ) {
-        if self.view_only.load(Ordering::Relaxed) {
+        if self.view_only.load(Ordering::Relaxed) || !self.accepts_point(display_id, x, y) {
             return;
         }
         let btn = match button.trim().to_ascii_lowercase().as_str() {
@@ -1971,7 +2017,11 @@ impl MobileViewerSession {
     }
 
     pub fn send_mouse_wheel(&self, display_id: u32, x: f32, y: f32, delta_x: f32, delta_y: f32) {
-        if self.view_only.load(Ordering::Relaxed) {
+        if self.view_only.load(Ordering::Relaxed)
+            || !self.accepts_point(display_id, x, y)
+            || delta_x.is_nan()
+            || delta_y.is_nan()
+        {
             return;
         }
         let _ = self.reliable_tx.send(ReliableInputEvent::MouseWheel {
@@ -2189,6 +2239,7 @@ async fn run_mobile_viewer_pipeline(
     mut pointer_rx: mpsc::UnboundedReceiver<PointerMoveDatagram>,
     mut ctrl_cmd_rx: mpsc::UnboundedReceiver<ControlMessage>,
     view_only_flag: Arc<AtomicBool>,
+    known_displays: Arc<Mutex<Option<HashSet<u32>>>>,
     mut stop_rx: watch::Receiver<bool>,
     callback: Arc<dyn MobileViewerCallback>,
 ) -> anyhow::Result<String> {
@@ -2305,6 +2356,7 @@ async fn run_mobile_viewer_pipeline(
             &mut saved_update_pref,
             &mut saved_privacy_cmd,
             &view_only_flag,
+            &known_displays,
             &mut stop_rx,
             &mut relay_switch_rx,
             &callback,
@@ -2420,6 +2472,7 @@ async fn run_mobile_viewer_single_connection(
     saved_update_pref: &mut Option<ControlMessage>,
     saved_privacy_cmd: &mut Option<ControlMessage>,
     view_only_flag: &Arc<AtomicBool>,
+    known_displays: &Arc<Mutex<Option<HashSet<u32>>>>,
     stop_rx: &mut watch::Receiver<bool>,
     relay_switch_rx: &mut tokio::sync::broadcast::Receiver<
         aether_core::transport::relay_failover::RelaySwitchEvent,
@@ -2467,6 +2520,7 @@ async fn run_mobile_viewer_single_connection(
     let negotiated = session.negotiated;
     let disp_w = session.displays.first().map(|d| d.width).unwrap_or(1920);
     let disp_h = session.displays.first().map(|d| d.height).unwrap_or(1080);
+    publish_known_displays(known_displays, &session.displays);
 
     if !is_handover {
         callback.on_connected(MobileViewerConnectInfo {
@@ -2852,6 +2906,7 @@ async fn run_mobile_viewer_single_connection(
                         let _ = direct_offer_tx.try_send(host_offer);
                     }
                     Some(Some(ControlMessage::DisplaysUpdated(displays))) => {
+                        publish_known_displays(known_displays, &displays);
                         callback.on_displays_updated(displays.iter().map(to_mobile_display).collect());
                     }
                     Some(Some(ControlMessage::PrivacyScreenState(st))) => {
@@ -3726,24 +3781,59 @@ mod tests {
         assert!(!gate.allowed(&enabled));
     }
 
+    type ViewerChannels = (
+        MobileViewerSession,
+        mpsc::UnboundedReceiver<ReliableInputEvent>,
+        mpsc::UnboundedReceiver<PointerMoveDatagram>,
+        mpsc::UnboundedReceiver<ControlMessage>,
+    );
+
+    fn viewer_session(known_displays: Option<HashSet<u32>>) -> ViewerChannels {
+        let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
+        let (pointer_tx, pointer_rx) = mpsc::unbounded_channel();
+        let (ctrl_cmd_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (stop_tx, _) = watch::channel(false);
+        (
+            MobileViewerSession {
+                rt: Arc::new(
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap(),
+                ),
+                reliable_tx,
+                pointer_tx,
+                ctrl_cmd_tx,
+                view_only: Arc::new(AtomicBool::new(false)),
+                known_displays: Arc::new(Mutex::new(known_displays)),
+                stop_tx,
+            },
+            reliable_rx,
+            pointer_rx,
+            ctrl_rx,
+        )
+    }
+
+    fn queued_input(
+        reliable: &mut mpsc::UnboundedReceiver<ReliableInputEvent>,
+        pointer: &mut mpsc::UnboundedReceiver<PointerMoveDatagram>,
+        ctrl: &mut mpsc::UnboundedReceiver<ControlMessage>,
+    ) -> usize {
+        let mut queued = 0;
+        while reliable.try_recv().is_ok() {
+            queued += 1;
+        }
+        while pointer.try_recv().is_ok() {
+            queued += 1;
+        }
+        while ctrl.try_recv().is_ok() {
+            queued += 1;
+        }
+        queued
+    }
+
     #[test]
     fn entering_view_only_resets_keyboard_and_mouse_before_blocking_more_input() {
-        let (reliable_tx, mut reliable_rx) = mpsc::unbounded_channel();
-        let (pointer_tx, mut pointer_rx) = mpsc::unbounded_channel();
-        let (ctrl_cmd_tx, mut ctrl_rx) = mpsc::unbounded_channel();
-        let (stop_tx, _) = watch::channel(false);
-        let session = MobileViewerSession {
-            rt: Arc::new(
-                tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap(),
-            ),
-            reliable_tx,
-            pointer_tx,
-            ctrl_cmd_tx,
-            view_only: Arc::new(AtomicBool::new(false)),
-            stop_tx,
-        };
+        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) = viewer_session(None);
         session.send_key(0xe0, true);
         session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
         session.set_view_only(true);
@@ -3866,6 +3956,544 @@ mod tests {
         );
         assert_eq!(parsed_share.relay_token, "tok-1");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn touch_mapping_clamps_letterbox_nan_rotation_and_degenerate_viewports() {
+        let center = map_touch_to_remote_point(500.0, 500.0, 1000.0, 1000.0, 1920.0, 1080.0);
+        assert!((center.x - 0.5).abs() < 0.01 && (center.y - 0.5).abs() < 0.01);
+
+        // Letterbox bars address no remote pixel: they must clamp to the video edges.
+        let top_bar = map_touch_to_remote_point(500.0, 0.0, 1000.0, 1000.0, 1920.0, 1080.0);
+        let bottom_bar = map_touch_to_remote_point(500.0, 999.0, 1000.0, 1000.0, 1920.0, 1080.0);
+        assert_eq!(top_bar.y, 0.0);
+        assert_eq!(bottom_bar.y, 1.0);
+        assert!((top_bar.x - 0.5).abs() < 0.01 && (bottom_bar.x - 0.5).abs() < 0.01);
+
+        // Pillarbox bars on a wide viewport showing a square remote screen.
+        let left_bar = map_touch_to_remote_point(0.0, 540.0, 1920.0, 1080.0, 1000.0, 1000.0);
+        let right_bar = map_touch_to_remote_point(1919.0, 540.0, 1920.0, 1080.0, 1000.0, 1000.0);
+        assert_eq!(left_bar.x, 0.0);
+        assert_eq!(right_bar.x, 1.0);
+
+        // Degenerate sizes must stay finite and inside [0, 1].
+        for (vw, vh, vw2, vh2) in [
+            (0.0, 0.0, 0.0, 0.0),
+            (1.0, 1.0, 1.0, 1.0),
+            (-100.0, -100.0, -1.0, -1.0),
+            (f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+        ] {
+            let pt = map_touch_to_remote_point(10.0, 10.0, vw, vh, vw2, vh2);
+            assert!(pt.x.is_finite() && pt.y.is_finite(), "{vw}x{vh} -> {pt:?}");
+            assert!((0.0..=1.0).contains(&pt.x) && (0.0..=1.0).contains(&pt.y));
+        }
+
+        // A NaN sample has no defined remote position: it must read as zero, never as NaN.
+        let nan = map_touch_to_remote_point(f32::NAN, f32::NAN, 1000.0, 1000.0, 1920.0, 1080.0);
+        assert_eq!((nan.x, nan.y), (0.0, 0.0));
+
+        let negative = map_touch_to_remote_point(-500.0, -500.0, 1000.0, 1000.0, 1920.0, 1080.0);
+        assert_eq!((negative.x, negative.y), (0.0, 0.0));
+        let beyond = map_touch_to_remote_point(5000.0, 5000.0, 1000.0, 1000.0, 1920.0, 1080.0);
+        assert_eq!((beyond.x, beyond.y), (1.0, 1.0));
+        let infinite =
+            map_touch_to_remote_point(f32::INFINITY, f32::NEG_INFINITY, 1000.0, 1000.0, 1920.0, 1080.0);
+        assert_eq!((infinite.x, infinite.y), (1.0, 0.0));
+
+        // Screen rotation: swapping viewport, video and touch axes must transpose the result.
+        for (x, y) in [(120.0, 640.0), (0.0, 0.0), (799.0, 1599.0), (37.5, 811.25)] {
+            let upright = map_touch_to_remote_point(x, y, 800.0, 1600.0, 1920.0, 1080.0);
+            let rotated = map_touch_to_remote_point(y, x, 1600.0, 800.0, 1080.0, 1920.0);
+            assert!(
+                (rotated.x - upright.y).abs() < 1e-4 && (rotated.y - upright.x).abs() < 1e-4,
+                "rotation mismatch at ({x}, {y}): {upright:?} vs {rotated:?}"
+            );
+        }
+
+        // Every mapped point stays a finite clamped coordinate across resolutions.
+        for step in 0..64 {
+            let x = step as f32 * 37.0 - 500.0;
+            let y = step as f32 * 91.0 - 200.0;
+            let pt = map_touch_to_remote_point(x, y, 1170.0, 2532.0, 2560.0, 1600.0);
+            assert!(pt.x.is_finite() && pt.y.is_finite());
+            assert!((0.0..=1.0).contains(&pt.x) && (0.0..=1.0).contains(&pt.y));
+        }
+    }
+
+    #[test]
+    fn pointer_input_for_nan_or_unannounced_display_never_reaches_the_wire() {
+        let known: HashSet<u32> = [0u32, 1].into_iter().collect();
+        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) =
+            viewer_session(Some(known));
+
+        session.send_pointer_move(0, 0.25, 0.75, 1, -1);
+        session.send_mouse_button(1, 0.5, 0.5, "right".into(), true);
+        session.send_mouse_wheel(1, 0.5, 0.5, 0.0, -1.0);
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            3
+        );
+
+        // Wrong screen: the Host never announced display 7.
+        session.send_pointer_move(7, 0.5, 0.5, 0, 0);
+        session.send_mouse_button(7, 0.5, 0.5, "left".into(), true);
+        session.send_mouse_wheel(7, 0.5, 0.5, 0.0, 1.0);
+        // NaN coordinates and deltas address no remote pixel.
+        session.send_pointer_move(0, f32::NAN, 0.5, 0, 0);
+        session.send_mouse_button(0, 0.5, f32::NAN, "left".into(), true);
+        session.send_mouse_wheel(0, 0.5, 0.5, f32::NAN, 1.0);
+        session.send_mouse_wheel(0, 0.5, 0.5, 0.0, f32::NAN);
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            0
+        );
+
+        // Keys carry no display, and switching screens stays a control command.
+        session.send_key(4, true);
+        session.select_display(1);
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            2
+        );
+
+        // Before the first handshake nothing is announced yet, so nothing may be blocked.
+        let (unannounced, mut rel, mut ptr, mut ctrl) = viewer_session(None);
+        unannounced.send_pointer_move(9, 0.5, 0.5, 0, 0);
+        assert_eq!(queued_input(&mut rel, &mut ptr, &mut ctrl), 1);
+    }
+
+    #[test]
+    fn view_only_blocks_every_input_path_and_keeps_control_commands() {
+        let known: HashSet<u32> = [0u32].into_iter().collect();
+        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) =
+            viewer_session(Some(known));
+        session.set_view_only(true);
+        assert!(matches!(
+            reliable_rx.try_recv(),
+            Ok(ReliableInputEvent::ReleaseAllKeys)
+        ));
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(ControlMessage::SetInputMode { view_only: true, .. })
+        ));
+
+        session.send_pointer_move(0, 0.5, 0.5, 0, 0);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), false);
+        session.send_mouse_wheel(0, 0.5, 0.5, 0.0, 1.0);
+        session.send_key(4, true);
+        session.send_key(4, false);
+        session.send_shortcut_sequence(vec![0xE0, 0x06]);
+        session.send_system_shortcut("lock".into());
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            0,
+            "read-only must send zero input events"
+        );
+
+        // Read-only must not break non-input control commands.
+        session.select_display(0);
+        session.request_keyframe(0);
+        session.update_quality("smooth".into(), 30);
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            3
+        );
+
+        session.set_view_only(false);
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(ControlMessage::SetInputMode {
+                view_only: false,
+                ..
+            })
+        ));
+        session.send_key(4, true);
+        assert!(matches!(
+            reliable_rx.try_recv(),
+            Ok(ReliableInputEvent::Key { hid_usage: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn revoking_one_peer_stops_its_input_without_touching_the_authorized_one() {
+        let (rt, pool) = EndpointPool::for_identity(&SecretKey::generate()).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let cfg = TransportConfig::loopback();
+                let first = AetherEndpoint::bind(cfg.clone(), None).await.unwrap();
+                let second = AetherEndpoint::bind(cfg.clone(), None).await.unwrap();
+                let first_id = first.endpoint_id().to_string();
+                let second_id = second.endpoint_id().to_string();
+                let mut transport = cfg.clone();
+                transport.allowed_peer_ids = vec![first_id.clone(), second_id.clone()];
+                let (stop, rx) = watch::channel(false);
+                let (tx, mut events) = mpsc::unbounded_channel();
+                let shared = Arc::new(Mutex::new(None));
+                let desired = Arc::new(Mutex::new(vec![first_id.clone(), second_id.clone()]));
+                let active_video_tx = Arc::new(Mutex::new(None));
+                let active_peer_stop = Arc::new(Mutex::new(None));
+                let input_enabled = Arc::new(AtomicBool::new(true));
+                let host = tokio::spawn(run_mobile_host_loop(
+                    Arc::clone(&pool),
+                    HostConfig {
+                        transport,
+                        ..Default::default()
+                    },
+                    720,
+                    1280,
+                    rx,
+                    Arc::clone(&shared),
+                    Arc::clone(&desired),
+                    Arc::clone(&active_video_tx),
+                    Arc::clone(&active_peer_stop),
+                    Arc::clone(&input_enabled),
+                    Arc::new(CaptureEvents(tx)),
+                ));
+                let addr = loop {
+                    if let Some(ep) = shared.lock().unwrap().as_ref() {
+                        break ep.endpoint_addr();
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let host_session = MobileHostSession {
+                    _runtime: rt.clone(),
+                    stop_tx: stop.clone(),
+                    shared_endpoint: Arc::clone(&shared),
+                    desired: Arc::clone(&desired),
+                    active_video_tx: Arc::clone(&active_video_tx),
+                    active_peer_stop: Arc::clone(&active_peer_stop),
+                    input_enabled: Arc::clone(&input_enabled),
+                    frame_seq: Arc::new(AtomicU32::new(1)),
+                };
+                let dial = |ep: AetherEndpoint| {
+                    let target = addr.clone();
+                    async move {
+                        let conn = ep.connect(target).await.unwrap();
+                        let session = viewer_perform_handshake(
+                            &conn,
+                            &ViewerConfig::default(),
+                            mobile_viewer_caps(),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                        (conn, session)
+                    }
+                };
+
+                let (conn_a, _session_a) = dial(first.clone()).await;
+                assert_eq!(events.recv().await.unwrap(), first_id);
+                assert_eq!(events.recv().await.unwrap(), "start");
+                let mut input_a = conn_a.open_reliable_input_stream().await.unwrap();
+                input_a
+                    .send(&ReliableInputEvent::Key {
+                        hid_usage: 4,
+                        state: KeyState::Pressed,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(events.recv().await.unwrap(), "4:true");
+
+                // Revoke only the first peer; the authorized sibling must stay usable.
+                host_session.set_allowed_peers(vec![second_id.clone()]);
+                conn_a.closed().await;
+                assert_eq!(events.recv().await.unwrap(), "4:false");
+                assert_eq!(events.recv().await.unwrap(), "stop");
+
+                // Returning to the foreground re-authorizes the id, but the revoked
+                // connection must never resume input.
+                let _ = input_a
+                    .send(&ReliableInputEvent::Key {
+                        hid_usage: 4,
+                        state: KeyState::Pressed,
+                    })
+                    .await;
+                host_session.set_allowed_peers(vec![first_id.clone(), second_id.clone()]);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(
+                    events.try_recv().is_err(),
+                    "a revoked peer must deliver zero input after re-authorization"
+                );
+
+                let (conn_b, _session_b) = dial(second.clone()).await;
+                assert_eq!(events.recv().await.unwrap(), second_id);
+                assert_eq!(events.recv().await.unwrap(), "start");
+                let mut input_b = conn_b.open_reliable_input_stream().await.unwrap();
+                input_b
+                    .send(&ReliableInputEvent::Key {
+                        hid_usage: 5,
+                        state: KeyState::Pressed,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(events.recv().await.unwrap(), "5:true");
+
+                // The Host owner can also stop the live controller without dropping the ACL.
+                host_session.disconnect_peer();
+                conn_b.closed().await;
+                assert_eq!(events.recv().await.unwrap(), "5:false");
+                assert_eq!(events.recv().await.unwrap(), "stop");
+
+                // A fresh connection from the re-authorized id works and delivers each
+                // event exactly once.
+                let (conn_a2, _session_a2) = dial(first.clone()).await;
+                assert_eq!(events.recv().await.unwrap(), first_id);
+                assert_eq!(events.recv().await.unwrap(), "start");
+                let mut input_a2 = conn_a2.open_reliable_input_stream().await.unwrap();
+                input_a2
+                    .send(&ReliableInputEvent::Key {
+                        hid_usage: 6,
+                        state: KeyState::Pressed,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(events.recv().await.unwrap(), "6:true");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert!(events.try_recv().is_err(), "one press must not arrive twice");
+
+                // Local input permission is an independent gate.
+                host_session.set_input_enabled(false);
+                input_a2
+                    .send(&ReliableInputEvent::Key {
+                        hid_usage: 7,
+                        state: KeyState::Pressed,
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert!(
+                    events.try_recv().is_err(),
+                    "input must stay blocked while local permission is off"
+                );
+
+                host_session.stop();
+                host.await.unwrap().unwrap();
+                let mut tail = Vec::new();
+                while let Ok(event) = events.try_recv() {
+                    tail.push(event);
+                }
+                assert_eq!(tail, vec!["6:false".to_string(), "stop".to_string()]);
+            })
+            .await
+            .expect("bounded loopback revocation lifecycle");
+        });
+    }
+
+    struct CaptureTouch(mpsc::UnboundedSender<String>);
+
+    impl MobileHostCallback for CaptureTouch {
+        fn on_status_changed(&self, _: bool, _: bool, _: Option<String>, _: String) {}
+        fn on_peer_connected(&self, id: String, _: String, _: String) {
+            let _ = self.0.send(format!("peer:{id}"));
+        }
+        fn on_capture_start(&self, _: u32, _: u32, _: u16, _: u32) {
+            let _ = self.0.send("start".into());
+        }
+        fn on_capture_stop(&self) {
+            let _ = self.0.send("stop".into());
+        }
+        fn on_request_keyframe(&self) {}
+        fn on_pointer_event(
+            &self,
+            kind: String,
+            x: f32,
+            y: f32,
+            button: String,
+            pressed: bool,
+            delta_y: f32,
+        ) {
+            let _ = self.0.send(format!(
+                "ptr:{kind}:{x:.3}:{y:.3}:{button}:{pressed}:{delta_y:.1}"
+            ));
+        }
+        fn on_key_event(&self, hid: u16, pressed: bool) {
+            let _ = self.0.send(format!("key:{hid}:{pressed}"));
+        }
+    }
+
+    struct CaptureViewer(mpsc::UnboundedSender<String>);
+
+    impl MobileViewerCallback for CaptureViewer {
+        fn on_connected(&self, info: MobileViewerConnectInfo) {
+            let _ = self.0.send(format!(
+                "connected:{}x{}:{}",
+                info.display_width,
+                info.display_height,
+                info.displays.len()
+            ));
+        }
+        fn on_video_frame(&self, _: MobileEncodedFrame) {}
+        fn on_displays_updated(&self, displays: Vec<MobileDisplayInfo>) {
+            let _ = self.0.send(format!("displays:{}", displays.len()));
+        }
+        fn on_telemetry(&self, _: MobileTelemetry) {}
+        fn on_clipboard_text(&self, _: String) {}
+        fn on_privacy_state(&self, _: bool) {}
+        fn on_host_notice(&self, _: u8, _: String) {}
+        fn on_disconnected(&self, reason: String) {
+            let _ = self.0.send(format!("disconnected:{reason}"));
+        }
+    }
+
+    fn wait_event(rx: &mut mpsc::UnboundedReceiver<String>, what: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(event) = rx.try_recv() {
+                return event;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn expect_no_event(rx: &mut mpsc::UnboundedReceiver<String>, window: Duration, what: &str) {
+        std::thread::sleep(window);
+        if let Ok(event) = rx.try_recv() {
+            panic!("{what} must stay silent, got {event}");
+        }
+    }
+
+    #[test]
+    fn loopback_cores_deliver_touch_only_to_announced_displays() {
+        let base = std::env::temp_dir().join(format!(
+            "aether-mobile-ffi-loopback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_core = AetherMobileCore::new_loopback(
+            base.join("host").to_string_lossy().to_string(),
+            "Phone Host".into(),
+        )
+        .expect("loopback host core");
+        let viewer_core = AetherMobileCore::new_loopback(
+            base.join("viewer").to_string_lossy().to_string(),
+            "Tablet Viewer".into(),
+        )
+        .expect("loopback viewer core");
+        assert_ne!(
+            host_core.local_endpoint_id(),
+            viewer_core.local_endpoint_id()
+        );
+
+        let (host_tx, mut host_events) = mpsc::unbounded_channel();
+        let host = host_core
+            .start_host(
+                720,
+                1280,
+                String::new(),
+                String::new(),
+                vec![viewer_core.local_endpoint_id()],
+                Box::new(CaptureTouch(host_tx)),
+            )
+            .expect("start loopback host");
+        let direct = loop {
+            if let Some(first) = host.direct_addrs().first() {
+                break first.clone();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let socket: SocketAddr = direct.parse().expect("loopback socket address");
+        assert!(
+            socket.ip().is_loopback(),
+            "new_loopback must bind 127.0.0.1 only, got {socket}"
+        );
+
+        let (viewer_tx, mut viewer_events) = mpsc::unbounded_channel();
+        let session = viewer_core
+            .connect_viewer(
+                host_core.local_endpoint_id(),
+                direct,
+                String::new(),
+                String::new(),
+                "smooth".into(),
+                30,
+                false,
+                Box::new(CaptureViewer(viewer_tx)),
+            )
+            .expect("connect loopback viewer");
+        assert_eq!(
+            wait_event(&mut viewer_events, "on_connected"),
+            "connected:720x1280:1"
+        );
+        assert!(wait_event(&mut host_events, "peer connected").starts_with("peer:"));
+        assert_eq!(wait_event(&mut host_events, "capture start"), "start");
+
+        // The announced display receives input.
+        session.send_mouse_button(0, 0.25, 0.75, "left".into(), true);
+        assert_eq!(
+            wait_event(&mut host_events, "button press"),
+            "ptr:button:0.250:0.750:left:true:0.0"
+        );
+
+        // A screen the Host never announced, and NaN coordinates, must not reach it.
+        session.send_mouse_button(5, 0.5, 0.5, "left".into(), true);
+        session.send_mouse_button(0, f32::NAN, 0.5, "left".into(), true);
+        expect_no_event(&mut host_events, Duration::from_millis(200), "wrong-screen input");
+
+        session.send_key(4, true);
+        assert_eq!(wait_event(&mut host_events, "key press"), "key:4:true");
+
+        // Entering read-only releases held keys exactly once, then blocks every further input.
+        session.set_view_only(true);
+        let mut resets = Vec::new();
+        let release_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < release_deadline {
+            match host_events.try_recv() {
+                Ok(event) => resets.push(event),
+                Err(_) => {
+                    if resets.iter().any(|event| event == "key:4:false") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        // The reliable ReleaseAllKeys and the control SetInputMode each reset the Host gate.
+        std::thread::sleep(Duration::from_millis(200));
+        while let Ok(event) = host_events.try_recv() {
+            resets.push(event);
+        }
+        assert_eq!(
+            resets.iter().filter(|event| *event == "key:4:false").count(),
+            1,
+            "held key must be released exactly once: {resets:?}"
+        );
+        assert!(
+            resets
+                .iter()
+                .all(|event| event == "key:4:false" || event.starts_with("ptr:cancel")),
+            "entering read-only must deliver no input: {resets:?}"
+        );
+        session.send_key(5, true);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
+        session.send_mouse_wheel(0, 0.5, 0.5, 0.0, 1.0);
+        expect_no_event(&mut host_events, Duration::from_millis(200), "read-only input");
+
+        session.disconnect();
+        let mut tail = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            match host_events.try_recv() {
+                Ok(event) => {
+                    let done = event == "stop";
+                    tail.push(event);
+                    if done {
+                        break;
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(tail.contains(&"stop".to_string()), "host must stop capture: {tail:?}");
+        assert!(
+            tail.iter()
+                .all(|event| event.starts_with("ptr:cancel") || event == "stop"),
+            "teardown must deliver no input: {tail:?}"
+        );
+        assert!(wait_event(&mut viewer_events, "on_disconnected").starts_with("disconnected:"));
+        host.stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
