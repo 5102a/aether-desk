@@ -1,4 +1,4 @@
-import { DeskAppConfigSchema } from "@aetherdesk/contracts";
+import { DeskAppConfigSchema, pairingDefaultPermissions } from "@aetherdesk/contracts";
 import { expect, it, vi } from "vitest";
 import {
   getMobileHostMeta,
@@ -148,7 +148,9 @@ it("rejects duplicate normalized identities", async () => {
 });
 
 it("requests Android 17 LAN access for local viewers and hosting only, with relay fallback", async () => {
-  const allowed_peers = [{ id: "a".repeat(64), label: "viewer" }];
+  const allowed_peers = [
+    { id: "a".repeat(64), label: "viewer", permissions: pairingDefaultPermissions() },
+  ];
   await bridge.saveConfig(DeskAppConfigSchema.parse({ allowed_peers, relay_url: "" }));
   await bridge.connectViewer("peer", "10.0.0.1:1234");
   native.platform.Version = 37;

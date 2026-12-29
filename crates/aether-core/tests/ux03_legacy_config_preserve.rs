@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_core::app_config::{
-    now_unix_secs, DeskAppConfig, ExtraConfigFields, PeerEntry, PerHostViewerOverrides,
-    SavedForwardTemplate, SavedHost, CURRENT_CONFIG_SCHEMA_VERSION,
+    deny_all_permissions, now_unix_secs, DeskAppConfig, ExtraConfigFields, PeerEntry,
+    PerHostViewerOverrides, SavedForwardTemplate, SavedHost, CURRENT_CONFIG_SCHEMA_VERSION,
 };
 use aether_core::protocol::control::PrivacyScreenFit;
 use aether_core::protocol::input::ModifierMapMode;
@@ -572,10 +572,10 @@ fn legacy_v1_config_upgrade_preserves_custom_relay_quality_shortcuts_forwards_an
             .get("future_permission_scope"),
         Some(&serde_json::json!("read-only"))
     );
-    assert_eq!(
-        loaded.allowed_peers[1].permissions,
-        PeerPermissions::default()
-    );
+    // Fail-closed migration: a missing `permissions` block grants nothing.
+    assert_eq!(loaded.allowed_peers[1].permissions, deny_all_permissions());
+    // Missing `agent_hub`/`audit_read` fields now fail closed to `false`; the old
+    // restricted record is preserved as-is and never auto-upgraded.
     assert_eq!(
         loaded.allowed_peers[2].permissions,
         PeerPermissions {
@@ -588,7 +588,7 @@ fn legacy_v1_config_upgrade_preserves_custom_relay_quality_shortcuts_forwards_an
             remote_terminal: false,
             privacy_screen: false,
             power_control: false,
-            agent_hub: true,
+            agent_hub: false,
             audit_read: false,
         }
     );
@@ -692,20 +692,18 @@ fn legacy_v1_config_upgrade_preserves_custom_relay_quality_shortcuts_forwards_an
 
     let host_before = loaded.build_host_config();
     assert_eq!(host_before.tunnel_capabilities, loaded.tunnel_capabilities);
+    // Fail-closed: peer 2 has no `permissions` block (zero granted capabilities),
+    // so it is not connectable even before its (absent) expiry.
     assert_eq!(
         loaded.active_allowed_peer_ids_at(1_999_999_999),
         vec![
             "peer0000000000000000000000000000000000000000000000000000000000001".to_string(),
-            "peer0000000000000000000000000000000000000000000000000000000000002".to_string(),
             "peer0000000000000000000000000000000000000000000000000000000000003".to_string(),
         ]
     );
     assert_eq!(
         loaded.active_allowed_peer_ids_at(2_000_000_000),
-        vec![
-            "peer0000000000000000000000000000000000000000000000000000000000002".to_string(),
-            "peer0000000000000000000000000000000000000000000000000000000000003".to_string(),
-        ]
+        vec!["peer0000000000000000000000000000000000000000000000000000000000003".to_string(),]
     );
 
     // --- 3. Save upgraded config: schema v2, no plaintext token, unknown fields kept. ---
@@ -866,9 +864,8 @@ fn legacy_permissions_missing_new_fields_resolve_to_documented_defaults_and_roun
             remote_terminal: false,
             privacy_screen: false,
             power_control: false,
-            // Documented legacy migration policy: missing `agent_hub` uses protocol default true,
-            // missing `audit_read` uses safe default false (see docs/HITL_T1_IMPLEMENTATION.md).
-            agent_hub: true,
+            // Fail-closed migration: missing `agent_hub` and `audit_read` both default false.
+            agent_hub: false,
             audit_read: false,
         }
     );
@@ -876,7 +873,7 @@ fn legacy_permissions_missing_new_fields_resolve_to_documented_defaults_and_roun
         loaded.permissions_for_peer(
             "peer0000000000000000000000000000000000000000000000000000000000002"
         ),
-        PeerPermissions::default()
+        deny_all_permissions()
     );
     assert_eq!(
         loaded.permissions_for_peer(
@@ -890,7 +887,7 @@ fn legacy_permissions_missing_new_fields_resolve_to_documented_defaults_and_roun
     let saved: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
     assert_eq!(
         saved["allowed_peers"][0]["permissions"]["agent_hub"],
-        serde_json::json!(true)
+        serde_json::json!(false)
     );
     assert_eq!(
         saved["allowed_peers"][0]["permissions"]["audit_read"],
@@ -916,10 +913,10 @@ fn legacy_permissions_missing_new_fields_resolve_to_documented_defaults_and_roun
         reloaded.permissions_for_peer(
             "peer0000000000000000000000000000000000000000000000000000000000002"
         ),
-        PeerPermissions::default()
+        deny_all_permissions()
     );
     println!(
-        "UX03_EVIDENCE legacy_missing_permission_defaults=agent_hub:true,audit_read:false,power_control:false resolved_once_and_stable_after_resave=true"
+        "UX03_EVIDENCE legacy_missing_permission_defaults=agent_hub:false,audit_read:false,power_control:false resolved_once_and_stable_after_resave=true"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1003,7 +1000,7 @@ fn newer_schema_version_and_unknown_fields_are_preserved_without_downgrade() {
         PeerPermissions {
             desktop_view: true,
             input_control: false,
-            ..PeerPermissions::default()
+            ..deny_all_permissions()
         }
     );
 
@@ -1115,7 +1112,7 @@ fn legacy_plaintext_token_without_device_key_is_not_persisted_but_urls_and_peers
         PeerPermissions {
             desktop_view: true,
             input_control: false,
-            ..PeerPermissions::default()
+            ..deny_all_permissions()
         }
     );
     // Guard against using a real wall-clock-dependent value as a fixture constant.
@@ -1213,7 +1210,7 @@ fn invalid_permissions_and_duplicate_keys_fail_closed() {
         "unexpected duplicate peer permissions error: {duplicate_member_err}"
     );
 
-    // Missing `permissions` still uses documented defaults and round-trips stably.
+    // Missing `permissions` fails closed to deny-all and round-trips stably.
     let missing_permissions = format!(
         r#"{{
   "device_name": "Legacy-Missing-Permissions",
@@ -1228,17 +1225,14 @@ fn invalid_permissions_and_duplicate_keys_fail_closed() {
     );
     let parsed: DeskAppConfig =
         serde_json::from_str(&missing_permissions).expect("missing permissions remains accepted");
-    assert_eq!(
-        parsed.allowed_peers[0].permissions,
-        PeerPermissions::default()
-    );
+    assert_eq!(parsed.allowed_peers[0].permissions, deny_all_permissions());
     let reserialized =
         serde_json::to_string(&parsed).expect("serialize missing-permissions config");
     let reparsed: DeskAppConfig =
         serde_json::from_str(&reserialized).expect("reparse missing-permissions config");
     assert_eq!(
         reparsed.allowed_peers[0].permissions,
-        PeerPermissions::default()
+        deny_all_permissions()
     );
     assert_eq!(reparsed.allowed_peers[0].id, parsed.allowed_peers[0].id);
 

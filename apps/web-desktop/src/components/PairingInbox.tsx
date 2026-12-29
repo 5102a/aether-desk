@@ -128,8 +128,8 @@ function PairingScope({ peer }: { peer: string }) {
         {peer}
       </code>
       <div className="text-ad-fg text-[13px]">
-        对方将能查看本机屏幕、操作键鼠、同步剪贴板和音频、读写文件、在终端执行命令、转发端口、使用防窥和已开放的
-        Agent 服务。
+        配对默认仅授予观看本机屏幕，其他能力（操作键鼠、同步剪贴板和音频、读写文件、终端执行命令、转发端口、防窥和
+        Agent 服务）需在本机显式开启。
       </div>
       <div className="text-ad-muted text-[12px]">
         配对长期有效，重连无需再确认。可在本机设置中解除，反向连接需对方单独同意。仍受服务开关和系统权限限制，不会自动开放端口或新增电源与审计权限。
@@ -152,7 +152,7 @@ export function PairedDevices() {
       if (upgrade) {
         const entry = await invoke<PeerEntry>("upgrade_pairing", { peer });
         useAetherStore.getState().upsertAllowedPeer(entry);
-        notify("已更新配对，对方可使用全部连接服务", "success");
+        notify("已更新配对，对方默认仅可查看屏幕，其他能力需显式开启", "success");
       } else {
         await invoke("revoke_pairing", { peer });
         useAetherStore.getState().removeAllowedPeer(peer);
