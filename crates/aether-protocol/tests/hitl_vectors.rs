@@ -339,3 +339,501 @@ fn postcard_golden_vectors_roundtrip() {
     );
     assert_postcard_roundtrip!(AuditManifest, AuditManifest::default());
 }
+
+/// One HITL lifecycle vector for a single risk tier: the clock elapsed since the challenge was
+/// issued, the state transition it exercises (`None` = no state change), the canonical error
+/// code it must surface (`None` = success), and whether a live one-time ticket exists at that
+/// moment.
+struct LifecycleVector {
+    name: &'static str,
+    tier: RiskTier,
+    elapsed_ms: u64,
+    transition: Option<(ApprovalState, ApprovalState)>,
+    code: Option<HitlErrorCode>,
+    ticket_live: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lifecycle_vector(
+    tier: RiskTier,
+    name: &'static str,
+    elapsed_ms: u64,
+    from: ApprovalState,
+    to: Option<ApprovalState>,
+    code: Option<HitlErrorCode>,
+    ticket_live: bool,
+) -> LifecycleVector {
+    LifecycleVector {
+        name,
+        tier,
+        elapsed_ms,
+        transition: to.map(|to| (from, to)),
+        code,
+        ticket_live,
+    }
+}
+
+fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
+    use ApprovalState::{Approved, Canceled, Consumed, Denied, Expired, Pending};
+    let ttl = tier.approval_ttl_ms().unwrap();
+    let grant = APPROVAL_GRANT_TTL_MS;
+    vec![
+        // ── Normal ──
+        lifecycle_vector(
+            tier,
+            "challenge_pending",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::ApprovalRequired),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "approved_at_issue",
+            0,
+            Pending,
+            Some(Approved),
+            None,
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "approved_last_ttl_ms",
+            ttl - 1,
+            Pending,
+            Some(Approved),
+            None,
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "consumed_immediately",
+            0,
+            Approved,
+            Some(Consumed),
+            None,
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "consumed_last_grant_ms",
+            grant - 1,
+            Approved,
+            Some(Consumed),
+            None,
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "denied_within_ttl",
+            1_000,
+            Pending,
+            Some(Denied),
+            Some(HitlErrorCode::ApprovalDenied),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "canceled_by_owner",
+            1_000,
+            Pending,
+            Some(Canceled),
+            Some(HitlErrorCode::RequestCanceledOrTimedOut),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_canceled_before_use",
+            1_000,
+            Approved,
+            Some(Canceled),
+            Some(HitlErrorCode::RequestCanceledOrTimedOut),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "status_pending_owner",
+            500,
+            Pending,
+            None,
+            None,
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "status_approved_remote_holds_no_ticket",
+            1_000,
+            Approved,
+            None,
+            None,
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "status_approved_local_holds_ticket",
+            1_000,
+            Approved,
+            Some(Approved),
+            None,
+            true,
+        ),
+        // ── Negative ──
+        lifecycle_vector(
+            tier,
+            "challenge_expired_at_ttl",
+            ttl,
+            Pending,
+            Some(Expired),
+            Some(HitlErrorCode::ApprovalExpired),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "challenge_expired_beyond_ttl",
+            ttl + 1,
+            Pending,
+            Some(Expired),
+            Some(HitlErrorCode::ApprovalExpired),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_used_at_grant_ttl",
+            grant,
+            Approved,
+            Some(Expired),
+            Some(HitlErrorCode::ApprovalExpired),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_used_after_grant_ttl",
+            grant + 1,
+            Approved,
+            Some(Expired),
+            Some(HitlErrorCode::ApprovalExpired),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_replayed",
+            0,
+            Consumed,
+            None,
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_forged_signature",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_args_tampered",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_request_id_tampered",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_task_id_tampered",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_method_swapped",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_tier_downgraded",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_peer_swapped",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_channel_downgraded_to_voice",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "ticket_mode_not_approve_once",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "remote_owner_approve_injected",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "remote_physical_confirm_forged",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "voice_hint_cannot_approve",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "decision_request_id_mismatch",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "decision_out_of_fifo_order",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "non_owner_status_query",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "audit_unavailable_at_challenge",
+            0,
+            Pending,
+            None,
+            Some(HitlErrorCode::AuditSinkUnavailable),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "audit_unavailable_at_decision",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::AuditSinkUnavailable),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "audit_unavailable_at_consume",
+            0,
+            Approved,
+            Some(Approved),
+            Some(HitlErrorCode::AuditSinkUnavailable),
+            true,
+        ),
+        lifecycle_vector(
+            tier,
+            "unverified_peer_presents_ticket",
+            0,
+            Pending,
+            Some(Pending),
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "peer_without_v2_downgraded",
+            0,
+            Pending,
+            None,
+            Some(HitlErrorCode::ApprovalDenied),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "retrigger_after_consume_needs_new_challenge",
+            grant + 1,
+            Consumed,
+            None,
+            Some(HitlErrorCode::ApprovalRequired),
+            false,
+        ),
+        lifecycle_vector(
+            tier,
+            "consumed_is_terminal",
+            0,
+            Consumed,
+            None,
+            Some(HitlErrorCode::ApprovalBypassRejected),
+            false,
+        ),
+    ]
+}
+
+#[test]
+fn t2_t3_lifecycle_vectors_normal_and_negative() {
+    for tier in [RiskTier::T2RemoteControl, RiskTier::T3Destructive] {
+        let vectors = lifecycle_vectors(tier);
+        let count = |code: Option<HitlErrorCode>| vectors.iter().filter(|v| v.code == code).count();
+        assert!(vectors.len() >= 20, "{tier:?}: {} vectors", vectors.len());
+        assert!(
+            count(None) >= 5,
+            "{tier:?}: {} successful vectors",
+            count(None)
+        );
+        assert!(count(Some(HitlErrorCode::ApprovalBypassRejected)) >= 10);
+        assert!(count(Some(HitlErrorCode::ApprovalExpired)) >= 4);
+        assert!(count(Some(HitlErrorCode::AuditSinkUnavailable)) >= 3);
+        assert!(tier.requires_physical_confirm());
+        assert_eq!(tier.forbids_cache(), tier == RiskTier::T3Destructive);
+
+        let ttl = tier.approval_ttl_ms().unwrap();
+        for v in &vectors {
+            // 1. Every exercised transition is legal under the frozen state machine; a rejected
+            //    attempt never moves the state.
+            if let Some((from, to)) = v.transition {
+                assert!(
+                    from.can_transition_to(to) || from == to,
+                    "{} {:?}: illegal transition {:?} -> {:?}",
+                    v.name,
+                    tier,
+                    from,
+                    to
+                );
+            }
+            // 2. Expiry boundaries: a challenge expires exactly at the tier TTL, a grant exactly
+            //    at 15 s, and nothing succeeds at or beyond those instants.
+            if v.code == Some(HitlErrorCode::ApprovalExpired) {
+                let boundary = if v.transition.map(|(from, _)| from) == Some(ApprovalState::Pending)
+                {
+                    ttl
+                } else {
+                    APPROVAL_GRANT_TTL_MS
+                };
+                assert!(
+                    v.elapsed_ms >= boundary,
+                    "{} {:?} must sit at/after its TTL",
+                    v.name,
+                    tier
+                );
+                assert_eq!(
+                    v.transition.map(|(_, to)| to),
+                    Some(ApprovalState::Expired),
+                    "{} {:?} must end Expired",
+                    v.name,
+                    tier
+                );
+                assert!(!v.ticket_live);
+            } else if v.code.is_none() {
+                assert!(
+                    v.elapsed_ms < ttl,
+                    "{} {:?} must succeed inside the challenge TTL",
+                    v.name,
+                    tier
+                );
+            }
+            // 3. A live ticket exists only in the Approved state, before its single use.
+            if v.ticket_live {
+                assert_eq!(
+                    v.transition.map(|(_, to)| to),
+                    Some(ApprovalState::Approved),
+                    "{} {:?} must hold the ticket in Approved",
+                    v.name,
+                    tier
+                );
+            }
+        }
+        // 4. No cache: once consumed, the same action raises a fresh challenge, never a replay.
+        let retrigger = vectors
+            .iter()
+            .find(|v| v.name == "retrigger_after_consume_needs_new_challenge")
+            .unwrap();
+        assert_eq!(retrigger.transition, None);
+        assert_eq!(retrigger.code, Some(HitlErrorCode::ApprovalRequired));
+        assert!(!retrigger.ticket_live);
+    }
+
+    // Golden status vector for the remote 0x1D shape: `Approved` with `ticket == null`.
+    let remote_owner_status = ApprovalStatusEvent {
+        challenge_id: "chl_001".into(),
+        request_id: "req_001".into(),
+        task_id: "task_001".into(),
+        trace_id: "trace_001".into(),
+        state: ApprovalState::Approved,
+        ticket: None,
+        error_code: None,
+        message: Some("approval ticket is issued only to the local host".into()),
+        updated_at_unix_ms: 1_700_000_010_000,
+    };
+    assert_eq!(
+        serde_json::to_string(&remote_owner_status).unwrap(),
+        r#"{"challenge_id":"chl_001","request_id":"req_001","task_id":"task_001","trace_id":"trace_001","state":"approved","ticket":null,"error_code":null,"message":"approval ticket is issued only to the local host","updated_at_unix_ms":1700000010000}"#
+    );
+    // Only a local status event ever carries the signed ticket.
+    let local_status = ApprovalStatusEvent {
+        ticket: Some(sample_ticket()),
+        ..remote_owner_status
+    };
+    let ticket = local_status.ticket.as_ref().unwrap();
+    assert_eq!(ticket.channel, ConfirmationChannel::PhysicalConfirm);
+    assert_eq!(ticket.mode, ApprovalMode::ApproveOnce);
+    assert_eq!(
+        ticket.expires_at_unix_ms - ticket.issued_at_unix_ms,
+        APPROVAL_GRANT_TTL_MS
+    );
+}
