@@ -156,7 +156,10 @@ mod tests {
                 stale_fires += 1;
             }
         }
-        assert_eq!(stale_fires, 0, "a superseded or cancelled timer must never fire");
+        assert_eq!(
+            stale_fires, 0,
+            "a superseded or cancelled timer must never fire"
+        );
 
         let fresh = gate.schedule();
         if gate.accept(fresh) {

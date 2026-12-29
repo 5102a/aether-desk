@@ -142,7 +142,9 @@ pub const PAIRING_CONNECTION_CAPABILITIES: &[PeerCapability] = &[
 
 /// Whether `permissions` grants every capability in `required`.
 pub fn peer_grants_all(permissions: &PeerPermissions, required: &[PeerCapability]) -> bool {
-    required.iter().all(|capability| capability.granted_by(permissions))
+    required
+        .iter()
+        .all(|capability| capability.granted_by(permissions))
 }
 
 /// Whether `peer_id` already holds a permanent, complete pairing grant, so the pairing responder
@@ -241,14 +243,18 @@ impl HostInputReleases {
             match guard.slots.remove(&token) {
                 Some(ReleaseSlot::ReleaseRequested) => true,
                 Some(_) => {
-                    guard.slots.insert(token, ReleaseSlot::Ready(Arc::clone(&release)));
+                    guard
+                        .slots
+                        .insert(token, ReleaseSlot::Ready(Arc::clone(&release)));
                     false
                 }
                 None => {
                     if guard.take_early_request(token) {
                         true
                     } else {
-                        guard.slots.insert(token, ReleaseSlot::Ready(Arc::clone(&release)));
+                        guard
+                            .slots
+                            .insert(token, ReleaseSlot::Ready(Arc::clone(&release)));
                         false
                     }
                 }
@@ -2912,10 +2918,7 @@ mod tests {
         ));
         let mut narrowed = PeerPermissions::paired();
         narrowed.input_control = false;
-        assert!(!peer_grants_all(
-            &narrowed,
-            PAIRING_CONNECTION_CAPABILITIES
-        ));
+        assert!(!peer_grants_all(&narrowed, PAIRING_CONNECTION_CAPABILITIES));
     }
 
     #[test]
@@ -2990,7 +2993,11 @@ mod tests {
                 counter.fetch_add(1, Ordering::Relaxed);
             })
         ));
-        assert_eq!(fired.load(Ordering::Relaxed), 2, "a live slot waits for a retire");
+        assert_eq!(
+            fired.load(Ordering::Relaxed),
+            2,
+            "a live slot waits for a retire"
+        );
         assert!(releases.release(live));
         assert_eq!(fired.load(Ordering::Relaxed), 3);
         assert!(!releases.release(live), "a token is released at most once");
@@ -3001,8 +3008,8 @@ mod tests {
     /// before the stop signal, never releases another slot, and never harms an unrelated
     /// authorized peer. Stale cleanup from older slots must not clear the newer slot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn host_handle_peer_permission_narrowing_stress_128_rounds_stops_control_without_misdelivery()
-    {
+    async fn host_handle_peer_permission_narrowing_stress_128_rounds_stops_control_without_misdelivery(
+    ) {
         use aether_core::protocol::tunnel::PeerPermissions;
         use aether_core::transport::session::TransportConfig;
 
@@ -3027,10 +3034,8 @@ mod tests {
         let host_conn = host_res.unwrap();
         let _client_conn = client_res.unwrap();
 
-        let audit_dir = std::env::temp_dir().join(format!(
-            "ad-host-handle-acl-stress-{}",
-            std::process::id()
-        ));
+        let audit_dir =
+            std::env::temp_dir().join(format!("ad-host-handle-acl-stress-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&audit_dir);
         std::fs::create_dir_all(&audit_dir).unwrap();
         let (stop_tx, _stop_rx) = watch::channel(false);
@@ -3162,8 +3167,14 @@ mod tests {
                 misdelivered += 1;
             }
         }
-        assert_eq!(stale_clears, 0, "stale cleanup must never clear a newer slot");
-        assert_eq!(misdelivered, 0, "each slot's input is released exactly once");
+        assert_eq!(
+            stale_clears, 0,
+            "stale cleanup must never clear a newer slot"
+        );
+        assert_eq!(
+            misdelivered, 0,
+            "each slot's input is released exactly once"
+        );
         assert_eq!(released.len(), ROUNDS);
         assert_eq!(late_release.load(Ordering::Relaxed), 0);
         assert_eq!(desktop_sessions.input_release_count() as usize, ROUNDS);
@@ -3241,8 +3252,14 @@ mod route_tests {
             route.detach();
         }
 
-        assert_eq!(queued_while_disconnected, 0, "disconnected input is dropped");
-        assert_eq!(replayed_stale_input, 0, "no input is replayed onto a later connection");
+        assert_eq!(
+            queued_while_disconnected, 0,
+            "disconnected input is dropped"
+        );
+        assert_eq!(
+            replayed_stale_input, 0,
+            "no input is replayed onto a later connection"
+        );
         assert_eq!(delivered, ROUNDS, "only live-connection input is delivered");
     }
 }

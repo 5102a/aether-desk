@@ -348,7 +348,10 @@ impl DesktopSessionRegistry {
     /// release hook left over from an older slot can never clear a newer slot.
     pub fn finish_session_token(&self, token: DesktopSessionToken) -> bool {
         let mut guard = self.lock_active();
-        if guard.as_ref().is_some_and(|session| session.token() == token) {
+        if guard
+            .as_ref()
+            .is_some_and(|session| session.token() == token)
+        {
             *guard = None;
             true
         } else {
@@ -452,7 +455,12 @@ impl DesktopSessionRegistry {
         };
         taken.map(|session| {
             let retired = (session.session_id, session.peer_id.clone());
-            self.retire_session(session, DesktopSessionState::Stopped, 403, reason.as_bytes());
+            self.retire_session(
+                session,
+                DesktopSessionState::Stopped,
+                403,
+                reason.as_bytes(),
+            );
             retired
         })
     }
@@ -466,7 +474,10 @@ impl DesktopSessionRegistry {
     ) -> Option<(u64, String)> {
         let taken = {
             let mut guard = self.lock_active();
-            if guard.as_ref().is_some_and(|session| session.token() == token) {
+            if guard
+                .as_ref()
+                .is_some_and(|session| session.token() == token)
+            {
                 guard
                     .as_ref()?
                     .view_only_flag
@@ -478,7 +489,12 @@ impl DesktopSessionRegistry {
         };
         taken.map(|session| {
             let retired = (session.session_id, session.peer_id.clone());
-            self.retire_session(session, DesktopSessionState::Stopped, 403, reason.as_bytes());
+            self.retire_session(
+                session,
+                DesktopSessionState::Stopped,
+                403,
+                reason.as_bytes(),
+            );
             retired
         })
     }
@@ -978,7 +994,10 @@ mod tests {
             retired.push(installed.token);
         }
 
-        assert_eq!(stale_clears, 0, "a stale task must never clear a newer slot");
+        assert_eq!(
+            stale_clears, 0,
+            "a stale task must never clear a newer slot"
+        );
         assert_eq!(
             stale_terminations, 0,
             "a stale token must never terminate a newer slot"
@@ -986,7 +1005,11 @@ mod tests {
         let released = log.released();
         assert_eq!(released.len(), ROUNDS - 1, "one release per retired slot");
         for token in &retired[..ROUNDS - 1] {
-            assert_eq!(log.count(*token), 1, "each retired slot releases exactly once");
+            assert_eq!(
+                log.count(*token),
+                1,
+                "each retired slot releases exactly once"
+            );
         }
         assert_eq!(
             log.count(retired[ROUNDS - 1]),
@@ -1134,7 +1157,8 @@ mod tests {
             let token = installed.token;
 
             let registry_a = Arc::clone(&registry);
-            let cleanup = tokio::task::spawn_blocking(move || registry_a.finish_session_token(token));
+            let cleanup =
+                tokio::task::spawn_blocking(move || registry_a.finish_session_token(token));
             let registry_b = Arc::clone(&registry);
             let terminate = tokio::task::spawn_blocking(move || {
                 registry_b.terminate_session_token(token, "race").is_some()
@@ -1156,9 +1180,15 @@ mod tests {
             }
             if terminated || disconnected {
                 retire_rounds += 1;
-                assert_eq!(count, 1, "round {round}: a retiring path releases exactly once");
+                assert_eq!(
+                    count, 1,
+                    "round {round}: a retiring path releases exactly once"
+                );
             } else {
-                assert!(cleared, "round {round}: only plain cleanup may win silently");
+                assert!(
+                    cleared,
+                    "round {round}: only plain cleanup may win silently"
+                );
                 assert_eq!(count, 0, "round {round}: plain cleanup does not retire");
             }
         }
