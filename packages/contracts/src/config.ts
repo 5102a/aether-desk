@@ -44,45 +44,119 @@ export const TunnelCapabilitiesSchema = z.object({
 });
 export type TunnelCapabilities = z.infer<typeof TunnelCapabilitiesSchema>;
 
+/** The 11 independently addressable capabilities (mirrors Rust `PeerPermissions`). */
+export const PEER_CAPABILITY_KEYS = [
+  "desktop_view",
+  "input_control",
+  "clipboard",
+  "audio",
+  "file_transfer",
+  "port_forward",
+  "remote_terminal",
+  "privacy_screen",
+  "power_control",
+  "agent_hub",
+  "audit_read",
+] as const;
+export type PeerCapability = (typeof PEER_CAPABILITY_KEYS)[number];
+
+/**
+ * Every field fails closed: a missing or malformed capability is `false`, never
+ * granted by protocol default. Mirrors Rust `deny_all_permissions()`.
+ */
 export const PeerPermissionsSchema = z.object({
-  desktop_view: z.boolean().default(true),
-  input_control: z.boolean().default(true),
-  clipboard: z.boolean().default(true),
-  audio: z.boolean().default(true),
-  file_transfer: z.boolean().default(true),
-  port_forward: z.boolean().default(true),
-  remote_terminal: z.boolean().default(true),
-  privacy_screen: z.boolean().default(true),
+  desktop_view: z.boolean().default(false),
+  input_control: z.boolean().default(false),
+  clipboard: z.boolean().default(false),
+  audio: z.boolean().default(false),
+  file_transfer: z.boolean().default(false),
+  port_forward: z.boolean().default(false),
+  remote_terminal: z.boolean().default(false),
+  privacy_screen: z.boolean().default(false),
   power_control: z.boolean().default(false),
   audit_read: z.boolean().default(false),
-  agent_hub: z.boolean().default(true),
+  agent_hub: z.boolean().default(false),
 });
 export type PeerPermissions = z.infer<typeof PeerPermissionsSchema>;
+
+export function denyAllPermissions(): PeerPermissions {
+  return PeerPermissionsSchema.parse({});
+}
+
+/**
+ * Minimal Host default for a fresh pairing: screen view only. Mirrors Rust
+ * `pairing_default_permissions()`; no input, audio, clipboard, files, terminal,
+ * forwarding, privacy, power, agent hub or audit.
+ */
+export function pairingDefaultPermissions(): PeerPermissions {
+  return { ...denyAllPermissions(), desktop_view: true };
+}
+
+/** Per-capability read (mirrors Rust `has_capability`). */
+export function hasCapability(permissions: PeerPermissions, capability: PeerCapability): boolean {
+  return permissions[capability] === true;
+}
+
+/**
+ * Intersect two scopes field-by-field (mirrors Rust `narrow_with_viewer_override`).
+ * A Viewer-side override can only narrow the Host grant, never widen it.
+ */
+export function narrowWithViewerOverride(
+  host: PeerPermissions,
+  viewer: Partial<PeerPermissions>,
+): PeerPermissions {
+  const out = denyAllPermissions();
+  for (const key of PEER_CAPABILITY_KEYS) {
+    out[key] = host[key] === true && viewer[key] !== false;
+  }
+  return out;
+}
 
 export const PeerEntrySchema = z.object({
   id: z.string().min(1),
   label: z.string(),
-  permissions: PeerPermissionsSchema.default(() => PeerPermissionsSchema.parse({})),
+  // Missing block or missing field both fail closed (mirrors Rust `deny_all_permissions`).
+  // A fresh minimal pairing is constructed explicitly via `pairingDefaultPermissions()`.
+  permissions: PeerPermissionsSchema.default(() => denyAllPermissions()),
   expires_at_unix: z.number().int().nonnegative().nullable().optional(),
   bound_nic_mac: z.string().nullable().optional(),
   granted_at_unix: z.number().int().nonnegative().nullable().optional(),
 });
 export type PeerEntry = z.infer<typeof PeerEntrySchema>;
 
-export function pairingState(peer: PeerEntry, now = Date.now() / 1000) {
-  if (peer.expires_at_unix != null) return now >= peer.expires_at_unix ? "expired" : "restricted";
-  const p = peer.permissions;
-  return p?.desktop_view &&
-    p.input_control &&
-    p.clipboard &&
-    p.audio &&
-    p.file_transfer &&
-    p.remote_terminal &&
-    p.port_forward &&
-    p.privacy_screen &&
-    p.agent_hub
-    ? "paired"
-    : "restricted";
+/**
+ * Effective scope at a point in time (mirrors Rust `effective_permissions`):
+ * unknown or expired records deny all capabilities.
+ */
+export function effectivePermissions(
+  peer: PeerEntry | null | undefined,
+  now = Date.now() / 1000,
+): PeerPermissions {
+  if (!peer) return denyAllPermissions();
+  if (peer.expires_at_unix != null && now >= peer.expires_at_unix) return denyAllPermissions();
+  return peer.permissions ?? denyAllPermissions();
+}
+
+/** Per-capability check for a peer entry at a point in time. */
+export function peerHasCapability(
+  peer: PeerEntry | null | undefined,
+  capability: PeerCapability,
+  now = Date.now() / 1000,
+): boolean {
+  return hasCapability(effectivePermissions(peer, now), capability);
+}
+
+/**
+ * Pairing status is decoupled from holding every connection capability:
+ * - `expired`: past its expiry boundary;
+ * - `paired`: an active paired identity with at least one granted capability;
+ * - `unpaired`: no granted capability at all (a stored record with zero scope).
+ */
+export function pairingState(peer: PeerEntry, now = Date.now() / 1000): "paired" | "restricted" | "expired" {
+  if (peer.expires_at_unix != null && now >= peer.expires_at_unix) return "expired";
+  const scope = effectivePermissions(peer, now);
+  const anyGranted = PEER_CAPABILITY_KEYS.some((key) => scope[key] === true);
+  return anyGranted ? "paired" : "restricted";
 }
 
 /**

@@ -55,6 +55,137 @@ const PEER_PERMISSION_KEYS: &[&str] = &[
     "audit_read",
 ];
 
+/// One individually addressable capability on [`PeerPermissions`]. Keeping this
+/// list explicit ensures a new permission field cannot silently default to granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerCapability {
+    DesktopView,
+    InputControl,
+    Clipboard,
+    Audio,
+    FileTransfer,
+    PortForward,
+    RemoteTerminal,
+    PrivacyScreen,
+    PowerControl,
+    AgentHub,
+    AuditRead,
+}
+
+impl PeerCapability {
+    pub const ALL: [Self; 11] = [
+        Self::DesktopView,
+        Self::InputControl,
+        Self::Clipboard,
+        Self::Audio,
+        Self::FileTransfer,
+        Self::PortForward,
+        Self::RemoteTerminal,
+        Self::PrivacyScreen,
+        Self::PowerControl,
+        Self::AgentHub,
+        Self::AuditRead,
+    ];
+
+    pub const fn field_name(self) -> &'static str {
+        match self {
+            Self::DesktopView => "desktop_view",
+            Self::InputControl => "input_control",
+            Self::Clipboard => "clipboard",
+            Self::Audio => "audio",
+            Self::FileTransfer => "file_transfer",
+            Self::PortForward => "port_forward",
+            Self::RemoteTerminal => "remote_terminal",
+            Self::PrivacyScreen => "privacy_screen",
+            Self::PowerControl => "power_control",
+            Self::AgentHub => "agent_hub",
+            Self::AuditRead => "audit_read",
+        }
+    }
+}
+
+/// Explicit deny-all scope: every one of the 11 capabilities is false.
+pub const fn deny_all_permissions() -> PeerPermissions {
+    PeerPermissions {
+        desktop_view: false,
+        input_control: false,
+        clipboard: false,
+        audio: false,
+        file_transfer: false,
+        port_forward: false,
+        remote_terminal: false,
+        privacy_screen: false,
+        power_control: false,
+        agent_hub: false,
+        audit_read: false,
+    }
+}
+
+/// Minimal Host default for a fresh pairing: screen viewing only. Input, audio,
+/// clipboard, files, terminal, forwarding, privacy curtain, power, agent hub and
+/// audit remain explicitly ungranted until the Host owner opts in per capability.
+pub const fn pairing_default_permissions() -> PeerPermissions {
+    PeerPermissions {
+        desktop_view: true,
+        ..deny_all_permissions()
+    }
+}
+
+/// Per-capability read used by tunnel dispatch and runtime integration (`W1-03`).
+pub const fn has_capability(permissions: &PeerPermissions, capability: PeerCapability) -> bool {
+    match capability {
+        PeerCapability::DesktopView => permissions.desktop_view,
+        PeerCapability::InputControl => permissions.input_control,
+        PeerCapability::Clipboard => permissions.clipboard,
+        PeerCapability::Audio => permissions.audio,
+        PeerCapability::FileTransfer => permissions.file_transfer,
+        PeerCapability::PortForward => permissions.port_forward,
+        PeerCapability::RemoteTerminal => permissions.remote_terminal,
+        PeerCapability::PrivacyScreen => permissions.privacy_screen,
+        PeerCapability::PowerControl => permissions.power_control,
+        PeerCapability::AgentHub => permissions.agent_hub,
+        PeerCapability::AuditRead => permissions.audit_read,
+    }
+}
+
+/// Intersect two scopes field-by-field. Used for Viewer-side per-host overrides:
+/// an override can only narrow the Host grant, never widen it.
+pub const fn narrow_with_viewer_override(
+    host: PeerPermissions,
+    viewer: PeerPermissions,
+) -> PeerPermissions {
+    PeerPermissions {
+        desktop_view: host.desktop_view && viewer.desktop_view,
+        input_control: host.input_control && viewer.input_control,
+        clipboard: host.clipboard && viewer.clipboard,
+        audio: host.audio && viewer.audio,
+        file_transfer: host.file_transfer && viewer.file_transfer,
+        port_forward: host.port_forward && viewer.port_forward,
+        remote_terminal: host.remote_terminal && viewer.remote_terminal,
+        privacy_screen: host.privacy_screen && viewer.privacy_screen,
+        power_control: host.power_control && viewer.power_control,
+        agent_hub: host.agent_hub && viewer.agent_hub,
+        audit_read: host.audit_read && viewer.audit_read,
+    }
+}
+
+/// Effective scope for a peer at a point in time. Missing or expired records fail
+/// closed to [`deny_all_permissions`]; an optional Viewer override only narrows.
+pub fn effective_permissions(
+    stored: Option<&PeerEntry>,
+    viewer_override: Option<&PerHostViewerOverrides>,
+    now_unix: u64,
+) -> PeerPermissions {
+    let Some(entry) = stored.filter(|entry| entry.is_active_at(now_unix)) else {
+        return deny_all_permissions();
+    };
+    let mut scope = entry.permissions;
+    if let Some(overrides) = viewer_override {
+        scope = overrides.narrow_permissions(scope);
+    }
+    scope
+}
+
 const TOP_LEVEL_KNOWN_FIELDS: &[&str] = &[
     "schema_version",
     "device_name",
@@ -337,7 +468,8 @@ impl<'de> Deserialize<'de> for PeerPermissionsWire {
             where
                 A: MapAccess<'de>,
             {
-                let mut permissions = PeerPermissions::default();
+                // Missing individual fields fail closed: absence never grants a capability.
+                let mut permissions = deny_all_permissions();
                 let mut extra_fields = ExtraConfigFields::new();
                 let mut seen = BTreeSet::new();
                 while let Some(key) = map.next_key::<String>()? {
@@ -417,7 +549,7 @@ impl<'de> Deserialize<'de> for PeerEntry {
         }
         let wire = PeerEntryWire::deserialize(deserializer)?;
         let (permissions, permissions_extra_fields) = match wire.permissions {
-            PeerPermissionsField::Missing => (PeerPermissions::default(), ExtraConfigFields::new()),
+            PeerPermissionsField::Missing => (deny_all_permissions(), ExtraConfigFields::new()),
             PeerPermissionsField::Present(wire) => (wire.permissions, wire.extra_fields),
         };
         Ok(Self {
@@ -434,6 +566,11 @@ impl<'de> Deserialize<'de> for PeerEntry {
 }
 
 impl PeerEntry {
+    /// Per-capability check for this record at a point in time; expired records deny all.
+    pub fn has_capability_at(&self, capability: PeerCapability, now_unix: u64) -> bool {
+        self.is_active_at(now_unix) && has_capability(&self.permissions, capability)
+    }
+
     pub fn is_expired_at(&self, now_unix: u64) -> bool {
         self.expires_at_unix.is_some_and(|exp| now_unix >= exp)
     }
@@ -493,6 +630,25 @@ pub struct PerHostViewerOverrides {
 }
 
 impl PerHostViewerOverrides {
+    /// Narrow a Host-granted scope with this Viewer's local overrides. Only `false`
+    /// overrides take effect; a Viewer override can never enable a Host-denied capability.
+    pub fn narrow_permissions(&self, host: PeerPermissions) -> PeerPermissions {
+        let mut scope = host;
+        if self.view_only == Some(true) {
+            scope.input_control = false;
+        }
+        if self.enable_audio == Some(false) {
+            scope.audio = false;
+        }
+        if self.enable_clipboard_sync == Some(false) {
+            scope.clipboard = false;
+        }
+        if self.privacy_screen == Some(false) {
+            scope.privacy_screen = false;
+        }
+        scope
+    }
+
     pub fn has_any(&self) -> bool {
         self.quality_preset.is_some()
             || self.target_fps.is_some()
@@ -1307,9 +1463,15 @@ impl DeskAppConfig {
     }
 
     pub fn active_allowed_peer_ids_at(&self, now_unix: u64) -> Vec<String> {
+        // A peer is only "paired/connectable" while it holds at least one active capability.
         self.allowed_peers
             .iter()
-            .filter(|p| p.is_active_at(now_unix))
+            .filter(|p| {
+                p.is_active_at(now_unix)
+                    && PeerCapability::ALL
+                        .iter()
+                        .any(|cap| has_capability(&p.permissions, *cap))
+            })
             .map(|p| p.id.trim().to_string())
             .filter(|id| !id.is_empty())
             .collect()
@@ -1320,11 +1482,27 @@ impl DeskAppConfig {
         self.allowed_peers
             .iter()
             .find(|p| p.id.eq_ignore_ascii_case(needle))
-            .is_some_and(|p| p.is_active_at(now_unix))
+            .is_some_and(|p| {
+                p.is_active_at(now_unix)
+                    && PeerCapability::ALL
+                        .iter()
+                        .any(|cap| has_capability(&p.permissions, *cap))
+            })
     }
 
     /// Insert only. Replaying a legacy AddPeer must never renew or widen a grant.
     pub fn add_allowed_peer(&mut self, id: &str, label: &str) -> bool {
+        self.add_allowed_peer_with_permissions(id, label, pairing_default_permissions())
+    }
+
+    /// Insert a peer with an explicit capability scope. Existing records are never
+    /// modified, so replaying an add cannot renew, widen, or resurrect a grant.
+    pub fn add_allowed_peer_with_permissions(
+        &mut self,
+        id: &str,
+        label: &str,
+        permissions: PeerPermissions,
+    ) -> bool {
         let id = id.trim();
         if id.is_empty()
             || self
@@ -1341,7 +1519,7 @@ impl DeskAppConfig {
             } else {
                 label.trim().into()
             },
-            permissions: PeerPermissions::paired(),
+            permissions,
             expires_at_unix: None,
             bound_nic_mac: None,
             granted_at_unix: Some(now_unix_secs()),
@@ -1352,7 +1530,19 @@ impl DeskAppConfig {
     }
 
     /// Only call after explicit local consent for this exact authenticated identity.
+    /// Confirm with the minimal Host default scope (screen view only); existing
+    /// restricted records are replaced by that minimal scope, never widened.
     pub fn confirm_pairing(&mut self, id: &str, label: &str) -> Result<&PeerEntry, &'static str> {
+        self.confirm_pairing_with_permissions(id, label, pairing_default_permissions())
+    }
+
+    /// Confirm a pairing with an explicit locally selected capability scope.
+    pub fn confirm_pairing_with_permissions(
+        &mut self,
+        id: &str,
+        label: &str,
+        permissions: PeerPermissions,
+    ) -> Result<&PeerEntry, &'static str> {
         let id = aether_transport::identity::parse_endpoint_id(id.trim())
             .map_err(|_| "设备身份无效")?
             .to_string();
@@ -1364,12 +1554,6 @@ impl DeskAppConfig {
             if matches.next().is_some() {
                 return Err("设备记录重复，请先解除配对");
             }
-            let mut permissions = PeerPermissions::paired();
-            // Never extend time-limited administrative rights beyond the legacy expiry.
-            if peer.expires_at_unix.is_none() {
-                permissions.power_control = peer.permissions.power_control;
-                permissions.audit_read = peer.permissions.audit_read;
-            }
             peer.permissions = permissions;
             peer.id = id.clone();
             peer.expires_at_unix = None;
@@ -1377,7 +1561,7 @@ impl DeskAppConfig {
             if !label.trim().is_empty() {
                 peer.label = label.trim().into();
             }
-        } else if !self.add_allowed_peer(&id, label) {
+        } else if !self.add_allowed_peer_with_permissions(&id, label, permissions) {
             return Err("无法添加设备");
         }
         self.allowed_peers
@@ -1408,7 +1592,45 @@ impl DeskAppConfig {
             .iter()
             .find(|p| p.id.eq_ignore_ascii_case(peer_id.trim()))
             .map(|p| p.permissions)
-            .unwrap_or_default()
+            .unwrap_or_else(deny_all_permissions)
+    }
+
+    /// Effective scope for a peer at `now_unix`: unknown/expired peers deny all,
+    /// and the Host's saved Viewer overrides may only narrow the stored grant.
+    pub fn effective_permissions_for_peer_at(
+        &self,
+        peer_id: &str,
+        now_unix: u64,
+    ) -> PeerPermissions {
+        let needle = peer_id.trim();
+        let entry = self
+            .allowed_peers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(needle));
+        let overrides = self
+            .saved_hosts
+            .iter()
+            .find(|h| h.id.eq_ignore_ascii_case(needle))
+            .map(|h| &h.viewer_overrides);
+        effective_permissions(entry, overrides, now_unix)
+    }
+
+    pub fn effective_permissions_for_peer(&self, peer_id: &str) -> PeerPermissions {
+        self.effective_permissions_for_peer_at(peer_id, now_unix_secs())
+    }
+
+    /// Per-capability check for a peer at `now_unix` (unknown, expired or
+    /// ungranted capabilities all return `false`).
+    pub fn has_peer_capability_at(
+        &self,
+        peer_id: &str,
+        capability: PeerCapability,
+        now_unix: u64,
+    ) -> bool {
+        has_capability(
+            &self.effective_permissions_for_peer_at(peer_id, now_unix),
+            capability,
+        )
     }
 
     pub fn remove_allowed_peer(&mut self, id_or_label: &str) -> bool {
@@ -2314,6 +2536,166 @@ mod tests {
             cfg.active_allowed_peer_ids_at(2_000),
             vec!["peer-perm".to_string()]
         );
+    }
+
+    #[test]
+    fn fresh_pairing_defaults_to_minimal_scope_without_agent_hub_or_io() {
+        let mut cfg = DeskAppConfig::default();
+        let id = aether_transport::SecretKey::generate().public().to_string();
+        assert!(cfg.add_allowed_peer(&id, "viewer"));
+        assert_eq!(
+            cfg.allowed_peers[0].permissions,
+            pairing_default_permissions()
+        );
+        let confirmed = cfg.confirm_pairing(&id, "").unwrap().permissions;
+        assert_eq!(confirmed, pairing_default_permissions());
+        assert!(confirmed.desktop_view);
+        for capability in PeerCapability::ALL {
+            if capability != PeerCapability::DesktopView {
+                assert!(
+                    !has_capability(&confirmed, capability),
+                    "fresh pairing must not grant {}",
+                    capability.field_name()
+                );
+            }
+        }
+        // Per-capability read fails closed for unknown peers.
+        let unknown = aether_transport::SecretKey::generate().public().to_string();
+        assert!(!cfg.has_peer_capability_at(&unknown, PeerCapability::DesktopView, 0));
+        assert_eq!(
+            cfg.effective_permissions_for_peer_at(&unknown, 0),
+            deny_all_permissions()
+        );
+    }
+
+    #[test]
+    fn missing_permission_fields_and_missing_block_fail_closed() {
+        let missing_block: PeerEntry =
+            serde_json::from_str(r#"{"id":"peer-a","label":"Legacy"}"#).unwrap();
+        assert_eq!(missing_block.permissions, deny_all_permissions());
+        let missing_fields: PeerEntry = serde_json::from_str(
+            r#"{"id":"peer-b","label":"Partial","permissions":{"desktop_view":true}}"#,
+        )
+        .unwrap();
+        assert!(missing_fields.permissions.desktop_view);
+        for capability in PeerCapability::ALL {
+            if capability != PeerCapability::DesktopView {
+                assert!(
+                    !has_capability(&missing_fields.permissions, capability),
+                    "missing field {} must default false",
+                    capability.field_name()
+                );
+            }
+        }
+        // Explicit null permissions fail closed (entry rejected).
+        assert!(serde_json::from_str::<PeerEntry>(
+            r#"{"id":"peer-c","label":"Null","permissions":null}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn legacy_restricted_record_is_not_upgraded_by_reload_or_confirmation() {
+        let legacy: DeskAppConfig = serde_json::from_str(
+            r#"{
+                "allowed_peers": [{
+                    "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "label": "Old",
+                    "permissions": {
+                        "desktop_view": true,
+                        "input_control": false,
+                        "clipboard": false,
+                        "audio": false,
+                        "file_transfer": false,
+                        "port_forward": false,
+                        "remote_terminal": false,
+                        "privacy_screen": false,
+                        "power_control": true
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let peer = &legacy.allowed_peers[0];
+        assert!(peer.permissions.desktop_view);
+        assert!(peer.permissions.power_control);
+        assert!(!peer.permissions.agent_hub);
+        assert!(!peer.permissions.audit_read);
+        let mut cfg = legacy;
+        let id = cfg.allowed_peers[0].id.clone();
+        // Re-confirming replaces with the minimal default, never upgrading to full.
+        cfg.confirm_pairing(&id, "").unwrap();
+        assert_eq!(cfg.permissions_for_peer(&id), pairing_default_permissions());
+        assert!(!cfg.permissions_for_peer(&id).power_control);
+    }
+
+    #[test]
+    fn expired_record_denies_every_capability_at_boundary() {
+        let mut cfg = DeskAppConfig::default();
+        let id = aether_transport::SecretKey::generate().public().to_string();
+        assert!(cfg.add_allowed_peer_with_permissions(&id, "temp", PeerPermissions::paired()));
+        cfg.allowed_peers[0].expires_at_unix = Some(1_000);
+        assert_eq!(
+            cfg.effective_permissions_for_peer_at(&id, 999),
+            PeerPermissions::paired()
+        );
+        assert_eq!(
+            cfg.effective_permissions_for_peer_at(&id, 1_000),
+            deny_all_permissions()
+        );
+        for capability in PeerCapability::ALL {
+            assert!(!cfg.has_peer_capability_at(&id, capability, 1_000));
+        }
+        assert!(cfg.active_allowed_peer_ids_at(1_000).is_empty());
+        assert!(!cfg.is_peer_active_at(&id, 1_000));
+    }
+
+    #[test]
+    fn zero_capability_record_is_not_connectable() {
+        let mut cfg = DeskAppConfig::default();
+        let id = aether_transport::SecretKey::generate().public().to_string();
+        assert!(cfg.add_allowed_peer_with_permissions(&id, "none", deny_all_permissions()));
+        assert!(cfg.active_allowed_peer_ids_at(0).is_empty());
+        assert!(!cfg.is_peer_active_at(&id, 0));
+        assert_eq!(
+            cfg.effective_permissions_for_peer_at(&id, 0),
+            deny_all_permissions()
+        );
+    }
+
+    #[test]
+    fn viewer_overrides_only_narrow_stored_host_grant() {
+        let mut cfg = DeskAppConfig::default();
+        let id = aether_transport::SecretKey::generate().public().to_string();
+        let mut scope = PeerPermissions::paired();
+        scope.agent_hub = false;
+        assert!(cfg.add_allowed_peer_with_permissions(&id, "peer", scope));
+        cfg.upsert_saved_host(&id, "peer", "");
+        cfg.update_host_overrides(&id, |ov| {
+            ov.view_only = Some(true);
+            ov.enable_audio = Some(false);
+            ov.enable_clipboard_sync = Some(false);
+            ov.privacy_screen = Some(false);
+        });
+        let effective = cfg.effective_permissions_for_peer_at(&id, 0);
+        assert!(!effective.input_control);
+        assert!(!effective.audio);
+        assert!(!effective.clipboard);
+        assert!(!effective.privacy_screen);
+        assert!(!effective.agent_hub);
+        assert!(effective.desktop_view);
+        // Stored grant itself is untouched (override lives on Viewer side).
+        assert_eq!(cfg.permissions_for_peer(&id), scope);
+
+        // A viewer override trying to enable audio cannot widen a Host-denied audio.
+        let mut host_no_audio = PeerPermissions::paired();
+        host_no_audio.audio = false;
+        cfg.allowed_peers[0].permissions = host_no_audio;
+        cfg.update_host_overrides(&id, |ov| {
+            ov.enable_audio = Some(true);
+            ov.view_only = Some(false);
+        });
+        assert!(!cfg.effective_permissions_for_peer_at(&id, 0).audio);
     }
 
     #[test]
