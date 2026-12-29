@@ -405,7 +405,9 @@ mod tests {
                 pool.release(second_token, Role::Client).await;
                 {
                     let slot = pool.binding.lock().await;
-                    let active = slot.as_ref().expect("stale release must not close a binding");
+                    let active = slot
+                        .as_ref()
+                        .expect("stale release must not close a binding");
                     assert_eq!(active.users.len(), 1);
                     assert_eq!(active.users[0].token, first_token);
                 }
@@ -425,7 +427,9 @@ mod tests {
                 pool.release(first_token, Role::Client).await;
                 {
                     let slot = pool.binding.lock().await;
-                    let active = slot.as_ref().expect("new generation survives a stale release");
+                    let active = slot
+                        .as_ref()
+                        .expect("new generation survives a stale release");
                     assert_eq!(active.users.len(), 1);
                     assert_eq!(active.users[0].token, next.token);
                 }

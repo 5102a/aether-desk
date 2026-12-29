@@ -1982,10 +1982,7 @@ impl MobileViewerSession {
     }
 }
 
-fn publish_known_displays(
-    slot: &Arc<Mutex<Option<HashSet<u32>>>>,
-    displays: &[DisplayDescriptor],
-) {
+fn publish_known_displays(slot: &Arc<Mutex<Option<HashSet<u32>>>>, displays: &[DisplayDescriptor]) {
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(displays.iter().map(|d| d.display_id).collect());
     }
@@ -4047,8 +4044,14 @@ mod tests {
         assert_eq!((negative.x, negative.y), (0.0, 0.0));
         let beyond = map_touch_to_remote_point(5000.0, 5000.0, 1000.0, 1000.0, 1920.0, 1080.0);
         assert_eq!((beyond.x, beyond.y), (1.0, 1.0));
-        let infinite =
-            map_touch_to_remote_point(f32::INFINITY, f32::NEG_INFINITY, 1000.0, 1000.0, 1920.0, 1080.0);
+        let infinite = map_touch_to_remote_point(
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1000.0,
+            1000.0,
+            1920.0,
+            1080.0,
+        );
         assert_eq!((infinite.x, infinite.y), (0.0, 0.0));
 
         // A zero video dimension keeps the platform zero-video fallback: no 1/1080 aspect
@@ -4083,8 +4086,7 @@ mod tests {
     #[test]
     fn pointer_input_for_nan_or_unannounced_display_never_reaches_the_wire() {
         let known: HashSet<u32> = [0u32, 1].into_iter().collect();
-        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) =
-            viewer_session(Some(known));
+        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) = viewer_session(Some(known));
 
         session.send_pointer_move(0, 0.25, 0.75, 1, -1);
         session.send_mouse_button(1, 0.5, 0.5, "right".into(), true);
@@ -4184,8 +4186,7 @@ mod tests {
     #[test]
     fn view_only_blocks_every_input_path_and_keeps_control_commands() {
         let known: HashSet<u32> = [0u32].into_iter().collect();
-        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) =
-            viewer_session(Some(known));
+        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) = viewer_session(Some(known));
         session.set_view_only(true);
         assert!(matches!(
             reliable_rx.try_recv(),
@@ -4193,7 +4194,10 @@ mod tests {
         ));
         assert!(matches!(
             ctrl_rx.try_recv(),
-            Ok(ControlMessage::SetInputMode { view_only: true, .. })
+            Ok(ControlMessage::SetInputMode {
+                view_only: true,
+                ..
+            })
         ));
 
         session.send_pointer_move(0, 0.5, 0.5, 0, 0);
@@ -4272,8 +4276,7 @@ mod tests {
         ));
 
         // Entering read-only already resets the Host key state, so late releases must be dropped.
-        let (readonly, mut readonly_rx, _, _) =
-            viewer_session(Some([0u32].into_iter().collect()));
+        let (readonly, mut readonly_rx, _, _) = viewer_session(Some([0u32].into_iter().collect()));
         readonly.send_shortcut_sequence(vec![0xE0, 0x06]);
         while readonly_rx.try_recv().is_ok() {}
         readonly.set_view_only(true);
@@ -4442,7 +4445,10 @@ mod tests {
                     .unwrap();
                 assert_eq!(events.recv().await.unwrap(), "6:true");
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                assert!(events.try_recv().is_err(), "one press must not arrive twice");
+                assert!(
+                    events.try_recv().is_err(),
+                    "one press must not arrive twice"
+                );
 
                 // Local input permission is an independent gate.
                 host_session.set_input_enabled(false);
@@ -4548,10 +4554,8 @@ mod tests {
 
     #[test]
     fn loopback_cores_deliver_touch_only_to_announced_displays() {
-        let base = std::env::temp_dir().join(format!(
-            "aether-mobile-ffi-loopback-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("aether-mobile-ffi-loopback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let host_core = AetherMobileCore::new_loopback(
             base.join("host").to_string_lossy().to_string(),
@@ -4677,7 +4681,10 @@ mod tests {
             resets.push(event);
         }
         assert_eq!(
-            resets.iter().filter(|event| *event == "key:4:false").count(),
+            resets
+                .iter()
+                .filter(|event| *event == "key:4:false")
+                .count(),
             1,
             "held key must be released exactly once: {resets:?}"
         );
@@ -4690,7 +4697,11 @@ mod tests {
         session.send_key(5, true);
         session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
         session.send_mouse_wheel(0, 0.5, 0.5, 0.0, 1.0);
-        expect_no_event(&mut host_events, Duration::from_millis(200), "read-only input");
+        expect_no_event(
+            &mut host_events,
+            Duration::from_millis(200),
+            "read-only input",
+        );
 
         session.disconnect();
         let mut tail = Vec::new();
@@ -4707,7 +4718,10 @@ mod tests {
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
         }
-        assert!(tail.contains(&"stop".to_string()), "host must stop capture: {tail:?}");
+        assert!(
+            tail.contains(&"stop".to_string()),
+            "host must stop capture: {tail:?}"
+        );
         assert!(
             tail.iter()
                 .all(|event| event.starts_with("ptr:cancel") || event == "stop"),
