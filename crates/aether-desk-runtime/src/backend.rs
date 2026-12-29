@@ -412,8 +412,12 @@ async fn run_host_loop(
     let pairing_acl = Arc::clone(&peer_acl);
     endpoint.enable_pairing_with_check(move |peer| {
         pairing_acl.read().is_ok_and(|acl| {
-            acl.get(peer)
-                .is_some_and(|(p, expiry)| expiry.is_none() && p.has_all_connections())
+            acl.get(peer).is_some_and(|(p, expiry)| {
+                expiry.is_none()
+                    && aether_core::app_config::PeerCapability::ALL
+                        .iter()
+                        .any(|cap| aether_core::app_config::has_capability(&p, *cap))
+            })
         })
     });
     let inbox = endpoint.pairing_inbox().context("被控端无法接收授权申请")?;

@@ -689,7 +689,10 @@ fn peer_cli_requires_consent_and_never_falls_back_to_permanent_for_retired_flags
         .status
         .success());
     let cfg = DeskAppConfig::load_or_default(&path);
-    assert_eq!(cfg.allowed_peers[0].permissions, PeerPermissions::paired());
+    assert_eq!(
+        cfg.allowed_peers[0].permissions,
+        aether_core::app_config::pairing_default_permissions()
+    );
     assert!(cfg.allowed_peers[0].expires_at_unix.is_none());
     assert!(cfg.saved_hosts.is_empty());
     assert!(run(&["remove", &id]).status.success());
@@ -697,4 +700,88 @@ fn peer_cli_requires_consent_and_never_falls_back_to_permanent_for_retired_flags
         .allowed_peers
         .is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn peer_cli_online_and_offline_share_screen_view_only_scope_and_message() {
+    use aether_core::app_config::pairing_default_permissions;
+    use aether_core::daemon_ipc::{DaemonIpcGuard, DaemonMode, DaemonRequest, DaemonResponse};
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_aether-viewer"));
+    let id = aether_core::transport::SecretKey::generate()
+        .public()
+        .to_string();
+    let base = std::env::temp_dir().join(format!("pair-cli-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let offline_dir = base.join("offline");
+    let online_dir = base.join("online");
+    std::fs::create_dir_all(&offline_dir).unwrap();
+    std::fs::create_dir_all(&online_dir).unwrap();
+    let run = |dir: &Path| {
+        Command::new(&exe)
+            .env("AETHER_CONFIG_DIR", dir)
+            .args(["peer", "add", &id, "viewer", "--confirm-pairing"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    // Offline: persisted locally with the minimal screen-view-only scope.
+    let offline = run(&offline_dir);
+    assert!(
+        offline.status.success(),
+        "offline pair failed: {}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let offline_msg = String::from_utf8_lossy(&offline.stdout).trim().to_string();
+    assert_eq!(
+        offline_msg,
+        "Paired (screen view only; grant more capabilities explicitly)"
+    );
+    let cfg = aether_core::app_config::DeskAppConfig::load_or_default(
+        &offline_dir.join("app-config.json"),
+    );
+    assert_eq!(
+        cfg.allowed_peers[0].permissions,
+        pairing_default_permissions()
+    );
+
+    // Online: the running host confirms and returns the same minimal-scope message.
+    let ipc_path = online_dir.join("daemon.ipc");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let guard = DaemonIpcGuard::bind(ipc_path, DaemonMode::Headless)
+                .await
+                .unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                guard.serve(|req| async move {
+                    match req {
+                        DaemonRequest::ConfirmPairing { .. } => DaemonResponse::Ok(
+                            "Paired (screen view only; grant more capabilities explicitly)".into(),
+                        ),
+                        _ => DaemonResponse::Error("unexpected request".into()),
+                    }
+                }),
+            )
+            .await;
+        });
+    });
+    ready_rx.recv().unwrap();
+    let online = run(&online_dir);
+    assert!(
+        online.status.success(),
+        "online pair failed: {}",
+        String::from_utf8_lossy(&online.stderr)
+    );
+    let online_msg = String::from_utf8_lossy(&online.stdout).trim().to_string();
+    assert_eq!(online_msg, offline_msg);
+    assert!(online_msg.contains("screen view only"));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&base);
 }
