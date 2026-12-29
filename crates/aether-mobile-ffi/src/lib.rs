@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -468,17 +468,33 @@ pub fn generate_qr_matrix(content: String) -> Result<MobileQrMatrix, MobileError
     })
 }
 
-// A NaN sample survives `f32::clamp`, so sanitize before it can reach the wire: a NaN
-// normalized point has no defined position on the remote desktop.
+// A non-finite sample survives `f32::clamp`, so sanitize before it can reach the wire: NaN and
+// ±Inf address no defined position on the remote desktop.
 fn finite_or_zero(value: f32) -> f32 {
-    if value.is_nan() {
-        0.0
-    } else {
+    if value.is_finite() {
         value
+    } else {
+        0.0
+    }
+}
+
+// A viewport dimension that is non-finite or non-positive has no geometry. `1.0` keeps the
+// platform zero-size fallback instead of an `Inf` or `NaN` aspect ratio.
+fn safe_viewport_dim(value: f32) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value as f64
+    } else {
+        1.0
     }
 }
 
 /// Map a touch point inside a letterboxed mobile viewport to clamped `[0.0, 1.0]` remote coordinates.
+///
+/// Contract for non-finite input: a non-finite `touch_x` / `touch_y` reads as `0.0`, a non-finite
+/// or non-positive viewport dimension falls back to the zero-size path, and a non-finite or
+/// non-positive video dimension keeps the platform zero-video fallback (no `Inf` / `NaN` aspect
+/// ratio, no `1/h` distortion). Callers must still validate their own geometry; the live session
+/// rejects non-finite samples before they reach the wire in `MobileViewerSession::accepts_point`.
 #[uniffi::export]
 pub fn map_touch_to_remote_point(
     touch_x: f32,
@@ -491,10 +507,11 @@ pub fn map_touch_to_remote_point(
     let pt = aether_core::platform::input_map::normalize_cursor_point_in_letterbox(
         finite_or_zero(touch_x) as f64,
         finite_or_zero(touch_y) as f64,
-        viewport_w.max(1.0) as f64,
-        viewport_h.max(1.0) as f64,
-        video_w.max(1.0) as f64,
-        video_h.max(1.0) as f64,
+        safe_viewport_dim(viewport_w),
+        safe_viewport_dim(viewport_h),
+        // Non-finite video sizes become 0.0, which keeps the platform zero-video fallback.
+        finite_or_zero(video_w) as f64,
+        finite_or_zero(video_h) as f64,
         0,
     );
     MobileNormalizedPoint {
@@ -862,6 +879,7 @@ impl AetherMobileCore {
         let view_only_task = Arc::clone(&view_only_flag);
         let known_displays = Arc::new(Mutex::new(None));
         let known_displays_task = Arc::clone(&known_displays);
+        let input_epoch = Arc::new(AtomicU64::new(0));
         let pool = Arc::clone(&self.pool);
         let cb: Arc<dyn MobileViewerCallback> = Arc::from(callback);
 
@@ -893,6 +911,7 @@ impl AetherMobileCore {
             ctrl_cmd_tx,
             view_only: view_only_flag,
             known_displays,
+            input_epoch,
             stop_tx,
         }))
     }
@@ -1935,22 +1954,28 @@ pub struct MobileViewerSession {
     ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
     view_only: Arc<AtomicBool>,
     // Display ids the Host announced for the live connection; `None` until the first
-    // handshake, so a stale UI state can never aim pointer input at a wrong screen.
+    // handshake. Fail-closed: an unannounced, cleared or unknown display never receives input.
     known_displays: Arc<Mutex<Option<HashSet<u32>>>>,
+    // Bumped by every mode change, revocation and disconnect, so a delayed key release can
+    // tell that the permission or connection it was queued under no longer applies.
+    input_epoch: Arc<AtomicU64>,
     stop_tx: watch::Sender<bool>,
 }
 
 impl MobileViewerSession {
-    /// Reject pointer input that cannot address a real remote pixel: a NaN coordinate, or a
-    /// display the Host never announced. Both would otherwise land on an arbitrary screen.
+    /// Reject pointer input that cannot address a real remote pixel: a non-finite coordinate
+    /// (`NaN` or `±Inf`), or a display the Host never announced. Both would otherwise land on
+    /// an arbitrary screen or overflow a Host scroll delta.
     fn accepts_point(&self, display_id: u32, x: f32, y: f32) -> bool {
-        if x.is_nan() || y.is_nan() {
+        if !x.is_finite() || !y.is_finite() {
             return false;
         }
         match self.known_displays.lock() {
+            // Fail-closed in every uncertain state: no handshake yet, an emptied display set,
+            // a removed display id, or a poisoned lock.
             Ok(known) => match known.as_ref() {
-                Some(ids) => ids.is_empty() || ids.contains(&display_id),
-                None => true,
+                Some(ids) => ids.contains(&display_id),
+                None => false,
             },
             Err(_) => false,
         }
@@ -1969,7 +1994,7 @@ fn publish_known_displays(
 #[uniffi::export]
 impl MobileViewerSession {
     pub fn send_pointer_move(&self, display_id: u32, x: f32, y: f32, dx: i16, dy: i16) {
-        if self.view_only.load(Ordering::Relaxed) || !self.accepts_point(display_id, x, y) {
+        if self.view_only.load(Ordering::SeqCst) || !self.accepts_point(display_id, x, y) {
             return;
         }
         let _ = self.pointer_tx.send(PointerMoveDatagram {
@@ -1991,7 +2016,7 @@ impl MobileViewerSession {
         button: String,
         pressed: bool,
     ) {
-        if self.view_only.load(Ordering::Relaxed) || !self.accepts_point(display_id, x, y) {
+        if self.view_only.load(Ordering::SeqCst) || !self.accepts_point(display_id, x, y) {
             return;
         }
         let btn = match button.trim().to_ascii_lowercase().as_str() {
@@ -2017,10 +2042,11 @@ impl MobileViewerSession {
     }
 
     pub fn send_mouse_wheel(&self, display_id: u32, x: f32, y: f32, delta_x: f32, delta_y: f32) {
-        if self.view_only.load(Ordering::Relaxed)
+        // A non-finite delta would reach a Host scroll conversion such as `Int32(deltaY.rounded())`.
+        if self.view_only.load(Ordering::SeqCst)
             || !self.accepts_point(display_id, x, y)
-            || delta_x.is_nan()
-            || delta_y.is_nan()
+            || !delta_x.is_finite()
+            || !delta_y.is_finite()
         {
             return;
         }
@@ -2037,7 +2063,7 @@ impl MobileViewerSession {
     }
 
     pub fn send_key(&self, hid_usage: u16, pressed: bool) {
-        if self.view_only.load(Ordering::Relaxed) {
+        if self.view_only.load(Ordering::SeqCst) {
             return;
         }
         let _ = self.reliable_tx.send(ReliableInputEvent::Key {
@@ -2052,16 +2078,29 @@ impl MobileViewerSession {
 
     /// Press a multi-key HID chord in order and release in reverse order (for mobile toolbar buttons).
     pub fn send_shortcut_sequence(&self, hid_usages: Vec<u16>) {
-        if self.view_only.load(Ordering::Relaxed) || hid_usages.is_empty() {
+        if self.view_only.load(Ordering::SeqCst) || hid_usages.is_empty() {
             return;
         }
         let tx = self.reliable_tx.clone();
+        let epoch = self.input_epoch.load(Ordering::SeqCst);
+        let epoch_flag = Arc::clone(&self.input_epoch);
+        let view_only = Arc::clone(&self.view_only);
+        let stop_rx = self.stop_tx.subscribe();
         // Queue presses before returning, so a later mode reset cannot overtake them.
         for &code in &hid_usages {
             self.send_key(code, true);
         }
         self.rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(16)).await;
+            // A mode change, revocation or disconnect already reset the Host key state, and a
+            // release queued for a closed connection must never land on its replacement.
+            if *stop_rx.borrow()
+                || stop_rx.has_changed().is_err()
+                || view_only.load(Ordering::SeqCst)
+                || epoch_flag.load(Ordering::SeqCst) != epoch
+            {
+                return;
+            }
             for &code in hid_usages.iter().rev() {
                 let _ = tx.send(ReliableInputEvent::Key {
                     hid_usage: code,
@@ -2072,7 +2111,7 @@ impl MobileViewerSession {
     }
 
     pub fn send_system_shortcut(&self, name: String) {
-        if self.view_only.load(Ordering::Relaxed) {
+        if self.view_only.load(Ordering::SeqCst) {
             return;
         }
         let sc = match name.trim().to_ascii_lowercase().as_str() {
@@ -2122,7 +2161,10 @@ impl MobileViewerSession {
     }
 
     pub fn set_view_only(&self, view_only: bool) {
-        let was_view_only = self.view_only.swap(view_only, Ordering::AcqRel);
+        // SeqCst pairs the mode flag with the epoch bump and the reset below, so a delayed
+        // key release observes a consistent (mode, epoch) pair.
+        self.input_epoch.fetch_add(1, Ordering::SeqCst);
+        let was_view_only = self.view_only.swap(view_only, Ordering::SeqCst);
         if view_only && !was_view_only {
             // Ordered after the last press, even if the control stream arrives first.
             let _ = self.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
@@ -2155,6 +2197,8 @@ impl MobileViewerSession {
     }
 
     pub fn disconnect(&self) {
+        // Invalidate queued delayed releases before the connection is torn down.
+        self.input_epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.reliable_tx.send(ReliableInputEvent::ReleaseAllKeys);
         let _ = self.stop_tx.send(true);
     }
@@ -2558,7 +2602,7 @@ async fn run_mobile_viewer_single_connection(
     let (mut ctrl_sender, mut ctrl_receiver) = session.control.split();
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMessage>(32);
     let direct_offer_tx = spawn_viewer_direct_upgrade(conn.clone(), ctrl_out_tx.clone());
-    if view_only_flag.load(Ordering::Relaxed) {
+    if view_only_flag.load(Ordering::SeqCst) {
         let _ = ctrl_out_tx.try_send(ControlMessage::SetInputMode {
             relative_mouse: false,
             view_only: true,
@@ -3797,6 +3841,7 @@ mod tests {
             MobileViewerSession {
                 rt: Arc::new(
                     tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
                         .build()
                         .unwrap(),
                 ),
@@ -3805,6 +3850,7 @@ mod tests {
                 ctrl_cmd_tx,
                 view_only: Arc::new(AtomicBool::new(false)),
                 known_displays: Arc::new(Mutex::new(known_displays)),
+                input_epoch: Arc::new(AtomicU64::new(0)),
                 stop_tx,
             },
             reliable_rx,
@@ -3833,7 +3879,10 @@ mod tests {
 
     #[test]
     fn entering_view_only_resets_keyboard_and_mouse_before_blocking_more_input() {
-        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) = viewer_session(None);
+        // The real path announces displays at handshake; fail-closed means an unannounced
+        // session would drop every pointer event.
+        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) =
+            viewer_session(Some([0u32].into_iter().collect()));
         session.send_key(0xe0, true);
         session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
         session.set_view_only(true);
@@ -3959,7 +4008,7 @@ mod tests {
     }
 
     #[test]
-    fn touch_mapping_clamps_letterbox_nan_rotation_and_degenerate_viewports() {
+    fn touch_mapping_clamps_letterbox_non_finite_and_axis_transpose_symmetry() {
         let center = map_touch_to_remote_point(500.0, 500.0, 1000.0, 1000.0, 1920.0, 1080.0);
         assert!((center.x - 0.5).abs() < 0.01 && (center.y - 0.5).abs() < 0.01);
 
@@ -3982,6 +4031,8 @@ mod tests {
             (1.0, 1.0, 1.0, 1.0),
             (-100.0, -100.0, -1.0, -1.0),
             (f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+            (f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::INFINITY),
+            (1000.0, 1000.0, f32::INFINITY, f32::NEG_INFINITY),
         ] {
             let pt = map_touch_to_remote_point(10.0, 10.0, vw, vh, vw2, vh2);
             assert!(pt.x.is_finite() && pt.y.is_finite(), "{vw}x{vh} -> {pt:?}");
@@ -3998,9 +4049,18 @@ mod tests {
         assert_eq!((beyond.x, beyond.y), (1.0, 1.0));
         let infinite =
             map_touch_to_remote_point(f32::INFINITY, f32::NEG_INFINITY, 1000.0, 1000.0, 1920.0, 1080.0);
-        assert_eq!((infinite.x, infinite.y), (1.0, 0.0));
+        assert_eq!((infinite.x, infinite.y), (0.0, 0.0));
 
-        // Screen rotation: swapping viewport, video and touch axes must transpose the result.
+        // A zero video dimension keeps the platform zero-video fallback: no 1/1080 aspect
+        // ratio that would stretch every touch point.
+        let zero_video = map_touch_to_remote_point(500.0, 500.0, 1000.0, 1000.0, 0.0, 1080.0);
+        assert!(
+            (zero_video.x - 0.5).abs() < 0.01 && (zero_video.y - 0.5).abs() < 0.01,
+            "zero video width must not distort the mapping: {zero_video:?}"
+        );
+
+        // Axis-transpose symmetry check only: swapping viewport, video and touch axes must
+        // transpose the result. It does not claim 0/90/180/270 degree rotation parameters.
         for (x, y) in [(120.0, 640.0), (0.0, 0.0), (799.0, 1599.0), (37.5, 811.25)] {
             let upright = map_touch_to_remote_point(x, y, 800.0, 1600.0, 1920.0, 1080.0);
             let rotated = map_touch_to_remote_point(y, x, 1600.0, 800.0, 1080.0, 1920.0);
@@ -4043,6 +4103,12 @@ mod tests {
         session.send_mouse_button(0, 0.5, f32::NAN, "left".into(), true);
         session.send_mouse_wheel(0, 0.5, 0.5, f32::NAN, 1.0);
         session.send_mouse_wheel(0, 0.5, 0.5, 0.0, f32::NAN);
+        // ±Inf is equally undefined: it must not reach a Host scroll conversion.
+        session.send_pointer_move(0, f32::INFINITY, 0.5, 0, 0);
+        session.send_pointer_move(0, 0.5, f32::NEG_INFINITY, 0, 0);
+        session.send_mouse_button(0, f32::INFINITY, f32::NEG_INFINITY, "left".into(), true);
+        session.send_mouse_wheel(0, 0.5, 0.5, f32::INFINITY, 1.0);
+        session.send_mouse_wheel(0, 0.5, 0.5, 0.0, f32::NEG_INFINITY);
         assert_eq!(
             queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
             0
@@ -4056,10 +4122,63 @@ mod tests {
             2
         );
 
-        // Before the first handshake nothing is announced yet, so nothing may be blocked.
+        // Fail-closed before the first handshake: an unannounced session drops pointer input.
         let (unannounced, mut rel, mut ptr, mut ctrl) = viewer_session(None);
-        unannounced.send_pointer_move(9, 0.5, 0.5, 0, 0);
-        assert_eq!(queued_input(&mut rel, &mut ptr, &mut ctrl), 1);
+        unannounced.send_pointer_move(0, 0.5, 0.5, 0, 0);
+        unannounced.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
+        unannounced.send_mouse_wheel(0, 0.5, 0.5, 0.0, 1.0);
+        assert_eq!(queued_input(&mut rel, &mut ptr, &mut ctrl), 0);
+    }
+    fn announced_display(display_id: u32) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id,
+            name: format!("screen {display_id}"),
+            width: 720,
+            height: 1280,
+            scale_factor_milli: 1000,
+            refresh_hz: 60,
+            is_virtual: false,
+            is_primary: display_id == 0,
+        }
+    }
+
+    #[test]
+    fn displays_updated_clearing_and_removal_drop_pointer_input() {
+        let (session, mut reliable_rx, mut pointer_rx, mut ctrl_rx) =
+            viewer_session(Some([0u32, 1].into_iter().collect()));
+        let slot = Arc::clone(&session.known_displays);
+
+        session.send_pointer_move(0, 0.5, 0.5, 0, 0);
+        session.send_mouse_button(1, 0.5, 0.5, "left".into(), true);
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            2
+        );
+
+        // `DisplaysUpdated(vec![])` must stop pointer input entirely, not fail open.
+        publish_known_displays(&slot, &[]);
+        session.send_pointer_move(0, 0.5, 0.5, 0, 0);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
+        session.send_mouse_wheel(0, 0.5, 0.5, 0.0, 1.0);
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            0
+        );
+
+        // Removing one display id blocks only that screen.
+        publish_known_displays(&slot, &[announced_display(1)]);
+        session.send_pointer_move(0, 0.5, 0.5, 0, 0);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            0
+        );
+        session.send_pointer_move(1, 0.5, 0.5, 0, 0);
+        session.send_mouse_wheel(1, 0.5, 0.5, 0.0, 1.0);
+        assert_eq!(
+            queued_input(&mut reliable_rx, &mut pointer_rx, &mut ctrl_rx),
+            2
+        );
     }
 
     #[test]
@@ -4113,6 +4232,79 @@ mod tests {
             reliable_rx.try_recv(),
             Ok(ReliableInputEvent::Key { hid_usage: 4, .. })
         ));
+    }
+
+    #[test]
+    fn delayed_shortcut_releases_respect_mode_change_and_disconnect() {
+        // Baseline: with no mode change the delayed releases still arrive, in reverse order.
+        let (plain, mut plain_rx, _, _) = viewer_session(Some([0u32].into_iter().collect()));
+        plain.send_shortcut_sequence(vec![0xE0, 0x06]);
+        assert!(matches!(
+            plain_rx.try_recv(),
+            Ok(ReliableInputEvent::Key {
+                hid_usage: 0xE0,
+                state: KeyState::Pressed
+            })
+        ));
+        assert!(matches!(
+            plain_rx.try_recv(),
+            Ok(ReliableInputEvent::Key {
+                hid_usage: 0x06,
+                state: KeyState::Pressed
+            })
+        ));
+        plain
+            .rt
+            .block_on(async { tokio::time::sleep(Duration::from_millis(60)).await });
+        assert!(matches!(
+            plain_rx.try_recv(),
+            Ok(ReliableInputEvent::Key {
+                hid_usage: 0x06,
+                state: KeyState::Released
+            })
+        ));
+        assert!(matches!(
+            plain_rx.try_recv(),
+            Ok(ReliableInputEvent::Key {
+                hid_usage: 0xE0,
+                state: KeyState::Released
+            })
+        ));
+
+        // Entering read-only already resets the Host key state, so late releases must be dropped.
+        let (readonly, mut readonly_rx, _, _) =
+            viewer_session(Some([0u32].into_iter().collect()));
+        readonly.send_shortcut_sequence(vec![0xE0, 0x06]);
+        while readonly_rx.try_recv().is_ok() {}
+        readonly.set_view_only(true);
+        assert!(matches!(
+            readonly_rx.try_recv(),
+            Ok(ReliableInputEvent::ReleaseAllKeys)
+        ));
+        readonly
+            .rt
+            .block_on(async { tokio::time::sleep(Duration::from_millis(60)).await });
+        assert!(
+            readonly_rx.try_recv().is_err(),
+            "a mode change must cancel queued key releases"
+        );
+
+        // A disconnect must not let a release queued for the old connection reach a new one.
+        let (closed, mut closed_rx, _, _) = viewer_session(Some([0u32].into_iter().collect()));
+        closed.send_shortcut_sequence(vec![0xE0, 0x06]);
+        while closed_rx.try_recv().is_ok() {}
+        closed.disconnect();
+        assert!(matches!(
+            closed_rx.try_recv(),
+            Ok(ReliableInputEvent::ReleaseAllKeys)
+        ));
+        closed
+            .rt
+            .block_on(async { tokio::time::sleep(Duration::from_millis(60)).await });
+        assert!(
+            closed_rx.try_recv().is_err(),
+            "a disconnect must cancel queued key releases"
+        );
     }
 
     #[test]
@@ -4426,13 +4618,43 @@ mod tests {
             "ptr:button:0.250:0.750:left:true:0.0"
         );
 
-        // A screen the Host never announced, and NaN coordinates, must not reach it.
+        // A screen the Host never announced, and non-finite coordinates or deltas, must not
+        // reach it.
+        session.send_pointer_move(5, 0.5, 0.5, 0, 0);
         session.send_mouse_button(5, 0.5, 0.5, "left".into(), true);
+        session.send_mouse_wheel(5, 0.5, 0.5, 0.0, 1.0);
         session.send_mouse_button(0, f32::NAN, 0.5, "left".into(), true);
-        expect_no_event(&mut host_events, Duration::from_millis(200), "wrong-screen input");
+        session.send_pointer_move(0, f32::INFINITY, 0.5, 0, 0);
+        session.send_mouse_wheel(0, 0.5, 0.5, 0.0, f32::NEG_INFINITY);
+        session.send_mouse_wheel(0, 0.5, 0.5, f32::INFINITY, 1.0);
+        expect_no_event(
+            &mut host_events,
+            Duration::from_millis(200),
+            "wrong-screen and non-finite input",
+        );
 
         session.send_key(4, true);
         assert_eq!(wait_event(&mut host_events, "key press"), "key:4:true");
+
+        // An announcement that clears the display set must stop pointer input entirely.
+        let known_displays = Arc::clone(&session.known_displays);
+        publish_known_displays(&known_displays, &[]);
+        session.send_pointer_move(0, 0.5, 0.5, 0, 0);
+        session.send_mouse_button(0, 0.5, 0.5, "left".into(), true);
+        session.send_mouse_wheel(0, 0.5, 0.5, 0.0, 1.0);
+        expect_no_event(
+            &mut host_events,
+            Duration::from_millis(200),
+            "input after DisplaysUpdated(vec![])",
+        );
+
+        // Re-announcing the screen re-opens the gate.
+        publish_known_displays(&known_displays, &[announced_display(0)]);
+        session.send_mouse_button(0, 0.5, 0.5, "right".into(), true);
+        assert_eq!(
+            wait_event(&mut host_events, "re-announced button"),
+            "ptr:button:0.500:0.500:right:true:0.0"
+        );
 
         // Entering read-only releases held keys exactly once, then blocks every further input.
         session.set_view_only(true);
