@@ -1483,8 +1483,10 @@ impl AgentHubService {
                             false,
                         );
                     }
-                    ev.message =
-                        Some("approval ticket is issued only to the local host".to_string());
+                    if ev.state == ApprovalState::Approved {
+                        ev.message =
+                            Some("approval ticket is issued only to the local host".to_string());
+                    }
                 }
                 ev
             }

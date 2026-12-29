@@ -669,6 +669,24 @@ fn negative_remote_approval_injection(fx: &Fixture, spec: &TierSpec) {
     }
     assert_eq!(fx.status(&ch, OWNER).unwrap().state, ApprovalState::Pending);
     assert_eq!(fx.exec(), 0);
+    // Symmetry: a remote approval aimed at an unknown challenge is a bypass (-32011), never a
+    // mere "not found" (-32007).
+    let mut unknown = Fixture::decision(
+        &ch,
+        ApprovalMode::ApproveOnce,
+        ConfirmationChannel::PhysicalConfirm,
+    );
+    unknown.challenge_id = "chl_unknown".into();
+    let err = fx
+        .gate
+        .decide_for_peer(unknown, OWNER)
+        .expect_err("unknown remote approval");
+    assert_eq!(err.code, HitlErrorCode::ApprovalBypassRejected);
+    assert_eq!(fx.gate.audit_write_failures(), 0);
+    assert!(fx
+        .audit("approval_decision_rejected")
+        .iter()
+        .any(|e| e.decision == "remote_approve_rejected"));
 }
 
 /// Negative: a non-owner remote (even with Approve tier semantics at the gate) cannot decide or
@@ -1401,7 +1419,7 @@ fn hitl02_t2_t3_gate_matrix_normal_and_negative() {
                 spec.tier
             );
             assert!(
-                fx.audit("approval_challenge").len() >= 1,
+                !fx.audit("approval_challenge").is_empty(),
                 "{name}: challenge audited"
             );
             assert!(

@@ -346,16 +346,13 @@ fn postcard_golden_vectors_roundtrip() {
 /// moment.
 struct LifecycleVector {
     name: &'static str,
-    tier: RiskTier,
     elapsed_ms: u64,
     transition: Option<(ApprovalState, ApprovalState)>,
     code: Option<HitlErrorCode>,
     ticket_live: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lifecycle_vector(
-    tier: RiskTier,
     name: &'static str,
     elapsed_ms: u64,
     from: ApprovalState,
@@ -365,7 +362,6 @@ fn lifecycle_vector(
 ) -> LifecycleVector {
     LifecycleVector {
         name,
-        tier,
         elapsed_ms,
         transition: to.map(|to| (from, to)),
         code,
@@ -380,7 +376,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
     vec![
         // ── Normal ──
         lifecycle_vector(
-            tier,
             "challenge_pending",
             0,
             Pending,
@@ -388,17 +383,8 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             Some(HitlErrorCode::ApprovalRequired),
             false,
         ),
+        lifecycle_vector("approved_at_issue", 0, Pending, Some(Approved), None, true),
         lifecycle_vector(
-            tier,
-            "approved_at_issue",
-            0,
-            Pending,
-            Some(Approved),
-            None,
-            true,
-        ),
-        lifecycle_vector(
-            tier,
             "approved_last_ttl_ms",
             ttl - 1,
             Pending,
@@ -407,7 +393,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "consumed_immediately",
             0,
             Approved,
@@ -416,7 +401,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "consumed_last_grant_ms",
             grant - 1,
             Approved,
@@ -425,7 +409,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "denied_within_ttl",
             1_000,
             Pending,
@@ -434,7 +417,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "canceled_by_owner",
             1_000,
             Pending,
@@ -443,7 +425,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "ticket_canceled_before_use",
             1_000,
             Approved,
@@ -451,17 +432,8 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             Some(HitlErrorCode::RequestCanceledOrTimedOut),
             false,
         ),
+        lifecycle_vector("status_pending_owner", 500, Pending, None, None, false),
         lifecycle_vector(
-            tier,
-            "status_pending_owner",
-            500,
-            Pending,
-            None,
-            None,
-            false,
-        ),
-        lifecycle_vector(
-            tier,
             "status_approved_remote_holds_no_ticket",
             1_000,
             Approved,
@@ -470,7 +442,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "status_approved_local_holds_ticket",
             1_000,
             Approved,
@@ -480,7 +451,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
         ),
         // ── Negative ──
         lifecycle_vector(
-            tier,
             "challenge_expired_at_ttl",
             ttl,
             Pending,
@@ -489,7 +459,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "challenge_expired_beyond_ttl",
             ttl + 1,
             Pending,
@@ -498,7 +467,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "ticket_used_at_grant_ttl",
             grant,
             Approved,
@@ -507,7 +475,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "ticket_used_after_grant_ttl",
             grant + 1,
             Approved,
@@ -516,7 +483,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "ticket_replayed",
             0,
             Consumed,
@@ -525,7 +491,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "ticket_forged_signature",
             0,
             Approved,
@@ -534,7 +499,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "ticket_args_tampered",
             0,
             Approved,
@@ -543,7 +507,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "ticket_request_id_tampered",
             0,
             Approved,
@@ -552,7 +515,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "ticket_task_id_tampered",
             0,
             Approved,
@@ -561,7 +523,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "ticket_method_swapped",
             0,
             Approved,
@@ -570,7 +531,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "ticket_tier_downgraded",
             0,
             Approved,
@@ -579,7 +539,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "ticket_peer_swapped",
             0,
             Approved,
@@ -588,7 +547,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "ticket_channel_downgraded_to_voice",
             0,
             Approved,
@@ -597,7 +555,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "ticket_mode_not_approve_once",
             0,
             Approved,
@@ -606,7 +563,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "remote_owner_approve_injected",
             0,
             Pending,
@@ -615,7 +571,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "remote_physical_confirm_forged",
             0,
             Pending,
@@ -624,7 +579,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "voice_hint_cannot_approve",
             0,
             Pending,
@@ -633,7 +587,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "decision_request_id_mismatch",
             0,
             Pending,
@@ -642,7 +595,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "decision_out_of_fifo_order",
             0,
             Pending,
@@ -651,7 +603,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "non_owner_status_query",
             0,
             Pending,
@@ -660,7 +611,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "audit_unavailable_at_challenge",
             0,
             Pending,
@@ -669,7 +619,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "audit_unavailable_at_decision",
             0,
             Pending,
@@ -678,7 +627,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "audit_unavailable_at_consume",
             0,
             Approved,
@@ -687,7 +635,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             true,
         ),
         lifecycle_vector(
-            tier,
             "unverified_peer_presents_ticket",
             0,
             Pending,
@@ -696,16 +643,14 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "peer_without_v2_downgraded",
             0,
             Pending,
             None,
-            Some(HitlErrorCode::ApprovalDenied),
+            Some(HitlErrorCode::ApprovalBypassRejected),
             false,
         ),
         lifecycle_vector(
-            tier,
             "retrigger_after_consume_needs_new_challenge",
             grant + 1,
             Consumed,
@@ -714,7 +659,6 @@ fn lifecycle_vectors(tier: RiskTier) -> Vec<LifecycleVector> {
             false,
         ),
         lifecycle_vector(
-            tier,
             "consumed_is_terminal",
             0,
             Consumed,

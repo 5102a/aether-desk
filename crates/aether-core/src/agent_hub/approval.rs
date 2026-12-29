@@ -500,6 +500,18 @@ struct GateState {
 
 struct UnavailableAuditSink;
 
+/// Why a remote decision is rejected: anything but Deny/Cancel, or a claimed physical
+/// confirmation, is outside what a remote peer may submit.
+fn remote_decision_rejection(decision: &ApprovalDecisionPayload) -> Option<&'static str> {
+    if !matches!(decision.mode, ApprovalMode::Deny | ApprovalMode::Cancel) {
+        Some("remote_approve_rejected")
+    } else if decision.channel == ConfirmationChannel::PhysicalConfirm {
+        Some("remote_physical_confirm_rejected")
+    } else {
+        None
+    }
+}
+
 /// Exact request binding between a Host-held ticket and a remote caller's retry.
 fn ticket_matches_request(
     ticket: &ApprovalTicket,
@@ -991,33 +1003,32 @@ impl ApprovalGate {
         // Host still holds, strictly bound to peer, method, canonical args, tier, request, and
         // task. Any other retry falls through and raises a fresh challenge.
         if req.caller_kind == CallerKind::RemotePeer {
-            let bound_ticket = {
+            // Lookup and consumption share one `op_lock` critical section so no concurrent
+            // settle/cancel can slip between finding the Host-held ticket and consuming it.
+            let consumed = {
                 let _op = self.op_lock.lock().map_err(|_| {
                     GateError::new(HitlErrorCode::UpstreamOrCallbackError, "gate lock poisoned")
                 })?;
-                let st = self.state.lock().map_err(|_| {
-                    GateError::new(HitlErrorCode::UpstreamOrCallbackError, "gate lock poisoned")
-                })?;
-                st.issued_tickets
-                    .values()
-                    .find(|rec| {
-                        ticket_matches_request(
-                            &rec.ticket,
-                            req.caller_peer,
-                            req.method,
-                            &args_sha,
-                            cls.tier,
-                            req.request_id,
-                            req.task_id,
-                        )
-                    })
-                    .map(|rec| rec.ticket.clone())
-            };
-            if let Some(ticket) = bound_ticket {
-                let ev = {
-                    let _op = self.op_lock.lock().map_err(|_| {
+                let bound_ticket = {
+                    let st = self.state.lock().map_err(|_| {
                         GateError::new(HitlErrorCode::UpstreamOrCallbackError, "gate lock poisoned")
                     })?;
+                    st.issued_tickets
+                        .values()
+                        .find(|rec| {
+                            ticket_matches_request(
+                                &rec.ticket,
+                                req.caller_peer,
+                                req.method,
+                                &args_sha,
+                                cls.tier,
+                                req.request_id,
+                                req.task_id,
+                            )
+                        })
+                        .map(|rec| rec.ticket.clone())
+                };
+                bound_ticket.map(|ticket| {
                     self.consume_ticket_inner(
                         &ticket,
                         req.caller_peer,
@@ -1028,8 +1039,11 @@ impl ApprovalGate {
                         req.task_id,
                         req.trace_id,
                         req.caller_kind,
-                    )?
-                };
+                    )
+                    .map(|ev| (ticket, ev))
+                })
+            };
+            if let Some((ticket, ev)) = consumed.transpose()? {
                 let anchor = self.audit_sink.tail_anchor(&ev.trace_id);
                 return Ok(GatePermit::TicketConsumed {
                     ticket_id: ticket.ticket_id.clone(),
@@ -1201,10 +1215,18 @@ impl ApprovalGate {
         };
         self.audit_expired_events(expired);
 
+        // OKR6: a remote peer, even the challenge owner, may only Deny or Cancel and can never
+        // claim a physical confirmation. This is decided before the challenge lookup so a remote
+        // approval attempt is always reported as a bypass (-32011), not as a missing challenge.
+        let remote_forbidden = if self.caller_is_local(caller_peer) {
+            None
+        } else {
+            remote_decision_rejection(&decision)
+        };
         let mut decision_snapshot = None;
         let mut challenge_exists = false;
         let mut owner_mismatch_snapshot = None;
-        let mut remote_forbidden_snapshot: Option<(Box<ApprovalChallenge>, &'static str)> = None;
+        let mut remote_forbidden_challenge: Option<Box<ApprovalChallenge>> = None;
         let mut is_queue_front = false;
         let snapshot_st = self.state.lock().map_err(|_| {
             GateError::new(HitlErrorCode::UpstreamOrCallbackError, "gate lock poisoned")
@@ -1215,40 +1237,80 @@ impl ApprovalGate {
             if !self.caller_is_owner(&live.challenge.caller_peer, caller_peer) {
                 owner_mismatch_snapshot = Some(live.challenge.clone());
             } else {
-                // OKR6: a remote peer, even the challenge owner, may only Deny or Cancel and can
-                // never claim a physical confirmation. Approval is exclusively a Host-local act.
-                if !self.caller_is_local(caller_peer) {
-                    let forbidden =
-                        if !matches!(decision.mode, ApprovalMode::Deny | ApprovalMode::Cancel) {
-                            Some("remote_approve_rejected")
-                        } else if decision.channel == ConfirmationChannel::PhysicalConfirm {
-                            Some("remote_physical_confirm_rejected")
-                        } else {
-                            None
-                        };
-                    if let Some(reason) = forbidden {
-                        remote_forbidden_snapshot =
-                            Some((Box::new(live.challenge.clone()), reason));
-                    }
+                if remote_forbidden.is_some() {
+                    remote_forbidden_challenge = Some(Box::new(live.challenge.clone()));
                 }
                 is_queue_front = front_id.as_deref() == Some(decision.challenge_id.as_str());
                 if live.challenge.request_id == decision.request_id {
                     decision_snapshot = Some(live.clone());
                 }
             }
+        } else if remote_forbidden.is_some() {
+            // Already settled challenge: recover its record so the rejection is still audited
+            // against the real method and tier.
+            remote_forbidden_challenge = snapshot_st
+                .issued_tickets
+                .values()
+                .find(|rec| rec.challenge.challenge_id == decision.challenge_id)
+                .map(|rec| Box::new(rec.challenge.clone()));
         }
         drop(snapshot_st);
-        if let Some((ch, reason)) = remote_forbidden_snapshot {
+        if let Some(ch) = owner_mismatch_snapshot {
             let _ = self.record_lifecycle_audit(AuditRecordV2Input {
                 trace_id: ch.trace_id,
                 request_id: ch.request_id,
                 task_id: Some(ch.task_id),
                 peer_id: caller_peer.to_string(),
-                caller_kind: CallerKind::RemotePeer,
+                caller_kind: self.caller_kind_for_peer_id(caller_peer),
                 action: "approval_decision_rejected".to_string(),
                 method: ch.method,
                 risk_tier: ch.risk_tier,
                 canonical_args_sha256: ch.canonical_args_sha256,
+                raw_preview: format!(
+                    "challenge={} mode={:?} reason=non_owner_rejected",
+                    decision.challenge_id, decision.mode
+                ),
+                decision: "non_owner_rejected".to_string(),
+                allowed: false,
+                error_code: Some(HitlErrorCode::ApprovalBypassRejected.code()),
+            });
+            return Err(GateError::new(
+                HitlErrorCode::ApprovalBypassRejected,
+                "caller peer is not the owner of this approval challenge",
+            ));
+        }
+        if let Some(reason) = remote_forbidden {
+            // Unknown challenge ids carry no method/tier; the record keeps the decision data and
+            // the conservative T2 tier so a broken sink still fails closed.
+            let (trace_id, request_id, task_id, method, risk_tier, args_sha) =
+                match remote_forbidden_challenge {
+                    Some(ch) => (
+                        ch.trace_id,
+                        ch.request_id,
+                        Some(ch.task_id),
+                        ch.method,
+                        ch.risk_tier,
+                        ch.canonical_args_sha256,
+                    ),
+                    None => (
+                        String::new(),
+                        decision.request_id.clone(),
+                        None,
+                        "approval_decision".to_string(),
+                        RiskTier::T2RemoteControl,
+                        String::new(),
+                    ),
+                };
+            let _ = self.record_lifecycle_audit(AuditRecordV2Input {
+                trace_id,
+                request_id,
+                task_id,
+                peer_id: caller_peer.to_string(),
+                caller_kind: CallerKind::RemotePeer,
+                action: "approval_decision_rejected".to_string(),
+                method,
+                risk_tier,
+                canonical_args_sha256: args_sha,
                 raw_preview: format!(
                     "challenge={} mode={:?} channel={:?} reason={reason}",
                     decision.challenge_id, decision.mode, decision.channel
