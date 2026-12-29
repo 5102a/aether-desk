@@ -186,7 +186,10 @@ fn confirm(
 }
 
 fn grant(cfg: &mut AppConfig, peer: &str, upgrade: bool) -> Result<PeerEntry, String> {
-    let existing = cfg.allowed_peers.iter().find(|p| p.id == peer);
+    let existing = cfg
+        .allowed_peers
+        .iter()
+        .find(|p| p.id.trim().eq_ignore_ascii_case(peer.trim()));
     if upgrade {
         if !existing.is_some_and(|p| p.is_active_at(now_unix_secs())) {
             return Err("原配对已过期或解除，请对方重新申请".into());

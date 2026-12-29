@@ -15,7 +15,6 @@ use aether_core::protocol::control::{
     PrivacyScreenConfig, PrivacyScreenFit, PrivacyScreenMode, RemotePowerAction,
 };
 use aether_core::protocol::media::QualityPreset;
-use aether_core::protocol::tunnel::PeerPermissions;
 use aether_core::service_install::{
     install_host_service, query_host_service_status, uninstall_host_service,
 };
@@ -316,18 +315,22 @@ async fn save_config_and_sync_daemon(cfg: &DeskAppConfig) -> anyhow::Result<()> 
     Ok(())
 }
 
+const PAIRED_SCREEN_VIEW_ONLY: &str =
+    "Paired (screen view only; grant more capabilities explicitly)";
+
 async fn persist_pairing(
     cfg: &DeskAppConfig,
     request: DaemonRequest,
     offline: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let ipc = DeskAppConfig::daemon_ipc_file_path();
     if offline {
         cfg.save_settings_only(&DeskAppConfig::config_file_path())?;
-        return Ok(());
+        return Ok(PAIRED_SCREEN_VIEW_ONLY.to_string());
     }
     match send_daemon_request(&ipc, request).await? {
-        Some(DaemonResponse::Ok(_)) => Ok(()),
+        Some(DaemonResponse::Ok(msg)) if !msg.trim().is_empty() => Ok(msg),
+        Some(DaemonResponse::Ok(_)) => Ok(PAIRED_SCREEN_VIEW_ONLY.to_string()),
         Some(DaemonResponse::Error(err)) => bail!("{err}"),
         _ => bail!("Pairing not confirmed by the running host. Check its version and status."),
     }
@@ -391,7 +394,7 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                 .context("Usage: peer add <ENDPOINT_ID> [LABEL] --confirm-pairing [--nic MAC]")?;
             let id = aether_core::transport::identity::parse_endpoint_id(id)?.to_string();
             anyhow::ensure!(pos.len() <= 3 && confirm,
-                "Verify {id} on this host. Re-run with --confirm-pairing to explicitly grant all connection services (screen, input, audio, clipboard, files, terminal, forwarding, privacy and exposed agents) until removed; power and audit remain separate. Reverse access is separate.");
+                "Verify {id} on this host. Re-run with --confirm-pairing to pair it with screen viewing only; every other capability stays off until granted explicitly. Reverse access is separate.");
             let label = pos.get(2).map(String::as_str).unwrap_or("");
             let key = DeskAppConfig::key_file_path();
             if offline && key.is_file() {
@@ -403,15 +406,15 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                     "cannot pair with self"
                 );
             }
-            // `--confirm-pairing` is an explicit local opt-in for all connection services;
-            // programmatic/default pairing stays screen-view only.
-            cfg.confirm_pairing_with_permissions(&id, label, PeerPermissions::paired())
+            // `--confirm-pairing` is explicit local consent with the minimal Host default
+            // (screen view only); every other capability must be granted explicitly.
+            cfg.confirm_pairing(&id, label)
                 .map_err(anyhow::Error::msg)?;
             let bound_nic_mac = nic_raw.as_deref().map(normalize_nic_mac).transpose()?;
             if bound_nic_mac.is_some() {
                 cfg.set_peer_bound_nic(&id, bound_nic_mac.clone());
             }
-            persist_pairing(
+            let message = persist_pairing(
                 &cfg,
                 DaemonRequest::ConfirmPairing {
                     id: id.clone(),
@@ -421,7 +424,7 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                 offline,
             )
             .await?;
-            println!("Paired {id} with all connection services until removed");
+            println!("{message}");
             Ok(0)
         }
         "remove" | "rm" => {

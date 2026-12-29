@@ -124,6 +124,7 @@ impl PeerAcl {
         let key = peer_id.trim().to_ascii_lowercase();
         if self.permissions.contains_key(&key) {
             self.expiries.insert(key, expires_at_unix);
+            self.close_revoked_tunnels(crate::app_config::now_unix_secs());
             true
         } else {
             false
@@ -572,6 +573,45 @@ mod tests {
         assert_eq!(acl.resolve(&client_id, 1).unwrap(), deny_all_permissions());
         // Re-registering the zero-capability identity is refused.
         assert!(acl.register_tunnel(&host_conn).is_err());
+
+        client_ep.close().await;
+        host_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn expiry_update_to_past_closes_live_tunnel() {
+        use aether_transport::iroh_backend::AetherEndpoint;
+        use aether_transport::session::TransportConfig;
+
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let client_id = client_ep.endpoint_id().to_string();
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(client_id.clone());
+        let host_ep = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let (host_res, client_res) = tokio::join!(
+            host_ep.accept_once(),
+            client_ep.connect_tunnel(host_ep.endpoint_addr())
+        );
+        let host_conn = Arc::new(host_res.unwrap());
+        let client_conn = client_res.unwrap();
+
+        let mut acl = PeerAcl::default();
+        acl.insert(&client_id, pairing_default_permissions(), None);
+        acl.register_tunnel(&host_conn).unwrap();
+        // A future expiry keeps the live tunnel open.
+        assert!(acl.update_expiry(&client_id, Some(u64::MAX)));
+        assert!(!client_conn.is_closed());
+        // Moving the expiry into the past must close the registered tunnel immediately.
+        assert!(acl.update_expiry(&client_id, Some(1)));
+        tokio::time::timeout(std::time::Duration::from_secs(5), client_conn.closed())
+            .await
+            .expect("expired tunnel must close");
+        assert_eq!(
+            client_conn.application_close_reason(),
+            Some((403, "peer_access_revoked".into()))
+        );
 
         client_ep.close().await;
         host_ep.close().await;

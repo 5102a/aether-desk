@@ -621,19 +621,6 @@ fn find_unique_peer_mut<'a>(
     Some(&mut peers[index])
 }
 
-fn find_unique_saved_host<'a>(hosts: &'a [SavedHost], host_id: &str) -> Option<&'a SavedHost> {
-    let key = normalized_peer_key(host_id);
-    if key.is_empty() {
-        return None;
-    }
-    let mut matches = hosts.iter().filter(|h| normalized_peer_key(&h.id) == key);
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    Some(first)
-}
-
 impl PeerEntry {
     /// Per-capability check for this record at a point in time; expired records deny all.
     pub fn has_capability_at(&self, capability: PeerCapability, now_unix: u64) -> bool {
@@ -1662,9 +1649,21 @@ impl DeskAppConfig {
         now_unix: u64,
     ) -> PeerPermissions {
         let entry = find_unique_peer(&self.allowed_peers, peer_id);
-        let overrides =
-            find_unique_saved_host(&self.saved_hosts, peer_id).map(|h| &h.viewer_overrides);
-        effective_permissions(entry, overrides, now_unix)
+        let mut scope = effective_permissions(entry, None, now_unix);
+        let key = normalized_peer_key(peer_id);
+        if key.is_empty() {
+            return deny_all_permissions();
+        }
+        // Duplicate saved-host records narrow by intersection; a tightened override on
+        // any matching record is never dropped.
+        for host in self
+            .saved_hosts
+            .iter()
+            .filter(|h| normalized_peer_key(&h.id) == key)
+        {
+            scope = host.viewer_overrides.narrow_permissions(scope);
+        }
+        scope
     }
 
     pub fn effective_permissions_for_peer(&self, peer_id: &str) -> PeerPermissions {
@@ -2799,6 +2798,47 @@ mod tests {
             ov.view_only = Some(false);
         });
         assert!(!cfg.effective_permissions_for_peer_at(&id, 0).audio);
+    }
+
+    #[test]
+    fn duplicate_saved_hosts_intersect_viewer_overrides() {
+        let mut cfg = DeskAppConfig::default();
+        let id = aether_transport::SecretKey::generate().public().to_string();
+        assert!(cfg.add_allowed_peer_with_permissions(&id, "peer", PeerPermissions::paired()));
+        let host = |id: &str, overrides: PerHostViewerOverrides| SavedHost {
+            id: id.to_string(),
+            label: "peer".to_string(),
+            direct_addr: String::new(),
+            mac_address: String::new(),
+            last_connected_at: None,
+            last_os: String::new(),
+            viewer_overrides: overrides,
+            agent_discovery_enabled: true,
+            extra_fields: ExtraConfigFields::new(),
+        };
+        cfg.saved_hosts.push(host(
+            &id,
+            PerHostViewerOverrides {
+                view_only: Some(true),
+                ..Default::default()
+            },
+        ));
+        cfg.saved_hosts.push(host(
+            &id.to_uppercase(),
+            PerHostViewerOverrides {
+                enable_audio: Some(false),
+                ..Default::default()
+            },
+        ));
+        let effective = cfg.effective_permissions_for_peer_at(&id, 0);
+        assert!(!effective.input_control);
+        assert!(!effective.audio);
+        assert!(effective.desktop_view);
+        assert!(effective.clipboard);
+        // Ordering does not matter: every matching record's narrowing applies.
+        cfg.saved_hosts.reverse();
+        let reversed = cfg.effective_permissions_for_peer_at(&id, 0);
+        assert_eq!(reversed, effective);
     }
 
     #[test]

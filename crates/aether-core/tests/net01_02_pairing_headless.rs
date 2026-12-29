@@ -708,21 +708,23 @@ async fn net01_pairing_persistence_revocation_expiry_and_reconnect() {
         let (client, client_conn_probe) = connect_tunnel(&host).await;
         assert_eq!(client.info().await.unwrap().device_name, "LiveAclHost");
 
-        // Grant expiry on a live connection: expired peer rejected even though allowlist kept it.
+        // Grant expiry on a live connection: the live tunnel closes immediately.
         host.set_peer_expiry(Some(now_unix_secs().saturating_sub(1)));
+        tokio::time::timeout(Duration::from_secs(5), client_conn_probe.closed())
+            .await
+            .expect("expired peer tunnel must close");
+        assert_eq!(
+            client_conn_probe.application_close_reason(),
+            Some((403, "peer_access_revoked".into()))
+        );
         let expired_info = client.info().await;
         assert!(expired_info.is_err(), "expired peer must lose live stream access");
-        host.assert_audited(
-            "stream_access_denied",
-            false,
-            Some("info: peer authorization has expired"),
-        );
 
-        // Renewing expiry restores access; close and reconnect also works.
+        // Renewing expiry restores access; a fresh connection works again.
         host.set_peer_expiry(Some(now_unix_secs() + 3_600));
+        let (client, _renewed_conn) = connect_tunnel(&host).await;
         let renewed = client.exec_capture(echo_request("net01_renewed")).await.unwrap();
         assert_eq!(renewed.exit_code, 0);
-        client_conn_probe.close(0, b"reconnect");
         let (client2, client2_conn) = connect_tunnel(&host).await;
         let reconnected = client2
             .exec_capture(echo_request("net01_reconnected"))
