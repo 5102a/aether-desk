@@ -63,6 +63,7 @@ export type PeerCapability = (typeof PEER_CAPABILITY_KEYS)[number];
 /**
  * Every field fails closed: a missing or malformed capability is `false`, never
  * granted by protocol default. Mirrors Rust `deny_all_permissions()`.
+ * A fresh pairing uses `pairingDefaultPermissions()` (screen view only).
  */
 export const PeerPermissionsSchema = z.object({
   desktop_view: z.boolean().default(false),
@@ -107,7 +108,8 @@ export function narrowWithViewerOverride(
 ): PeerPermissions {
   const out = denyAllPermissions();
   for (const key of PEER_CAPABILITY_KEYS) {
-    out[key] = host[key] === true && viewer[key] !== false;
+    const v = viewer[key];
+    out[key] = host[key] === true && (v === undefined || v === true);
   }
   return out;
 }
@@ -133,7 +135,10 @@ export function effectivePermissions(
   now = Date.now() / 1000,
 ): PeerPermissions {
   if (!peer) return denyAllPermissions();
-  if (peer.expires_at_unix != null && now >= peer.expires_at_unix) return denyAllPermissions();
+  if (peer.expires_at_unix != null) {
+    // Non-finite `now` fails closed: a timed record can never be treated as active.
+    if (!Number.isFinite(now) || now >= peer.expires_at_unix) return denyAllPermissions();
+  }
   return peer.permissions ?? denyAllPermissions();
 }
 
@@ -148,12 +153,17 @@ export function peerHasCapability(
 
 /**
  * Pairing status is decoupled from holding every connection capability:
- * - `expired`: past its expiry boundary;
+ * - `expired`: past its expiry boundary (or a non-finite `now` on a timed record);
  * - `paired`: an active paired identity with at least one granted capability;
- * - `unpaired`: no granted capability at all (a stored record with zero scope).
+ * - `restricted`: a stored record with zero granted capability (not connectable).
  */
-export function pairingState(peer: PeerEntry, now = Date.now() / 1000): "paired" | "restricted" | "expired" {
-  if (peer.expires_at_unix != null && now >= peer.expires_at_unix) return "expired";
+export function pairingState(
+  peer: PeerEntry,
+  now = Date.now() / 1000,
+): "paired" | "restricted" | "expired" {
+  if (peer.expires_at_unix != null && (!Number.isFinite(now) || now >= peer.expires_at_unix)) {
+    return "expired";
+  }
   const scope = effectivePermissions(peer, now);
   const anyGranted = PEER_CAPABILITY_KEYS.some((key) => scope[key] === true);
   return anyGranted ? "paired" : "restricted";

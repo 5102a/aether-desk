@@ -1,20 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   DeskAppConfigSchema,
+  denyAllPermissions,
+  effectivePermissions,
+  hasCapability,
+  narrowWithViewerOverride,
   PairInviteSchema,
   PEER_CAPABILITY_KEYS,
   PeerEntrySchema,
   PeerPermissionsSchema,
   PerHostViewerOverridesSchema,
-  ToolApprovalRequestSchema,
-  ViewerLiveTelemetrySchema,
-  denyAllPermissions,
-  effectivePermissions,
-  hasCapability,
-  narrowWithViewerOverride,
   pairingDefaultPermissions,
   pairingState,
   peerHasCapability,
+  ToolApprovalRequestSchema,
+  ViewerLiveTelemetrySchema,
 } from "../src/index";
 
 describe("@aetherdesk/contracts", () => {
@@ -161,6 +161,7 @@ describe("@aetherdesk/contracts", () => {
       ],
     });
     const peer = legacyConfig.allowed_peers[0];
+    if (!peer) throw new Error("legacy peer record missing");
     expect(peer.permissions.desktop_view).toBe(true);
     expect(peer.permissions.power_control).toBe(true);
     expect(peer.permissions.agent_hub).toBe(false);
@@ -191,6 +192,36 @@ describe("@aetherdesk/contracts", () => {
     expect(narrowed.audio).toBe(false);
     expect(narrowed.clipboard).toBe(false);
     expect(narrowed.agent_hub).toBe(false);
+    // Runtime garbage overrides must not widen or silently pass through as "not false".
+    for (const bad of [null, "false", 0, ""]) {
+      const result = narrowWithViewerOverride(hostScope, {
+        audio: bad,
+      } as unknown as Partial<typeof hostScope>);
+      expect(result.audio).toBe(false);
+      expect(result.desktop_view).toBe(true);
+    }
+  });
+
+  it("fails closed on non-finite clock input for timed records", () => {
+    const timed = PeerEntrySchema.parse({
+      id: "1".repeat(64),
+      label: "timed",
+      permissions: pairingDefaultPermissions(),
+      expires_at_unix: 100,
+    });
+    for (const bad of [Number.NaN, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY]) {
+      expect(pairingState(timed, bad)).toBe("expired");
+      expect(effectivePermissions(timed, bad)).toEqual(denyAllPermissions());
+      expect(peerHasCapability(timed, "desktop_view", bad)).toBe(false);
+    }
+    // A permanent record has no expiry boundary and is unaffected by a non-finite clock.
+    const permanent = PeerEntrySchema.parse({
+      id: "2".repeat(64),
+      label: "permanent",
+      permissions: pairingDefaultPermissions(),
+    });
+    expect(pairingState(permanent, Number.NaN)).toBe("paired");
+    expect(peerHasCapability(permanent, "desktop_view", Number.NaN)).toBe(true);
   });
 
   it("validates telemetry and AI-native ToolApprovalRequest contracts", () => {

@@ -15,6 +15,7 @@ use aether_core::protocol::control::{
     PrivacyScreenConfig, PrivacyScreenFit, PrivacyScreenMode, RemotePowerAction,
 };
 use aether_core::protocol::media::QualityPreset;
+use aether_core::protocol::tunnel::PeerPermissions;
 use aether_core::service_install::{
     install_host_service, query_host_service_status, uninstall_host_service,
 };
@@ -365,10 +366,13 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
             } else {
                 let now = now_unix_secs();
                 for p in &cfg.allowed_peers {
-                    let mode = if p.permissions.has_all_connections() {
-                        "all connections"
+                    let mode = if aether_core::app_config::PeerCapability::ALL
+                        .iter()
+                        .any(|cap| aether_core::app_config::has_capability(&p.permissions, *cap))
+                    {
+                        "paired"
                     } else {
-                        "legacy restricted"
+                        "restricted"
                     };
                     let validity = p.cli_validity_tag_at(now);
                     let nic_note = p
@@ -387,7 +391,7 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                 .context("Usage: peer add <ENDPOINT_ID> [LABEL] --confirm-pairing [--nic MAC]")?;
             let id = aether_core::transport::identity::parse_endpoint_id(id)?.to_string();
             anyhow::ensure!(pos.len() <= 3 && confirm,
-                "Verify {id} on this host. Re-run with --confirm-pairing to allow screen, input, audio, clipboard, files, terminal, forwarding, privacy and exposed agents until removed. Reverse access is separate.");
+                "Verify {id} on this host. Re-run with --confirm-pairing to explicitly grant all connection services (screen, input, audio, clipboard, files, terminal, forwarding, privacy and exposed agents) until removed; power and audit remain separate. Reverse access is separate.");
             let label = pos.get(2).map(String::as_str).unwrap_or("");
             let key = DeskAppConfig::key_file_path();
             if offline && key.is_file() {
@@ -399,7 +403,9 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                     "cannot pair with self"
                 );
             }
-            cfg.confirm_pairing(&id, label)
+            // `--confirm-pairing` is an explicit local opt-in for all connection services;
+            // programmatic/default pairing stays screen-view only.
+            cfg.confirm_pairing_with_permissions(&id, label, PeerPermissions::paired())
                 .map_err(anyhow::Error::msg)?;
             let bound_nic_mac = nic_raw.as_deref().map(normalize_nic_mac).transpose()?;
             if bound_nic_mac.is_some() {
@@ -415,7 +421,7 @@ async fn run_peer_cmd(rest: &[String]) -> anyhow::Result<i32> {
                 offline,
             )
             .await?;
-            println!("Paired {id} for inbound connections until removed");
+            println!("Paired {id} with all connection services until removed");
             Ok(0)
         }
         "remove" | "rm" => {

@@ -384,7 +384,8 @@ pub fn normalize_nic_mac(raw: &str) -> Result<String, CoreError> {
 pub struct PeerEntry {
     pub id: String,
     pub label: String,
-    /// Missing values default to `PeerPermissions::default()`.
+    /// Missing values (and missing individual fields) fail closed to
+    /// `deny_all_permissions()`; a fresh pairing uses `pairing_default_permissions()`.
     pub permissions: PeerPermissions,
     /// Optional Unix timestamp (seconds) when this peer authorization expires.
     /// `None` means permanent (unlimited) authorization until explicitly revoked.
@@ -563,6 +564,74 @@ impl<'de> Deserialize<'de> for PeerEntry {
             permissions_extra_fields,
         })
     }
+}
+
+/// Canonical identity key shared with `PeerAcl`: trimmed + ASCII lowercase.
+fn normalized_peer_key(id: &str) -> String {
+    id.trim().to_ascii_lowercase()
+}
+
+/// Keys that appear more than once in `allowed_peers`; duplicates fail closed.
+fn duplicate_peer_keys(peers: &[PeerEntry]) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    for peer in peers {
+        let key = normalized_peer_key(&peer.id);
+        if key.is_empty() {
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            duplicates.insert(key);
+        }
+    }
+    duplicates
+}
+
+/// Look up a peer by normalized identity; unknown, empty or duplicate identities
+/// return `None` so every reader fails closed identically to `PeerAcl`.
+fn find_unique_peer<'a>(peers: &'a [PeerEntry], peer_id: &str) -> Option<&'a PeerEntry> {
+    let key = normalized_peer_key(peer_id);
+    if key.is_empty() {
+        return None;
+    }
+    let mut matches = peers.iter().filter(|p| normalized_peer_key(&p.id) == key);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+fn find_unique_peer_mut<'a>(
+    peers: &'a mut [PeerEntry],
+    peer_id: &str,
+) -> Option<&'a mut PeerEntry> {
+    let key = normalized_peer_key(peer_id);
+    if key.is_empty() {
+        return None;
+    }
+    let mut matches = peers
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| normalized_peer_key(&p.id) == key);
+    let (index, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(&mut peers[index])
+}
+
+fn find_unique_saved_host<'a>(hosts: &'a [SavedHost], host_id: &str) -> Option<&'a SavedHost> {
+    let key = normalized_peer_key(host_id);
+    if key.is_empty() {
+        return None;
+    }
+    let mut matches = hosts.iter().filter(|h| normalized_peer_key(&h.id) == key);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
 }
 
 impl PeerEntry {
@@ -1464,30 +1533,30 @@ impl DeskAppConfig {
 
     pub fn active_allowed_peer_ids_at(&self, now_unix: u64) -> Vec<String> {
         // A peer is only "paired/connectable" while it holds at least one active capability.
+        // Duplicate identities are ambiguous and fail closed, matching `PeerAcl`.
+        let duplicates = duplicate_peer_keys(&self.allowed_peers);
         self.allowed_peers
             .iter()
             .filter(|p| {
-                p.is_active_at(now_unix)
+                let key = normalized_peer_key(&p.id);
+                !key.is_empty()
+                    && !duplicates.contains(&key)
+                    && p.is_active_at(now_unix)
                     && PeerCapability::ALL
                         .iter()
                         .any(|cap| has_capability(&p.permissions, *cap))
             })
-            .map(|p| p.id.trim().to_string())
-            .filter(|id| !id.is_empty())
+            .map(|p| normalized_peer_key(&p.id))
             .collect()
     }
 
     pub fn is_peer_active_at(&self, peer_id: &str, now_unix: u64) -> bool {
-        let needle = peer_id.trim();
-        self.allowed_peers
-            .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(needle))
-            .is_some_and(|p| {
-                p.is_active_at(now_unix)
-                    && PeerCapability::ALL
-                        .iter()
-                        .any(|cap| has_capability(&p.permissions, *cap))
-            })
+        find_unique_peer(&self.allowed_peers, peer_id).is_some_and(|p| {
+            p.is_active_at(now_unix)
+                && PeerCapability::ALL
+                    .iter()
+                    .any(|cap| has_capability(&p.permissions, *cap))
+        })
     }
 
     /// Insert only. Replaying a legacy AddPeer must never renew or widen a grant.
@@ -1564,19 +1633,11 @@ impl DeskAppConfig {
         } else if !self.add_allowed_peer_with_permissions(&id, label, permissions) {
             return Err("无法添加设备");
         }
-        self.allowed_peers
-            .iter()
-            .find(|p| p.id == id)
-            .ok_or("无法保存配对")
+        find_unique_peer(&self.allowed_peers, &id).ok_or("无法保存配对")
     }
 
     pub fn set_peer_bound_nic(&mut self, id: &str, bound_nic_mac: Option<String>) -> bool {
-        let needle = id.trim();
-        let Some(existing) = self
-            .allowed_peers
-            .iter_mut()
-            .find(|p| p.id.eq_ignore_ascii_case(needle))
-        else {
+        let Some(existing) = find_unique_peer_mut(&mut self.allowed_peers, id) else {
             return false;
         };
         existing.bound_nic_mac = bound_nic_mac
@@ -1588,30 +1649,21 @@ impl DeskAppConfig {
     }
 
     pub fn permissions_for_peer(&self, peer_id: &str) -> PeerPermissions {
-        self.allowed_peers
-            .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(peer_id.trim()))
+        find_unique_peer(&self.allowed_peers, peer_id)
             .map(|p| p.permissions)
             .unwrap_or_else(deny_all_permissions)
     }
 
-    /// Effective scope for a peer at `now_unix`: unknown/expired peers deny all,
-    /// and the Host's saved Viewer overrides may only narrow the stored grant.
+    /// Effective scope for a peer at `now_unix`: unknown/expired/duplicate peers deny
+    /// all capabilities, and the Host's saved Viewer overrides may only narrow the grant.
     pub fn effective_permissions_for_peer_at(
         &self,
         peer_id: &str,
         now_unix: u64,
     ) -> PeerPermissions {
-        let needle = peer_id.trim();
-        let entry = self
-            .allowed_peers
-            .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(needle));
-        let overrides = self
-            .saved_hosts
-            .iter()
-            .find(|h| h.id.eq_ignore_ascii_case(needle))
-            .map(|h| &h.viewer_overrides);
+        let entry = find_unique_peer(&self.allowed_peers, peer_id);
+        let overrides =
+            find_unique_saved_host(&self.saved_hosts, peer_id).map(|h| &h.viewer_overrides);
         effective_permissions(entry, overrides, now_unix)
     }
 
@@ -2536,6 +2588,57 @@ mod tests {
             cfg.active_allowed_peer_ids_at(2_000),
             vec!["peer-perm".to_string()]
         );
+    }
+
+    #[test]
+    fn duplicate_and_padded_peer_ids_match_peer_acl_fail_closed_lookup() {
+        let id = "a".repeat(64);
+        let mut cfg = DeskAppConfig::default();
+        // Leading/trailing whitespace and uppercase still resolve to the same identity.
+        cfg.allowed_peers.push(PeerEntry {
+            id: format!("  {}  ", id.to_uppercase()),
+            label: "padded".into(),
+            permissions: PeerPermissions::paired(),
+            expires_at_unix: None,
+            bound_nic_mac: None,
+            granted_at_unix: None,
+            extra_fields: Default::default(),
+            permissions_extra_fields: Default::default(),
+        });
+        let acl = crate::peer_acl::PeerAcl::from_entries(&cfg.allowed_peers);
+        assert_eq!(cfg.permissions_for_peer(&id), PeerPermissions::paired());
+        assert_eq!(cfg.permissions_for_peer(&id), acl.resolve(&id, 1).unwrap());
+        assert!(cfg.is_peer_active_at(&id, 1));
+        assert_eq!(cfg.active_allowed_peer_ids_at(1), vec![id.clone()]);
+
+        // Duplicate identity: both sides fail closed (no capability, not active, no allowlist).
+        let make = |raw_id: String, permissions| PeerEntry {
+            id: raw_id,
+            label: "dup".into(),
+            permissions,
+            expires_at_unix: None,
+            bound_nic_mac: None,
+            granted_at_unix: None,
+            extra_fields: Default::default(),
+            permissions_extra_fields: Default::default(),
+        };
+        let wide = make(id.clone(), PeerPermissions::paired());
+        let narrow = make(
+            format!(" {} ", id.to_uppercase()),
+            pairing_default_permissions(),
+        );
+        cfg.allowed_peers = vec![narrow, wide];
+        let acl = crate::peer_acl::PeerAcl::from_entries(&cfg.allowed_peers);
+        assert_eq!(cfg.permissions_for_peer(&id), deny_all_permissions());
+        assert_eq!(
+            cfg.effective_permissions_for_peer_at(&id, 1),
+            deny_all_permissions()
+        );
+        assert!(!cfg.has_peer_capability_at(&id, PeerCapability::DesktopView, 1));
+        assert!(!cfg.is_peer_active_at(&id, 1));
+        assert!(cfg.active_allowed_peer_ids_at(1).is_empty());
+        assert!(acl.resolve(&id, 1).is_err());
+        assert_eq!(acl.effective_permissions(&id, 1), deny_all_permissions());
     }
 
     #[test]

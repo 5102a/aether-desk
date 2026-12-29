@@ -227,7 +227,8 @@ impl PeerAcl {
     }
 
     /// Intersect the stored grant with a Viewer-side override scope. Only narrows;
-    /// the stored permissions are never widened by this call.
+    /// the stored permissions are never widened by this call. Narrowing to zero
+    /// capabilities closes that identity's live tunnels immediately.
     pub fn narrow_with_viewer_override(
         &mut self,
         peer_id: &str,
@@ -236,6 +237,7 @@ impl PeerAcl {
         let key = peer_id.trim().to_ascii_lowercase();
         if let Some(entry) = self.permissions.get_mut(&key) {
             *entry = narrow_with_viewer_override(*entry, viewer_scope);
+            self.close_revoked_tunnels(crate::app_config::now_unix_secs());
             true
         } else {
             false
@@ -520,6 +522,59 @@ mod tests {
         acl.replace_entries(&[peer("peer-b")]);
         assert!(!acl.contains("peer-a"));
         assert!(acl.contains("peer-b"));
+    }
+
+    #[tokio::test]
+    async fn narrowing_to_zero_capability_closes_live_tunnel() {
+        use aether_transport::iroh_backend::AetherEndpoint;
+        use aether_transport::session::TransportConfig;
+
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), None)
+            .await
+            .unwrap();
+        let client_id = client_ep.endpoint_id().to_string();
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(client_id.clone());
+        let host_ep = AetherEndpoint::bind(host_cfg, None).await.unwrap();
+        let (host_res, client_res) = tokio::join!(
+            host_ep.accept_once(),
+            client_ep.connect_tunnel(host_ep.endpoint_addr())
+        );
+        let host_conn = Arc::new(host_res.unwrap());
+        let client_conn = client_res.unwrap();
+
+        let mut acl = PeerAcl::default();
+        acl.insert(&client_id, PeerPermissions::paired(), None);
+        acl.register_tunnel(&host_conn).unwrap();
+        assert!(!client_conn.is_closed());
+
+        // Narrowing to zero capabilities must immediately close the registered tunnel.
+        let mut deny_view = PeerPermissions::paired();
+        deny_view.desktop_view = false;
+        deny_view.input_control = false;
+        deny_view.clipboard = false;
+        deny_view.audio = false;
+        deny_view.file_transfer = false;
+        deny_view.port_forward = false;
+        deny_view.remote_terminal = false;
+        deny_view.privacy_screen = false;
+        deny_view.power_control = false;
+        deny_view.agent_hub = false;
+        deny_view.audit_read = false;
+        assert!(acl.narrow_with_viewer_override(&client_id, deny_view));
+        tokio::time::timeout(std::time::Duration::from_secs(5), client_conn.closed())
+            .await
+            .expect("narrowed tunnel must close");
+        assert_eq!(
+            client_conn.application_close_reason(),
+            Some((403, "peer_access_revoked".into()))
+        );
+        assert_eq!(acl.resolve(&client_id, 1).unwrap(), deny_all_permissions());
+        // Re-registering the zero-capability identity is refused.
+        assert!(acl.register_tunnel(&host_conn).is_err());
+
+        client_ep.close().await;
+        host_ep.close().await;
     }
 
     #[test]

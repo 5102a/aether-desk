@@ -1,4 +1,4 @@
-import { PeerPermissionsSchema, pairingState, type QualityPreset } from "@aetherdesk/contracts";
+import { pairingDefaultPermissions, pairingState, type QualityPreset } from "@aetherdesk/contracts";
 import {
   buildPairUri,
   compactEndpointId,
@@ -308,7 +308,7 @@ export function MobileSheetsHost({
     NativeAlert.alert(
       "允许此设备连接本机？",
       id +
-        "\n配对长期有效，允许对方使用本机支持的全部连接服务，包括共享屏幕与操作本机。仍需系统权限，随时可解除。反向连接单独确认。",
+        "\n配对长期有效，默认仅允许查看本机屏幕，不自动授予输入、音频、剪贴板、文件、终端、端口转发或 Agent 能力。可在本机按需调整，随时解除。反向连接单独确认。",
       [
         { text: "取消", style: "cancel" },
         {
@@ -326,14 +326,9 @@ export function MobileSheetsHost({
               ...existing,
               id: existing?.id ?? id,
               label: label.trim() || existing?.label || `Peer ${id.slice(0, 6)}`,
-              permissions: PeerPermissionsSchema.parse(
-                existing && existing.expires_at_unix == null
-                  ? {
-                      power_control: existing.permissions.power_control,
-                      audit_read: existing.permissions.audit_read,
-                    }
-                  : {},
-              ),
+              // Fresh consent uses the minimal Host default (screen view only);
+              // power and audit remain separate administrative rights, never granted here.
+              permissions: pairingDefaultPermissions(),
               expires_at_unix: null,
               granted_at_unix: Math.floor(Date.now() / 1000),
             });

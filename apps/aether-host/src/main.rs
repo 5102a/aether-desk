@@ -1130,7 +1130,9 @@ async fn handle_daemon_ipc_request(
             }
             state.agent_hub.sync_app_config(&updated);
             *config = updated;
-            DaemonResponse::Ok("Paired".into())
+            DaemonResponse::Ok(
+                "Paired (screen view only; grant more capabilities explicitly)".into(),
+            )
         }
         DaemonRequest::RemovePeer { id_or_label } => {
             let slot = state.host_slot.lock().await;
@@ -1682,7 +1684,7 @@ mod tests {
         assert!(matches!(result, DaemonResponse::Ok(_)));
         assert_eq!(
             fixture.state.peer_acl.read().unwrap().get(&other),
-            Some((PeerPermissions::paired(), None))
+            Some((aether_core::app_config::pairing_default_permissions(), None))
         );
         fixture.client_ep.close().await;
         fixture.host_ep.close().await;
