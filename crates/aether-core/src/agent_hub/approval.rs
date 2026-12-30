@@ -500,6 +500,36 @@ struct GateState {
 
 struct UnavailableAuditSink;
 
+/// Why a remote decision is rejected: anything but Deny/Cancel, or a claimed physical
+/// confirmation, is outside what a remote peer may submit.
+fn remote_decision_rejection(decision: &ApprovalDecisionPayload) -> Option<&'static str> {
+    if !matches!(decision.mode, ApprovalMode::Deny | ApprovalMode::Cancel) {
+        Some("remote_approve_rejected")
+    } else if decision.channel == ConfirmationChannel::PhysicalConfirm {
+        Some("remote_physical_confirm_rejected")
+    } else {
+        None
+    }
+}
+
+/// Exact request binding between a Host-held ticket and a remote caller's retry.
+fn ticket_matches_request(
+    ticket: &ApprovalTicket,
+    caller_peer: &str,
+    method: &str,
+    canonical_args_sha256: &str,
+    tier: RiskTier,
+    request_id: &str,
+    task_id: &str,
+) -> bool {
+    ticket.caller_peer == caller_peer
+        && ticket.method == method
+        && ticket.canonical_args_sha256 == canonical_args_sha256
+        && ticket.risk_tier == tier
+        && ticket.request_id == request_id
+        && ticket.task_id == task_id
+}
+
 impl crate::audit::AuditSink for UnavailableAuditSink {
     fn write_entry(
         &self,
@@ -576,18 +606,21 @@ impl ApprovalGate {
         fill_random_hex(&self.random_fill, bytes_len)
     }
 
+    /// Whether `caller_peer` is the Host's own local user (`"local"` or this device id). Only
+    /// local callers may approve, or ever obtain, a signed `ApprovalTicket`.
+    fn caller_is_local(&self, caller_peer: &str) -> bool {
+        caller_peer == "local" || caller_peer.eq_ignore_ascii_case(&self.device_id)
+    }
+
     fn caller_is_owner(&self, challenge_owner: &str, caller_peer: &str) -> bool {
         if caller_peer.is_empty() {
             return false;
         }
-        if caller_peer == "local" || caller_peer.eq_ignore_ascii_case(&self.device_id) {
-            return true;
-        }
-        challenge_owner.eq_ignore_ascii_case(caller_peer)
+        self.caller_is_local(caller_peer) || challenge_owner.eq_ignore_ascii_case(caller_peer)
     }
 
     fn caller_kind_for_peer_id(&self, caller_peer: &str) -> CallerKind {
-        if caller_peer == "local" || caller_peer.eq_ignore_ascii_case(&self.device_id) {
+        if self.caller_is_local(caller_peer) {
             CallerKind::LocalUser
         } else {
             CallerKind::RemotePeer
@@ -965,6 +998,61 @@ impl ApprovalGate {
             });
         }
 
+        // Remote callers are never handed a signed ticket (0x1D withholds it). Once the Host has
+        // approved their challenge, the identical request is executed by consuming the ticket the
+        // Host still holds, strictly bound to peer, method, canonical args, tier, request, and
+        // task. Any other retry falls through and raises a fresh challenge.
+        if req.caller_kind == CallerKind::RemotePeer {
+            // Lookup and consumption share one `op_lock` critical section so no concurrent
+            // settle/cancel can slip between finding the Host-held ticket and consuming it.
+            let consumed = {
+                let _op = self.op_lock.lock().map_err(|_| {
+                    GateError::new(HitlErrorCode::UpstreamOrCallbackError, "gate lock poisoned")
+                })?;
+                let bound_ticket = {
+                    let st = self.state.lock().map_err(|_| {
+                        GateError::new(HitlErrorCode::UpstreamOrCallbackError, "gate lock poisoned")
+                    })?;
+                    st.issued_tickets
+                        .values()
+                        .find(|rec| {
+                            ticket_matches_request(
+                                &rec.ticket,
+                                req.caller_peer,
+                                req.method,
+                                &args_sha,
+                                cls.tier,
+                                req.request_id,
+                                req.task_id,
+                            )
+                        })
+                        .map(|rec| rec.ticket.clone())
+                };
+                bound_ticket.map(|ticket| {
+                    self.consume_ticket_inner(
+                        &ticket,
+                        req.caller_peer,
+                        req.method,
+                        &args_sha,
+                        cls.tier,
+                        req.request_id,
+                        req.task_id,
+                        req.trace_id,
+                        req.caller_kind,
+                    )
+                    .map(|ev| (ticket, ev))
+                })
+            };
+            if let Some((ticket, ev)) = consumed.transpose()? {
+                let anchor = self.audit_sink.tail_anchor(&ev.trace_id);
+                return Ok(GatePermit::TicketConsumed {
+                    ticket_id: ticket.ticket_id.clone(),
+                    tier: cls.tier,
+                    audit_anchor: anchor,
+                });
+            }
+        }
+
         // No ticket supplied: enqueue a pending HITL challenge and return -32005 with zero side effects.
         let challenge = self.create_challenge(&req, cls.tier, args_sha, preview)?;
         let anchor = self.audit_sink.tail_anchor(&challenge.trace_id);
@@ -1127,6 +1215,75 @@ impl ApprovalGate {
         };
         self.audit_expired_events(expired);
 
+        // OKR6: a remote peer, even the challenge owner, may only Deny or Cancel and can never
+        // claim a physical confirmation. This is decided before the ownership lookup so every
+        // remote approval attempt gets the same public error (-32011) and message, regardless of
+        // whether the challenge is unknown, someone else's, the caller's own, signed, or already
+        // consumed. The lookup below only enriches the internal audit record.
+        let remote_forbidden = if self.caller_is_local(caller_peer) {
+            None
+        } else {
+            remote_decision_rejection(&decision)
+        };
+        if let Some(reason) = remote_forbidden {
+            let audit_challenge = {
+                let st = self.state.lock().map_err(|_| {
+                    GateError::new(HitlErrorCode::UpstreamOrCallbackError, "gate lock poisoned")
+                })?;
+                st.pending_by_id
+                    .get(&decision.challenge_id)
+                    .map(|live| live.challenge.clone())
+                    .or_else(|| {
+                        st.issued_tickets
+                            .values()
+                            .find(|rec| rec.challenge.challenge_id == decision.challenge_id)
+                            .map(|rec| rec.challenge.clone())
+                    })
+            };
+            // Unknown challenge ids carry no method/tier; the record keeps the decision data and
+            // the conservative T2 tier so a broken sink still fails closed.
+            let (trace_id, request_id, task_id, method, risk_tier, args_sha) = match audit_challenge
+            {
+                Some(ch) => (
+                    ch.trace_id,
+                    ch.request_id,
+                    Some(ch.task_id),
+                    ch.method,
+                    ch.risk_tier,
+                    ch.canonical_args_sha256,
+                ),
+                None => (
+                    String::new(),
+                    decision.request_id.clone(),
+                    None,
+                    "approval_decision".to_string(),
+                    RiskTier::T2RemoteControl,
+                    String::new(),
+                ),
+            };
+            let _ = self.record_lifecycle_audit(AuditRecordV2Input {
+                trace_id,
+                request_id,
+                task_id,
+                peer_id: caller_peer.to_string(),
+                caller_kind: CallerKind::RemotePeer,
+                action: "approval_decision_rejected".to_string(),
+                method,
+                risk_tier,
+                canonical_args_sha256: args_sha,
+                raw_preview: format!(
+                    "challenge={} mode={:?} channel={:?} reason={reason}",
+                    decision.challenge_id, decision.mode, decision.channel
+                ),
+                decision: reason.to_string(),
+                allowed: false,
+                error_code: Some(HitlErrorCode::ApprovalBypassRejected.code()),
+            });
+            return Err(GateError::new(
+                HitlErrorCode::ApprovalBypassRejected,
+                "remote peer may only deny or cancel without physical confirmation",
+            ));
+        }
         let mut decision_snapshot = None;
         let mut challenge_exists = false;
         let mut owner_mismatch_snapshot = None;
@@ -1882,8 +2039,10 @@ impl ApprovalGate {
     }
 
     /// Query a challenge's current state bound to `caller_peer`.
-    /// Only the owning peer (or trusted local host) may inspect the challenge or retrieve its
-    /// signed ticket; all other peers are rejected with `-32011` and audited.
+    /// Only the owning peer (or trusted local host) may inspect the challenge; all other peers
+    /// are rejected with `-32011` and audited. The signed ticket is released to the local Host
+    /// only: a remote owner sees `Approved` with `ticket == None`, and the withheld release is
+    /// audited.
     pub fn query_status_for_peer(
         &self,
         challenge_id: &str,
@@ -1905,7 +2064,11 @@ impl ApprovalGate {
         enum Lookup {
             NotFound,
             NonOwner(Box<ApprovalChallenge>),
-            Found(Box<ApprovalStatusEvent>),
+            Found {
+                event: Box<ApprovalStatusEvent>,
+                /// Ticket existed but the caller is remote: state only, never the signature.
+                withheld_for: Option<Box<ApprovalChallenge>>,
+            },
         }
 
         let lookup = {
@@ -1918,17 +2081,20 @@ impl ApprovalGate {
                 } else if !request_id.is_empty() && rec.challenge.request_id != request_id {
                     Lookup::NotFound
                 } else {
-                    Lookup::Found(Box::new(ApprovalStatusEvent {
-                        challenge_id: rec.challenge.challenge_id.clone(),
-                        request_id: rec.challenge.request_id.clone(),
-                        task_id: rec.challenge.task_id.clone(),
-                        trace_id: rec.challenge.trace_id.clone(),
-                        state: ApprovalState::Pending,
-                        ticket: None,
-                        error_code: None,
-                        message: None,
-                        updated_at_unix_ms: now_ms,
-                    }))
+                    Lookup::Found {
+                        event: Box::new(ApprovalStatusEvent {
+                            challenge_id: rec.challenge.challenge_id.clone(),
+                            request_id: rec.challenge.request_id.clone(),
+                            task_id: rec.challenge.task_id.clone(),
+                            trace_id: rec.challenge.trace_id.clone(),
+                            state: ApprovalState::Pending,
+                            ticket: None,
+                            error_code: None,
+                            message: None,
+                            updated_at_unix_ms: now_ms,
+                        }),
+                        withheld_for: None,
+                    }
                 }
             } else if let Some(rec) = st
                 .issued_tickets
@@ -1940,17 +2106,23 @@ impl ApprovalGate {
                 } else if !request_id.is_empty() && rec.ticket.request_id != request_id {
                     Lookup::NotFound
                 } else {
-                    Lookup::Found(Box::new(ApprovalStatusEvent {
-                        challenge_id: rec.challenge.challenge_id.clone(),
-                        request_id: rec.challenge.request_id.clone(),
-                        task_id: rec.challenge.task_id.clone(),
-                        trace_id: rec.challenge.trace_id.clone(),
-                        state: ApprovalState::Approved,
-                        ticket: Some(rec.ticket.clone()),
-                        error_code: None,
-                        message: None,
-                        updated_at_unix_ms: now_ms,
-                    }))
+                    let is_local = self.caller_is_local(caller_peer);
+                    Lookup::Found {
+                        event: Box::new(ApprovalStatusEvent {
+                            challenge_id: rec.challenge.challenge_id.clone(),
+                            request_id: rec.challenge.request_id.clone(),
+                            task_id: rec.challenge.task_id.clone(),
+                            trace_id: rec.challenge.trace_id.clone(),
+                            state: ApprovalState::Approved,
+                            ticket: is_local.then(|| rec.ticket.clone()),
+                            error_code: None,
+                            message: (!is_local).then(|| {
+                                "approval ticket is issued only to the local host".to_string()
+                            }),
+                            updated_at_unix_ms: now_ms,
+                        }),
+                        withheld_for: (!is_local).then(|| Box::new(rec.challenge.clone())),
+                    }
                 }
             } else {
                 Lookup::NotFound
@@ -1958,7 +2130,31 @@ impl ApprovalGate {
         };
 
         match lookup {
-            Lookup::Found(ev) => Ok(*ev),
+            Lookup::Found {
+                event,
+                withheld_for,
+            } => {
+                if let Some(ch) = withheld_for {
+                    let _ = self.record_lifecycle_audit(AuditRecordV2Input {
+                        trace_id: ch.trace_id,
+                        request_id: ch.request_id,
+                        task_id: Some(ch.task_id),
+                        peer_id: caller_peer.to_string(),
+                        caller_kind: CallerKind::RemotePeer,
+                        action: "approval_ticket_withheld".to_string(),
+                        method: ch.method,
+                        risk_tier: ch.risk_tier,
+                        canonical_args_sha256: ch.canonical_args_sha256,
+                        raw_preview: format!(
+                            "challenge={challenge_id} reason=ticket_withheld_remote_peer"
+                        ),
+                        decision: "ticket_withheld_remote_peer".to_string(),
+                        allowed: false,
+                        error_code: Some(HitlErrorCode::ApprovalBypassRejected.code()),
+                    });
+                }
+                Ok(*event)
+            }
             Lookup::NotFound => Err(GateError::new(
                 HitlErrorCode::ApprovalExpired,
                 "approval challenge not found or expired",
@@ -2876,15 +3072,81 @@ mod tests {
             "issued ticket must remain available for owner"
         );
 
-        // Owner peer retrieves its own signed ticket cleanly.
+        // OKR6: even the owner peer only ever sees `Approved` with no ticket over 0x1D.
         let owner_approved = gate
             .query_status_for_peer(&ch.challenge_id, &ch.request_id, "peer-owner")
-            .expect("owner can retrieve signed ticket");
+            .expect("owner can query its approved challenge");
         assert_eq!(owner_approved.state, ApprovalState::Approved);
-        assert_eq!(
-            owner_approved.ticket.expect("owner ticket").ticket_id,
-            approved.ticket.unwrap().ticket_id
+        assert!(
+            owner_approved.ticket.is_none(),
+            "remote owner never receives a ticket"
         );
+        assert_eq!(owner_approved.error_code, None);
+        let issued_ticket_id = approved.ticket.expect("local ticket").ticket_id;
+        // Only the local Host retrieves the signed ticket.
+        let local_status = gate
+            .query_status(&ch.challenge_id, &ch.request_id)
+            .expect("local host retrieves ticket");
+        assert_eq!(local_status.state, ApprovalState::Approved);
+        assert_eq!(
+            local_status.ticket.expect("local ticket").ticket_id,
+            issued_ticket_id
+        );
+
+        // Remote owner cannot approve (or fake a physical confirmation) even at the gate.
+        let ch_ap = gate
+            .authorize_or_challenge(GateRequest {
+                caller_peer: "peer-owner",
+                caller_kind: CallerKind::RemotePeer,
+                ..gate_request("req-own-ap", "task-own-ap", "workspace.write_file", &params)
+            })
+            .expect_err("challenge for remote approval attempt")
+            .challenge
+            .unwrap();
+        for (mode, channel, reason) in [
+            (
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::PhysicalConfirm,
+                "remote_approve_rejected",
+            ),
+            (
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::VoiceHintOnly,
+                "remote_approve_rejected",
+            ),
+            (
+                ApprovalMode::Deny,
+                ConfirmationChannel::PhysicalConfirm,
+                "remote_physical_confirm_rejected",
+            ),
+        ] {
+            let err = gate
+                .decide_for_peer(
+                    ApprovalDecisionPayload {
+                        challenge_id: ch_ap.challenge_id.clone(),
+                        request_id: ch_ap.request_id.clone(),
+                        mode,
+                        channel,
+                        approver_id: "peer-owner".into(),
+                        decided_at_unix_ms: now.load(Ordering::SeqCst),
+                        reason: None,
+                    },
+                    "peer-owner",
+                )
+                .expect_err("remote approval must be rejected");
+            assert_eq!(err.code, HitlErrorCode::ApprovalBypassRejected);
+            assert_eq!(
+                gate.issued_ticket_count(),
+                1,
+                "no ticket minted for remote approval"
+            );
+            assert_eq!(gate.pending_count(), 1, "challenge stays pending");
+            assert!(audit_v2_entries(&audit_path)
+                .iter()
+                .any(|e| e.action == "approval_decision_rejected" && e.decision == reason));
+        }
+        gate.cancel_by_task("task-own-ap")
+            .expect("disarm remote-approval challenge");
 
         // Owner can cancel its own pending challenge.
         let ch2 = gate
@@ -2920,6 +3182,28 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e.action == "approval_status_rejected" && !e.allowed));
+        assert!(entries
+            .iter()
+            .any(|e| e.action == "approval_ticket_withheld" && !e.allowed));
+    }
+
+    fn audit_v2_entries(path: &std::path::Path) -> Vec<AuditLogEntryV2> {
+        let dir = path.parent().expect("audit dir");
+        let mut entries = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                if entry.path().extension().is_some_and(|e| e == "jsonl") {
+                    if let Ok(raw) = std::fs::read_to_string(entry.path()) {
+                        entries.extend(
+                            raw.lines()
+                                .filter_map(|l| serde_json::from_str::<AuditLogEntryV2>(l).ok()),
+                        );
+                    }
+                }
+            }
+        }
+        entries.sort_by_key(|e| e.seq);
+        entries
     }
 
     #[test]
@@ -3102,5 +3386,176 @@ mod tests {
         assert_eq!(swept, 1);
         assert_eq!(gate.pending_count(), 0);
         assert_eq!(gate.audit_write_failures(), 2);
+    }
+
+    #[test]
+    fn remote_invalid_decision_error_is_uniform_across_all_states() {
+        let dir = TempDir::new("remote-uniform");
+        let audit_path = dir.path().join("audit.jsonl");
+        let logger = AuditLogger::new(audit_path.clone());
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let clock_now = Arc::clone(&now);
+        let gate = ApprovalGate::new("device-host", ResilientAuditSink::new(Arc::new(logger)))
+            .with_clock(Arc::new(move || clock_now.load(Ordering::SeqCst)));
+        let params = serde_json::json!({"path": "notes.txt"});
+        let challenge = |request_id: &str, task_id: &str, peer: &str| {
+            gate.authorize_or_challenge(GateRequest {
+                caller_peer: peer,
+                caller_kind: CallerKind::RemotePeer,
+                ..gate_request(request_id, task_id, "workspace.write_file", &params)
+            })
+            .expect_err("challenge")
+            .challenge
+            .expect("challenge payload")
+        };
+        let payload =
+            |challenge_id: &str,
+             request_id: &str,
+             mode: ApprovalMode,
+             channel: ConfirmationChannel| ApprovalDecisionPayload {
+                challenge_id: challenge_id.to_string(),
+                request_id: request_id.to_string(),
+                mode,
+                channel,
+                approver_id: "peer-attacker".into(),
+                decided_at_unix_ms: now.load(Ordering::SeqCst),
+                reason: None,
+            };
+        let expected_message = "remote peer may only deny or cancel without physical confirmation";
+        let assert_uniform = |label: &str, decision: ApprovalDecisionPayload, caller: &str| {
+            let before_rejected = audit_v2_entries(&audit_path)
+                .iter()
+                .filter(|e| e.action == "approval_decision_rejected")
+                .count();
+            let err = gate
+                .decide_for_peer(decision, caller)
+                .expect_err("remote invalid decision must fail");
+            assert_eq!(err.code, HitlErrorCode::ApprovalBypassRejected, "{label}");
+            assert_eq!(
+                err.message, expected_message,
+                "{label}: public message uniform"
+            );
+            let after_rejected = audit_v2_entries(&audit_path)
+                .iter()
+                .filter(|e| e.action == "approval_decision_rejected")
+                .count();
+            assert_eq!(
+                after_rejected,
+                before_rejected + 1,
+                "{label}: exactly one rejection audit"
+            );
+        };
+
+        // 1. Unknown challenge id.
+        assert_uniform(
+            "unknown",
+            payload(
+                "chl_unknown",
+                "req-unknown",
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::PhysicalConfirm,
+            ),
+            "peer-owner",
+        );
+
+        // 2. Someone else's pending challenge.
+        let others = challenge("req-other", "task-other", "peer-owner");
+        assert_uniform(
+            "other_pending",
+            payload(
+                &others.challenge_id,
+                &others.request_id,
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::PhysicalConfirm,
+            ),
+            "peer-attacker",
+        );
+        assert_eq!(gate.pending_count(), 1, "other's pending stays queued");
+        let denied = gate
+            .decide_for_peer(
+                payload(
+                    &others.challenge_id,
+                    &others.request_id,
+                    ApprovalMode::Deny,
+                    ConfirmationChannel::VoiceHintOnly,
+                ),
+                "peer-owner",
+            )
+            .expect("owner may deny its own challenge");
+        assert_eq!(denied.state, ApprovalState::Denied);
+        assert_eq!(gate.pending_count(), 0);
+
+        // 3. Caller's own pending challenge.
+        let own = challenge("req-own", "task-own", "peer-owner");
+        assert_uniform(
+            "own_pending",
+            payload(
+                &own.challenge_id,
+                &own.request_id,
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::PhysicalConfirm,
+            ),
+            "peer-owner",
+        );
+        assert_eq!(gate.pending_count(), 1, "own pending stays queued");
+        assert_eq!(gate.issued_ticket_count(), 0, "no ticket minted");
+
+        // 4. Signed (issued) ticket held by the Host.
+        let approved = gate
+            .decide(payload(
+                &own.challenge_id,
+                &own.request_id,
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::PhysicalConfirm,
+            ))
+            .expect("local host approves own challenge");
+        assert_eq!(approved.state, ApprovalState::Approved);
+        assert!(approved.ticket.is_some());
+        assert_eq!(gate.issued_ticket_count(), 1);
+        assert_uniform(
+            "issued",
+            payload(
+                &own.challenge_id,
+                &own.request_id,
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::PhysicalConfirm,
+            ),
+            "peer-owner",
+        );
+        assert_eq!(gate.issued_ticket_count(), 1, "issued ticket untouched");
+        assert_eq!(gate.pending_count(), 0, "settled challenge left the queue");
+
+        // 5. Consumed ticket: identical Host-held retry consumes once, then a remote approval
+        // attempt against the settled challenge is still the same uniform bypass error.
+        let consumed = gate
+            .authorize_or_challenge(GateRequest {
+                caller_peer: "peer-owner",
+                caller_kind: CallerKind::RemotePeer,
+                ..gate_request("req-own", "task-own", "workspace.write_file", &params)
+            })
+            .expect("Host-held ticket consumed");
+        assert!(matches!(consumed, GatePermit::TicketConsumed { .. }));
+        assert_eq!(gate.issued_ticket_count(), 0);
+        assert_uniform(
+            "consumed",
+            payload(
+                &own.challenge_id,
+                &own.request_id,
+                ApprovalMode::ApproveOnce,
+                ConfirmationChannel::PhysicalConfirm,
+            ),
+            "peer-owner",
+        );
+        assert_eq!(gate.audit_write_failures(), 0);
+        assert_eq!(
+            gate.pending_count(),
+            0,
+            "invalid remote decisions never enqueue or clear challenges"
+        );
+        assert_eq!(
+            gate.issued_ticket_count(),
+            0,
+            "invalid remote decisions never mint or restore tickets"
+        );
     }
 }
