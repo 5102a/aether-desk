@@ -996,13 +996,27 @@ async fn handle_host_approval_status(
             "ApprovalStatus({peer_tag}) challenge={}",
             query.challenge_id
         ));
-        let event = hub.on_approval_status_for_peer(query, &peer_full);
+        let mut event = hub.on_approval_status_for_peer(query, &peer_full);
         if event.error_code == Some(HitlErrorCode::ApprovalBypassRejected.code()) {
             ctx.record_structured_audit(
                 &peer_full,
                 "approval_status",
                 format!(
                     "challenge={} rejected (bypass/non-owner)",
+                    audit_value_summary("challenge", &event.challenge_id)
+                ),
+                false,
+            );
+        }
+        // OKR6: the authenticated QUIC peer is by definition remote, so 0x1D is state-only. The
+        // Hub and ApprovalGate already withhold the ticket; the transport strips it once more so
+        // no signed ticket can ever cross the wire.
+        if event.ticket.take().is_some() {
+            ctx.record_structured_audit(
+                &peer_full,
+                "approval_status",
+                format!(
+                    "challenge={} ticket withheld (remote peer)",
                     audit_value_summary("challenge", &event.challenge_id)
                 ),
                 false,
@@ -6830,7 +6844,8 @@ mod tests {
             "0x1D must never leak signed ticket to non-owner peer"
         );
 
-        // F1: Owner peer receives its approved status and ticket.
+        // F1 / OKR6: the owner peer sees `Approved` over 0x1D but the signed ticket never
+        // crosses the wire, even for the challenge owner.
         let owner_status = owner
             .query_approval_status(ApprovalStatusQuery {
                 challenge_id: challenge.challenge_id.clone(),
@@ -6839,7 +6854,41 @@ mod tests {
             .await
             .expect("owner 0x1D response");
         assert_eq!(owner_status.state, ApprovalState::Approved);
-        assert!(owner_status.ticket.is_some());
+        assert!(
+            owner_status.ticket.is_none(),
+            "0x1D must never hand the signed ticket to a remote owner"
+        );
+        assert_eq!(owner_status.error_code, None);
+        let local_ticket = host_hub
+            .on_approval_status(ApprovalStatusQuery {
+                challenge_id: challenge.challenge_id.clone(),
+                request_id: challenge.request_id.clone(),
+            })
+            .ticket
+            .expect("only the local host retrieves the ticket");
+        assert_eq!(local_ticket.caller_peer, owner_id);
+        assert_eq!(host_hub.approval_gate().issued_ticket_count(), 1);
+
+        // Remote approval injection in-process (approve tier owner): -32011, no ticket, challenge
+        // state untouched and no second ticket minted.
+        let injected = host_hub.on_approval_decision_for_peer(
+            ApprovalDecisionPayload {
+                challenge_id: challenge.challenge_id.clone(),
+                request_id: challenge.request_id.clone(),
+                mode: ApprovalMode::ApproveOnce,
+                channel: ConfirmationChannel::PhysicalConfirm,
+                approver_id: owner_id.clone(),
+                decided_at_unix_ms: 3,
+                reason: None,
+            },
+            &owner_id,
+        );
+        assert_eq!(
+            injected.error_code,
+            Some(HitlErrorCode::ApprovalBypassRejected.code())
+        );
+        assert!(injected.ticket.is_none());
+        assert_eq!(host_hub.approval_gate().issued_ticket_count(), 1);
 
         // Verify audit entries persisted for v1 reject, 0x1C reject, and 0x1D reject.
         let persisted = crate::audit::read_recent_audit_entries(&audit_path, 100);
@@ -6852,6 +6901,13 @@ mod tests {
         assert!(persisted
             .iter()
             .any(|e| e.action == "approval_status_rejected" && !e.allowed));
+        assert!(persisted
+            .iter()
+            .any(|e| e.action == "approval_ticket_withheld" && !e.allowed));
+        assert!(persisted
+            .iter()
+            .any(|e| e.action == "agent_hub_approval_decision_denied"
+                && e.detail.contains("remote peer may only deny or cancel")));
 
         owner.close();
         other.close();

@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use aether_core::agent_hub::AgentHubService;
-use aether_core::app_config::{now_unix_secs, DeskAppConfig};
+use aether_core::app_config::{
+    deny_all_permissions, now_unix_secs, pairing_default_permissions, DeskAppConfig, PeerCapability,
+};
 use aether_core::audit::AuditLogger;
 use aether_core::desktop_registry::DesktopSessionRegistry;
 use aether_core::peer_acl::PeerAcl;
@@ -287,7 +289,16 @@ fn legacy_expired_management_rights_do_not_survive_new_consent() {
     assert!(!cfg.add_allowed_peer(&id, "duplicate"));
     assert!(cfg.active_allowed_peer_ids().is_empty());
     let peer = cfg.confirm_pairing(&id, "").unwrap();
-    assert_eq!(peer.permissions, PeerPermissions::paired());
+    // Minimal Host default: screen view only, never the full connection preset.
+    assert_eq!(peer.permissions, pairing_default_permissions());
+    assert!(!peer.permissions.agent_hub);
+    assert!(!peer.permissions.remote_terminal);
+    assert!(!peer.permissions.file_transfer);
+    assert!(!peer.permissions.port_forward);
+    assert!(!peer.permissions.audio);
+    assert!(!peer.permissions.input_control);
+    assert!(!peer.permissions.power_control);
+    assert!(!peer.permissions.audit_read);
     assert_eq!(peer.expires_at_unix, None);
 }
 
@@ -368,7 +379,13 @@ async fn pair_once_denial_upgrade_reconnect_services_and_live_unpair() {
                 inbox
                     .decide(req.ticket, allow, |peer| {
                         assert!(allow);
-                        cfg.confirm_pairing(peer, "synthetic")?;
+                        // This scenario exercises full reconnect services, so it grants
+                        // the explicit full-connection scope locally.
+                        cfg.confirm_pairing_with_permissions(
+                            peer,
+                            "synthetic",
+                            PeerPermissions::paired(),
+                        )?;
                         cfg.save_settings_only(&path).unwrap();
                         acl.write().unwrap().replace_entries(&cfg.allowed_peers);
                         host.set_allowed_peer_ids(cfg.active_allowed_peer_ids());
@@ -503,9 +520,16 @@ async fn unpair_closes_open_terminal_and_both_forwards_only_for_that_identity() 
             .await
             .unwrap();
         let mut cfg = DeskAppConfig::default();
-        cfg.confirm_pairing(&host.client_id, "first").unwrap();
-        cfg.confirm_pairing(&other.endpoint_id().to_string(), "second")
+        // This scenario exercises terminal and forward channels, so grant the full
+        // connection scope explicitly on both paired identities.
+        cfg.confirm_pairing_with_permissions(&host.client_id, "first", PeerPermissions::paired())
             .unwrap();
+        cfg.confirm_pairing_with_permissions(
+            &other.endpoint_id().to_string(),
+            "second",
+            PeerPermissions::paired(),
+        )
+        .unwrap();
         let install = |cfg: &DeskAppConfig| {
             host.acl
                 .write()
@@ -558,7 +582,8 @@ async fn unpair_closes_open_terminal_and_both_forwards_only_for_that_identity() 
         roundtrip(&mut local, &mut back).await;
         assert!(cfg.remove_allowed_peer(&host.client_id));
         install(&cfg);
-        cfg.confirm_pairing(&host.client_id, "first").unwrap();
+        cfg.confirm_pairing_with_permissions(&host.client_id, "first", PeerPermissions::paired())
+            .unwrap();
         install(&cfg);
         tokio::join!(conn.closed(), second_conn.closed());
         tokio::join!(
@@ -683,21 +708,23 @@ async fn net01_pairing_persistence_revocation_expiry_and_reconnect() {
         let (client, client_conn_probe) = connect_tunnel(&host).await;
         assert_eq!(client.info().await.unwrap().device_name, "LiveAclHost");
 
-        // Grant expiry on a live connection: expired peer rejected even though allowlist kept it.
+        // Grant expiry on a live connection: the live tunnel closes immediately.
         host.set_peer_expiry(Some(now_unix_secs().saturating_sub(1)));
+        tokio::time::timeout(Duration::from_secs(5), client_conn_probe.closed())
+            .await
+            .expect("expired peer tunnel must close");
+        assert_eq!(
+            client_conn_probe.application_close_reason(),
+            Some((403, "peer_access_revoked".into()))
+        );
         let expired_info = client.info().await;
         assert!(expired_info.is_err(), "expired peer must lose live stream access");
-        host.assert_audited(
-            "stream_access_denied",
-            false,
-            Some("info: peer authorization has expired"),
-        );
 
-        // Renewing expiry restores access; close and reconnect also works.
+        // Renewing expiry restores access; a fresh connection works again.
         host.set_peer_expiry(Some(now_unix_secs() + 3_600));
+        let (client, _renewed_conn) = connect_tunnel(&host).await;
         let renewed = client.exec_capture(echo_request("net01_renewed")).await.unwrap();
         assert_eq!(renewed.exit_code, 0);
-        client_conn_probe.close(0, b"reconnect");
         let (client2, client2_conn) = connect_tunnel(&host).await;
         let reconnected = client2
             .exec_capture(echo_request("net01_reconnected"))
@@ -1453,6 +1480,267 @@ async fn net01_desktop_registry_widens_permissions_without_disconnect() {
     })
     .await
     .expect("desktop registry test timed out");
+}
+
+#[tokio::test]
+async fn net01_desktop_registry_capability_scoped_reconnect_and_zero_escalation() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // A paired identity reconnects with only its persisted capability scope.
+        let (temp, host_ep, client_ep, host_conn, client_conn, client_id) =
+            loopback_desktop_pair("desktop-scope-reconnect").await;
+        let mut scope = deny_all_permissions();
+        scope.desktop_view = true;
+        scope.clipboard = true;
+        let mut cfg = DeskAppConfig::default();
+        assert!(cfg.add_allowed_peer_with_permissions(&client_id, "viewer", scope));
+        let acl = Arc::new(RwLock::new(PeerAcl::from_entries(&cfg.allowed_peers)));
+
+        // Every capability is resolved independently from the persisted scope.
+        for capability in PeerCapability::ALL {
+            let expected = capability == PeerCapability::DesktopView
+                || capability == PeerCapability::Clipboard;
+            assert_eq!(
+                acl.read()
+                    .unwrap()
+                    .has_capability(&client_id, capability, 100),
+                expected,
+                "scope mismatch for {}",
+                capability.field_name()
+            );
+            assert_eq!(
+                cfg.has_peer_capability_at(&client_id, capability, 100),
+                expected
+            );
+        }
+        // Missing capabilities are rejected with a stable reason (zero escalation).
+        for capability in PeerCapability::ALL {
+            let allowed = capability == PeerCapability::DesktopView
+                || capability == PeerCapability::Clipboard;
+            let resolved = acl
+                .read()
+                .unwrap()
+                .resolve_capability(&client_id, capability, 100);
+            assert_eq!(resolved.is_ok(), allowed);
+            if let Err(reason) = resolved {
+                assert!(reason.contains(capability.field_name()));
+            }
+        }
+
+        // Reconnect installs a desktop session using the persisted scope.
+        let registry = DesktopSessionRegistry::new();
+        let installed = registry
+            .install_session_authorized(&acl, 100, &client_id, host_conn.clone())
+            .expect("desktop_view grant allows desktop reconnect");
+        assert_eq!(installed.permissions, scope);
+        assert!(installed
+            .view_only_flag
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(!registry.is_active_input_allowed());
+        assert_eq!(registry.active_session_id(), Some(installed.session_id));
+
+        // A Viewer override can only narrow the Host scope, never widen it.
+        let mut viewer_scope = PeerPermissions::paired();
+        viewer_scope.input_control = true;
+        let narrowed = aether_core::app_config::narrow_with_viewer_override(scope, viewer_scope);
+        assert_eq!(narrowed, scope);
+        let mut deny_clipboard = scope;
+        deny_clipboard.clipboard = false;
+        let narrowed = aether_core::app_config::narrow_with_viewer_override(scope, deny_clipboard);
+        assert!(!narrowed.clipboard);
+        assert!(narrowed.desktop_view);
+
+        // Narrowing the stored scope immediately revokes the active session and closes the socket.
+        cfg.allowed_peers[0].permissions = deny_all_permissions();
+        acl.write().unwrap().replace_entries(&cfg.allowed_peers);
+        let rev = registry
+            .enforce_authorization(&acl.read().unwrap(), 100, None)
+            .expect("zero-capability narrowing must terminate the session");
+        assert_eq!(rev.action, "desktop_access_revoked");
+        assert!(rev.reason.contains("desktop_view") || rev.reason.contains("clipboard"));
+        assert!(registry.active_session_id().is_none());
+        tokio::time::timeout(Duration::from_secs(5), client_conn.closed())
+            .await
+            .expect("old desktop connection must be closed on narrowing");
+        let (close_code, _) = client_conn
+            .application_close_reason()
+            .expect("narrowing close carries a reason");
+        assert_eq!(close_code, 403);
+
+        // Reconnecting with the narrowed scope is refused; no capability was restored.
+        let second = registry
+            .install_session_authorized(&acl, 100, &client_id, host_conn.clone())
+            .err()
+            .expect("zero-capability peer must not reconnect");
+        assert!(second.contains("desktop_view"));
+        assert!(registry.active_session_id().is_none());
+
+        // Restoring only desktop_view reconnects with view-only, still zero input/IO/agent.
+        let mut view_only = deny_all_permissions();
+        view_only.desktop_view = true;
+        cfg.allowed_peers[0].permissions = view_only;
+        acl.write().unwrap().replace_entries(&cfg.allowed_peers);
+        let reconnected = registry
+            .install_session_authorized(&acl, 101, &client_id, host_conn.clone())
+            .expect("screen-only reconnect succeeds");
+        assert_eq!(reconnected.permissions, view_only);
+        assert!(!reconnected.permissions.input_control);
+        assert!(!reconnected.permissions.agent_hub);
+        assert!(!reconnected.permissions.remote_terminal);
+        assert!(!reconnected.permissions.file_transfer);
+        assert!(!reconnected.permissions.port_forward);
+        assert!(!reconnected.permissions.audio);
+        assert!(reconnected
+            .view_only_flag
+            .load(std::sync::atomic::Ordering::Acquire));
+
+        client_ep.close().await;
+        host_ep.close().await;
+        drop(temp);
+    })
+    .await
+    .expect("desktop capability scope reconnect test timed out");
+}
+
+#[tokio::test]
+async fn net01_desktop_registry_unpair_and_repair_never_restores_old_connection() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (temp, host_ep, client_ep, host_conn, client_conn, client_id) =
+            loopback_desktop_pair("desktop-unpair-repair").await;
+        let mut cfg = DeskAppConfig::default();
+        cfg.confirm_pairing(&client_id, "first").unwrap();
+        // Fresh consent is the minimal screen-only scope.
+        assert_eq!(
+            cfg.permissions_for_peer(&client_id),
+            pairing_default_permissions()
+        );
+        let acl = Arc::new(RwLock::new(PeerAcl::from_entries(&cfg.allowed_peers)));
+        let registry = DesktopSessionRegistry::new();
+        let installed = registry
+            .install_session_authorized(&acl, 1, &client_id, host_conn.clone())
+            .unwrap();
+        assert!(installed.permissions.desktop_view);
+        assert!(!installed.permissions.agent_hub);
+        assert!(!installed.permissions.input_control);
+
+        // Unpairing closes the active session and the old connection.
+        assert!(cfg.remove_allowed_peer(&client_id));
+        acl.write().unwrap().replace_entries(&cfg.allowed_peers);
+        let rev = registry
+            .enforce_authorization(&acl.read().unwrap(), 1, None)
+            .expect("unpair must revoke the active session");
+        assert_eq!(rev.action, "desktop_access_revoked");
+        tokio::time::timeout(Duration::from_secs(5), client_conn.closed())
+            .await
+            .expect("old connection must stay closed after unpair");
+
+        // Re-pairing the same identity creates a fresh minimal grant but never revives the old socket.
+        cfg.confirm_pairing(&client_id, "second").unwrap();
+        assert_eq!(
+            cfg.permissions_for_peer(&client_id),
+            pairing_default_permissions()
+        );
+        acl.write().unwrap().replace_entries(&cfg.allowed_peers);
+        assert!(client_conn.is_closed());
+        assert!(registry.active_session_id().is_none());
+
+        // A fresh connection reconnects with only the minimal scope.
+        let (host_res, client_res) = tokio::join!(
+            host_ep.accept_once(),
+            client_ep.connect(host_ep.endpoint_addr())
+        );
+        let new_host_conn = host_res.unwrap();
+        let new_client_conn = client_res.unwrap();
+        let reinstalled = registry
+            .install_session_authorized(&acl, 2, &client_id, new_host_conn)
+            .expect("re-paired identity reconnects");
+        assert_eq!(reinstalled.permissions, pairing_default_permissions());
+        assert!(!reinstalled.permissions.agent_hub);
+        assert!(!reinstalled.permissions.audio);
+        assert!(!reinstalled.permissions.remote_terminal);
+        assert!(!reinstalled.permissions.file_transfer);
+        assert!(!reinstalled.permissions.port_forward);
+        assert!(!reinstalled.permissions.power_control);
+        assert!(!reinstalled.permissions.audit_read);
+
+        new_client_conn.close(0, b"done");
+        client_ep.close().await;
+        host_ep.close().await;
+        drop(temp);
+    })
+    .await
+    .expect("desktop unpair/re-pair test timed out");
+}
+
+#[tokio::test]
+async fn net01_desktop_registry_legacy_restricted_record_not_upgraded_and_expiry_closes() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (temp, host_ep, client_ep, host_conn, client_conn, client_id) =
+            loopback_desktop_pair("desktop-legacy-scope").await;
+        // Legacy partial record: missing fields fail closed, explicit view/audio kept as-is.
+        let legacy_json = format!(
+            r#"{{"allowed_peers":[{{
+                "id":"{client_id}","label":"Legacy",
+                "permissions":{{"desktop_view":true,"audio":true,"power_control":false}},
+                "expires_at_unix": 500
+            }}]}}"#
+        );
+        let cfg: DeskAppConfig = serde_json::from_str(&legacy_json).unwrap();
+        let acl = Arc::new(RwLock::new(PeerAcl::from_entries(&cfg.allowed_peers)));
+        {
+            let guard = acl.read().unwrap();
+            assert!(guard.has_capability(&client_id, PeerCapability::DesktopView, 499));
+            assert!(guard.has_capability(&client_id, PeerCapability::Audio, 499));
+            for capability in PeerCapability::ALL {
+                if capability != PeerCapability::DesktopView && capability != PeerCapability::Audio
+                {
+                    assert!(
+                        !guard.has_capability(&client_id, capability, 499),
+                        "legacy record must not grant {}",
+                        capability.field_name()
+                    );
+                }
+            }
+            // Exact expiry boundary denies everything.
+            for capability in PeerCapability::ALL {
+                assert!(!guard.has_capability(&client_id, capability, 500));
+            }
+        }
+        let registry = DesktopSessionRegistry::new();
+        let installed = registry
+            .install_session_authorized(&acl, 499, &client_id, host_conn.clone())
+            .expect("legacy desktop_view grant installs");
+        assert!(installed.permissions.audio);
+        assert!(!installed.permissions.input_control);
+        assert!(!installed.permissions.agent_hub);
+        assert!(installed
+            .view_only_flag
+            .load(std::sync::atomic::Ordering::Acquire));
+
+        // Expiry tick at the exact boundary closes the session and connection.
+        let rev = registry
+            .enforce_authorization(&acl.read().unwrap(), 500, None)
+            .expect("expiry boundary must revoke the session");
+        assert_eq!(rev.action, "desktop_access_expired");
+        tokio::time::timeout(Duration::from_secs(5), client_conn.closed())
+            .await
+            .expect("expired desktop connection must be closed");
+
+        // Re-pairing the same identity does not restore old audio/expiry or widen to full.
+        let mut upgraded = cfg.clone();
+        upgraded.confirm_pairing(&client_id, "").unwrap();
+        assert_eq!(
+            upgraded.permissions_for_peer(&client_id),
+            pairing_default_permissions()
+        );
+        assert!(!upgraded.permissions_for_peer(&client_id).audio);
+        assert_eq!(upgraded.allowed_peers[0].expires_at_unix, None);
+
+        client_ep.close().await;
+        host_ep.close().await;
+        drop(temp);
+    })
+    .await
+    .expect("desktop legacy scope test timed out");
 }
 
 fn jsonrpc_request(agent_id: &str) -> AgentRpcRequest {

@@ -67,8 +67,8 @@ use crate::tunnel::TunnelClient;
 use crate::CoreError;
 use aether_protocol::approval::{
     AgentRpcRequestV2, AgentRpcResponseV2, ApprovalChallenge, ApprovalDecisionPayload,
-    ApprovalState, ApprovalStatusEvent, ApprovalStatusQuery, CallerKind, HitlErrorCode, RiskTier,
-    AGENT_RPC_V2_VERSION,
+    ApprovalMode, ApprovalState, ApprovalStatusEvent, ApprovalStatusQuery, CallerKind,
+    ConfirmationChannel, HitlErrorCode, RiskTier, AGENT_RPC_V2_VERSION,
 };
 
 const MAX_RETAINED_TASKS: usize = 200;
@@ -1342,6 +1342,35 @@ impl AgentHubService {
     ) -> ApprovalStatusEvent {
         let challenge_id = decision.challenge_id.clone();
         let request_id = decision.request_id.clone();
+        // OKR6: approval is exclusively a Host-local act. A remote peer, whatever its tier or
+        // ownership, may only Deny or Cancel without claiming a physical confirmation; the
+        // ApprovalGate enforces the same rule in-process and `tunnel.rs` on the wire.
+        if !self.caller_is_local_peer(caller_peer)
+            && (!matches!(decision.mode, ApprovalMode::Deny | ApprovalMode::Cancel)
+                || decision.channel == ConfirmationChannel::PhysicalConfirm)
+        {
+            let reason = "remote peer may only deny or cancel without physical confirmation";
+            self.record_audit(
+                caller_peer,
+                "agent_hub_approval_decision_denied",
+                format!(
+                    "challenge={challenge_id} request={request_id} mode={:?} channel={:?} reason={reason}",
+                    decision.mode, decision.channel
+                ),
+                false,
+            );
+            return ApprovalStatusEvent {
+                challenge_id,
+                request_id,
+                task_id: String::new(),
+                trace_id: String::new(),
+                state: ApprovalState::Denied,
+                ticket: None,
+                error_code: Some(HitlErrorCode::ApprovalBypassRejected.code()),
+                message: Some(format!("approval rejected: {reason}")),
+                updated_at_unix_ms: self.approval_gate.now_ms(),
+            };
+        }
         // HUB-05: approval decisions require the `approve` tier plus challenge agent scope and
         // current selection.
         if let Err(denial) = self.check_approval_decision_access(caller_peer, &challenge_id) {
@@ -1403,8 +1432,8 @@ impl AgentHubService {
     }
 
     /// Query an approval challenge state over `TunnelStreamKind::ApprovalStatus` (`0x1D`),
-    /// enforcing that only the owning peer (or trusted local host) can inspect it or obtain
-    /// its signed approval ticket.
+    /// enforcing that only the owning peer (or trusted local host) can inspect it. The signed
+    /// approval ticket is released to the local host only; remote callers receive state alone.
     pub fn on_approval_status_for_peer(
         &self,
         query: ApprovalStatusQuery,
@@ -1434,11 +1463,33 @@ impl AgentHubService {
                 updated_at_unix_ms: self.approval_gate.now_ms(),
             };
         }
+        let is_local = self.caller_is_local_peer(caller_peer);
         match self
             .approval_gate
             .query_status_for_peer(&challenge_id, &request_id, caller_peer)
         {
-            Ok(ev) => ev,
+            Ok(mut ev) => {
+                // OKR6: the signed ticket never leaves this Host. The gate already withholds it
+                // for remote callers; the Hub strips it again so no in-process caller can relay
+                // a ticket obtained through a remote identity.
+                if !is_local {
+                    if ev.ticket.take().is_some() {
+                        self.record_audit(
+                            caller_peer,
+                            "agent_hub_approval_status_ticket_withheld",
+                            format!(
+                                "challenge={challenge_id} request={request_id} reason=ticket_withheld_remote_peer"
+                            ),
+                            false,
+                        );
+                    }
+                    if ev.state == ApprovalState::Approved {
+                        ev.message =
+                            Some("approval ticket is issued only to the local host".to_string());
+                    }
+                }
+                ev
+            }
             Err(err) => {
                 let state = match err.code {
                     HitlErrorCode::ApprovalExpired => ApprovalState::Expired,
@@ -3191,7 +3242,7 @@ mod tests {
         load_live_gateway_descriptor, GatewayRequestHeaders,
     };
     use crate::tunnel::{serve_tunnel_connection, TunnelHostContext};
-    use aether_protocol::approval::{ApprovalDecisionPayload, ApprovalMode, ConfirmationChannel};
+    use aether_protocol::approval::ApprovalDecisionPayload;
 
     #[tokio::test]
     async fn p2p_quic_a2a_discovery_rpc_artifact_and_http_gateway_e2e() {

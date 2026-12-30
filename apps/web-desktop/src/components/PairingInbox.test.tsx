@@ -58,6 +58,9 @@ it("presents one informed consent or rejection regardless of system permission s
   ]) {
     expect(text).toContain(term);
   }
+  expect(text).toContain("仅授予观看本机屏幕");
+  expect(text).toContain("显式开启");
+  expect(text).not.toContain("对方将能查看");
 });
 it("blocks consent while controlled and leaves rejection available", () => {
   expect(dialog(false)).toContain('disabled="">确认配对');

@@ -1,4 +1,4 @@
-import { PeerEntrySchema, pairingState } from "@aetherdesk/contracts";
+import { PeerEntrySchema, pairingDefaultPermissions, pairingState } from "@aetherdesk/contracts";
 import { useAetherStore } from "@aetherdesk/core";
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, expect, it, vi } from "vitest";
@@ -88,12 +88,22 @@ it("cancels a pending application without granting anything and permits retry", 
 });
 
 it("keeps legacy limits, expiry and management rights distinct from connection pairing", () => {
-  const peer = PeerEntrySchema.parse({ id: "a".repeat(64), label: "test" });
+  // Missing `permissions` fails closed to zero capability, so it is not connectable.
+  const legacy = PeerEntrySchema.parse({ id: "a".repeat(64), label: "test" });
+  expect(pairingState(legacy)).toBe("restricted");
+  expect(legacy.permissions.desktop_view).toBe(false);
+
+  const peer = PeerEntrySchema.parse({
+    id: "a".repeat(64),
+    label: "test",
+    permissions: pairingDefaultPermissions(),
+  });
   expect(pairingState(peer)).toBe("paired");
+  expect(peer.permissions.desktop_view).toBe(true);
   expect(peer.permissions.power_control).toBe(false);
   expect(peer.permissions.audit_read).toBe(false);
+  // Paired identity is decoupled from holding every connection service.
   for (const key of [
-    "desktop_view",
     "input_control",
     "clipboard",
     "audio",
@@ -102,11 +112,18 @@ it("keeps legacy limits, expiry and management rights distinct from connection p
     "remote_terminal",
     "privacy_screen",
     "agent_hub",
-  ]) {
+  ] as const) {
+    expect(pairingState({ ...peer, permissions: { ...peer.permissions, [key]: true } })).toBe(
+      "paired",
+    );
     expect(pairingState({ ...peer, permissions: { ...peer.permissions, [key]: false } })).toBe(
-      "restricted",
+      "paired",
     );
   }
-  expect(pairingState({ ...peer, expires_at_unix: 100 }, 99)).toBe("restricted");
+  // Revoking the only granted capability makes the record unconnectable.
+  expect(pairingState({ ...peer, permissions: { ...peer.permissions, desktop_view: false } })).toBe(
+    "restricted",
+  );
+  expect(pairingState({ ...peer, expires_at_unix: 100 }, 99)).toBe("paired");
   expect(pairingState({ ...peer, expires_at_unix: 100 }, 100)).toBe("expired");
 });
