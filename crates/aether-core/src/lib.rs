@@ -29,6 +29,7 @@ pub mod tunnel;
 #[cfg(feature = "updater")]
 pub mod updater;
 pub mod version;
+pub mod viewer_slots;
 
 pub use aether_media as media;
 pub use aether_platform as platform;

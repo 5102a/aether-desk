@@ -1,7 +1,9 @@
 //! Desktop-only consent. Saving a host is never authority to control this computer.
 use super::{AppConfig, DesktopBridgeState, HostHandle, State};
 use aether_core::{
-    app_config::PeerEntry,
+    app_config::{
+        has_capability, now_unix_secs, pairing_default_permissions, PeerCapability, PeerEntry,
+    },
     transport::{
         identity::parse_endpoint_id,
         iroh_backend::{
@@ -184,14 +186,22 @@ fn confirm(
 }
 
 fn grant(cfg: &mut AppConfig, peer: &str, upgrade: bool) -> Result<PeerEntry, String> {
-    let existing = cfg.allowed_peers.iter().find(|p| p.id == peer);
+    let existing = cfg
+        .allowed_peers
+        .iter()
+        .find(|p| p.id.trim().eq_ignore_ascii_case(peer.trim()));
     if upgrade {
-        if !existing.is_some_and(|p| p.is_active_at(aether_core::app_config::now_unix_secs())) {
+        if !existing.is_some_and(|p| p.is_active_at(now_unix_secs())) {
             return Err("原配对已过期或解除，请对方重新申请".into());
         }
-    } else if existing
-        .is_some_and(|p| p.expires_at_unix.is_none() && p.permissions.has_all_connections())
-    {
+    } else if existing.is_some_and(|p| {
+        p.expires_at_unix.is_none()
+            && PeerCapability::ALL
+                .iter()
+                .any(|cap| has_capability(&p.permissions, *cap))
+    }) {
+        // A paired identity is defined by holding an active grant, not by every
+        // connection service being enabled; new pairings only get screen view.
         return Err("该设备已配对，请在本机设置中管理".into());
     }
     cfg.confirm_pairing(peer, "").cloned().map_err(String::from)
@@ -408,11 +418,23 @@ mod tests {
         assert!(grant(&mut cfg, &id, true).is_err());
         assert!(!cfg.allowed_peers[0].permissions.remote_terminal);
         cfg.allowed_peers[0].expires_at_unix = Some(u64::MAX);
+        // A timed legacy grant is not treated as a permanent pairing; it may be re-confirmed.
         assert!(grant(&mut cfg.clone(), &id, false).is_ok());
+        assert!(grant(&mut cfg.clone(), &id, true).is_ok());
         let peer = grant(&mut cfg, &id, true).unwrap();
         assert_eq!(peer.label, "Old name");
         assert_eq!(peer.expires_at_unix, None);
-        assert_eq!(peer.permissions, PeerPermissions::paired());
+        // Upgrading re-confirms with the minimal Host default, never the full preset.
+        assert_eq!(peer.permissions, pairing_default_permissions());
+        assert!(peer.permissions.desktop_view);
+        assert!(!peer.permissions.input_control);
+        assert!(!peer.permissions.audio);
+        assert!(!peer.permissions.agent_hub);
+        assert!(!peer.permissions.remote_terminal);
+        assert!(!peer.permissions.file_transfer);
+        assert!(!peer.permissions.port_forward);
+        assert!(!peer.permissions.power_control);
+        assert!(!peer.permissions.audit_read);
         let mut stale = AppConfig::default();
         preserve_native_settings(&mut stale, cfg).unwrap();
         assert!(stale.disable_os_input);
@@ -428,26 +450,28 @@ mod tests {
             .public()
             .to_string();
         let entry = grant(&mut cfg, &id, false).unwrap();
+        assert_eq!(entry.permissions, pairing_default_permissions());
+        // A permanent minimal pairing is already paired; replaying the request is rejected.
+        assert!(grant(&mut cfg, &id, false).is_err());
         assert_eq!(
             entry.permissions,
             PeerPermissions {
                 desktop_view: true,
-                input_control: true,
-                clipboard: true,
-                audio: true,
-                file_transfer: true,
-                port_forward: true,
-                remote_terminal: true,
-                privacy_screen: true,
+                input_control: false,
+                clipboard: false,
+                audio: false,
+                file_transfer: false,
+                port_forward: false,
+                remote_terminal: false,
+                privacy_screen: false,
                 power_control: false,
-                agent_hub: true,
+                agent_hub: false,
                 audit_read: false
             }
         );
         let roundtrip: AppConfig =
             serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert_eq!(roundtrip.allowed_peers[0].permissions, entry.permissions);
-        assert!(grant(&mut cfg, &id, false).is_err());
         preserve_native_settings(&mut stale, cfg.clone()).unwrap();
         assert_eq!(stale.allowed_peers, vec![entry]);
         cfg.allowed_peers.clear();
