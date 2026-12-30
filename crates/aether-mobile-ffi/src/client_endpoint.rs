@@ -1,6 +1,7 @@
 //! One relay registration per local identity. A lease owns a role, never the transport.
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -27,14 +28,21 @@ pub(super) enum Role {
 
 struct User {
     role: Role,
+    // Generation token: role alone cannot identify a lease once two of them share one.
+    token: u64,
     stop: Option<watch::Receiver<bool>>,
+    retired: Arc<AtomicBool>,
 }
 
 impl User {
     fn stopping(&self) -> bool {
-        self.stop
-            .as_ref()
-            .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+        // A dropped or released lease is already draining, even without a stop signal:
+        // a foreground reconnect must wait for that drain instead of failing as a conflict.
+        self.retired.load(Ordering::Acquire)
+            || self
+                .stop
+                .as_ref()
+                .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
     }
 }
 
@@ -68,6 +76,7 @@ pub(super) struct EndpointPool {
     secret: SecretKey,
     binding: AsyncMutex<Option<Binding>>,
     changed: Notify,
+    tokens: AtomicU64,
 }
 
 impl EndpointPool {
@@ -104,6 +113,7 @@ impl EndpointPool {
             secret: secret.clone(),
             binding: AsyncMutex::new(None),
             changed: Notify::new(),
+            tokens: AtomicU64::new(0),
         });
         pools.insert(id, Arc::downgrade(&pool));
         Ok((rt, pool))
@@ -115,7 +125,14 @@ impl EndpointPool {
         role: Role,
         stop: Option<watch::Receiver<bool>>,
     ) -> Result<Lease, MobileError> {
-        let user = User { role, stop };
+        let token = self.tokens.fetch_add(1, Ordering::Relaxed);
+        let retired = Arc::new(AtomicBool::new(false));
+        let user = User {
+            role,
+            token,
+            stop,
+            retired: Arc::clone(&retired),
+        };
         loop {
             let changed = self.changed.notified();
             let mut slot = self.binding.lock().await;
@@ -166,25 +183,34 @@ impl EndpointPool {
                 endpoint: active.endpoint.clone(),
                 pool: Arc::clone(self),
                 role: Some(role),
+                token,
+                retired,
                 runtime: Handle::current(),
             });
         }
     }
 
-    async fn release(&self, role: Role) {
+    async fn release(&self, token: u64, role: Role) {
         let mut slot = self.binding.lock().await;
-        if let Some(active) = slot.as_mut() {
+        let drained = {
+            let Some(active) = slot.as_mut() else {
+                return;
+            };
+            // A late release from a retired generation must never evict the lease that
+            // replaced it, nor clear the ACL a newer Host lease just installed.
+            let Some(index) = active.users.iter().position(|user| user.token == token) else {
+                return;
+            };
             if role == Role::Host {
                 active.endpoint.set_allowed_peer_ids(Vec::new());
             }
-            if let Some(i) = active.users.iter().position(|user| user.role == role) {
-                active.users.swap_remove(i);
-            }
-            if active.users.is_empty() {
-                // Keep the lock until close completes. A new bind must never race the old registration.
-                if let Some(last) = slot.take() {
-                    last.endpoint.close().await;
-                }
+            active.users.swap_remove(index);
+            active.users.is_empty()
+        };
+        if drained {
+            // Keep the lock until close completes. A new bind must never race the old registration.
+            if let Some(last) = slot.take() {
+                last.endpoint.close().await;
             }
         }
         self.changed.notify_waiters();
@@ -195,6 +221,8 @@ pub(super) struct Lease {
     endpoint: AetherEndpoint,
     pool: Arc<EndpointPool>,
     role: Option<Role>,
+    token: u64,
+    retired: Arc<AtomicBool>,
     runtime: Handle,
 }
 
@@ -208,8 +236,15 @@ impl Deref for Lease {
 impl Lease {
     fn retire(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         let role = self.role.take()?;
+        let token = self.token;
         let pool = Arc::clone(&self.pool);
-        Some(self.runtime.spawn(async move { pool.release(role).await }))
+        // Publish retirement before the drain task is queued, so a concurrent acquire
+        // waits for this lease instead of reporting a phantom conflict.
+        self.retired.store(true, Ordering::Release);
+        Some(
+            self.runtime
+                .spawn(async move { pool.release(token, role).await }),
+        )
     }
 
     pub(super) async fn release(mut self) {
@@ -343,6 +378,216 @@ mod tests {
             })
             .await
             .expect("lease cleanup timed out");
+        });
+    }
+    #[test]
+    fn retired_generation_release_cannot_evict_the_live_lease() {
+        let (rt, pool) = EndpointPool::for_identity(&SecretKey::generate()).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let cfg = TransportConfig::loopback();
+                let first = pool.acquire(&cfg, Role::Client, None).await.unwrap();
+                let second = pool.acquire(&cfg, Role::Client, None).await.unwrap();
+                let (first_token, second_token) = (first.token, second.token);
+                assert_ne!(first_token, second_token);
+                assert_eq!(pool.binding.lock().await.as_ref().unwrap().users.len(), 2);
+
+                // Out-of-order release: role-only bookkeeping would evict `first` here.
+                second.release().await;
+                {
+                    let slot = pool.binding.lock().await;
+                    let active = slot.as_ref().expect("live lease keeps the binding");
+                    assert_eq!(active.users.len(), 1);
+                    assert_eq!(active.users[0].token, first_token);
+                }
+
+                // A late duplicate callback from the retired generation is discarded.
+                pool.release(second_token, Role::Client).await;
+                {
+                    let slot = pool.binding.lock().await;
+                    let active = slot
+                        .as_ref()
+                        .expect("stale release must not close a binding");
+                    assert_eq!(active.users.len(), 1);
+                    assert_eq!(active.users[0].token, first_token);
+                }
+
+                // The surviving lease still owns a usable endpoint.
+                let peer = AetherEndpoint::bind(cfg.clone(), None).await.unwrap();
+                let (outgoing, incoming) = connect(&first, &peer).await;
+                outgoing.close(0, b"still alive");
+                incoming.closed().await;
+                peer.close().await;
+
+                first.release().await;
+                assert!(pool.binding.lock().await.is_none());
+
+                // A late release that lands after a rebind must not touch the new generation.
+                let next = pool.acquire(&cfg, Role::Client, None).await.unwrap();
+                pool.release(first_token, Role::Client).await;
+                {
+                    let slot = pool.binding.lock().await;
+                    let active = slot
+                        .as_ref()
+                        .expect("new generation survives a stale release");
+                    assert_eq!(active.users.len(), 1);
+                    assert_eq!(active.users[0].token, next.token);
+                }
+                next.release().await;
+                assert!(pool.binding.lock().await.is_none());
+            })
+            .await
+            .expect("bounded lease generations");
+        });
+    }
+    #[test]
+    fn foreground_background_and_path_switch_cycles_leak_no_leases() {
+        let (rt, pool) = EndpointPool::for_identity(&SecretKey::generate()).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(90), async {
+                let wifi = TransportConfig::loopback();
+                let mut cellular = TransportConfig::loopback();
+                // A different path profile is incompatible, so the endpoint must rebind.
+                cellular.max_frame_age_ms += 1;
+                let peer = SecretKey::generate().public();
+                let role = Role::Viewer(peer);
+                for round in 0..48 {
+                    let cfg = if round % 2 == 0 { &wifi } else { &cellular };
+                    let lease = pool
+                        .acquire(cfg, role, None)
+                        .await
+                        .unwrap_or_else(|e| panic!("round {round} acquire failed: {e:?}"));
+                    // The path switch must reach the live endpoint, not a stale binding.
+                    assert_eq!(lease.config().max_frame_age_ms, cfg.max_frame_age_ms);
+                    assert!(pool.binding.lock().await.is_some());
+
+                    // A sibling lease shares the binding and must outlive the viewer lease.
+                    let sibling = pool
+                        .acquire(cfg, Role::Client, None)
+                        .await
+                        .unwrap_or_else(|e| panic!("round {round} sibling failed: {e:?}"));
+                    assert_eq!(sibling.endpoint_addr(), lease.endpoint_addr());
+                    assert_eq!(pool.binding.lock().await.as_ref().unwrap().users.len(), 2);
+
+                    if round % 3 == 0 {
+                        // Network interruption: the lease dies without an explicit release,
+                        // and the foreground reconnect must drain it instead of conflicting.
+                        drop(lease);
+                        let back = pool
+                            .acquire(cfg, role, None)
+                            .await
+                            .unwrap_or_else(|e| panic!("round {round} reconnect failed: {e:?}"));
+                        back.release().await;
+                    } else {
+                        lease.release().await;
+                    }
+                    {
+                        let slot = pool.binding.lock().await;
+                        let active = slot.as_ref().expect("sibling keeps the binding alive");
+                        assert_eq!(active.users.len(), 1);
+                        assert_eq!(active.users[0].token, sibling.token);
+                    }
+                    sibling.release().await;
+                    assert!(
+                        pool.binding.lock().await.is_none(),
+                        "round {round} leaked a lease"
+                    );
+                }
+            })
+            .await
+            .expect("bounded foreground/background cycles");
+        });
+    }
+
+    #[test]
+    fn concurrent_acquires_admit_one_host_and_drain_every_client() {
+        let (rt, pool) = EndpointPool::for_identity(&SecretKey::generate()).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let cfg = TransportConfig::loopback();
+                let mut host_cfg = cfg.clone();
+                host_cfg.allowed_peer_ids = vec![SecretKey::generate().public().to_string()];
+                let mut tasks = tokio::task::JoinSet::new();
+                for _ in 0..6 {
+                    let pool_c = Arc::clone(&pool);
+                    let cfg_c = cfg.clone();
+                    tasks.spawn(async move { pool_c.acquire(&cfg_c, Role::Client, None).await });
+                }
+                for _ in 0..4 {
+                    let pool_c = Arc::clone(&pool);
+                    let cfg_c = host_cfg.clone();
+                    tasks.spawn(async move { pool_c.acquire(&cfg_c, Role::Host, None).await });
+                }
+                let (mut clients, mut hosts, mut rejected) = (Vec::new(), Vec::new(), Vec::new());
+                while let Some(joined) = tasks.join_next().await {
+                    match joined.unwrap() {
+                        Ok(lease) => match lease.role {
+                            Some(Role::Host) => hosts.push(lease),
+                            _ => clients.push(lease),
+                        },
+                        Err(error) => rejected.push(error),
+                    }
+                }
+                assert_eq!(hosts.len(), 1, "exactly one Host listener may own the ACL");
+                assert_eq!(clients.len(), 6);
+                assert_eq!(rejected.len(), 3, "three Host acquires must be rejected");
+                for error in &rejected {
+                    assert!(
+                        matches!(
+                            error,
+                            MobileError::Message { msg }
+                                if msg == "该设备已有桌面会话或被控服务正在运行"
+                        ),
+                        "unexpected rejection: {error:?}"
+                    );
+                }
+                assert_eq!(pool.binding.lock().await.as_ref().unwrap().users.len(), 7);
+                for lease in hosts {
+                    lease.release().await;
+                }
+                for lease in clients {
+                    lease.release().await;
+                }
+                assert!(pool.binding.lock().await.is_none());
+            })
+            .await
+            .expect("bounded concurrent leases");
+        });
+    }
+    #[test]
+    fn stale_host_release_never_clears_the_current_acl() {
+        let (rt, pool) = EndpointPool::for_identity(&SecretKey::generate()).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let cfg = TransportConfig::loopback();
+                let mut host_cfg = cfg.clone();
+                host_cfg.allowed_peer_ids = vec![SecretKey::generate().public().to_string()];
+
+                let old = pool.acquire(&host_cfg, Role::Host, None).await.unwrap();
+                let old_token = old.token;
+                assert_eq!(old.allowed_peer_count(), 1);
+                old.release().await;
+
+                let current = pool.acquire(&host_cfg, Role::Host, None).await.unwrap();
+                assert_eq!(current.allowed_peer_count(), 1);
+
+                // A late release from the retired Host generation must not clear the ACL the
+                // current lease installed, nor evict it.
+                pool.release(old_token, Role::Host).await;
+                assert_eq!(current.allowed_peer_count(), 1);
+                {
+                    let slot = pool.binding.lock().await;
+                    let active = slot.as_ref().expect("current Host lease survives");
+                    assert_eq!(active.users.len(), 1);
+                    assert_eq!(active.users[0].token, current.token);
+                }
+
+                // The live release still clears the ACL it owns.
+                current.release().await;
+                assert!(pool.binding.lock().await.is_none());
+            })
+            .await
+            .expect("bounded host generations");
         });
     }
 }
