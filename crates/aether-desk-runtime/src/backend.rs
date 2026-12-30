@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_core::agent_hub::AgentHubService;
 use aether_core::audit::AuditLogger;
-use aether_core::desktop_registry::DesktopSessionRegistry;
+use aether_core::desktop_registry::{DesktopSessionRegistry, DesktopSessionToken};
 use aether_core::desktop_session::{
     enumerate_host_displays, spawn_pointer_coalescer, spawn_reliable_input_sender,
     spawn_viewer_direct_upgrade, start_host_desktop_stream_with_policy, HostSessionPolicy,
@@ -29,7 +30,7 @@ use aether_core::protocol::control::{
 };
 use aether_core::protocol::input::{PointerMoveDatagram, ReliableInputEvent};
 use aether_core::protocol::media::{BitDepth, ChromaSubsampling, VideoCodec};
-use aether_core::protocol::tunnel::TunnelCapabilities;
+use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_core::protocol::wire::{
     decode_datagram_payload, DatagramHeader, DatagramKind, PingProbePayload,
 };
@@ -52,6 +53,267 @@ use crate::events::{
     HostStatus, RuntimeEvent, RuntimeEventSender, ViewerLiveTelemetry, ViewerSessionInfo,
 };
 use crate::{short_id, AppConfig, PeerEntry};
+
+/// One independently grantable Host capability of a paired peer.
+///
+/// This is the single decision table for capability checks on the runtime Host path. It replaces
+/// scattered `PeerPermissions::has_all_connections()` call sites and is the integration point for
+/// W1-01 (per-capability persistence) and W1-02 (route state): both can decide against
+/// [`PeerCapability`] without changing the current `PeerAcl` / `PeerEntry` signatures on `main`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerCapability {
+    DesktopView,
+    InputControl,
+    Clipboard,
+    Audio,
+    FileTransfer,
+    PortForward,
+    RemoteTerminal,
+    PrivacyScreen,
+    PowerControl,
+    AgentHub,
+    AuditRead,
+}
+
+impl PeerCapability {
+    /// Every capability, in persisted-field order.
+    pub const ALL: [PeerCapability; 11] = [
+        PeerCapability::DesktopView,
+        PeerCapability::InputControl,
+        PeerCapability::Clipboard,
+        PeerCapability::Audio,
+        PeerCapability::FileTransfer,
+        PeerCapability::PortForward,
+        PeerCapability::RemoteTerminal,
+        PeerCapability::PrivacyScreen,
+        PeerCapability::PowerControl,
+        PeerCapability::AgentHub,
+        PeerCapability::AuditRead,
+    ];
+
+    /// Whether `permissions` grants this capability.
+    pub fn granted_by(self, permissions: &PeerPermissions) -> bool {
+        match self {
+            PeerCapability::DesktopView => permissions.desktop_view,
+            PeerCapability::InputControl => permissions.input_control,
+            PeerCapability::Clipboard => permissions.clipboard,
+            PeerCapability::Audio => permissions.audio,
+            PeerCapability::FileTransfer => permissions.file_transfer,
+            PeerCapability::PortForward => permissions.port_forward,
+            PeerCapability::RemoteTerminal => permissions.remote_terminal,
+            PeerCapability::PrivacyScreen => permissions.privacy_screen,
+            PeerCapability::PowerControl => permissions.power_control,
+            PeerCapability::AgentHub => permissions.agent_hub,
+            PeerCapability::AuditRead => permissions.audit_read,
+        }
+    }
+
+    /// Canonical name, identical to the persisted `PeerPermissions` field name.
+    pub fn name(self) -> &'static str {
+        match self {
+            PeerCapability::DesktopView => "desktop_view",
+            PeerCapability::InputControl => "input_control",
+            PeerCapability::Clipboard => "clipboard",
+            PeerCapability::Audio => "audio",
+            PeerCapability::FileTransfer => "file_transfer",
+            PeerCapability::PortForward => "port_forward",
+            PeerCapability::RemoteTerminal => "remote_terminal",
+            PeerCapability::PrivacyScreen => "privacy_screen",
+            PeerCapability::PowerControl => "power_control",
+            PeerCapability::AgentHub => "agent_hub",
+            PeerCapability::AuditRead => "audit_read",
+        }
+    }
+}
+
+/// Connection capabilities a peer must hold for the local pairing inbox to accept its request.
+/// Mirrors `PeerPermissions::paired()`: power control and audit read stay separate privileges.
+pub const PAIRING_CONNECTION_CAPABILITIES: &[PeerCapability] = &[
+    PeerCapability::DesktopView,
+    PeerCapability::InputControl,
+    PeerCapability::Clipboard,
+    PeerCapability::Audio,
+    PeerCapability::FileTransfer,
+    PeerCapability::PortForward,
+    PeerCapability::RemoteTerminal,
+    PeerCapability::PrivacyScreen,
+    PeerCapability::AgentHub,
+];
+
+/// Whether `permissions` grants every capability in `required`.
+pub fn peer_grants_all(permissions: &PeerPermissions, required: &[PeerCapability]) -> bool {
+    required
+        .iter()
+        .all(|capability| capability.granted_by(permissions))
+}
+
+/// Whether `peer_id` already holds a permanent, complete pairing grant, so the pairing responder
+/// may answer `Verdict::Accepted` immediately and bypass the local consent inbox.
+///
+/// Returns `true` only when the peer is present in the ACL, carries no expiry, and holds every
+/// connection capability. Any other peer must still go through local consent.
+pub fn peer_already_permanently_paired(acl: &PeerAcl, peer_id: &str) -> bool {
+    acl.get(peer_id).is_some_and(|(permissions, expiry)| {
+        expiry.is_none() && peer_grants_all(&permissions, PAIRING_CONNECTION_CAPABILITIES)
+    })
+}
+
+/// Host-side release handle for one installed desktop session: it blocks further input and waits
+/// until the OS injector thread released every held key/button.
+type SessionInputRelease = Arc<dyn Fn() + Send + Sync>;
+
+/// Bounded tombstones for retirements that arrive before a token reserved its slot.
+const MAX_EARLY_RELEASE_REQUESTS: usize = 256;
+
+enum ReleaseSlot {
+    /// Pre-occupied before the session spawns its input tasks.
+    Reserved,
+    /// A live release handle is registered.
+    Ready(SessionInputRelease),
+    /// A retire landed before registration; registering must release immediately.
+    ReleaseRequested,
+}
+
+#[derive(Default)]
+struct ReleaseTable {
+    slots: HashMap<DesktopSessionToken, ReleaseSlot>,
+    early_requests: VecDeque<DesktopSessionToken>,
+}
+
+impl ReleaseTable {
+    fn take_early_request(&mut self, token: DesktopSessionToken) -> bool {
+        match self.early_requests.iter().position(|known| *known == token) {
+            Some(idx) => {
+                self.early_requests.remove(idx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn push_early_request(&mut self, token: DesktopSessionToken) {
+        if self.early_requests.contains(&token) {
+            return;
+        }
+        if self.early_requests.len() >= MAX_EARLY_RELEASE_REQUESTS {
+            self.early_requests.pop_front();
+        }
+        self.early_requests.push_back(token);
+    }
+}
+
+/// Token-keyed table of per-session input release handles.
+///
+/// The registry's retire hook releases input for the *exact* retiring token, so a takeover,
+/// revocation or narrowing can never release (or leave stuck) another session's keyboard/mouse
+/// state, and a stale task can never release a newer slot. A slot is reserved before the session
+/// spawns its input tasks, so a retire inside that window cannot be missed.
+#[derive(Clone, Default)]
+struct HostInputReleases {
+    table: Arc<Mutex<ReleaseTable>>,
+}
+
+impl HostInputReleases {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReleaseTable> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Pre-occupy the release slot for `token` before the session spawns its input tasks.
+    fn reserve(&self, token: DesktopSessionToken) {
+        let mut guard = self.lock();
+        if guard.slots.contains_key(&token) {
+            return;
+        }
+        let requested = guard.take_early_request(token);
+        guard.slots.insert(
+            token,
+            if requested {
+                ReleaseSlot::ReleaseRequested
+            } else {
+                ReleaseSlot::Reserved
+            },
+        );
+    }
+
+    /// Register the live handle. If this token was already retired, release synchronously now and
+    /// report `true`; otherwise store the handle and report `false`.
+    fn register(&self, token: DesktopSessionToken, release: SessionInputRelease) -> bool {
+        let immediate = {
+            let mut guard = self.lock();
+            match guard.slots.remove(&token) {
+                Some(ReleaseSlot::ReleaseRequested) => true,
+                Some(_) => {
+                    guard
+                        .slots
+                        .insert(token, ReleaseSlot::Ready(Arc::clone(&release)));
+                    false
+                }
+                None => {
+                    if guard.take_early_request(token) {
+                        true
+                    } else {
+                        guard
+                            .slots
+                            .insert(token, ReleaseSlot::Ready(Arc::clone(&release)));
+                        false
+                    }
+                }
+            }
+        };
+        if immediate {
+            release();
+        }
+        immediate
+    }
+
+    /// Release held input for exactly `token`, at most once. Returns whether a registered handle
+    /// was actually released.
+    fn release(&self, token: DesktopSessionToken) -> bool {
+        let handle = {
+            let mut guard = self.lock();
+            match guard.slots.remove(&token) {
+                Some(ReleaseSlot::Ready(handle)) => Some(handle),
+                Some(ReleaseSlot::Reserved) => {
+                    guard.slots.insert(token, ReleaseSlot::ReleaseRequested);
+                    None
+                }
+                Some(ReleaseSlot::ReleaseRequested) => {
+                    guard.slots.insert(token, ReleaseSlot::ReleaseRequested);
+                    None
+                }
+                None => {
+                    guard.push_early_request(token);
+                    None
+                }
+            }
+        };
+        match handle {
+            Some(handle) => {
+                handle();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn forget(&self, token: DesktopSessionToken) {
+        let mut guard = self.lock();
+        guard.slots.remove(&token);
+        guard.early_requests.retain(|known| *known != token);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().slots.len()
+    }
+}
+
+/// Install the registry retire hook that releases held input for the retiring token. The hook
+/// reports whether a registered handle was actually released.
+fn install_input_release_hook(registry: &DesktopSessionRegistry, releases: &HostInputReleases) {
+    let table = releases.clone();
+    registry.set_input_release_hook(Arc::new(move |token| table.release(token)));
+}
 
 pub struct HostHandle {
     stop_tx: watch::Sender<bool>,
@@ -296,6 +558,9 @@ pub fn start_host_service(
     let peer_acl_task = Arc::clone(&peer_acl);
     let desktop_sessions: Arc<DesktopSessionRegistry> = Arc::new(DesktopSessionRegistry::new());
     let desktop_sessions_task = Arc::clone(&desktop_sessions);
+    let input_releases = HostInputReleases::default();
+    install_input_release_hook(&desktop_sessions, &input_releases);
+    let input_releases_task = input_releases.clone();
     let default_privacy = Arc::new(RwLock::new(cfg.privacy_screensaver.to_privacy_config(true)));
     let default_privacy_task = Arc::clone(&default_privacy);
     let privacy_task = privacy.clone();
@@ -313,6 +578,7 @@ pub fn start_host_service(
             allow_power_task,
             peer_acl_task,
             desktop_sessions_task,
+            input_releases_task,
             default_privacy_task,
             privacy_task,
             agent_hub,
@@ -356,6 +622,7 @@ async fn run_host_loop(
     allow_power: Arc<AtomicBool>,
     peer_acl: Arc<RwLock<PeerAcl>>,
     desktop_sessions: Arc<DesktopSessionRegistry>,
+    input_releases: HostInputReleases,
     shared_default_privacy: Arc<RwLock<PrivacyScreenConfig>>,
     privacy: PrivacyCurtainController,
     agent_hub: Arc<AgentHubService>,
@@ -619,7 +886,7 @@ async fn run_host_loop(
         let peer_perm = authorized.permissions;
         let view_only_flag = authorized.view_only_flag;
         let live_permissions = authorized.live_permissions;
-        let session_id = authorized.session_id;
+        let session_token = authorized.token;
         let desk_stop_rx = authorized.stop_rx;
 
         // Desktop session (`ALPN_AETHER_V1`): replace any previous desktop session cleanly while
@@ -643,6 +910,8 @@ async fn run_host_loop(
         let finished = proxy.clone();
         let gate_c = Arc::clone(&desktop_session_gate);
         let desktop_sessions_c = Arc::clone(&desktop_sessions);
+        let releases_c = input_releases.clone();
+        let releases_cleanup = input_releases.clone();
         let policy = HostSessionPolicy {
             privacy: privacy.clone(),
             auto_privacy_config: auto_privacy,
@@ -668,12 +937,17 @@ async fn run_host_loop(
                     host_caps_c,
                     policy,
                     desk_stop_rx,
+                    session_token,
+                    releases_c,
                     proxy_c,
                 )
                 .await;
             },
             move || {
-                desktop_sessions_c.finish_session(session_id);
+                // Compare-and-clear on the full ownership token: cleanup left over from an older
+                // slot can never clear the session that took over.
+                desktop_sessions_c.finish_session_token(session_token);
+                releases_cleanup.forget(session_token);
                 if desktop_sessions_c.active_session_id().is_none() {
                     let _ = finished.send_event(RuntimeEvent::HostStateChanged(
                         HostStatus::Listening {
@@ -743,6 +1017,8 @@ async fn run_gui_desktop_host_session(
     host_caps: HostMediaCapabilities,
     mut policy: HostSessionPolicy,
     mut stop_rx: watch::Receiver<DesktopSessionState>,
+    session_token: DesktopSessionToken,
+    input_releases: HostInputReleases,
     proxy: RuntimeEventSender,
 ) {
     let metrics = conn.link_metrics(0.0);
@@ -791,7 +1067,16 @@ async fn run_gui_desktop_host_session(
         delivery_mode: metrics.delivery_mode,
     }));
 
-    let input_tasks = policy.spawn_input(&conn);
+    // Pre-occupy this token's release slot *before* spawning input, so a takeover, revocation or
+    // narrowing that lands inside the spawn/register window still releases this session's held
+    // keys (zero miss). `register` releases synchronously when the slot was already retired.
+    input_releases.reserve(session_token);
+    let input_tasks = Arc::new(policy.spawn_input(&conn));
+    let release_tasks = Arc::clone(&input_tasks);
+    input_releases.register(
+        session_token,
+        Arc::new(move || release_tasks.release_and_abort()),
+    );
     let proxy_ev = proxy.clone();
     let codec_ev = session.negotiated.codec;
     let depth_ev = session.negotiated.bit_depth;
@@ -838,7 +1123,8 @@ async fn run_gui_desktop_host_session(
     }
 
     stream_tasks.abort();
-    input_tasks.abort();
+    input_tasks.release_and_abort();
+    input_releases.forget(session_token);
     let _ = proxy.send_event(RuntimeEvent::HostLog(format!(
         "主控端 {} 已断开桌面连接",
         short_id(&peer_id)
@@ -1055,9 +1341,13 @@ async fn run_viewer_pipeline(
     let mut pending_post_notice: Option<String> = None;
     let mut retries = 0;
     const MAX_RETRIES: u32 = 3;
+    // Every reconnect timer carries a generation. Cancellation, a takeover (a live connection) or
+    // a newer schedule invalidates older timers, so a stale timer can never dial.
+    let mut reconnect_gate = crate::reconnect::ReconnectGate::new();
 
     let final_result: anyhow::Result<String> = loop {
         if *stop_rx.borrow() {
+            reconnect_gate.invalidate();
             if let Some(stale) = pre_connected.take() {
                 stale.close(0, b"user disconnect");
             }
@@ -1066,13 +1356,28 @@ async fn run_viewer_pipeline(
         if is_handover && pre_connected.is_none() {
             retries += 1;
             let _ = proxy.send_event(RuntimeEvent::ViewerReconnecting(retries));
+            // Disconnected: no route is attached, so input is dropped instead of queued.
+            routes.detach();
+            let generation = reconnect_gate.schedule();
+            let delay = crate::reconnect::viewer_reconnect_delay(retries);
             // A live relay switch can wake a pending retry early. Never race a
             // second session against the first or leave a retry timer behind.
             tokio::select! {
                 biased;
-                _ = wait_stop_signal(&mut stop_rx) => break Ok("已主动断开连接".to_string()),
-                Ok(_) = relay_switch_rx.recv() => {},
-                _ = tokio::time::sleep(crate::reconnect::viewer_reconnect_delay(retries)) => {},
+                _ = wait_stop_signal(&mut stop_rx) => {
+                    reconnect_gate.invalidate();
+                    break Ok("已主动断开连接".to_string());
+                }
+                Ok(_) = relay_switch_rx.recv() => {
+                    // Early wake: the scheduled timer must not survive it.
+                    reconnect_gate.invalidate();
+                }
+                _ = tokio::time::sleep(delay) => {
+                    if !reconnect_gate.accept(generation) {
+                        // A superseded or cancelled timer must never start an attempt.
+                        continue;
+                    }
+                }
             }
         }
         let conn = if let Some(ready) = pre_connected.take() {
@@ -1103,6 +1408,7 @@ async fn run_viewer_pipeline(
             }
         };
 
+        reconnect_gate.invalidate();
         let outcome = run_viewer_single_connection(
             &endpoint,
             conn,
@@ -1165,11 +1471,24 @@ async fn run_viewer_pipeline(
         }
     };
 
+    reconnect_gate.invalidate();
     routes.detach();
     if owns_endpoint {
         endpoint.close().await;
     }
     final_result
+}
+
+/// Detaches the input/control routes on *every* exit path of one connection cycle, so input sent
+/// while disconnected is dropped immediately instead of being buffered for a later connection.
+struct RouteAttachment<'a> {
+    routes: &'a ViewerRoutes,
+}
+
+impl Drop for RouteAttachment<'_> {
+    fn drop(&mut self) {
+        self.routes.detach();
+    }
 }
 
 /// Older hosts restart capture and reset frame IDs on every SelectDisplay.
@@ -1276,6 +1595,8 @@ async fn run_viewer_single_connection(
     let cycle_rel_rx = routes.reliable.attach();
     let cycle_ptr_rx = routes.pointer.attach();
     let mut ctrl_cmd_rx = routes.control.attach();
+    // Zero-queue invariant for this cycle: any exit path detaches the routes.
+    let _route_attachment = RouteAttachment { routes };
 
     let negotiated = session.negotiated;
     let disp_w = session.displays.first().map(|d| d.width).unwrap_or(1920);
@@ -2037,9 +2358,10 @@ async fn run_viewer_single_connection(
         }
     }
 
-    // Immediately detach input channels and stop the decoder thread so no stale input or video
-    // frames from this connection can leak into a subsequent session or handover connection.
-    routes.detach();
+    // Immediately detach input channels (guard drop) and only then wait for teardown, so no stale
+    // input or video frames from this connection can leak into a subsequent session or handover
+    // connection, and no input can queue behind the teardown waits.
+    drop(_route_attachment);
     decoder_stop.store(true, Ordering::Release);
     drop(decode_tx);
     let _ = tokio::task::spawn_blocking(move || {
@@ -2562,6 +2884,315 @@ mod tests {
         };
         assert!(!allow_os_input_injection_for_config(&disabled));
     }
+
+    #[test]
+    fn capability_table_matches_persisted_permission_fields() {
+        let full = PeerPermissions::default();
+        for capability in PeerCapability::ALL {
+            // Power control and audit read stay separate administrative privileges: the default
+            // grant must not hand them out.
+            if matches!(
+                capability,
+                PeerCapability::PowerControl | PeerCapability::AuditRead
+            ) {
+                assert!(
+                    !capability.granted_by(&full),
+                    "{} must stay a separate administrative privilege",
+                    capability.name()
+                );
+            } else {
+                assert!(
+                    capability.granted_by(&full),
+                    "{} must be granted by the default grant",
+                    capability.name()
+                );
+            }
+        }
+        let view_only = PeerPermissions::view_only();
+        assert!(peer_grants_all(
+            &view_only,
+            &[PeerCapability::DesktopView, PeerCapability::Audio]
+        ));
+        assert!(!peer_grants_all(
+            &view_only,
+            PAIRING_CONNECTION_CAPABILITIES
+        ));
+        assert!(peer_grants_all(
+            &PeerPermissions::paired(),
+            PAIRING_CONNECTION_CAPABILITIES
+        ));
+        let mut narrowed = PeerPermissions::paired();
+        narrowed.input_control = false;
+        assert!(!peer_grants_all(&narrowed, PAIRING_CONNECTION_CAPABILITIES));
+    }
+
+    #[test]
+    fn peer_already_permanently_paired_requires_every_connection_capability_and_no_expiry() {
+        let mut acl = PeerAcl::default();
+        acl.insert("peer-a", PeerPermissions::paired(), None);
+        assert!(peer_already_permanently_paired(&acl, "peer-a"));
+
+        acl.insert("peer-expired", PeerPermissions::paired(), Some(10));
+        assert!(!peer_already_permanently_paired(&acl, "peer-expired"));
+
+        let mut narrowed = PeerPermissions::paired();
+        narrowed.file_transfer = false;
+        acl.insert("peer-narrow", narrowed, None);
+        assert!(!peer_already_permanently_paired(&acl, "peer-narrow"));
+        assert!(!peer_already_permanently_paired(&acl, "unknown-peer"));
+    }
+
+    /// A retire that lands between `reserve` and `register` (or before `reserve`) must still
+    /// release this session's held input: registration releases synchronously, zero miss.
+    #[test]
+    fn release_requested_before_registration_is_applied_immediately() {
+        let releases = HostInputReleases::default();
+        let fired = Arc::new(AtomicU64::new(0));
+
+        let reserved = DesktopSessionToken {
+            session_id: 7,
+            epoch: 1,
+        };
+        releases.reserve(reserved);
+        assert!(
+            !releases.release(reserved),
+            "a reserved slot has no handle to release yet"
+        );
+        let counter = Arc::clone(&fired);
+        assert!(
+            releases.register(
+                reserved,
+                Arc::new(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                })
+            ),
+            "registration after a retire must release immediately"
+        );
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+        assert_eq!(releases.len(), 0);
+
+        let early = DesktopSessionToken {
+            session_id: 8,
+            epoch: 1,
+        };
+        assert!(!releases.release(early));
+        releases.reserve(early);
+        let counter = Arc::clone(&fired);
+        assert!(releases.register(
+            early,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })
+        ));
+        assert_eq!(fired.load(Ordering::Relaxed), 2);
+
+        let live = DesktopSessionToken {
+            session_id: 9,
+            epoch: 1,
+        };
+        releases.reserve(live);
+        let counter = Arc::clone(&fired);
+        assert!(!releases.register(
+            live,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })
+        ));
+        assert_eq!(
+            fired.load(Ordering::Relaxed),
+            2,
+            "a live slot waits for a retire"
+        );
+        assert!(releases.release(live));
+        assert_eq!(fired.load(Ordering::Relaxed), 3);
+        assert!(!releases.release(live), "a token is released at most once");
+    }
+
+    /// ≥100-round synthetic preemption/takeover/narrowing replay on the runtime Host path:
+    /// capability narrowing revokes exactly the active desktop session, releases its held input
+    /// before the stop signal, never releases another slot, and never harms an unrelated
+    /// authorized peer. Stale cleanup from older slots must not clear the newer slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn host_handle_peer_permission_narrowing_stress_128_rounds_stops_control_without_misdelivery(
+    ) {
+        use aether_core::protocol::tunnel::PeerPermissions;
+        use aether_core::transport::session::TransportConfig;
+
+        const ROUNDS: usize = 128;
+
+        let host_key = SecretKey::generate();
+        let client_key = SecretKey::generate();
+        let client_id = client_key.public().to_string();
+        let bystander_id = "bystander-peer";
+        let mut host_cfg = TransportConfig::loopback();
+        host_cfg.allowed_peer_ids.push(client_id.clone());
+        let host_ep = AetherEndpoint::bind(host_cfg, Some(host_key))
+            .await
+            .unwrap();
+        let client_ep = AetherEndpoint::bind(TransportConfig::loopback(), Some(client_key))
+            .await
+            .unwrap();
+        let (host_res, client_res) = tokio::join!(
+            host_ep.accept_once(),
+            client_ep.connect(host_ep.endpoint_addr())
+        );
+        let host_conn = host_res.unwrap();
+        let _client_conn = client_res.unwrap();
+
+        let audit_dir =
+            std::env::temp_dir().join(format!("ad-host-handle-acl-stress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&audit_dir);
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let desktop_sessions = Arc::new(DesktopSessionRegistry::new());
+        let input_releases = HostInputReleases::default();
+        install_input_release_hook(&desktop_sessions, &input_releases);
+        let handle = HostHandle {
+            stop_tx,
+            shared_endpoint: Arc::new(Mutex::new(None)),
+            tunnel_caps: Arc::new(RwLock::new(TunnelCapabilities::default())),
+            allow_power: Arc::new(AtomicBool::new(false)),
+            peer_acl: Arc::new(RwLock::new(PeerAcl::from_entries(&[]))),
+            desktop_sessions: Arc::clone(&desktop_sessions),
+            default_privacy: Arc::new(RwLock::new(PrivacyScreenConfig::default())),
+            privacy: PrivacyCurtainController::new(),
+            audit_logger: AuditLogger::new(audit_dir.join("audit.jsonl")),
+        };
+
+        let released = Arc::new(Mutex::new(Vec::<DesktopSessionToken>::new()));
+        let late_release = Arc::new(AtomicU64::new(0));
+        let now = aether_core::app_config::now_unix_secs();
+        let mut retired: Vec<DesktopSessionToken> = Vec::new();
+        let mut stale_clears = 0usize;
+        let mut misdelivered = 0usize;
+
+        for round in 0..ROUNDS {
+            {
+                let mut acl = handle.peer_acl.write().unwrap();
+                acl.insert(&client_id, PeerPermissions::default(), None);
+                acl.insert(bystander_id, PeerPermissions::default(), None);
+            }
+            let installed = handle
+                .desktop_sessions
+                .install_session_authorized(&handle.peer_acl, now, &client_id, host_conn.clone())
+                .expect("authorized peer installs a desktop session");
+            let token = installed.token;
+            let mut stop_rx = installed.stop_rx.clone();
+            let release_stop_rx = installed.stop_rx.clone();
+            let flag = Arc::clone(&installed.view_only_flag);
+            let log = Arc::clone(&released);
+            let late = Arc::clone(&late_release);
+            input_releases.reserve(token);
+            assert!(
+                !input_releases.register(
+                    token,
+                    Arc::new(move || {
+                        // Release must happen after input is blocked and before the stop signal.
+                        if !flag.load(Ordering::Acquire) {
+                            late.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if *release_stop_rx.borrow() != DesktopSessionState::Running {
+                            late.fetch_add(1, Ordering::Relaxed);
+                        }
+                        log.lock().unwrap().push(token);
+                    })
+                ),
+                "round {round}: a live slot must not release before its retire"
+            );
+
+            // Stale cleanup work from older slots must never touch the new slot.
+            let registry_c = Arc::clone(&desktop_sessions);
+            let stale = retired.clone();
+            stale_clears += tokio::task::spawn_blocking(move || {
+                let mut clears = 0usize;
+                for old in stale {
+                    if registry_c.finish_session_token(old) {
+                        clears += 1;
+                    }
+                    if registry_c.terminate_session_token(old, "stale").is_some() {
+                        clears += 1;
+                    }
+                }
+                clears
+            })
+            .await
+            .unwrap();
+            assert_eq!(handle.desktop_sessions.active_token(), Some(token));
+
+            // Capability narrowing: desktop stays viewable, every control capability is revoked.
+            handle.set_peer_permissions(&[
+                PeerEntry {
+                    id: client_id.clone(),
+                    label: "client".into(),
+                    permissions: PeerPermissions::view_only(),
+                    expires_at_unix: None,
+                    bound_nic_mac: None,
+                    granted_at_unix: None,
+                    extra_fields: Default::default(),
+                    permissions_extra_fields: Default::default(),
+                },
+                PeerEntry {
+                    id: bystander_id.into(),
+                    label: "bystander".into(),
+                    permissions: PeerPermissions::default(),
+                    expires_at_unix: None,
+                    bound_nic_mac: None,
+                    granted_at_unix: None,
+                    extra_fields: Default::default(),
+                    permissions_extra_fields: Default::default(),
+                },
+            ]);
+
+            assert!(
+                handle.desktop_sessions.active_session_id().is_none(),
+                "round {round}: narrowing must stop the desktop session"
+            );
+            assert!(handle.desktop_sessions.active_view_only_flag().is_none());
+            stop_rx.changed().await.unwrap();
+            assert_eq!(*stop_rx.borrow(), DesktopSessionState::Stopped);
+            assert_eq!(
+                input_releases.len(),
+                0,
+                "the retiring slot's input handle is released exactly once"
+            );
+            // An unrelated authorized peer is never harmed.
+            assert!(handle
+                .peer_acl
+                .read()
+                .unwrap()
+                .resolve(bystander_id, now)
+                .is_ok());
+            retired.push(token);
+        }
+
+        let released = released.lock().unwrap().clone();
+        for token in &retired {
+            let count = released.iter().filter(|t| *t == token).count();
+            if count != 1 {
+                misdelivered += 1;
+            }
+        }
+        assert_eq!(
+            stale_clears, 0,
+            "stale cleanup must never clear a newer slot"
+        );
+        assert_eq!(
+            misdelivered, 0,
+            "each slot's input is released exactly once"
+        );
+        assert_eq!(released.len(), ROUNDS);
+        assert_eq!(late_release.load(Ordering::Relaxed), 0);
+        assert_eq!(desktop_sessions.input_release_count() as usize, ROUNDS);
+        assert!(handle
+            .audit_logger
+            .read_recent(500)
+            .iter()
+            .any(|e| e.action == "desktop_access_revoked" && !e.allowed));
+
+        client_ep.close().await;
+        host_ep.close().await;
+        let _ = std::fs::remove_dir_all(&audit_dir);
+    }
 }
 
 #[cfg(test)]
@@ -2582,5 +3213,58 @@ mod route_tests {
         assert!(old.try_recv().is_err());
         assert_eq!(current.try_recv().unwrap(), 4);
         assert!(current.try_recv().is_err());
+    }
+
+    /// ≥100-round synthetic takeover/disconnect replay: input produced while a connection is gone
+    /// is dropped immediately and never replayed on the connection that takes over.
+    #[test]
+    fn disconnected_input_is_never_queued_across_128_takeover_cycles() {
+        const ROUNDS: u32 = 128;
+        let route = SessionRoute::new();
+        let mut replayed_stale_input = 0u32;
+        let mut queued_while_disconnected = 0u32;
+        let mut delivered = 0u32;
+
+        for round in 0..ROUNDS {
+            let mut previous = route.attach();
+            route.send(round).unwrap();
+
+            // Disconnect, then input arrives before the next connection exists.
+            route.detach();
+            for _ in 0..4 {
+                if route.send(round).is_ok() {
+                    queued_while_disconnected += 1;
+                }
+            }
+            assert!(route.is_closed());
+
+            let mut current = route.attach();
+            route.send(round + 1).unwrap();
+
+            // The retired connection's receiver keeps only its own input; nothing leaks forward.
+            while let Ok(msg) = previous.try_recv() {
+                if msg > round {
+                    replayed_stale_input += 1;
+                }
+            }
+            while let Ok(msg) = current.try_recv() {
+                if msg < round + 1 {
+                    replayed_stale_input += 1;
+                } else {
+                    delivered += 1;
+                }
+            }
+            route.detach();
+        }
+
+        assert_eq!(
+            queued_while_disconnected, 0,
+            "disconnected input is dropped"
+        );
+        assert_eq!(
+            replayed_stale_input, 0,
+            "no input is replayed onto a later connection"
+        );
+        assert_eq!(delivered, ROUNDS, "only live-connection input is delivered");
     }
 }

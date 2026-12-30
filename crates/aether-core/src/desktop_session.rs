@@ -660,6 +660,9 @@ mod host_runtime {
         input_tx: std::sync::mpsc::Sender<ReliableInputEvent>,
         shortcut_tx: Option<std::sync::mpsc::Sender<SystemShortcut>>,
         wake_tx: Option<std::sync::mpsc::SyncSender<()>>,
+        /// Dedicated injection thread; joined (bounded) so `release_all_keys()` is complete before
+        /// a retiring session's stop signal and connection close are sent.
+        input_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
     impl Drop for HostInputTasks {
@@ -669,13 +672,43 @@ mod host_runtime {
     }
 
     impl HostInputTasks {
-        pub fn abort(&self) {
+        /// Upper bound for waiting on the injection thread's final `release_all_keys()`.
+        const INPUT_RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+        /// Block further input, abort the protocol tasks, and return only after the injection
+        /// thread finished `release_all_keys()` (bounded wait), so no key or button stays held
+        /// once control stops.
+        pub fn release_and_abort(&self) {
             self.gate.stopped.store(true, Ordering::Release);
             if let Some(wake) = &self.wake_tx {
                 let _ = wake.try_send(());
             }
             self.uni_task.abort();
             self.dg_task.abort();
+            self.wait_input_thread_released();
+        }
+
+        pub fn abort(&self) {
+            self.release_and_abort();
+        }
+
+        fn wait_input_thread_released(&self) {
+            let handle = self
+                .input_thread
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let Some(handle) = handle else {
+                return;
+            };
+            let deadline = Instant::now() + Self::INPUT_RELEASE_WAIT;
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+            // A wedged injector is detached instead of blocking session teardown forever.
         }
 
         pub fn shortcut_dispatcher(&self) -> Option<HostShortcutDispatcher> {
@@ -739,7 +772,7 @@ mod host_runtime {
         allow_os_input_injection: bool,
         gate: InputGate,
     ) -> HostInputTasks {
-        let (input_reliable_tx, latest_ptr_slot, shortcut_tx, input_wake_tx) = {
+        let (input_reliable_tx, latest_ptr_slot, shortcut_tx, input_wake_tx, input_thread) = {
             let (rel_tx, rel_rx) = std::sync::mpsc::channel::<ReliableInputEvent>();
             let (sc_tx, sc_rx) = std::sync::mpsc::channel::<SystemShortcut>();
             let latest_ptr: Arc<Mutex<Option<PointerMoveDatagram>>> = Arc::new(Mutex::new(None));
@@ -750,8 +783,8 @@ mod host_runtime {
             let session = conn.clone();
             let ended = move || thread_gate.stopped.load(Ordering::Acquire) || session.is_closed();
             let inject_gate = gate.clone();
-            if allow_os_input_injection {
-                let _ = std::thread::Builder::new()
+            let input_thread = if allow_os_input_injection {
+                std::thread::Builder::new()
                     .name("aether-host-input".to_string())
                     .spawn(move || {
                         use aether_platform::InputInjector;
@@ -795,11 +828,12 @@ mod host_runtime {
                             }
                         }
                         let _ = injector.release_all_keys();
-                    });
+                    })
+                    .ok()
             } else {
                 // Benchmarks/probes can still exercise protocol input and PingProbe without
                 // constructing an OS input injector or sending synthetic events to the desktop.
-                let _ = std::thread::Builder::new()
+                std::thread::Builder::new()
                     .name("aether-host-input-disabled".to_string())
                     .spawn(move || {
                         while wake_rx.recv().is_ok() && !ended() {
@@ -807,9 +841,10 @@ mod host_runtime {
                             while sc_rx.try_recv().is_ok() {}
                             let _ = ptr_slot_thread.lock().ok().and_then(|mut g| g.take());
                         }
-                    });
-            }
-            (rel_tx, latest_ptr, sc_tx, wake_tx)
+                    })
+                    .ok()
+            };
+            (rel_tx, latest_ptr, sc_tx, wake_tx, input_thread)
         };
 
         let conn_for_uni = conn.clone();
@@ -883,6 +918,7 @@ mod host_runtime {
             input_tx: input_reliable_tx,
             shortcut_tx: Some(shortcut_tx),
             wake_tx: Some(input_wake_tx),
+            input_thread: Mutex::new(input_thread),
         }
     }
 
