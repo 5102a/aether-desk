@@ -33,10 +33,13 @@ fn ascii_short_hash(input: &str) -> String {
 /// execute again (documented idempotency window).
 pub const MAX_DISPATCH_RECEIPTS: usize = 1024;
 
-/// Cached dispatch receipt plus the request fingerprint it was produced from.
+/// Cached dispatch receipt plus the request fingerprint it was produced from. `base_fingerprint`
+/// excludes approval tickets so a request that was parked on `ApprovalRequired` can be retried
+/// with a newly minted bound ticket without triggering a false idempotency conflict.
 #[derive(Debug, Clone)]
 pub struct DispatchCacheEntry {
     pub fingerprint: String,
+    pub base_fingerprint: String,
     pub receipt: DispatchReceipt,
 }
 
@@ -137,6 +140,14 @@ pub struct RecipientReceipt {
     pub task_id: Option<String>,
     pub task_state: Option<TaskState>,
     pub detail: String,
+    /// True when this recipient is parked on HITL approval (`-32005`) and the dispatch is
+    /// retryable after the Host approves the challenge; such receipts are never served as
+    /// terminal `Duplicate` replays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_required: bool,
+    /// Challenge id returned by the Host for an approval-required recipient, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -174,6 +185,13 @@ pub struct DispatchReceipt {
     pub executed_count: usize,
 }
 
+impl DispatchReceipt {
+    /// True when at least one recipient is parked on HITL approval and must be retryable.
+    pub fn requires_approval_retry(&self) -> bool {
+        self.results.iter().any(|r| r.approval_required)
+    }
+}
+
 impl AgentHubService {
     /// Stable idempotency key combining caller peer, request id, task id, and (if both empty)
     /// the full request content fingerprint. Content (method, canonical `rpc_body`, targets,
@@ -195,6 +213,17 @@ impl AgentHubService {
     /// Content fingerprint bound to a dispatch idempotency entry: method, canonicalized
     /// `rpc_body` digest, broadcast flag, ordered targets, and approval tickets.
     pub fn dispatch_request_fingerprint(&self, req: &DispatchRequest) -> String {
+        self.dispatch_fingerprint_inner(req, true)
+    }
+
+    /// Request-content fingerprint excluding approval tickets. Used only to authorize a retry
+    /// of a request already parked on `ApprovalRequired`, so adding a bound ticket does not turn
+    /// the retry into a conflict while any body/target/broadcast change still does.
+    pub fn dispatch_base_fingerprint(&self, req: &DispatchRequest) -> String {
+        self.dispatch_fingerprint_inner(req, false)
+    }
+
+    fn dispatch_fingerprint_inner(&self, req: &DispatchRequest, include_tickets: bool) -> String {
         let method = if req.method.trim().is_empty() {
             "message/send"
         } else {
@@ -212,7 +241,11 @@ impl AgentHubService {
             .map(|t| format!("{}|{}|{}", t.instance_id, t.peer_id, t.agent_id))
             .collect::<Vec<_>>()
             .join(";");
-        let tickets = serde_json::to_string(&req.approval_tickets).unwrap_or_default();
+        let tickets = if include_tickets {
+            serde_json::to_string(&req.approval_tickets).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let material = format!(
             "dispatch-fp-v1\nmethod={method}\nbody={body_digest}\nbroadcast={}\ntargets={targets}\ntickets={tickets}",
             req.broadcast
@@ -309,12 +342,17 @@ impl AgentHubService {
 
     /// Execute a single-chat or broadcast dispatch. Returns per-recipient receipts; replaying the
     /// same idempotency key returns cached receipts marked `Duplicate` without re-execution.
+    /// A request parked on HITL `ApprovalRequired` is never terminal: replaying the same request
+    /// after Host approval re-executes only the pending recipients, while already-finalized
+    /// recipients are reused without re-execution.
     pub async fn dispatch_targets(
         self: &std::sync::Arc<Self>,
         req: DispatchRequest,
     ) -> DispatchReceipt {
         let key = self.dispatch_idempotency_key(&req);
         let fingerprint = self.dispatch_request_fingerprint(&req);
+        let base_fingerprint = self.dispatch_base_fingerprint(&req);
+        let mut pending_prior: Option<DispatchReceipt> = None;
 
         // Atomic check-and-register: cache lookup, fingerprint comparison, and in-flight
         // registration all happen under the same mutex.
@@ -327,24 +365,31 @@ impl AgentHubService {
                 );
             };
             if let Some(existing) = st.receipts.get(&key) {
-                if existing.fingerprint == fingerprint {
-                    return duplicate_of(&existing.receipt);
+                let exact_match = existing.fingerprint == fingerprint;
+                let approval_retry = existing.receipt.requires_approval_retry()
+                    && existing.base_fingerprint == base_fingerprint;
+                if exact_match || approval_retry {
+                    if !existing.receipt.requires_approval_retry() {
+                        return duplicate_of(&existing.receipt);
+                    }
+                    pending_prior = Some(existing.receipt.clone());
+                } else {
+                    let receipt = conflict_receipt(
+                        &req,
+                        key,
+                        "idempotency key conflict: same key reused with different request content; previous receipt withheld and request not executed",
+                    );
+                    self.record_audit(
+                        &req.caller_peer,
+                        "agent_hub_dispatch_conflict",
+                        format!(
+                            "request={} reason=fingerprint_mismatch_cached",
+                            receipt.idempotency_key
+                        ),
+                        false,
+                    );
+                    return receipt;
                 }
-                let receipt = conflict_receipt(
-                    &req,
-                    key,
-                    "idempotency key conflict: same key reused with different request content; previous receipt withheld and request not executed",
-                );
-                self.record_audit(
-                    &req.caller_peer,
-                    "agent_hub_dispatch_conflict",
-                    format!(
-                        "request={} reason=fingerprint_mismatch_cached",
-                        receipt.idempotency_key
-                    ),
-                    false,
-                );
-                return receipt;
             }
             if let Some(inflight_fp) = st.in_flight.get(&key) {
                 if *inflight_fp == fingerprint {
@@ -362,6 +407,8 @@ impl AgentHubService {
                             detail:
                                 "identical dispatch request is already in flight; not re-executed"
                                     .to_string(),
+                            approval_required: false,
+                            challenge_id: None,
                         })
                         .collect();
                     return DispatchReceipt {
@@ -397,13 +444,16 @@ impl AgentHubService {
             key: key.clone(),
             armed: true,
         };
-        let receipt = self.execute_dispatch(&req, &key).await;
+        let receipt = self
+            .execute_dispatch(&req, &key, pending_prior.as_ref())
+            .await;
         if let Ok(mut st) = self.dispatch_state.lock() {
             st.remove_in_flight(&key);
             st.insert_receipt(
                 key.clone(),
                 DispatchCacheEntry {
                     fingerprint,
+                    base_fingerprint,
                     receipt: receipt.clone(),
                 },
             );
@@ -416,6 +466,7 @@ impl AgentHubService {
         self: &std::sync::Arc<Self>,
         req: &DispatchRequest,
         key: &str,
+        prior: Option<&DispatchReceipt>,
     ) -> DispatchReceipt {
         let method = if req.method.trim().is_empty() {
             "message/send"
@@ -426,19 +477,49 @@ impl AgentHubService {
         let mut results = Vec::with_capacity(req.targets.len());
 
         for target in &req.targets {
-            let receipt = self.dispatch_one(req, target, method, &grant).await;
+            let prior_result = prior.and_then(|p| {
+                p.results.iter().find(|r| {
+                    r.instance_id == target.instance_id
+                        && r.peer_id == target.peer_id
+                        && r.agent_id == target.agent_id
+                })
+            });
+            if let Some(prev) = prior_result {
+                if !prev.approval_required {
+                    // Already finalized in an earlier attempt of this idempotency key: never
+                    // re-execute or re-audit; report its terminal state with executed=false.
+                    results.push(RecipientReceipt {
+                        instance_id: prev.instance_id.clone(),
+                        peer_id: prev.peer_id.clone(),
+                        agent_id: prev.agent_id.clone(),
+                        status: prev.status,
+                        executed: false,
+                        task_id: prev.task_id.clone(),
+                        task_state: prev.task_state,
+                        detail: format!("already finalized in earlier attempt: {}", prev.detail),
+                        approval_required: false,
+                        challenge_id: prev.challenge_id.clone(),
+                    });
+                    continue;
+                }
+            }
+            let mut receipt = self.dispatch_one(req, target, method, &grant).await;
+            if receipt.approval_required && receipt.challenge_id.is_none() {
+                receipt.challenge_id = prior_result.and_then(|p| p.challenge_id.clone());
+            }
             let allowed = receipt.status == RecipientStatus::Delivered;
             self.record_audit(
                 &req.caller_peer,
                 "agent_hub_dispatch",
                 format!(
-                    "request={key} task={} instance={} peer={} agent={} status={:?} executed={} detail={}",
+                    "request={key} task={} instance={} peer={} agent={} status={:?} executed={} approval_required={} detail={}",
                     receipt.task_id.as_deref().unwrap_or(""),
                     receipt.instance_id,
                     receipt.peer_id,
                     receipt.agent_id,
                     receipt.status,
                     receipt.executed,
+                    receipt.approval_required,
                     receipt.detail
                 ),
                 allowed,
@@ -477,6 +558,8 @@ impl AgentHubService {
             task_id,
             task_state,
             detail,
+            approval_required: false,
+            challenge_id: None,
         };
 
         // Single-chat / broadcast shape validation.
@@ -703,6 +786,8 @@ fn receipt_from_rpc_response(
         task_id,
         task_state,
         detail,
+        approval_required: false,
+        challenge_id: None,
     };
     if resp.ok {
         let result = serde_json::from_str::<Value>(&resp.jsonrpc_body)
@@ -748,19 +833,32 @@ fn receipt_from_rpc_response(
     let status = match code {
         Some(c) if c == HitlErrorCode::ApprovalRequired.code() => RecipientStatus::Denied,
         Some(c) if c == HitlErrorCode::ApprovalDenied.code() => RecipientStatus::Denied,
+        Some(c) if c == HitlErrorCode::ApprovalBypassRejected.code() => RecipientStatus::Denied,
         Some(-32003) => RecipientStatus::Denied,
         Some(-32601) => RecipientStatus::Unsupported,
         Some(-32002) => RecipientStatus::Offline,
         _ => RecipientStatus::Failed,
     };
-    let detail = if status == RecipientStatus::Denied
-        && code == Some(HitlErrorCode::ApprovalRequired.code())
-    {
-        format!("HITL approval required (no valid pre-approved ticket): {detail}")
+    let approval_required = code == Some(HitlErrorCode::ApprovalRequired.code())
+        || (code == Some(HitlErrorCode::ApprovalBypassRejected.code())
+            && detail
+                .to_ascii_lowercase()
+                .contains("pending approval challenge"));
+    let challenge_id = resp
+        .challenge
+        .as_ref()
+        .map(|challenge| challenge.challenge_id.clone());
+    let detail = if approval_required {
+        format!(
+            "HITL approval required (host-held approval; retry the same dispatch request after host approval): {detail}"
+        )
     } else {
         detail
     };
-    make(status, false, Some(task_id), None, detail)
+    let mut receipt = make(status, false, Some(task_id), None, detail);
+    receipt.approval_required = approval_required;
+    receipt.challenge_id = challenge_id;
+    receipt
 }
 
 fn parse_task_state_value(result: &Value) -> Option<TaskState> {
@@ -787,6 +885,8 @@ fn duplicate_of(receipt: &DispatchReceipt) -> DispatchReceipt {
                 "duplicate replay of idempotent dispatch (original status {:?}, executed={})",
                 r.status, r.executed
             ),
+            approval_required: false,
+            challenge_id: r.challenge_id.clone(),
         })
         .collect();
     DispatchReceipt {
@@ -812,6 +912,8 @@ fn conflict_receipt(req: &DispatchRequest, key: String, detail: &str) -> Dispatc
             task_id: None,
             task_state: None,
             detail: detail.to_string(),
+            approval_required: false,
+            challenge_id: None,
         })
         .collect();
     DispatchReceipt {
@@ -837,6 +939,8 @@ fn error_receipt(req: &DispatchRequest, key: String, detail: &str) -> DispatchRe
             task_id: None,
             task_state: None,
             detail: detail.to_string(),
+            approval_required: false,
+            challenge_id: None,
         })
         .collect();
     DispatchReceipt {

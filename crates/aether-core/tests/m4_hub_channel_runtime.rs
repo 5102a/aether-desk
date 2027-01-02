@@ -1,6 +1,7 @@
 //! M4 runtime channel loopback evidence: local gateway auth/Origin rejection, remote discovery
 //! over the E2EE QUIC tunnel, single-chat and scoped broadcast dispatch with per-receiver
-//! receipts, idempotent replay/conflict, cross-device denial, and HITL ticket binding.
+//! receipts, HITL approval closed strictly through the loopback gateways (no direct hub calls),
+//! idempotent replay/conflict and cross-device denial.
 //!
 //! All networking is loopback (`127.0.0.1`) with temporary directories and fake CLI scripts.
 
@@ -19,15 +20,12 @@ use aether_core::agent_hub::AgentHubService;
 use aether_core::app_config::{now_unix_secs, DeskAppConfig, LocalAgentAdapter, LocalAgentConfig};
 use aether_core::audit::AuditLogger;
 use aether_core::peer_acl::PeerAcl;
-use aether_core::protocol::approval::{
-    ApprovalDecisionPayload, ApprovalMode, ApprovalState, ConfirmationChannel, HitlErrorCode,
-};
 use aether_core::protocol::tunnel::{PeerPermissions, TunnelCapabilities};
 use aether_core::transport::iroh_backend::AetherEndpoint;
 use aether_core::transport::session::TransportConfig;
 use aether_core::transport::SecretKey;
 use aether_core::tunnel::{serve_tunnel_connection, TunnelHostContext};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -143,6 +141,31 @@ fn http_post(addr: &str, path: &str, headers: &[(&str, &str)], body: &str) -> St
     req
 }
 
+async fn gateway_get(addr: &str, token: &str, path: &str) -> (u16, String) {
+    let auth = format!("Bearer {token}");
+    raw_http(addr, http_get(addr, path, &[("Authorization", &auth)]))
+        .await
+        .expect("gateway GET")
+}
+
+async fn gateway_post(addr: &str, token: &str, path: &str, body: &str) -> (u16, String) {
+    let auth = format!("Bearer {token}");
+    raw_http(
+        addr,
+        http_post(
+            addr,
+            path,
+            &[
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        ),
+    )
+    .await
+    .expect("gateway POST")
+}
+
 #[tokio::test]
 async fn m4_gateway_auth_origin_rejection_and_descriptor_permissions() {
     let tmp = TempDir::new("gateway-auth");
@@ -176,7 +199,7 @@ async fn m4_gateway_auth_origin_rejection_and_descriptor_permissions() {
         .await
         .expect("descriptor readable");
 
-    // Missing / wrong bearer token is rejected.
+    // Missing / wrong / prefix-extended bearer token is rejected.
     let (status, _) = raw_http(&addr, http_get(&addr, "/hub/v1/status", &[]))
         .await
         .unwrap();
@@ -188,6 +211,14 @@ async fn m4_gateway_auth_origin_rejection_and_descriptor_permissions() {
             "/hub/v1/status",
             &[("Authorization", "Bearer wrong")],
         ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 401);
+    let extended = format!("Bearer {token}00");
+    let (status, _) = raw_http(
+        &addr,
+        http_get(&addr, "/hub/v1/status", &[("Authorization", &extended)]),
     )
     .await
     .unwrap();
@@ -263,6 +294,53 @@ async fn m4_gateway_auth_origin_rejection_and_descriptor_permissions() {
     .unwrap();
     assert_eq!(status, 401);
 
+    // Browser Origin is rejected on POST/SSE routes too, even with a valid bearer token.
+    let sse_body = r#"{"jsonrpc":"2.0","id":"sse-1","method":"message/stream","params":{"message":{"role":"user","parts":[{"kind":"text","text":"hi"}]}}}"#;
+    for (path, body) in [
+        ("/hub/v1/dispatch", "{}"),
+        ("/hub/v1/approvals/decision", "{}"),
+        ("/a2a/local/echo/rpc", sse_body),
+    ] {
+        let req = http_post(
+            &addr,
+            path,
+            &[
+                ("Authorization", &auth),
+                ("Origin", "http://localhost:3000"),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        );
+        let (status, _) = raw_http(&addr, req).await.unwrap();
+        assert_eq!(
+            status, 403,
+            "POST {path} with browser Origin must be rejected"
+        );
+    }
+    let (status, _) = raw_http(
+        &addr,
+        http_get(
+            &addr,
+            "/hub/v1/approvals/pending",
+            &[("Authorization", &auth), ("Origin", "https://evil.example")],
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 403);
+
+    // Approval routes require bearer auth and validate their payload.
+    let (status, _) = raw_http(&addr, http_get(&addr, "/hub/v1/approvals/pending", &[]))
+        .await
+        .unwrap();
+    assert_eq!(status, 401);
+    let (status, body) = gateway_get(&addr, &token, "/hub/v1/approvals/pending").await;
+    assert_eq!(status, 200);
+    assert_eq!(body.trim(), "[]");
+    let (status, body) = gateway_post(&addr, &token, "/hub/v1/approvals/decision", "nope").await;
+    assert_eq!(status, 400);
+    assert!(body.contains("invalid ApprovalDecisionPayload"));
+
     drop(gw);
     assert!(!desc_path.exists(), "gateway drop removes agent-hub.json");
 }
@@ -286,6 +364,7 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
     };
     host_cfg.agent_hub.enabled = true;
     host_cfg.agent_hub.expose_to_peers = true;
+    host_cfg.agent_hub.local_http_port = 0;
     host_cfg.agent_hub.agents = vec![alpha_cfg, beta_cfg];
     let host_hub = AgentHubService::new(
         host_id.clone(),
@@ -303,6 +382,15 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         .await
         .expect("bind host endpoint");
     host_hub.set_shared_endpoint(Some(host_ep.clone()));
+
+    // Host-local owner gateway: the only surface this test uses to inspect and approve pending
+    // HITL challenges (never `host_hub.on_approval_decision` directly).
+    let host_gw = host_hub
+        .start_local_gateway(tmp.path.join("host-agent-hub.json"))
+        .await
+        .expect("start host gateway");
+    let host_addr = host_gw.descriptor.bind_addr.clone();
+    let host_token = host_gw.descriptor.auth_token.clone();
 
     let mut acl = PeerAcl::default();
     acl.insert(
@@ -358,6 +446,8 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         .await
         .expect("start client gateway");
     let desc = gw.descriptor.clone();
+    let client_addr = desc.bind_addr.clone();
+    let client_token = desc.auth_token.clone();
 
     // 1. Discovery over QUIC tunnel through the local gateway.
     let disc_raw = aether_core::agent_hub::gateway::gateway_post_raw(
@@ -382,7 +472,8 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
     assert!(agent_ids.contains(&"alpha"));
     assert!(agent_ids.contains(&"beta"));
 
-    // 2. Single-chat to remote `alpha`: mint a remote-host HITL ticket bound to the exact request.
+    // 2. Single-chat to remote `alpha` through the client gateway: HITL parks the dispatch on
+    //    `ApprovalRequired` (retryable, never cached as a terminal `Duplicate`).
     let alpha_target = DispatchTarget {
         instance_id: "inst-remote-alpha".into(),
         peer_id: host_id.clone(),
@@ -405,40 +496,118 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         targets: vec![alpha_target.clone()],
         approval_tickets: BTreeMap::new(),
     };
-    let ticket = mint_remote_ticket(&client_hub, &host_hub, &host_id, &single, &alpha_target).await;
-    let mut single_with_ticket = single.clone();
-    single_with_ticket
-        .approval_tickets
-        .insert(alpha_target.instance_id.clone(), ticket);
-
-    let single_body = serde_json::to_string(&single_with_ticket).unwrap();
-    let receipt_raw = aether_core::agent_hub::gateway::gateway_post_raw(
-        &desc,
+    let single_body = serde_json::to_string(&single).unwrap();
+    let (status, pending_raw) = gateway_post(
+        &client_addr,
+        &client_token,
         "/hub/v1/dispatch",
-        single_body.clone(),
-        Some("m4-test"),
-        Duration::from_secs(20),
+        &single_body,
     )
-    .await
-    .expect("dispatch via gateway");
-    let receipt: DispatchReceipt = serde_json::from_str(&receipt_raw).expect("parse receipt");
-    assert!(!receipt.duplicate && !receipt.conflict);
-    assert_eq!(receipt.executed_count, 1);
-    assert_eq!(receipt.results.len(), 1);
-    assert_eq!(receipt.results[0].status, RecipientStatus::Delivered);
-    assert!(receipt.results[0].executed);
+    .await;
+    assert_eq!(status, 200);
+    let pending: DispatchReceipt = serde_json::from_str(&pending_raw).expect("parse pending");
+    assert!(!pending.duplicate && !pending.conflict);
+    assert_eq!(pending.executed_count, 0);
+    assert_eq!(pending.results.len(), 1);
+    assert_eq!(pending.results[0].status, RecipientStatus::Denied);
+    assert!(!pending.results[0].executed);
+    assert!(pending.results[0].approval_required);
+    let challenge_id = pending.results[0]
+        .challenge_id
+        .clone()
+        .expect("challenge id surfaced on approval-required receipt");
+    assert_eq!(exec_count(&alpha_log), 0, "no execution before approval");
+
+    // 2b. Retrying the same request before host approval stays parked (not Duplicate, no exec).
+    let (status, still_pending_raw) = gateway_post(
+        &client_addr,
+        &client_token,
+        "/hub/v1/dispatch",
+        &single_body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let still_pending: DispatchReceipt = serde_json::from_str(&still_pending_raw).unwrap();
+    assert!(!still_pending.duplicate && !still_pending.conflict);
+    assert_eq!(still_pending.executed_count, 0);
+    assert!(still_pending.results[0].approval_required);
+    assert_eq!(exec_count(&alpha_log), 0);
+
+    // 2c. Host owner inspects pending challenges through the host gateway and approves.
+    let (status, pending_list) =
+        gateway_get(&host_addr, &host_token, "/hub/v1/approvals/pending").await;
+    assert_eq!(status, 200);
+    let challenges: Value = serde_json::from_str(&pending_list).expect("pending list");
+    let challenge = challenges
+        .as_array()
+        .expect("pending array")
+        .iter()
+        .find(|c| c["challenge_id"].as_str() == Some(challenge_id.as_str()))
+        .unwrap_or_else(|| panic!("pending challenge {challenge_id} not listed: {pending_list}"));
+    assert_eq!(challenge["caller_peer"].as_str(), Some(client_id.as_str()));
+    assert_eq!(
+        challenge["requires_physical_confirm"].as_bool(),
+        Some(true),
+        "remote message/send must require physical confirmation: {challenge}"
+    );
+    let decision = json!({
+        "challenge_id": challenge_id,
+        "request_id": challenge["request_id"],
+        "mode": "approve_once",
+        "channel": "physical_confirm",
+        "approver_id": "host-owner",
+        "decided_at_unix_ms": now_unix_secs() * 1000,
+        "reason": "m4 loopback host approval",
+    });
+    let (status, decision_raw) = gateway_post(
+        &host_addr,
+        &host_token,
+        "/hub/v1/approvals/decision",
+        &decision.to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let decision_val: Value = serde_json::from_str(&decision_raw).expect("decision status");
+    assert_eq!(
+        decision_val["state"].as_str(),
+        Some("approved"),
+        "host approval status: {decision_raw}"
+    );
+    // Host-held ticket stays on the host: the remote caller never receives it.
+    assert!(decision_val["ticket"]["signature_hex"].is_string());
+    let (status, pending_after) =
+        gateway_get(&host_addr, &host_token, "/hub/v1/approvals/pending").await;
+    assert_eq!(status, 200);
+    assert_eq!(pending_after.trim(), "[]");
+
+    // 3. Retrying the same dispatch request after host approval consumes the host-held ticket
+    //    bound to the original request and delivers exactly once.
+    let (status, delivered_raw) = gateway_post(
+        &client_addr,
+        &client_token,
+        "/hub/v1/dispatch",
+        &single_body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let delivered: DispatchReceipt = serde_json::from_str(&delivered_raw).expect("parse receipt");
+    assert!(!delivered.duplicate && !delivered.conflict);
+    assert_eq!(delivered.executed_count, 1);
+    assert_eq!(delivered.results.len(), 1);
+    assert_eq!(delivered.results[0].status, RecipientStatus::Delivered);
+    assert!(delivered.results[0].executed);
+    assert!(!delivered.results[0].approval_required);
     assert_eq!(exec_count(&alpha_log), 1);
 
-    // 3. Byte-identical replay through the gateway is idempotent: Duplicate, zero re-execution.
-    let replay_raw = aether_core::agent_hub::gateway::gateway_post_raw(
-        &desc,
+    // 3b. Byte-identical replay after delivery is idempotent: Duplicate, zero re-execution.
+    let (status, replay_raw) = gateway_post(
+        &client_addr,
+        &client_token,
         "/hub/v1/dispatch",
-        single_body.clone(),
-        Some("m4-test"),
-        Duration::from_secs(20),
+        &single_body,
     )
-    .await
-    .expect("replay via gateway");
+    .await;
+    assert_eq!(status, 200);
     let replay: DispatchReceipt = serde_json::from_str(&replay_raw).expect("parse replay");
     assert!(replay.duplicate);
     assert_eq!(replay.executed_count, 0);
@@ -448,8 +617,8 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         .all(|r| r.status == RecipientStatus::Duplicate && !r.executed));
     assert_eq!(exec_count(&alpha_log), 1);
 
-    // Same key with different content is an explicit conflict and does not execute again.
-    let mut conflicting = single_with_ticket.clone();
+    // 3c. Same key with different content is an explicit conflict and does not execute again.
+    let mut conflicting = single.clone();
     conflicting.rpc_body = build_message_rpc_request(
         "m4-rpc-single",
         "message/send",
@@ -458,15 +627,14 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         None,
         None,
     );
-    let conflict_raw = aether_core::agent_hub::gateway::gateway_post_raw(
-        &desc,
+    let (status, conflict_raw) = gateway_post(
+        &client_addr,
+        &client_token,
         "/hub/v1/dispatch",
-        serde_json::to_string(&conflicting).unwrap(),
-        Some("m4-test"),
-        Duration::from_secs(20),
+        &serde_json::to_string(&conflicting).unwrap(),
     )
-    .await
-    .expect("conflict via gateway");
+    .await;
+    assert_eq!(status, 200);
     let conflict: DispatchReceipt = serde_json::from_str(&conflict_raw).expect("parse conflict");
     assert!(conflict.conflict);
     assert_eq!(conflict.executed_count, 0);
@@ -476,7 +644,8 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         .all(|r| !r.executed && r.task_id.is_none()));
     assert_eq!(exec_count(&alpha_log), 1);
 
-    // 4. Cross-device unauthorized agent `beta` is denied on the remote Host (no execution).
+    // 4. Cross-device unauthorized agent `beta` is denied on the remote Host (no execution, not
+    //    parked on approval).
     let denied_req = DispatchRequest {
         request_id: "m4-denied-beta".into(),
         task_id: Some("task-m4-beta".into()),
@@ -498,10 +667,19 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         }],
         approval_tickets: BTreeMap::new(),
     };
-    let denied = client_hub.dispatch_targets(denied_req).await;
+    let (status, denied_raw) = gateway_post(
+        &client_addr,
+        &client_token,
+        "/hub/v1/dispatch",
+        &serde_json::to_string(&denied_req).unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let denied: DispatchReceipt = serde_json::from_str(&denied_raw).expect("parse denied");
     assert_eq!(denied.executed_count, 0);
     assert_eq!(denied.results[0].status, RecipientStatus::Denied);
     assert!(!denied.results[0].executed);
+    assert!(!denied.results[0].approval_required);
     assert_eq!(
         exec_count(&beta_log),
         0,
@@ -509,13 +687,9 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
     );
     assert_eq!(exec_count(&alpha_log), 1);
 
-    // 5. Scoped broadcast: remote Delivered + remote Denied + unpaired Offline in one request.
-    let bcast_target = DispatchTarget {
-        instance_id: "inst-remote-alpha-bcast".into(),
-        peer_id: host_id.clone(),
-        agent_id: "alpha".into(),
-    };
-    let mut broadcast = DispatchRequest {
+    // 5. Scoped broadcast: remote approval-required + remote Denied + unpaired Offline in one
+    //    request; after host approval, retrying the same key delivers only the pending recipient.
+    let broadcast = DispatchRequest {
         request_id: "m4-bcast-1".into(),
         task_id: Some("task-m4-bcast".into()),
         caller_peer: "local".into(),
@@ -530,7 +704,11 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
             None,
         ),
         targets: vec![
-            bcast_target.clone(),
+            DispatchTarget {
+                instance_id: "inst-remote-alpha-bcast".into(),
+                peer_id: host_id.clone(),
+                agent_id: "alpha".into(),
+            },
             DispatchTarget {
                 instance_id: "inst-remote-beta-bcast".into(),
                 peer_id: host_id.clone(),
@@ -544,37 +722,98 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         ],
         approval_tickets: BTreeMap::new(),
     };
-    let bcast_ticket =
-        mint_remote_ticket(&client_hub, &host_hub, &host_id, &broadcast, &bcast_target).await;
-    broadcast
-        .approval_tickets
-        .insert(bcast_target.instance_id.clone(), bcast_ticket);
-    let bcast_receipt = client_hub.dispatch_targets(broadcast.clone()).await;
-    assert!(bcast_receipt.broadcast);
-    assert_eq!(bcast_receipt.executed_count, 1);
-    let by_inst = |id: &str| {
-        bcast_receipt
+    let bcast_body = serde_json::to_string(&broadcast).unwrap();
+    let (status, bcast_pending_raw) =
+        gateway_post(&client_addr, &client_token, "/hub/v1/dispatch", &bcast_body).await;
+    assert_eq!(status, 200);
+    let bcast_pending: DispatchReceipt =
+        serde_json::from_str(&bcast_pending_raw).expect("parse bcast pending");
+    assert!(bcast_pending.broadcast);
+    assert_eq!(bcast_pending.executed_count, 0);
+    let by_inst = |receipt: &DispatchReceipt, id: &str| {
+        receipt
             .results
             .iter()
             .find(|r| r.instance_id == id)
             .unwrap_or_else(|| panic!("missing receipt for {id}"))
+            .clone()
     };
+    let alpha_pending = by_inst(&bcast_pending, "inst-remote-alpha-bcast");
+    assert!(alpha_pending.approval_required);
+    assert_eq!(alpha_pending.status, RecipientStatus::Denied);
+    let bcast_challenge = alpha_pending.challenge_id.expect("bcast challenge id");
     assert_eq!(
-        by_inst("inst-remote-alpha-bcast").status,
-        RecipientStatus::Delivered
-    );
-    assert!(by_inst("inst-remote-alpha-bcast").executed);
-    assert_eq!(
-        by_inst("inst-remote-beta-bcast").status,
+        by_inst(&bcast_pending, "inst-remote-beta-bcast").status,
         RecipientStatus::Denied
     );
-    assert!(!by_inst("inst-remote-beta-bcast").executed);
-    assert_eq!(by_inst("inst-unpaired").status, RecipientStatus::Offline);
-    assert!(!by_inst("inst-unpaired").executed);
+    assert!(!by_inst(&bcast_pending, "inst-remote-beta-bcast").approval_required);
+    assert_eq!(
+        by_inst(&bcast_pending, "inst-unpaired").status,
+        RecipientStatus::Offline
+    );
+
+    // Approve the broadcast's pending host challenge through the host gateway.
+    let (status, pending_list) =
+        gateway_get(&host_addr, &host_token, "/hub/v1/approvals/pending").await;
+    assert_eq!(status, 200);
+    let challenges: Value = serde_json::from_str(&pending_list).expect("pending list");
+    let challenge = challenges
+        .as_array()
+        .expect("pending array")
+        .iter()
+        .find(|c| c["challenge_id"].as_str() == Some(bcast_challenge.as_str()))
+        .unwrap_or_else(|| panic!("broadcast challenge not listed: {pending_list}"));
+    let decision = json!({
+        "challenge_id": bcast_challenge,
+        "request_id": challenge["request_id"],
+        "mode": "approve_once",
+        "channel": "physical_confirm",
+        "approver_id": "host-owner",
+        "decided_at_unix_ms": now_unix_secs() * 1000,
+        "reason": "m4 broadcast approval",
+    });
+    let (status, decision_raw) = gateway_post(
+        &host_addr,
+        &host_token,
+        "/hub/v1/approvals/decision",
+        &decision.to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&decision_raw).unwrap()["state"].as_str(),
+        Some("approved")
+    );
+
+    let (status, bcast_receipt_raw) =
+        gateway_post(&client_addr, &client_token, "/hub/v1/dispatch", &bcast_body).await;
+    assert_eq!(status, 200);
+    let bcast_receipt: DispatchReceipt =
+        serde_json::from_str(&bcast_receipt_raw).expect("parse bcast receipt");
+    assert!(bcast_receipt.broadcast);
+    assert!(!bcast_receipt.duplicate && !bcast_receipt.conflict);
+    assert_eq!(bcast_receipt.executed_count, 1);
+    let alpha_done = by_inst(&bcast_receipt, "inst-remote-alpha-bcast");
+    assert_eq!(alpha_done.status, RecipientStatus::Delivered);
+    assert!(alpha_done.executed);
+    assert_eq!(
+        by_inst(&bcast_receipt, "inst-remote-beta-bcast").status,
+        RecipientStatus::Denied
+    );
+    assert!(!by_inst(&bcast_receipt, "inst-remote-beta-bcast").executed);
+    assert_eq!(
+        by_inst(&bcast_receipt, "inst-unpaired").status,
+        RecipientStatus::Offline
+    );
     assert_eq!(exec_count(&alpha_log), 2);
     assert_eq!(exec_count(&beta_log), 0);
 
-    let bcast_replay = client_hub.dispatch_targets(broadcast).await;
+    // Replaying the finalized broadcast is Duplicate with zero re-execution.
+    let (status, bcast_replay_raw) =
+        gateway_post(&client_addr, &client_token, "/hub/v1/dispatch", &bcast_body).await;
+    assert_eq!(status, 200);
+    let bcast_replay: DispatchReceipt =
+        serde_json::from_str(&bcast_replay_raw).expect("parse bcast replay");
     assert!(bcast_replay.duplicate);
     assert_eq!(bcast_replay.executed_count, 0);
     assert!(bcast_replay
@@ -583,63 +822,9 @@ async fn m4_gateway_discovery_remote_dispatch_receipts_idempotency_and_denial() 
         .all(|r| r.status == RecipientStatus::Duplicate && !r.executed));
     assert_eq!(exec_count(&alpha_log), 2);
 
+    drop(host_gw);
     drop(gw);
     host_task.abort();
     client_ep.close().await;
     host_ep.close().await;
-}
-
-/// Obtain a host-held HITL ticket for a remote dispatch target by sending the exact request once
-/// without a ticket, approving the resulting challenge locally on the remote Host, and returning
-/// the one-time ticket bound to that request.
-async fn mint_remote_ticket(
-    client_hub: &Arc<AgentHubService>,
-    host_hub: &Arc<AgentHubService>,
-    host_id: &str,
-    req: &DispatchRequest,
-    target: &DispatchTarget,
-) -> aether_core::protocol::approval::ApprovalTicket {
-    let mut probe = req.clone();
-    probe.approval_tickets.clear();
-    let call = client_hub
-        .build_dispatch_agent_request(&probe, target)
-        .expect("build dispatch request");
-    let first = client_hub
-        .call_remote_agent_rpc_v2_with_request_id(
-            host_id,
-            &call.agent_id,
-            call.jsonrpc_body.clone(),
-            call.caller_agent.clone(),
-            Some(call.trace_id.clone()),
-            call.hop_count,
-            None,
-            true,
-            Some(call.request_id.clone()),
-        )
-        .await
-        .expect("remote challenge call");
-    assert_eq!(
-        first.error_code,
-        Some(HitlErrorCode::ApprovalRequired.code()),
-        "expected HITL approval required: {first:?}"
-    );
-    let challenge = first.challenge.expect("approval challenge");
-    assert_eq!(challenge.request_id, call.request_id);
-    let status = host_hub.on_approval_decision(ApprovalDecisionPayload {
-        challenge_id: challenge.challenge_id.clone(),
-        request_id: challenge.request_id.clone(),
-        mode: ApprovalMode::ApproveOnce,
-        channel: ConfirmationChannel::PhysicalConfirm,
-        approver_id: "local-owner".to_string(),
-        decided_at_unix_ms: now_unix_secs() * 1000,
-        reason: Some("m4 loopback approval".to_string()),
-    });
-    assert_eq!(
-        status.state,
-        ApprovalState::Approved,
-        "decision: {status:?}"
-    );
-    let ticket = status.ticket.expect("approved ticket");
-    assert_eq!(ticket.request_id, call.request_id);
-    ticket
 }

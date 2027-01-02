@@ -51,10 +51,14 @@ M4 收口前仍存在的缺口：
   `start_local_gateway(...)` 启动 `127.0.0.1` gateway，`TunnelHostContext::with_agent_hub(...)`
   经现有 QUIC 隧道托管目录/RPC/审批。
 - `gateway.rs`：
-  - 任何带 `Origin` 头的请求一律 `403`（之前允许 `localhost`/`127.0.0.1` Origin）；bearer 校验不变。
+  - 任何带 `Origin` 头的请求一律 `403`（覆盖 GET/POST/SSE 路由，含 `localhost`/`127.0.0.1`）；
+    bearer token 使用常量时间比较。
   - 新增 `POST /hub/v1/dispatch`：解析 `DispatchRequest`（非法 JSON 返回 `400`），强制
     `caller_peer = "local"`（loopback bearer gateway 是本地所有者信任边界，不接受自报对端身份），
     调用 `dispatch_targets` 返回 `DispatchReceipt` JSON。
+  - 新增本机所有者审批入口：`GET /hub/v1/approvals/pending` 列出待审批 challenge，
+    `POST /hub/v1/approvals/decision` 提交 `ApprovalDecisionPayload` 并返回
+    `ApprovalStatusEvent`；仅 loopback bearer 网关可调用，远端 peer 仍不能签发/领取票据。
 - `dispatch.rs`：
   - 远程目标不再固定 `Offline`。目标 `peer_id` 必须能在 `saved_hosts`（已配对设备）中解析且
     `agent_discovery_enabled == true`；未配对返回 `Offline`，禁用 discovery 返回 `Denied`。
@@ -65,6 +69,12 @@ M4 收口前仍存在的缺口：
   - 远端 Host 仍独立执行 PeerAcl、HUB-05 权限分层、HUB-02 选择/暴露、能力矩阵与 HITL 审批；
     本层只负责经隧道送达并把响应映射为逐收件回执。幂等缓存/冲突检测/广播不变（同一
     `Mutex<DispatchState>`）。
+  - HITL 闭环：远端 `-32005 ApprovalRequired`（以及同一 pending challenge 的 `-32011`）在回执上
+    标记 `approval_required=true` 并回传 `challenge_id`，不视为终态 `Duplicate`。该幂等键的缓存
+    保留已终结收件结果、允许重放同一请求：本机所有者经 Host 网关审批后，重试同一
+    `DispatchRequest`（同 `request_id`/同内容）由 Host 消费其持有的绑定票据并只执行待审批收件；
+    已终结收件不重复执行。为本地票据重试，`base_fingerprint` 忽略票据字段，仅当缓存仍处于
+    `approval_required` 时允许带新票据重试，body/target 变化仍返回 `Conflict`。
 - 未修改协议线标签、中继协议、M2 的 CLI/SDK 契约文件、M0 文档。
 
 ## 4. 本机验证
@@ -76,18 +86,21 @@ M4 收口前仍存在的缺口：
 | `cargo test --offline -p aether-core --test m4_hub_channel_runtime` | 2 passed, 0 failed |
 | `cargo test --offline -p aether-core --test hub01_05_harness_onboarding -- --test-threads=1` | 12 passed, 0 failed |
 | `cargo test --offline -p aether-core --lib agent_hub` | 30 passed, 0 failed |
-| `cargo test --offline -p aether-core --test session01_05_hub_instances -- --test-threads=1` | 14 passed, 0 failed |
+| `cargo test --offline -p aether-core --test session01_05_hub_instances -- --test-threads=1` | 15 passed, 0 failed |
 | `cargo test --offline -p aether-core --test task01_05_hub_tasks -- --test-threads=1` | 20 passed, 0 failed |
+| `cargo test --offline -p aether-core --test hitl02_approval_isolation -- --test-threads=1` | 4 passed, 0 failed |
 
 `m4_hub_channel_runtime` 覆盖：
 1. gateway 鉴权与 Origin：无/错 bearer → `401`；任意 `Origin`（含 `localhost` 与 `127.0.0.1`）
    → `403`；`agent-hub.json` Unix 权限 `0600`；无效 dispatch JSON → `400`。
 2. 双实例 loopback QUIC 隧道：经本地 gateway `POST /hub/v1/discover` 发现远端暴露 Agent。
-3. 远端 Host 本地审批票据绑定原请求 → gateway `POST /hub/v1/dispatch` 单聊送达
-   `Delivered` 且远端 CLI 仅执行 1 次；相同请求重放 `Duplicate`、0 次重执行；
-   同幂等键改内容 `Conflict`、0 次执行。
+3. HITL 闭环仅经 gateway：`POST /hub/v1/dispatch` 首次返回 `Denied + approval_required +
+   challenge_id`（未执行、重试仍可重试）；经 Host 本机 gateway `GET /hub/v1/approvals/pending`
+   与 `POST /hub/v1/approvals/decision` 审批后，重放同一请求得到 `Delivered` 且远端 CLI 只执行 1 次；
+   相同请求再重放为 `Duplicate`、0 次重执行；同幂等键改内容为 `Conflict`、0 次执行。
 4. 拒绝越权：远端仅授权 `alpha`，对 `beta` 的定向派发得到 `Denied`，`beta` CLI 执行 0 次。
-5. 授权范围广播：`Delivered` + `Denied` + 未配对 `Offline` 逐收件回执，重放全 `Duplicate`。
+5. 授权范围广播：首次 `approval_required + Denied + Offline`，审批后同一幂等键重试仅执行待审批
+   收件，终态 `Delivered + Denied + Offline`；全终态后重放全 `Duplicate`。
 
 ## 5. 剩余切片 / 已知边界
 
