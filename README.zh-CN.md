@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文 · [GitHub 在线完整文档](https://github.com/5102a/aether-desk/blob/main/README.zh-CN.md)
 
-AetherDesk 用于远程操作桌面、打开终端和传输文件。底层 Rust 引擎优先建立点对点直连。两台设备无法直连时，也可以使用自建中继。
+AetherDesk 的核心能力是**多端远控**：远程连接桌面、打开终端和传输文件，优先低延迟与高性能。底层 Rust 引擎优先建立点对点直连；两台设备无法直连时，也可以使用自建中继。Agent 能力只提供**标准化跨设备 Agent 通道**（发现、目录、送达、回执与审批票据），不做编排，支持 CLI、MCP、Skill、SDK 与 GUI/Desktop 接入；职责边界见 [ADR-0001](docs/adr-0001-agent-channel-boundary.md)。
 
 首次使用请先[选择平台和安装包](#下载与安装)，也可以先[在本地试运行命令行](#本地构建与验证)，无需连接其他设备。请只操作你有权控制的系统。
 
