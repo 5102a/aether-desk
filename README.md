@@ -58,6 +58,8 @@ The desktop uses Tauri. Install Node.js 22 and the pnpm version pinned in packag
 python3 scripts/build_desktop.py
 ```
 
+On macOS, `bash scripts/macos-update-app.sh` builds the release binaries and updates `/Applications/AetherDesk.app` in place (`--no-launch` skips opening the app). Local builds are ad-hoc signed and skip codesigning entirely when content is unchanged, so they never touch the login keychain; after a rebuild that changes binaries, macOS may ask once for Screen Recording and Accessibility. For a stable TCC identity across changed builds, run `--create-cert` once, then set `AETHER_MAC_SIGN_ID="AetherDesk Local Signing"`.
+
 Run `python scripts/verify.py` for the workspace checks. To isolate a failure, run the individual steps.
 
 ```sh
