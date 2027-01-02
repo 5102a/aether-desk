@@ -149,6 +149,12 @@ char *aether_tunnel_fs_list_json(
     char **err_out
 );
 
+char *aether_tunnel_query_audit_json(
+    const AetherTunnelHandle *tunnel,
+    uint32_t limit,
+    char **err_out
+);
+
 void aether_tunnel_disconnect(AetherTunnelHandle *tunnel);
 
 #ifdef __cplusplus

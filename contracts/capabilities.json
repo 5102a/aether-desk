@@ -1,0 +1,405 @@
+{
+  "schemaVersion": 1,
+  "baselineVersion": "0.9.0",
+  "description": "Single-source AetherDesk CLI + SDK capability manifest. Every capability must resolve to a registered CLI command and a real SDK export (UniFFI function/method, C ABI symbol + C header declaration, or JS SDK method/CLI). Verified by scripts/verify_capabilities.py --check.",
+  "capabilities": [
+    {
+      "id": "connect",
+      "title": "连接与主机探测",
+      "summary": "探测主机在线/路径/时延并建立 viewer 或 tunnel 会话。",
+      "cli": [
+        { "command": "aether-viewer info" },
+        { "command": "aether-viewer probe" },
+        { "command": "aether-viewer ping" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "probe_host" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "connect_viewer" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "connect_tunnel" },
+        { "surface": "c_abi", "symbol": "aether_core_probe_host_json" },
+        { "surface": "c_abi", "symbol": "aether_viewer_connect" },
+        { "surface": "c_abi", "symbol": "aether_tunnel_connect" }
+      ]
+    },
+    {
+      "id": "pairing",
+      "title": "配对邀请、分享与设备目录",
+      "summary": "生成/解析 aether:// 配对与分享链接、二维码、导入主机、管理对端白名单与附近设备。",
+      "cli": [
+        { "command": "aether-viewer pair-uri" },
+        { "command": "aether-viewer pair-import" },
+        { "command": "aether-viewer peer add" },
+        { "command": "aether-viewer peer list" },
+        { "command": "aether-viewer peer remove" },
+        { "command": "aether-viewer host add" },
+        { "command": "aether-viewer host list" },
+        { "command": "aether-viewer host remove" },
+        { "command": "aether-viewer online" },
+        { "command": "aether-viewer nearby" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "function", "symbol": "parse_pair_uri" },
+        { "surface": "uniffi", "kind": "function", "symbol": "generate_qr_matrix" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "build_pair_uri" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "build_share_uri" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileHostSession", "symbol": "set_allowed_peers" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "set_allowed_peers" },
+        { "surface": "c_abi", "symbol": "aether_parse_pair_uri_json" },
+        { "surface": "c_abi", "symbol": "aether_core_probe_host_json" }
+      ]
+    },
+    {
+      "id": "session",
+      "title": "会话与服务生命周期",
+      "summary": "本地 core 身份、版本、host/viewer/tunnel 会话停止与断开、daemon/service 及 mux 服务控制。",
+      "cli": [
+        { "command": "aether-viewer version" },
+        { "command": "aether-viewer daemon status" },
+        { "command": "aether-viewer daemon start" },
+        { "command": "aether-viewer daemon stop" },
+        { "command": "aether-viewer service status" },
+        { "command": "aether-viewer mux-daemon" },
+        { "command": "aether-viewer mux-stop" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "function", "symbol": "protocol_version" },
+        { "surface": "uniffi", "kind": "function", "symbol": "sdk_version" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "local_endpoint_id" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "start_host" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileHostSession", "symbol": "stop" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "disconnect" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "disconnect" },
+        { "surface": "c_abi", "symbol": "aether_sdk_version" },
+        { "surface": "c_abi", "symbol": "aether_protocol_version" },
+        { "surface": "c_abi", "symbol": "aether_core_local_endpoint_id" },
+        { "surface": "c_abi", "symbol": "aether_core_destroy" },
+        { "surface": "c_abi", "symbol": "aether_viewer_disconnect" },
+        { "surface": "c_abi", "symbol": "aether_tunnel_disconnect" }
+      ]
+    },
+    {
+      "id": "screen",
+      "title": "屏幕与显示目标",
+      "summary": "查看显示器列表、选择显示目标、请求关键帧与热调质量/帧率。",
+      "cli": [
+        { "command": "aether-viewer probe", "flags": ["--display", "--test-display-switch"] },
+        { "command": "aether-viewer info" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "select_display" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "request_keyframe" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "update_quality" },
+        { "surface": "c_abi", "symbol": "aether_viewer_select_display" },
+        { "surface": "c_abi", "symbol": "aether_viewer_request_keyframe" }
+      ]
+    },
+    {
+      "id": "input",
+      "title": "指针、键盘与快捷输入",
+      "summary": "归一化指针移动、鼠标按键/滚轮、HID 键码、快捷序列与坐标映射。",
+      "cli": [
+        { "command": "aether-viewer probe", "flags": ["--test-pointer"] }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "function", "symbol": "map_touch_to_remote_point" },
+        { "surface": "uniffi", "kind": "function", "symbol": "virtual_shortcut_hid_sequence" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "send_pointer_move" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "send_mouse_button" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "send_mouse_wheel" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "send_key" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "send_shortcut_sequence" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "send_system_shortcut" },
+        { "surface": "c_abi", "symbol": "aether_map_viewport_point" },
+        { "surface": "c_abi", "symbol": "aether_viewer_send_pointer_move" },
+        { "surface": "c_abi", "symbol": "aether_viewer_send_mouse_button" },
+        { "surface": "c_abi", "symbol": "aether_viewer_send_mouse_wheel" },
+        { "surface": "c_abi", "symbol": "aether_viewer_send_key" }
+      ]
+    },
+    {
+      "id": "clipboard",
+      "title": "剪贴板同步",
+      "summary": "向远端发送剪贴板文本并在控制端回调接收远端剪贴板事件。",
+      "cli": [
+        { "command": "aether-viewer probe", "flags": ["--test-clipboard"] }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "send_clipboard_text" }
+      ]
+    },
+    {
+      "id": "exec",
+      "title": "远程命令执行",
+      "summary": "一次性远程 exec（stdout/stderr/退出码）与 C ABI JSON 包装。",
+      "cli": [
+        { "command": "aether-viewer exec" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "run_exec" },
+        { "surface": "c_abi", "symbol": "aether_tunnel_run_exec" }
+      ]
+    },
+    {
+      "id": "shell",
+      "title": "交互式 PTY 终端",
+      "summary": "并发 PTY 会话打开、输入、窗口尺寸调整与关闭。",
+      "cli": [
+        { "command": "aether-viewer shell" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "open_pty" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "pty_write" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "pty_write_bytes" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "pty_resize" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "pty_close" }
+      ]
+    },
+    {
+      "id": "forward",
+      "title": "端口转发与代理",
+      "summary": "本地/反向端口转发规则增删查与 SOCKS5 / SSH 代理入口。",
+      "cli": [
+        { "command": "aether-viewer forward" },
+        { "command": "aether-viewer socks5" },
+        { "command": "aether-viewer ssh-proxy" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "add_local_forward" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "add_reverse_forward" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "list_forwards" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "remove_forward" }
+      ]
+    },
+    {
+      "id": "files",
+      "title": "文件传输、目录操作与后台任务",
+      "summary": "远端目录列表/建删改、前台与后台 push/pull、mux 后台任务查询与取消。",
+      "cli": [
+        { "command": "aether-viewer ls" },
+        { "command": "aether-viewer mkdir" },
+        { "command": "aether-viewer rm" },
+        { "command": "aether-viewer mv" },
+        { "command": "aether-viewer push" },
+        { "command": "aether-viewer pull" },
+        { "command": "aether-viewer mux-tasks" },
+        { "command": "aether-viewer mux-task" },
+        { "command": "aether-viewer mux-cancel" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "fs_list" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "fs_mkdir" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "fs_remove" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "fs_rename" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "push_file" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "pull_file" },
+        { "surface": "c_abi", "symbol": "aether_tunnel_fs_list_json" }
+      ]
+    },
+    {
+      "id": "power",
+      "title": "远程电源与唤醒",
+      "summary": "远程锁屏/睡眠/重启/关机与 Wake-on-LAN 魔术包发送。",
+      "cli": [
+        { "command": "aether-viewer power" },
+        { "command": "aether-viewer wol" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "function", "symbol": "send_wol_magic_packet" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "send_power_action" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "send_power_action" }
+      ]
+    },
+    {
+      "id": "privacy",
+      "title": "防窥屏与隐私控制",
+      "summary": "开启/关闭远端隐私屏并配置显示模式、标题与阻塞本地输入。",
+      "cli": [
+        { "command": "aether-viewer privacy" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "MobileViewerSession", "symbol": "set_privacy_screen" }
+      ]
+    },
+    {
+      "id": "audit",
+      "title": "诊断、审计与配置更新",
+      "summary": "本地/远端审计日志查询、审计链校验、配置读写与更新检查。",
+      "cli": [
+        { "command": "aether-viewer audit" },
+        { "command": "aether-viewer config show" },
+        { "command": "aether-viewer config set" },
+        { "command": "aether-viewer update" },
+        { "command": "aether-viewer remote-update" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "audit_log_path" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "audit_tail_anchor" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "verify_audit_chain" },
+        { "surface": "c_abi", "symbol": "aether_tunnel_query_audit_json" },
+        { "surface": "c_abi", "symbol": "aether_sdk_version" }
+      ]
+    },
+    {
+      "id": "agent-hub",
+      "title": "Agent 通道、A2A 与 HITL 审批",
+      "summary": "本地 Agent 注册/发现、A2A 任务发送/查询/取消/授权、跨端 RPC 与单次审批决策。",
+      "cli": [
+        { "command": "aether-viewer agent status" },
+        { "command": "aether-viewer agent list" },
+        { "command": "aether-viewer agent discover" },
+        { "command": "aether-viewer agent register" },
+        { "command": "aether-viewer agent unregister" },
+        { "command": "aether-viewer agent peer-discovery" },
+        { "command": "aether-viewer agent send" },
+        { "command": "aether-viewer agent tasks" },
+        { "command": "aether-viewer agent get" },
+        { "command": "aether-viewer agent authorize" },
+        { "command": "aether-viewer agent cancel" },
+        { "command": "aether-hub status" },
+        { "command": "aether-hub list" },
+        { "command": "aether-hub discover" },
+        { "command": "aether-hub send" },
+        { "command": "aether-hub tasks" },
+        { "command": "aether-hub get" },
+        { "command": "aether-hub authorize" },
+        { "command": "aether-hub cancel" }
+      ],
+      "sdk": [
+        { "surface": "uniffi", "kind": "function", "symbol": "hitl_error_code_name" },
+        { "surface": "uniffi", "kind": "function", "symbol": "hitl_approval_ttl_ms" },
+        { "surface": "uniffi", "kind": "function", "symbol": "hitl_grant_ttl_ms" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "query_remote_agent_catalog" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "call_remote_agent_rpc" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "call_remote_agent_rpc_stream" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "call_remote_agent_rpc_v2" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "send_remote_approval_decision" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "query_remote_approval_status" },
+        { "surface": "uniffi", "kind": "method", "object": "AetherMobileCore", "symbol": "start_agent_hub_host_v2" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "query_agent_catalog" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "call_agent_rpc" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "call_agent_rpc_stream" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "call_agent_rpc_v2" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "send_approval_decision" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileTunnelSession", "symbol": "query_approval_status" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "endpoint_id" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "local_addrs" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "register_agent" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "unregister_agent" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "submit_approval_decision" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "query_approval_status" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "list_pending_approvals" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "cancel_approval_by_task" },
+        { "surface": "uniffi", "kind": "method", "object": "MobileAgentHostSession", "symbol": "stop" },
+        { "surface": "js_method", "symbol": "health" },
+        { "surface": "js_method", "symbol": "getStatus" },
+        { "surface": "js_method", "symbol": "listAgents" },
+        { "surface": "js_method", "symbol": "discoverPeers" },
+        { "surface": "js_method", "symbol": "listTasks" },
+        { "surface": "js_method", "symbol": "registerAgent" },
+        { "surface": "js_method", "symbol": "unregisterAgent" },
+        { "surface": "js_method", "symbol": "fetchAgentCard" },
+        { "surface": "js_method", "symbol": "stageBytes" },
+        { "surface": "js_method", "symbol": "stageFile" },
+        { "surface": "js_method", "symbol": "sendTask" },
+        { "surface": "js_method", "symbol": "streamTask" },
+        { "surface": "js_method", "symbol": "getTask" },
+        { "surface": "js_method", "symbol": "cancelTask" },
+        { "surface": "js_method", "symbol": "authorizeTask" },
+        { "surface": "js_cli", "symbol": "status" },
+        { "surface": "js_cli", "symbol": "list" },
+        { "surface": "js_cli", "symbol": "discover" },
+        { "surface": "js_cli", "symbol": "send" },
+        { "surface": "js_cli", "symbol": "tasks" },
+        { "surface": "js_cli", "symbol": "get" },
+        { "surface": "js_cli", "symbol": "authorize" },
+        { "surface": "js_cli", "symbol": "cancel" }
+      ]
+    }
+  ],
+  "gaps": [
+    {
+      "id": "gap-c-abi-viewer-input-extras",
+      "capability": "input",
+      "surface": "c_abi",
+      "status": "recorded",
+      "summary": "C ABI 只导出指针/按键/滚轮/键盘子集，未导出 send_shortcut_sequence、send_system_shortcut 与 virtual_shortcut_hid_sequence。"
+    },
+    {
+      "id": "gap-c-abi-clipboard",
+      "capability": "clipboard",
+      "surface": "c_abi",
+      "status": "recorded",
+      "summary": "C ABI 头文件未导出剪贴板发送函数（仅 UniFFI MobileViewerSession.send_clipboard_text）。"
+    },
+    {
+      "id": "gap-c-abi-pty",
+      "capability": "shell",
+      "surface": "c_abi",
+      "status": "recorded",
+      "summary": "C ABI 未导出 PTY 打开/写入/调整/关闭接口（仅 exec 与 fs_list）。"
+    },
+    {
+      "id": "gap-c-abi-forward",
+      "capability": "forward",
+      "surface": "c_abi",
+      "status": "recorded",
+      "summary": "C ABI 未导出本地/反向端口转发规则管理接口。"
+    },
+    {
+      "id": "gap-c-abi-files-write",
+      "capability": "files",
+      "surface": "c_abi",
+      "status": "recorded",
+      "summary": "C ABI 仅导出目录列表，未导出 fs_mkdir/fs_remove/fs_rename/push_file/pull_file。"
+    },
+    {
+      "id": "gap-c-abi-power-privacy",
+      "capability": "power",
+      "surface": "c_abi",
+      "status": "recorded",
+      "summary": "C ABI 未导出远程电源、WoL 与隐私屏控制函数。"
+    },
+    {
+      "id": "gap-c-abi-agent-hub",
+      "capability": "agent-hub",
+      "surface": "c_abi",
+      "status": "recorded",
+      "summary": "C ABI 未导出 Agent Hub / A2A / HITL 审批与审计链函数。"
+    },
+    {
+      "id": "gap-js-sdk-non-agent",
+      "capability": "connect",
+      "surface": "js",
+      "status": "recorded",
+      "summary": "JS SDK 仅覆盖 Agent Hub 客户端与 aether-hub CLI，不提供画面、输入、终端、文件、电源或端口转发。"
+    },
+    {
+      "id": "gap-cli-interactive-input",
+      "capability": "input",
+      "surface": "cli",
+      "status": "recorded",
+      "summary": "CLI 仅有 probe --test-pointer / --test-clipboard 协议级自检，未提供通用交互式输入注入或剪贴板读写子命令。"
+    },
+    {
+      "id": "gap-cli-hitl-approval",
+      "capability": "agent-hub",
+      "surface": "cli",
+      "status": "recorded",
+      "summary": "CLI 提供 agent authorize 任务授权，但未提供独立 HITL 审批决策子命令（走 FFI/应用 UI）。"
+    },
+    {
+      "id": "gap-cli-multiwindow",
+      "capability": "session",
+      "surface": "cli",
+      "status": "recorded",
+      "summary": "CLI 为单目标/单探测会话，未提供 Android/Swift AetherMultiWindowClient 等价的命名多槽管理。"
+    },
+    {
+      "id": "gap-uniffi-mux-transfer",
+      "capability": "files",
+      "surface": "uniffi",
+      "status": "recorded",
+      "summary": "后台 mux 任务（mux-tasks/mux-task/mux-cancel）仅 CLI 与 Rust core 提供，UniFFI/C ABI/JS 未导出。"
+    }
+  ]
+}
