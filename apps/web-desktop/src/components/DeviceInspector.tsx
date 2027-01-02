@@ -52,7 +52,7 @@ function mapRiskChipColor(tone: string): "default" | "accent" | "success" | "war
 }
 
 /**
- * Right 252px Context-Scoped 3-Tab Device Inspector (`覆写` · `遥测` · `Agent`) — 100% HeroUI v3.
+ * Right 252px context-scoped 3-tab Device Inspector (`覆写` · `遥测` · `Agent`) — HeroUI v3.
  * Strictly rendered ONLY on `workbench` & `topology` where a remote device is selected.
  */
 export function DeviceInspector({
@@ -64,8 +64,6 @@ export function DeviceInspector({
   const inspectorTab = useAetherStore((s) => s.pcInspectorTab);
   const setInspectorTab = useAetherStore((s) => s.setPcInspectorTab);
   const activeDisplayIndex = useAetherStore((s) => s.activeDisplayIndex);
-  const immersiveMinimalDot = useAetherStore((s) => s.immersiveMinimalDot);
-  const setImmersiveMinimalDot = useAetherStore((s) => s.setImmersiveMinimalDot);
   const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
   const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
   const clearHostViewerOverrides = useAetherStore((s) => s.clearHostViewerOverrides);
@@ -121,7 +119,7 @@ export function DeviceInspector({
         <span
           className={
             meta.online
-              ? "bg-ad-success h-[7px] w-[7px] shrink-0 rounded-full shadow-[0_0_8px_rgba(52,211,153,0.7)]"
+              ? "bg-ad-success h-[7px] w-[7px] shrink-0 rounded-full"
               : "bg-ad-meta h-[7px] w-[7px] shrink-0 rounded-full"
           }
         />
@@ -278,28 +276,6 @@ export function DeviceInspector({
                 ))}
               </ToggleButtonGroup>
             </div>
-
-            <div className="flex flex-col gap-[6px]">
-              <span className="text-ad-muted text-[11px]">全屏远控顶栏形态</span>
-              <ToggleButtonGroup
-                fullWidth
-                size="sm"
-                selectionMode="single"
-                disallowEmptySelection
-                selectedKeys={new Set([immersiveMinimalDot ? "dot" : "bar"])}
-                onSelectionChange={(keys) => {
-                  const k = Array.from(keys)[0];
-                  if (k === "dot" || k === "bar") setImmersiveMinimalDot(k === "dot");
-                }}
-              >
-                <ToggleButton id="bar" className="h-[28px] px-[6px] text-[11.5px]">
-                  顶栏切屏
-                </ToggleButton>
-                <ToggleButton id="dot" className="h-[28px] px-[6px] text-[11.5px]">
-                  极简微点
-                </ToggleButton>
-              </ToggleButtonGroup>
-            </div>
           </div>
         </Tabs.Panel>
 
@@ -351,11 +327,11 @@ export function DeviceInspector({
             </Card>
 
             <div className="flex items-center justify-between">
-              <span className="text-ad-fg-2">远控右下角 8 行遥测卡</span>
+              <span className="text-ad-fg-2">远控控制条实时状态</span>
               <Switch
                 isSelected={config.show_live_stats_overlay}
                 onChange={setShowLiveStatsOverlay}
-                aria-label="显示右下角遥测卡"
+                aria-label="显示控制条实时状态"
               >
                 <Switch.Content>
                   <Switch.Control>

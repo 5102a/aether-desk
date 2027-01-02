@@ -43,10 +43,8 @@ export function auditPcUx(repoRoot = REPO_ROOT) {
     /aria-label="关闭通知"/.test(notifications);
   const settings = read(repoRoot, "apps/web-desktop/src/views/SettingsView.tsx");
   const workspace = read(repoRoot, "apps/web-desktop/src/views/WorkspaceView.tsx");
-  const telemetry = read(repoRoot, "apps/web-desktop/src/components/TelemetryOverlay.tsx");
   const bridge = read(repoRoot, "apps/web-desktop/src/bridge/desktop-bridge.ts");
   const layout = read(repoRoot, "packages/ui-shared/src/layout-spec.ts");
-  const recipes = read(repoRoot, "packages/ui-shared/src/recipes.ts");
   const tauriConfig = JSON.parse(read(repoRoot, "apps/desktop-tauri/tauri.conf.json"));
 
   const tauriWindow = tauriConfig.app?.windows?.[0] || {};
@@ -99,15 +97,18 @@ export function auditPcUx(repoRoot = REPO_ROOT) {
     ),
     check(
       "pc-immersive-remote-shell",
-      "进入远控后隐藏主壳，保留返回、多屏、控制中心与退出入口。",
+      "进入远控后隐藏主壳，保留返回、多屏、控制中心与断开连接入口。",
       /if \(activeViewer\)/.test(app) &&
         /ImmersiveRemoteView/.test(app) &&
-        /toggleImmersiveMinimalDot/.test(immersive) &&
+        /viewer\.displays\.map/.test(immersive) &&
+        /onOpenControlCenter/.test(immersive) &&
+        /断开连接/.test(immersive) &&
         /handleExit/.test(immersive),
       {
         full_window_swap: /if \(activeViewer\)/.test(app),
         display_tabs: /viewer\.displays\.map/.test(immersive),
-        minimal_dot: /toggleImmersiveMinimalDot/.test(immersive),
+        control_center: /onOpenControlCenter/.test(immersive),
+        disconnect: /断开连接/.test(immersive),
         exit: /handleExit/.test(immersive),
       },
     ),
@@ -171,12 +172,16 @@ export function auditPcUx(repoRoot = REPO_ROOT) {
       "P1",
     ),
     check(
-      "pc-telemetry-pointer-events-none",
-      "右下角实时遥测面板强制鼠标穿透。",
-      /pointer-events-none/.test(recipes) && /TelemetryOverlay/.test(immersive),
+      "pc-minimal-remote-control-bar",
+      "远控使用单一 36px 最小控制条，无 8 行遥测浮层，行内显示 RTT/FPS。",
+      /h-\[36px\]/.test(immersive) &&
+        !/TelemetryOverlay/.test(immersive) &&
+        /show_live_stats_overlay/.test(immersive) &&
+        /tabular-telemetry/.test(immersive),
       {
-        recipe_pointer_events_none: /pointer-events-none/.test(recipes),
-        rendered_in_immersive: /TelemetryOverlay/.test(immersive),
+        control_bar_36px: /h-\[36px\]/.test(immersive),
+        no_telemetry_overlay: !/TelemetryOverlay/.test(immersive),
+        inline_status: /show_live_stats_overlay/.test(immersive),
       },
     ),
     check(
@@ -240,14 +245,14 @@ export function auditPcUx(repoRoot = REPO_ROOT) {
       },
       {
         task: "调整会话覆写",
-        steps: ["远控顶栏打开控制中心", "修改防窥/只读/音频/剪贴板/画质/帧率/遥测", "关闭并保存到本机设备覆写"],
+        steps: ["远控顶栏打开控制中心", "修改防窥/只读/音频/剪贴板/画质/帧率/行内状态", "关闭并保存到本机设备覆写"],
         first_screen_primary_actions: 1,
         low_frequency_depth: "低频诊断/工具入口在 Settings -> 诊断与隧道工具；不进入首屏主操作",
         source: ["apps/web-desktop/src/components/Modals.tsx", "apps/web-desktop/src/views/SettingsView.tsx"],
       },
       {
         task: "安全断开或强制断开",
-        steps: ["远控顶栏点击「退出」", "或打开 46pt 安全小浮窗点击「本机强制断开远控」", "核对会话返回工作台"],
+        steps: ["远控控制条点击「断开连接」", "或打开 46pt 安全小浮窗点击「本机强制断开远控」", "核对会话返回工作台"],
         first_screen_primary_actions: 1,
         low_frequency_depth: "强制断开保留在 SafetyOrbModal，作为破坏性操作需可见确认/关闭",
         source: ["apps/web-desktop/src/views/ImmersiveRemoteView.tsx", "apps/web-desktop/src/components/Modals.tsx"],

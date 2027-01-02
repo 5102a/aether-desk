@@ -4,14 +4,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { createDesktopRuntimeBridge, createInitialDemoApprovals } from "./bridge/desktop-bridge";
+import { useViewerDial } from "./bridge/viewer-dial";
 import * as chrome from "./bridge/window-chrome";
 import { MacAccessStatus } from "./components/MacHostAccess";
 
 /**
- * Production UI Acceptance Test Suite verifying AetherDesk Final Edition Design System invariants
+ * Production UI Acceptance Test Suite verifying AetherDesk Minimal UI v3.0 invariants
  * directly against rendered React components across all routes & state transitions.
  */
-describe("web-desktop Final Edition UI Acceptance", () => {
+describe("web-desktop Minimal UI Acceptance", () => {
   beforeEach(async () => {
     // Allow renderToStaticMarkup to read live Zustand snapshots while preserving React Aria's useIsSSR().
     vi.spyOn(React, "useSyncExternalStore").mockImplementation(
@@ -40,13 +41,14 @@ describe("web-desktop Final Edition UI Acceptance", () => {
     });
     useAetherStore.getState().hydrateConfig(cfg);
     useAetherStore.getState().setAgentHubSnapshot(hub);
+    useViewerDial.setState({ pending: null });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("renders Workbench with pure 36px search titlebar, 2-column preview grid, and right 3-tab Inspector", () => {
+  it("renders Workbench with flat 36px titlebar, simple 2-column device grid, and right 3-tab Inspector", () => {
     const html = renderToStaticMarkup(<App />);
 
     expect(html).toContain('role="switch"');
@@ -63,6 +65,8 @@ describe("web-desktop Final Edition UI Acceptance", () => {
     expect(html).toContain("Studio MacBook Pro M4");
     expect(html).toContain("Lab-4090 Ubuntu Workstation");
     expect(html).toContain("设备离线待机");
+    // No legacy glass backdrop on the app shell
+    expect(html).not.toContain("glass-panel");
     // Right 3-tab single-device Inspector visible
     expect(html).toContain('aria-label="当前设备配置检查器"');
     expect(html).toContain("覆写");
@@ -164,7 +168,7 @@ describe("web-desktop Final Edition UI Acceptance", () => {
     }
   });
 
-  it("switches to full-window immersive remote hiding app chrome, supporting screen tabs and micro-dot collapse", async () => {
+  it("switches to full-window immersive remote with one flat minimal control bar and no telemetry overlay", async () => {
     const bridge = createDesktopRuntimeBridge();
     const host = useAetherStore.getState().config.saved_hosts[0];
     expect(host).toBeDefined();
@@ -184,22 +188,39 @@ describe("web-desktop Final Edition UI Acceptance", () => {
       still_frames: 0,
     });
 
-    // Topbar screen-switcher mode: sidebar & right inspector must be completely unmounted
-    const topbarHtml = renderToStaticMarkup(<App />);
-    expect(topbarHtml).not.toContain('aria-label="主导航栏"');
-    expect(topbarHtml).not.toContain('aria-label="当前设备配置检查器"');
-    expect(topbarHtml).toContain("返回工作台");
-    expect(topbarHtml).toContain("屏 1 · 主显示器");
-    expect(topbarHtml).toContain("屏 2 · 扩展副屏");
-    expect(topbarHtml).toContain("收起顶栏");
-    expect(topbarHtml).toContain("pointer-events-none");
+    const remoteHtml = renderToStaticMarkup(<App />);
+    expect(remoteHtml).not.toContain('aria-label="主导航栏"');
+    expect(remoteHtml).not.toContain('aria-label="当前设备配置检查器"');
+    expect(remoteHtml).toContain("返回工作台");
+    expect(remoteHtml).toContain(host.label);
+    expect(remoteHtml).toContain("屏 1 · 主显示器");
+    expect(remoteHtml).toContain("屏 2 · 扩展副屏");
+    expect(remoteHtml).toContain("覆写中");
+    expect(remoteHtml).toContain("断开连接");
+    // Inline RTT/FPS only; no 8-row telemetry card, no glass island.
+    expect(remoteHtml).toContain("4.8 ms · 60 fps");
+    expect(remoteHtml).not.toContain("BITRATE");
+    expect(remoteHtml).not.toContain("LOSS / FEC");
+    expect(remoteHtml).not.toContain("收起顶栏");
+    expect(remoteHtml).not.toContain("glass-panel");
+    expect(remoteHtml.match(/<header/g)).toHaveLength(1);
+  });
 
-    // Collapsed 99% pure-canvas micro-dot mode: 36px topbar <header> must be unmounted
-    useAetherStore.getState().setImmersiveMinimalDot(true);
-    const dotHtml = renderToStaticMarkup(<App />);
-    expect(dotHtml).not.toContain("<header");
-    expect(dotHtml).toContain("屏1");
-    expect(dotHtml).toContain("屏2");
-    expect(dotHtml).toContain("top_inset_px: 0");
+  it("renders a focused connecting screen with three-step progress and cancel", () => {
+    const host = useAetherStore.getState().config.saved_hosts[0];
+    expect(host).toBeDefined();
+    if (!host) return;
+    useViewerDial.setState({ pending: { id: host.id, cancelling: false } });
+    const html = renderToStaticMarkup(<App />);
+    expect(html).toContain('aria-label="正在连接"');
+    expect(html).toContain("正在连接");
+    expect(html).toContain(host.label);
+    expect(html).toContain("核对设备与权限");
+    expect(html).toContain("建立加密连接");
+    expect(html).toContain("等待远端画面");
+    expect(html).toContain("步骤 2 / 3");
+    expect(html).toContain("取消连接");
+    expect(html).not.toContain('aria-label="主导航栏"');
+    useViewerDial.setState({ pending: null });
   });
 });

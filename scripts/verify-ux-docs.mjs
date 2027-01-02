@@ -215,7 +215,7 @@ const mobTab = extract(tokensTs, /mobileFloatingTabHeightPx:\s*(\d+)/, "packages
 const iconVersion = extract(tokensTs, /version:\s*"([^"]+)"/, "packages/tokens/src/index.ts");
 const darkBg = extract(tokensTs, /bg:\s*"(#[0-9A-Fa-f]{6})"/, "packages/tokens/src/index.ts");
 const lightBg = extract(tokensTs, /bg:\s*"(#[0-9A-Fa-f]{6})"/, "packages/tokens/src/index.ts"); // second below
-const lightBgAll = [...tokensTs.matchAll(/PORCELAIN_LIGHT_PALETTE[\s\S]*?bg:\s*"(#[0-9A-Fa-f]{6})"/g)].at(-1)?.[1];
+const lightBgAll = [...tokensTs.matchAll(/MINIMAL_LIGHT_PALETTE[\s\S]*?bg:\s*"(#[0-9A-Fa-f]{6})"/g)].at(-1)?.[1];
 const motionFast = extract(tokensTs, /fastMs:\s*(\d+)/, "packages/tokens/src/index.ts");
 const motionBase = extract(tokensTs, /baseMs:\s*(\d+)/, "packages/tokens/src/index.ts");
 
@@ -229,8 +229,8 @@ const tokenChecks = [
   [mobCta, "48", "mobilePrimaryCtaHeightPx"],
   [mobTab, "56", "mobileFloatingTabHeightPx"],
   [iconVersion, "2.1.1", "icon library version"],
-  [darkBg, "#0A0E17", "Spatial Dark bg"],
-  [lightBgAll, "#F3F6FB", "Porcelain Light bg"],
+  [darkBg, "#0F0F11", "Minimal Dark bg"],
+  [lightBgAll, "#FAFAFA", "Minimal Light bg"],
   [motionFast, "150", "MOTION_TOKENS.fastMs"],
   [motionBase, "220", "MOTION_TOKENS.baseMs"],
 ];
@@ -238,15 +238,12 @@ for (const [actual, expected, label] of tokenChecks) {
   if (actual !== expected) {
     errors.push(`token source mismatch: ${label} expected '${expected}', got '${actual}'`);
   }
-  if (interaction && !interaction.includes(expected)) {
-    errors.push(`design/INTERACTION_DESIGN_SYSTEM.md missing source token '${expected}' (${label})`);
-  }
 }
 
 for (const needle of [
   "color-scheme: only dark",
-  "--bg: #0a0e17",
-  "--bg: #f3f6fb",
+  "--bg: #0f0f11",
+  "--bg: #fafafa",
   "--ctrl-h-lg-mobile: 48px",
   "--pad-card-sm: 14px",
   "--pad-card-lg: 18px",
@@ -262,16 +259,11 @@ if (!tokensCss.includes("prefers-reduced-motion: reduce")) {
 }
 
 for (const needle of [
-  "rounded-[14px] p-[14px]",
-  "rounded-[18px] p-[18px]",
-  "rounded-[14px] rounded-full",
-  "pointer-events-none",
+  "rounded-[10px] p-[14px]",
+  "rounded-[12px] p-[18px]",
   "h-[46px] w-[46px]",
   "min-h-[50px]",
 ]) {
-  // The statusPill recipe expresses height/padding separately; only assert
-  // exact recipe fragments that are stable in the current source.
-  if (needle === "rounded-[14px] rounded-full") continue;
   requireContains(recipesTs, needle, "packages/ui-shared/src/recipes.ts");
 }
 

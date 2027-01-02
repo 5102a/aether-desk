@@ -100,7 +100,7 @@ export function AgentHubView({ bridge }: AgentHubViewProps) {
             AI-Native Agent 协作中心
           </h1>
           <p className="text-ad-muted mt-[2px] mb-0 text-[12px]">
-            全宽视图 · 跨设备零信任 A2A 发现、流式任务编排与高危工具人工审批（HITL）
+            全宽视图 · 跨设备零信任 Agent 通道：发现、消息送达回执与高危工具人工审批（HITL）
           </p>
         </div>
 

@@ -21,7 +21,7 @@ interface TitleBarProps {
 }
 
 /**
- * Unified 36px toolbar (Final Edition, 100% HeroUI v3):
+ * Unified flat 36px toolbar (Minimal UI v3.0, HeroUI v3):
  * - Centered Ctrl+K global search + contextual inspector toggle + QR + theme + window controls.
  * - Strictly NO primary page navigation tabs inside the window chrome.
  */
@@ -96,7 +96,7 @@ export function TitleBar({ onOpenCommandPalette, onOpenPairModal }: TitleBarProp
           e.stopPropagation();
         }
       }}
-      className={`glass-panel border-ad-border bg-ad-chrome flex h-[36px] shrink-0 items-center justify-between gap-[12px] border-b pr-[12px] select-none ${inset}`}
+      className={`border-ad-border bg-ad-chrome flex h-[36px] shrink-0 items-center justify-between gap-[12px] border-b pr-[12px] select-none ${inset}`}
     >
       {/* Centered Global Search (Ctrl+K) — HeroUI Button + Kbd */}
       <div data-tauri-drag-region className="flex min-w-0 flex-1 justify-center">

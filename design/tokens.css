@@ -1,6 +1,6 @@
-/* AetherDesk Unified Design System v2.0 — Authoritative CSS Tokens
- * Cascade order & color-scheme reflection aligned with modern web standards.
- * Always-dark technical surfaces (Remote Canvas, Telemetry HUD, 46pt Safety Orb)
+/* AetherDesk Minimal UI Design System v3.0 — Authoritative CSS Tokens
+ * Simple, Direct, Clean. Flat neutral surfaces; no glass, gradients, or floating islands.
+ * Always-dark surfaces are limited to Remote Canvas and the 46pt Safety Orb and
  * isolate themselves via .surface-always-dark { color-scheme: only dark }.
  */
 
@@ -19,33 +19,33 @@
       color-scheme: light;
     }
 
-    /* ─── Tier 1: Spatial Dark Defaults ───────────────────────────── */
-    --bg: #0a0e17;
-    --surface: rgba(22, 29, 44, 0.74);
-    --surface-warm: rgba(34, 44, 66, 0.68);
-    --surface-elevated: rgba(28, 37, 56, 0.86);
-    --fg: #f4f7fc;
-    --fg-2: #c7d2e3;
-    --muted: #8494ad;
-    --meta: #5d6d86;
+    /* ─── Tier 1: Neutral Dark Defaults ───────────────────────────── */
+    --bg: #0f0f11;
+    --surface: #18181b;
+    --surface-warm: #202024;
+    --surface-elevated: #1c1c20;
+    --fg: #f4f4f5;
+    --fg-2: #d4d4d8;
+    --muted: #a1a1aa;
+    --meta: #71717a;
 
-    --border: rgba(255, 255, 255, 0.11);
-    --border-soft: rgba(255, 255, 255, 0.06);
-    --accent: #3b82f6;
-    --accent-cyan: #38bdf8;
+    --border: #2e2e33;
+    --border-soft: #232327;
+    --accent: #5b7cfa;
+    --accent-cyan: #8ea2ff;
     --accent-on: #ffffff;
-    --accent-hover: #60a5fa;
-    --accent-active: #2563eb;
-    --ai-accent: #818cf8;
-    --ai-soft: rgba(129, 140, 248, 0.15);
-    --ai-border: rgba(129, 140, 248, 0.36);
+    --accent-hover: #7c96ff;
+    --accent-active: #4a6ae0;
+    --ai-accent: #a78bfa;
+    --ai-soft: rgba(167, 139, 250, 0.12);
+    --ai-border: rgba(167, 139, 250, 0.28);
 
-    --success: #34d399;
-    --success-soft: rgba(52, 211, 153, 0.14);
+    --success: #4ade80;
+    --success-soft: rgba(74, 222, 128, 0.12);
     --warn: #fbbf24;
-    --warn-soft: rgba(251, 191, 36, 0.15);
-    --danger: #fb7185;
-    --danger-soft: rgba(251, 113, 133, 0.15);
+    --warn-soft: rgba(251, 191, 36, 0.12);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.12);
 
     /* ─── Typography (Inter + CJK Humanist + JetBrains Mono) ──────── */
     --font-display:
@@ -90,7 +90,7 @@
     --pad-card-lg: 18px;
     --gap-section: 18px;
 
-    /* ─── Golden Control Proportion Matrix ────────────────────────── */
+    /* ─── Control Proportion Matrix ───────────────────────────────── */
     --ctrl-h-xs: 22px;
     --ctrl-h-sm: 28px;
     --ctrl-h-md: 34px;
@@ -98,72 +98,71 @@
     --ctrl-h-lg-mobile: 48px;
 
     --radius-ctrl-xs: 9999px;
-    --radius-ctrl-sm: 7px;
-    --radius-ctrl-md: 9px;
-    --radius-ctrl-lg: 11px;
-    --radius-sm: 8px;
-    --radius-md: 14px;
-    --radius-lg: 18px;
+    --radius-ctrl-sm: 6px;
+    --radius-ctrl-md: 8px;
+    --radius-ctrl-lg: 10px;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 12px;
     --radius-pill: 9999px;
 
     /* ─── Elevation & Motion ──────────────────────────────────────── */
     --elev-flat: none;
     --elev-ring: 0 0 0 1px var(--border);
-    --elev-raised: 0 14px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.16);
-    --focus-ring: 0 0 0 2px rgba(56, 189, 248, 0.55);
+    --elev-raised: 0 1px 2px rgba(0, 0, 0, 0.24);
+    --focus-ring: 0 0 0 2px rgba(91, 124, 250, 0.55);
 
     --motion-fast: 150ms;
     --motion-base: 220ms;
     --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 
     /* ─── AetherDesk Domain Extensions ────────────────────────────── */
-    --ad-chrome-bg: rgba(14, 19, 31, 0.84);
-    --ad-tab-active: rgba(255, 255, 255, 0.11);
-    --ad-accent-grad: linear-gradient(135deg, #38bdf8 0%, #3b82f6 100%);
-    --ad-accent-soft: rgba(56, 189, 248, 0.14);
-    --ad-accent-border: rgba(56, 189, 248, 0.36);
+    --ad-chrome-bg: #18181b;
+    --ad-tab-active: #202024;
+    --ad-accent-soft: rgba(91, 124, 250, 0.14);
+    --ad-accent-border: rgba(91, 124, 250, 0.32);
 
-    /* Always-dark technical overlays */
-    --ad-remote-canvas-bg: #08101e;
-    --ad-telemetry-bg: rgba(10, 14, 22, 0.64);
-    --ad-safety-orb-bg: rgba(12, 18, 32, 0.9);
+    /* Always-dark technical surfaces (Remote Canvas + 46pt Safety Orb only) */
+    --ad-remote-canvas-bg: #0b0b0d;
+    --ad-safety-orb-bg: #17171a;
   }
 
   [data-theme="light"],
   .light {
     color-scheme: light;
-    --bg: #f3f6fb;
-    --surface: rgba(255, 255, 255, 0.88);
-    --surface-warm: rgba(235, 241, 250, 0.85);
-    --surface-elevated: rgba(255, 255, 255, 0.96);
-    --fg: #0f172a;
-    --fg-2: #334155;
-    --muted: #64748b;
-    --meta: #94a3b8;
-    --border: rgba(15, 23, 42, 0.09);
-    --border-soft: rgba(15, 23, 42, 0.05);
-    --accent: #2563eb;
-    --accent-cyan: #0ea5e9;
-    --accent-hover: #3b82f6;
-    --accent-active: #1d4ed8;
-    --ai-accent: #6366f1;
-    --ai-soft: rgba(99, 102, 241, 0.11);
-    --ai-border: rgba(99, 102, 241, 0.3);
+    --bg: #fafafa;
+    --surface: #ffffff;
+    --surface-warm: #f4f4f5;
+    --surface-elevated: #ffffff;
+    --fg: #18181b;
+    --fg-2: #3f3f46;
+    --muted: #71717a;
+    --meta: #a1a1aa;
+    --border: #e4e4e7;
+    --border-soft: #f0f0f2;
+    --accent: #4c6ef5;
+    --accent-cyan: #5b7cfa;
+    --accent-hover: #3b5bdb;
+    --accent-active: #364fc7;
+    --ai-accent: #7c5cff;
+    --ai-soft: rgba(124, 92, 255, 0.1);
+    --ai-border: rgba(124, 92, 255, 0.26);
 
     --success: #16a34a;
-    --success-soft: rgba(22, 163, 74, 0.11);
-    --warn: #d97706;
-    --warn-soft: rgba(217, 119, 6, 0.12);
+    --success-soft: rgba(22, 163, 74, 0.1);
+    --warn: #b45309;
+    --warn-soft: rgba(180, 83, 9, 0.1);
     --danger: #dc2626;
-    --danger-soft: rgba(220, 38, 38, 0.11);
+    --danger-soft: rgba(220, 38, 38, 0.1);
 
-    --elev-raised: 0 10px 30px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.92);
-    --focus-ring: 0 0 0 2px rgba(37, 99, 235, 0.45);
-    --ad-chrome-bg: rgba(232, 239, 248, 0.92);
-    --ad-tab-active: #ffffff;
-    --ad-accent-grad: linear-gradient(135deg, #2563eb 0%, #3b82f6 100%);
-    --ad-accent-soft: rgba(37, 99, 235, 0.1);
-    --ad-accent-border: rgba(37, 99, 235, 0.28);
+    --elev-raised: 0 1px 2px rgba(24, 24, 27, 0.06);
+    --focus-ring: 0 0 0 2px rgba(76, 110, 245, 0.45);
+    --ad-chrome-bg: #ffffff;
+    --ad-tab-active: #f4f4f5;
+    --ad-accent-soft: rgba(76, 110, 245, 0.1);
+    --ad-accent-border: rgba(76, 110, 245, 0.28);
+    --ad-remote-canvas-bg: #0b0b0d;
+    --ad-safety-orb-bg: #17171a;
   }
 }
 
@@ -174,18 +173,18 @@
     font-weight: var(--weight-medium);
   }
 
-  /* Component-specific always-dark isolation for Remote Canvas, Telemetry HUD, and Safety Orb */
+  /* Component-specific always-dark isolation for Remote Canvas and 46pt Safety Orb */
   .surface-always-dark {
     color-scheme: only dark;
     background-color: var(--ad-remote-canvas-bg);
-    color: #f4f7fc;
-    accent-color: #38bdf8;
+    color: #f4f4f5;
+    accent-color: #5b7cfa;
   }
 
-  /* macOS-inspired slim, quiet scrollbars across Desktop & Web */
+  /* Slim, quiet scrollbars across Desktop & Web */
   .aether-scroll {
     --ad-scrollbar-thumb-idle: transparent;
-    --ad-scrollbar-thumb: rgba(148, 163, 184, 0.42);
+    --ad-scrollbar-thumb: rgba(161, 161, 170, 0.42);
     --ad-scrollbar-track: transparent;
     scrollbar-width: thin;
     scrollbar-color: var(--ad-scrollbar-thumb-idle) var(--ad-scrollbar-track);

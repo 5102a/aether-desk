@@ -1,49 +1,45 @@
 import { tv } from "tailwind-variants";
 
 /**
- * Shared Tailwind Variants recipes aligned with AetherDesk Unified Design System v2.0 (Final Edition).
+ * Shared Tailwind Variants recipes aligned with AetherDesk Minimal UI v3.0 (Simple · Direct · Clean).
+ * Flat neutral surfaces, restrained radii, no glass, gradients, or floating islands.
  * Consumed identically by HeroUI v3 (Web / Tauri Desktop) and HeroUI Native (Uniwind RN).
  */
-export const bentoCard = tv({
+export const panelCard = tv({
   base: [
     "border-ad-border bg-ad-surface relative overflow-hidden border",
     "transition-colors duration-150",
   ],
   variants: {
     tier: {
-      compact: "rounded-[14px] p-[14px]",
-      hero: "rounded-[18px] p-[18px]",
-      chrome: "bg-ad-chrome rounded-[18px] p-[14px]",
-    },
-    elevated: {
-      true: "shadow-[var(--elev-raised)]",
-      false: "shadow-none",
+      compact: "rounded-[10px] p-[14px]",
+      hero: "rounded-[12px] p-[18px]",
+      chrome: "bg-ad-surface-warm rounded-[12px] p-[14px]",
     },
     interactive: {
-      true: "hover:border-ad-accent/40 active:scale-[0.995]",
+      true: "hover:border-ad-accent/45 active:scale-[0.995]",
       false: "",
     },
   },
   defaultVariants: {
     tier: "compact",
-    elevated: true,
     interactive: false,
   },
 });
 
 export const devicePreviewCard = tv({
   base: [
-    "bg-ad-surface relative flex flex-col gap-[10px] overflow-hidden rounded-[14px] border p-[12px]",
-    "transition-all duration-150",
+    "bg-ad-surface relative flex flex-col gap-[10px] overflow-hidden rounded-[10px] border p-[12px]",
+    "transition-colors duration-150",
   ],
   variants: {
     selected: {
-      true: "border-ad-accent shadow-[0_0_0_3px_var(--ad-accent-soft),var(--elev-raised)]",
+      true: "border-ad-accent",
       false: "border-ad-border hover:border-ad-accent/45",
     },
     online: {
       true: "",
-      false: "opacity-90",
+      false: "opacity-85",
     },
   },
   defaultVariants: {
@@ -82,10 +78,10 @@ export const controlSurface = tv({
   variants: {
     size: {
       xs: "h-[22px] rounded-full px-[8px] text-[11px]",
-      sm: "h-[28px] rounded-[7px] px-[10px] text-[12px]",
-      md: "h-[34px] rounded-[9px] px-[14px] text-[13px]",
-      lg: "h-[40px] rounded-[11px] px-[16px] text-[14px]",
-      mobileLg: "h-[48px] rounded-[11px] px-[16px] text-[14px]",
+      sm: "h-[28px] rounded-[6px] px-[10px] text-[12px]",
+      md: "h-[34px] rounded-[8px] px-[14px] text-[13px]",
+      lg: "h-[40px] rounded-[10px] px-[16px] text-[14px]",
+      mobileLg: "h-[48px] rounded-[10px] px-[16px] text-[14px]",
     },
   },
   defaultVariants: {
@@ -94,7 +90,7 @@ export const controlSurface = tv({
 });
 
 export const hitlApprovalCard = tv({
-  base: "flex flex-col gap-[8px] rounded-[14px] border p-[12px]",
+  base: "flex flex-col gap-[8px] rounded-[10px] border p-[12px]",
   variants: {
     risk: {
       low: "border-ad-border bg-ad-surface",
@@ -109,7 +105,7 @@ export const hitlApprovalCard = tv({
 });
 
 export const mobileSettingsGroup = tv({
-  base: "border-ad-border bg-ad-surface overflow-hidden rounded-[14px] border",
+  base: "border-ad-border bg-ad-surface overflow-hidden rounded-[10px] border",
 });
 
 export const mobileSettingsRow = tv({
@@ -130,17 +126,9 @@ export const mobileSettingsRow = tv({
   },
 });
 
-export const telemetryOverlay = tv({
-  base: [
-    "pointer-events-none rounded-[14px] border border-white/15 select-none",
-    "bg-ad-telemetry px-[12px] py-[10px] text-[11px] text-white/90 backdrop-blur-md",
-    "tabular-telemetry",
-  ],
-});
-
 export const safetyOrbSurface = tv({
   base: [
     "flex h-[46px] w-[46px] items-center justify-center rounded-full",
-    "bg-ad-safety-orb border border-emerald-400/60 shadow-lg",
+    "bg-ad-safety-orb border-ad-border border",
   ],
 });

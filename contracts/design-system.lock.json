@@ -6,7 +6,7 @@
     "schemaVersion": "2.0.0",
     "id": "aetherdesk-unified-design-system",
     "legacyAlias": "aetherdesk-fusion-spatial-bento",
-    "finalApprovedEditionId": "final-aetherdesk-v2",
+    "finalApprovedEditionId": "minimal-clean-v3",
     "iconLibraryName": "Phosphor Icons Regular",
     "iconLibraryVersion": "2.1.1",
     "weights": {
@@ -31,44 +31,44 @@
   },
   "files": {
     "design/design-tokens.json": {
-      "sha256": "e064ac5fd228626eaa00893b815eaf2f2666779b67f9a30517b9753d88f0027e",
-      "bytes": 7561
+      "sha256": "5d8e6e4003bf419a57fa81e02759e87b9956e00c55fffd4fdd62d0c92c69fe86",
+      "bytes": 8475
     },
     "design/tokens.css": {
-      "sha256": "72b585609036506750d84d2bd88d608b23a236f1c73e452e1f0f31404dffce7f",
-      "bytes": 6665
+      "sha256": "0c4e20bcf6047791349702b25faf4e1b13cd3a54150d224219b669bee30c5492",
+      "bytes": 6266
     },
     "design/DESIGN.md": {
-      "sha256": "b94fea84809d7e4aa43acf027591edbe51bca5fd7e4018ecfac8de5348664dcb",
-      "bytes": 15579
+      "sha256": "fd3519e31e187ce9f30e033259154347b493e8653d75d0a992c2642d66f34e11",
+      "bytes": 10786
     },
     "design/opendesign/aetherdesk-fusion-spatial-bento/design-tokens.json": {
-      "sha256": "e064ac5fd228626eaa00893b815eaf2f2666779b67f9a30517b9753d88f0027e",
-      "bytes": 7561
+      "sha256": "5d8e6e4003bf419a57fa81e02759e87b9956e00c55fffd4fdd62d0c92c69fe86",
+      "bytes": 8475
     },
     "design/opendesign/aetherdesk-fusion-spatial-bento/tokens.css": {
-      "sha256": "72b585609036506750d84d2bd88d608b23a236f1c73e452e1f0f31404dffce7f",
-      "bytes": 6665
+      "sha256": "0c4e20bcf6047791349702b25faf4e1b13cd3a54150d224219b669bee30c5492",
+      "bytes": 6266
     },
     "design/opendesign/aetherdesk-fusion-spatial-bento/DESIGN.md": {
-      "sha256": "b94fea84809d7e4aa43acf027591edbe51bca5fd7e4018ecfac8de5348664dcb",
-      "bytes": 15579
+      "sha256": "fd3519e31e187ce9f30e033259154347b493e8653d75d0a992c2642d66f34e11",
+      "bytes": 10786
     },
     "design/opendesign/aetherdesk-fusion-spatial-bento/manifest.json": {
-      "sha256": "9601a518ab657ea353351237edce5d1d1760039c282ebefb57a7a7080ba2e7ea",
-      "bytes": 1137
+      "sha256": "4b9c1c4c3370c4f6ccb6fcb5c65a1aa2256c1959e37388be95de0a5c86ca6135",
+      "bytes": 1235
     },
     "packages/tokens/package.json": {
       "sha256": "d304ca36daa26de71db0a17a3d3d7c136ee5918c27bf20e63f7789467159f18a",
       "bytes": 448
     },
     "packages/tokens/src/index.ts": {
-      "sha256": "b5f23d35c09353d65836b07197fabd9c0e90462a04e6723a0bd1ee1248b36be8",
-      "bytes": 3968
+      "sha256": "cabc36af843e770a953e150fa4fee5685e47a28405dc8c181d654290a41acea7",
+      "bytes": 3436
     },
     "packages/tokens/src/theme.css": {
-      "sha256": "94aed9e2c5d5fee2cea2938e3577fc600d4270523e8cadc9394c8e9c8af491fb",
-      "bytes": 8976
+      "sha256": "2e339e0cf59c052bb6e8e8afcca91131ff69c5d4c617a0ee8cd12da3c74e30a3",
+      "bytes": 8060
     },
     "packages/ui-shared/package.json": {
       "sha256": "77c2ac6b3064f4d6fc737fdc6a2ebaadb15dd3623d3c1a8759017bfdca004051",
@@ -87,12 +87,12 @@
       "bytes": 268
     },
     "packages/ui-shared/src/layout-spec.ts": {
-      "sha256": "68a36bb494329ca5de787580b57f9593f1a7714a494f957dde0d59faba960226",
-      "bytes": 2412
+      "sha256": "3b32b3342c5464769e4261a77984c744b01bd0d74fbc7a405545ec49a834bed6",
+      "bytes": 2414
     },
     "packages/ui-shared/src/recipes.ts": {
-      "sha256": "7ba57cec8a4dd731b0d68fef287fc47eb60dc90f527251db6f9a78458c222b27",
-      "bytes": 4010
+      "sha256": "f7d98931f6d259f202b136853b9ce2b24df2221707559f71af8d8c214eaab9af",
+      "bytes": 3672
     }
   }
 }

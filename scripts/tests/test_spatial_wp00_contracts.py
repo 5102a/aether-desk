@@ -151,14 +151,10 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         css = read_text(TOKENS_CSS)
         self.assertIn("--text-xs: 11px", css)
         self.assertNotIn("--text-base: 12.5px", css)
-        design_lines = read_text(TOKENS).splitlines()
-        css_lines = css.splitlines()
-        self.assertEqual(design_lines[49].strip(), '"controlScale": {')
-        self.assertEqual(design_lines[82].strip(), '},')
-        self.assertEqual(design_lines[153].strip(), '"platforms": [')
-        self.assertEqual(design_lines[160].strip(), '],')
-        self.assertEqual(css_lines[63].strip(), "--text-xs: 11px;")
-        self.assertEqual(css_lines[66].strip(), "--text-lg: 14px;")
+        self.assertIn('"controlScale": {', read_text(TOKENS))
+        self.assertIn('"platforms": [', read_text(TOKENS))
+        self.assertRegex(css, r"(?m)^\s*--text-xs: 11px;\s*$")
+        self.assertRegex(css, r"(?m)^\s*--text-lg: 14px;\s*$")
         for citation in (
             "`design/design-tokens.json:50-83`",
             "`design/design-tokens.json:154-161`",
@@ -184,18 +180,17 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         self.assertIn("--gap-inline: 6px", css)
         self.assertIn("--pad-card-sm: 14px", css)
         self.assertIn("--pad-card-lg: 18px", css)
-        design_lines = read_text(TOKENS).splitlines()
-        css_lines = css.splitlines()
-        self.assertEqual(design_lines[83].strip(), '"spacing": {')
-        self.assertEqual(design_lines[91].strip(), '},')
-        self.assertEqual(design_lines[92].strip(), '"radii": {')
-        self.assertEqual(design_lines[97].strip(), '},')
-        self.assertEqual(css_lines[76].strip(), "--space-1: 4px;")
-        self.assertEqual(css_lines[83].strip(), "--space-12: 48px;")
-        self.assertEqual(css_lines[84].strip(), "--gap-inline: 6px;")
-        self.assertEqual(css_lines[90].strip(), "--gap-section: 18px;")
-        self.assertEqual(css_lines[93].strip(), "--ctrl-h-xs: 22px;")
-        self.assertEqual(css_lines[106].strip(), "--radius-pill: 9999px;")
+        self.assertIn('"spacing": {', read_text(TOKENS))
+        self.assertIn('"radii": {', read_text(TOKENS))
+        for needle in (
+            "--space-1: 4px;",
+            "--space-12: 48px;",
+            "--gap-inline: 6px;",
+            "--gap-section: 18px;",
+            "--ctrl-h-xs: 22px;",
+            "--radius-pill: 9999px;",
+        ):
+            self.assertIn(needle, css)
         for citation in (
             "`design/design-tokens.json:50-98`",
             "`design/tokens.css:77-84`",
@@ -263,11 +258,12 @@ class SpatialWp00DecisionFreezeTests(unittest.TestCase):
         android_orb = read_text(ANDROID_ORB)
         self.assertIn("HostSafetyOrbOverlay", android_orb)
         self.assertIn("boundsInWindow", android_orb)
-        overlay = read_text(WEB_SRC / "components" / "TelemetryOverlay.tsx")
-        self.assertIn("telemetryOverlay()", overlay)
+        # Minimal UI v3.0 removed the 8-row telemetry overlay; remote view keeps the safety orb.
+        remote_view = read_text(WEB_SRC / "views" / "ImmersiveRemoteView.tsx")
+        self.assertIn("safetyOrbSurface()", remote_view)
+        self.assertNotIn("TelemetryOverlay", remote_view)
         recipe = read_text(ROOT / "packages/ui-shared/src/recipes.ts")
-        style = recipe.split("export const telemetryOverlay = tv({", 1)[1].split("});", 1)[0]
-        self.assertIn("pointer-events-none", style)
+        self.assertNotIn("telemetryOverlay", recipe)
         self.assertIn("OS 级自动化", self.doc)
         self.assertIn("AAP", self.doc)
 

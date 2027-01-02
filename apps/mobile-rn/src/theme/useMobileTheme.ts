@@ -1,5 +1,5 @@
 import { useAetherStore } from "@aetherdesk/core";
-import { PORCELAIN_LIGHT_PALETTE, SPATIAL_DARK_PALETTE } from "@aetherdesk/tokens";
+import { MINIMAL_DARK_PALETTE, MINIMAL_LIGHT_PALETTE } from "@aetherdesk/tokens";
 import { useEffect } from "react";
 import { Platform, type TextStyle } from "react-native";
 import { Uniwind, useUniwind } from "uniwind";
@@ -29,6 +29,6 @@ export function useMobileThemeSync() {
 export function useMobileTheme() {
   const { theme } = useUniwind();
   const isDark = theme === "dark";
-  const palette = isDark ? SPATIAL_DARK_PALETTE : PORCELAIN_LIGHT_PALETTE;
+  const palette = isDark ? MINIMAL_DARK_PALETTE : MINIMAL_LIGHT_PALETTE;
   return { isDark, theme, palette };
 }

@@ -80,7 +80,7 @@ interface AetherModalProps {
 }
 
 /**
- * Official HeroUI v3 Modal wrapper with blur backdrop, scroll containment,
+ * Official HeroUI v3 Modal wrapper with opaque backdrop, scroll containment,
  * CloseTrigger, and pointer-modality focus cleanup.
  */
 export function AetherModal({ open, onClose, title, children, footer }: AetherModalProps) {
@@ -96,9 +96,9 @@ export function AetherModal({ open, onClose, title, children, footer }: AetherMo
   };
 
   return (
-    <Modal.Backdrop isOpen={open} onOpenChange={handleOpenChange} variant="blur" isDismissable>
+    <Modal.Backdrop isOpen={open} onOpenChange={handleOpenChange} variant="opaque" isDismissable>
       <Modal.Container placement="center" size="md" scroll="inside">
-        <Modal.Dialog className="border-ad-border rounded-[18px] border p-[18px]">
+        <Modal.Dialog className="border-ad-border bg-ad-surface rounded-[12px] border p-[18px]">
           <Modal.CloseTrigger />
           <Modal.Header className="min-w-0 pr-[28px] pb-[8px]">
             <Modal.Heading className="text-ad-fg flex min-w-0 items-center gap-[8px] text-[15px] font-semibold">
@@ -394,8 +394,6 @@ export function ControlCenterModal({
   const config = useAetherStore((s) => s.config);
   const selectedHostId = useAetherStore((s) => s.selectedHostId);
   const activeViewer = useAetherStore((s) => s.activeViewer);
-  const immersiveMinimalDot = useAetherStore((s) => s.immersiveMinimalDot);
-  const setImmersiveMinimalDot = useAetherStore((s) => s.setImmersiveMinimalDot);
   const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
   const busy = useRef(false);
   const [pending, setPending] = useState(false);
@@ -485,23 +483,6 @@ export function ControlCenterModal({
         </Chip>
       </div>
 
-      <div className="flex items-center justify-between gap-[8px]">
-        <span className="text-ad-fg text-[13px]">远控顶栏形态</span>
-        <ToggleButtonGroup
-          size="sm"
-          selectionMode="single"
-          disallowEmptySelection
-          selectedKeys={new Set([immersiveMinimalDot ? "dot" : "bar"])}
-          onSelectionChange={(keys) => {
-            const k = Array.from(keys)[0];
-            if (k === "dot" || k === "bar") setImmersiveMinimalDot(k === "dot");
-          }}
-        >
-          <ToggleButton id="bar">36px 切屏顶栏</ToggleButton>
-          <ToggleButton id="dot">极简悬浮微点</ToggleButton>
-        </ToggleButtonGroup>
-      </div>
-
       <div className="flex items-center justify-between">
         <span className="text-ad-fg text-[13px]">防窥黑屏（锁定远端物理键鼠）</span>
         <Switch
@@ -583,11 +564,11 @@ export function ControlCenterModal({
       )}
 
       <div className="flex items-center justify-between">
-        <span className="text-ad-fg text-[13px]">右下角 8 行鼠标穿透遥测面板</span>
+        <span className="text-ad-fg text-[13px]">远控控制条显示实时状态（RTT / FPS）</span>
         <Switch
           isSelected={config.show_live_stats_overlay}
           onChange={setShowLiveStatsOverlay}
-          aria-label="右下角遥测面板"
+          aria-label="显示控制条实时状态"
         >
           <Switch.Content>
             <Switch.Control>
@@ -640,7 +621,7 @@ export function SafetyOrbModal({
       title={
         <>
           <ShieldCheck size={17} weight="regular" className="text-ad-success" />
-          46pt 被控端本机独享安全小浮窗
+          被控端安全小浮窗（46pt）
         </>
       }
       footer={
@@ -681,15 +662,13 @@ export function SafetyOrbModal({
         </>
       }
     >
-      <Card className="surface-always-dark flex-row items-center gap-[14px] rounded-[14px] border border-emerald-400/35 p-[14px]">
-        <div className="flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full border border-emerald-400/65 bg-slate-950/90 shadow-lg">
+      <Card className="border-ad-border bg-ad-surface-warm flex-row items-center gap-[14px] rounded-[10px] border p-[14px]">
+        <div className="bg-ad-safety-orb border-ad-border flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full border">
           <BrandLogo size={26} />
         </div>
         <div className="flex flex-col gap-[4px]">
-          <div className="text-[13px] font-semibold text-slate-100">
-            置顶安全浮窗，仅允许本机操作
-          </div>
-          <p className="m-0 text-[12px] text-slate-300">
+          <div className="text-ad-fg text-[13px] font-semibold">置顶安全浮窗，仅允许本机操作</div>
+          <p className="text-ad-muted m-0 text-[12px]">
             远端控制者发出的鼠标点击会被输入滤层自动拦截；即便处于防窥锁键鼠状态，本机物理鼠标依然可随时改权或一键强断。
           </p>
         </div>

@@ -18,7 +18,7 @@ const ROUTE_ICONS: Record<PcPrimaryRoute, ComponentType<{ size?: number; weight?
 };
 
 /**
- * Quiet 190px left primary navigation sidebar (Final Edition, 100% HeroUI v3).
+ * Quiet 190px left primary navigation sidebar (Minimal UI v3.0, HeroUI v3).
  * Holds the 4 primary modules + bottom Local Host service control Card.
  */
 export function SidebarNav({ bridge, onOpenSafetyOrb }: SidebarNavProps) {
@@ -96,13 +96,13 @@ export function SidebarNav({ bridge, onOpenSafetyOrb }: SidebarNavProps) {
       </nav>
 
       {/* Bottom Local Host Status Card — HeroUI Card + Switch + Button */}
-      <Card className="border-ad-border gap-[8px] rounded-[12px] border p-[11px]">
+      <Card className="border-ad-border gap-[8px] rounded-[10px] border p-[11px]">
         <div className="flex items-center justify-between gap-[8px]">
           <div className="flex items-center gap-[6px]">
             <span
               className={
                 hostOnline
-                  ? "bg-ad-success h-[7px] w-[7px] rounded-full shadow-[0_0_8px_rgba(52,211,153,0.65)]"
+                  ? "bg-ad-success h-[7px] w-[7px] rounded-full"
                   : "bg-ad-meta h-[7px] w-[7px] rounded-full"
               }
             />
@@ -133,9 +133,7 @@ export function SidebarNav({ bridge, onOpenSafetyOrb }: SidebarNavProps) {
           className="text-ad-fg-2 hover:text-ad-accent h-[26px] justify-start gap-[5px] rounded-[7px] px-[4px] text-[11px] font-medium"
         >
           <ShieldCheck size={13} weight="regular" className="text-ad-success shrink-0" />
-          <span className="truncate">
-            {showOrb ? "46pt 安全浮窗保护中" : "46pt 安全浮窗已关闭"}
-          </span>
+          <span className="truncate">{showOrb ? "安全浮窗已开启" : "安全浮窗已关闭"}</span>
         </Button>
       </Card>
     </aside>

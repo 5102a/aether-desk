@@ -72,8 +72,6 @@ export function SettingsView({
   const setShowLiveStatsOverlay = useAetherStore((s) => s.setShowLiveStatsOverlay);
   const setAutoStartHost = useAetherStore((s) => s.setAutoStartHost);
   const setShowHostFloatingOrb = useAetherStore((s) => s.setShowHostFloatingOrb);
-  const immersiveMinimalDot = useAetherStore((s) => s.immersiveMinimalDot);
-  const setImmersiveMinimalDot = useAetherStore((s) => s.setImmersiveMinimalDot);
   const hitlStrictApproval = useAetherStore((s) => s.hitlStrictApproval);
   const setHitlStrictApproval = useAetherStore((s) => s.setHitlStrictApproval);
   const updateHostViewerOverrides = useAetherStore((s) => s.updateHostViewerOverrides);
@@ -285,23 +283,6 @@ export function SettingsView({
                       </ToggleButtonGroup>
                     </div>
 
-                    <div className="flex items-center justify-between gap-[8px]">
-                      <span className="text-[13px]">全屏沉浸远控顶栏形态</span>
-                      <ToggleButtonGroup
-                        size="sm"
-                        selectionMode="single"
-                        disallowEmptySelection
-                        selectedKeys={new Set([immersiveMinimalDot ? "dot" : "bar"])}
-                        onSelectionChange={(keys) => {
-                          const k = Array.from(keys)[0];
-                          if (k === "dot" || k === "bar") setImmersiveMinimalDot(k === "dot");
-                        }}
-                      >
-                        <ToggleButton id="bar">36px 融合切屏顶栏</ToggleButton>
-                        <ToggleButton id="dot">99% 极简悬浮微点</ToggleButton>
-                      </ToggleButtonGroup>
-                    </div>
-
                     {hasOv ? (
                       <div className="flex justify-end pt-[4px]">
                         <Button
@@ -458,7 +439,7 @@ export function SettingsView({
               <Separator />
 
               <div className="flex items-center justify-between gap-[8px]">
-                <span className="text-[13px]">外观主题（Porcelain Light / Spatial Dark）</span>
+                <span className="text-[13px]">外观主题（中性灰 · 浅色 / 深色）</span>
                 <ToggleButtonGroup
                   size="sm"
                   selectionMode="single"
@@ -470,17 +451,17 @@ export function SettingsView({
                   }}
                 >
                   <ToggleButton id="system">跟随系统</ToggleButton>
-                  <ToggleButton id="light">瓷白浅色</ToggleButton>
-                  <ToggleButton id="dark">深空暗色</ToggleButton>
+                  <ToggleButton id="light">浅色</ToggleButton>
+                  <ToggleButton id="dark">深色</ToggleButton>
                 </ToggleButtonGroup>
               </div>
 
               <div className="flex items-center justify-between">
-                <span className="text-[13px]">远控右下角 8 行鼠标穿透遥测面板</span>
+                <span className="text-[13px]">远控控制条显示实时状态（RTT / FPS）</span>
                 <Switch
                   isSelected={config.show_live_stats_overlay}
                   onChange={setShowLiveStatsOverlay}
-                  aria-label="右下角遥测面板"
+                  aria-label="显示控制条实时状态"
                 >
                   <Switch.Content>
                     <Switch.Control>

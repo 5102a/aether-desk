@@ -23,10 +23,10 @@ interface WorkbenchViewProps {
 }
 
 /**
- * PC Final Edition Workbench (100% HeroUI v3):
- * - Balanced 2-column 16:9.5 live preview Cards grid (no stretched single column, no duplicate bottom list).
- * - Click card -> selects host & updates right 3-Tab DeviceInspector.
- * - Click "全屏远控" (or double-click preview) -> full-window app-wide immersive remote takeover.
+ * PC Minimal UI Workbench (HeroUI v3):
+ * - Simple 2-column device grid; each card is the connect entry.
+ * - Click card selects the host for the optional right Inspector.
+ * - Click "全屏远控" (or double-click preview) connects and enters the focused connecting screen.
  */
 export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
   const pairing = usePairing();
@@ -131,7 +131,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
 
       <PairedDevices />
       {isTauriRuntime() && savedHosts.some((host) => pairing[host.id] === "pending") ? (
-        <Card className="border-ad-border flex flex-col gap-[6px] rounded-[12px] border px-[14px] py-[10px]">
+        <Card className="border-ad-border flex flex-col gap-[6px] rounded-[10px] border px-[14px] py-[10px]">
           <div className="text-ad-fg text-[12.5px] font-medium">
             已送达，等待对方核对以下设备 ID 并确认配对
           </div>
@@ -142,9 +142,9 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
       ) : null}
       {/* Balanced 2-Column Live Preview Cards Grid (or Clean HeroUI EmptyState) */}
       {savedHosts.length === 0 ? (
-        <Card className="border-ad-border rounded-[16px] border px-[20px] py-[42px]">
+        <Card className="border-ad-border rounded-[12px] border px-[20px] py-[42px]">
           <EmptyState className="flex flex-col items-center justify-center gap-[12px] text-center">
-            <div className="bg-ad-accent-soft text-ad-accent flex h-[44px] w-[44px] items-center justify-center rounded-[12px]">
+            <div className="bg-ad-surface-warm text-ad-accent flex h-[44px] w-[44px] items-center justify-center rounded-[10px]">
               <DesktopTower size={22} weight="regular" />
             </div>
             <div>
@@ -197,11 +197,9 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
             return (
               <Card
                 key={host.id}
-                className={`gap-[10px] rounded-[16px] border p-[14px] transition-all ${
-                  isSelected
-                    ? "border-ad-accent shadow-[0_0_0_2px_var(--ad-accent-soft)]"
-                    : "border-ad-border hover:border-ad-accent/45"
-                } ${meta.online ? "" : "opacity-85"}`}
+                className={`gap-[10px] rounded-[12px] border p-[14px] transition-colors ${
+                  isSelected ? "border-ad-accent" : "border-ad-border hover:border-ad-accent/45"
+                } ${meta.online ? "" : "opacity-90"}`}
               >
                 {/* HeroUI Ghost Button wrapping Card Selection & Live 16:9.5 Preview */}
                 <Button
@@ -218,7 +216,7 @@ export function WorkbenchView({ bridge, onOpenPairModal }: WorkbenchViewProps) {
                       <span
                         className={
                           meta.online
-                            ? "bg-ad-success h-[7px] w-[7px] shrink-0 rounded-full shadow-[0_0_8px_rgba(52,211,153,0.65)]"
+                            ? "bg-ad-success h-[7px] w-[7px] shrink-0 rounded-full"
                             : "bg-ad-meta h-[7px] w-[7px] shrink-0 rounded-full"
                         }
                       />

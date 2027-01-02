@@ -63,7 +63,7 @@ export function CommandPalette({
   };
 
   return (
-    <Modal.Backdrop isOpen={open} onOpenChange={handleOpenChange} variant="blur" isDismissable>
+    <Modal.Backdrop isOpen={open} onOpenChange={handleOpenChange} variant="opaque" isDismissable>
       <Modal.Container placement="top" size="md" className="pt-[10vh]">
         <Modal.Dialog
           aria-label="全局搜索与命令面板"

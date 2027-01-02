@@ -55,34 +55,16 @@ h3 {
   font-weight: 600;
 }
 
-.spatial-backdrop {
+.app-backdrop {
   background-color: var(--bg);
 }
 
-.dark .spatial-backdrop,
-[data-theme="dark"] .spatial-backdrop {
-  background:
-    radial-gradient(640px 400px at 14% 8%, rgba(56, 189, 248, 0.12), transparent 64%),
-    radial-gradient(520px 360px at 88% 12%, rgba(59, 130, 246, 0.1), transparent 68%), var(--bg);
-}
-
-.glass-panel {
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-}
-
-/* Component-specific always-dark isolation for Remote Canvas, Telemetry HUD, and 46pt Safety Orb */
+/* Component-specific always-dark isolation for Remote Canvas and 46pt Safety Orb */
 .surface-always-dark {
   color-scheme: only dark;
   background-color: var(--ad-remote-canvas-bg);
-  color: #f4f7fc;
-  accent-color: #38bdf8;
-}
-
-@supports (corner-shape: squircle) {
-  .squircle-surface {
-    corner-shape: squircle;
-  }
+  color: #f4f4f5;
+  accent-color: #5b7cfa;
 }
 
 /* Keep HeroUI Select trigger text vertically centered at all compact heights */

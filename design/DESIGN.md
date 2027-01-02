@@ -1,129 +1,141 @@
-# AetherDesk Unified Design System v2.0 · Multi-Platform & AI-Native Spec
+# AetherDesk Minimal UI Design System v3.0 · Simple, Direct, Clean
 
-> **权威真源（Single Source of Truth）**：本规范固化 **AetherDesk** 在 **Windows · macOS · Linux · Web · iOS · Android** 全端统一的设计语言、工程 Token 契约、AI-Native 交互语法与原生效能隔离边界。
-> **核心理念**：以 **AetherDesk Fusion · Spatial Bento Glass** 为默认基准美学，融合 **HeroUI v3（Web / Tauri Desktop）** 与 **HeroUI Native + Uniwind（iOS / Android）** 双轨跨端渲染，并面向 **万物互联网关与多设备 Agent 路由枢纽** 演进。
+> **权威真源（Single Source of Truth）**：本规范取代 v2.0 **AetherDesk Fusion · Spatial Bento Glass**，固化 **AetherDesk** 在 Windows · macOS · Linux · Web · iOS · Android 全端的极简工具型 UI：简单、直接、清爽。
+> **核心理念**：只服务「连接 — 看到 — 控制 — 断开」主路径。删除悬浮毛玻璃药丸 Dock、非对称 Bento 矩阵、右下角 8 行遥测卡、动效玻璃顶岛等装饰性结构；采用平面中性灰表面、单列或简网格、充足留白与克制圆角。
+> **历史包**：`design/opendesign/aetherdesk-fusion-spatial-bento/` 已归档（deprecated），仅保留文件契约镜像，不作为验收依据。
 
 ---
 
-## 1. 架构契约与跨端统一边界（Plan B + Native Hot-Paths）
+## 1. 设计原则
 
-### 1.1 UI 层统一栈
+1. **简单**：一屏一个主任务；连接入口不超过三步；低频能力收进设置或控制中心。
+2. **直接**：状态用文字与单一色点表达；不使用玻璃、模糊、渐变、发光、浮动岛装饰。
+3. **清爽**：平面中性灰底 + 细边框；内容区充足留白；圆角克制在 6–12px（胶囊仅用于状态与图标按钮）。
+4. **克制**：单一强调色；语义色只用于成功、警告、危险；不堆叠彩色 Chip。
+5. **一致**：五端共享语义 Token 与组件清单，平台只做布局适配。
+
+---
+
+## 2. 架构契约与跨端统一边界
+
+### 2.1 UI 层统一栈
 - **Desktop & Web (`apps/web-desktop` + `apps/desktop-tauri`)**：HeroUI v3 (`@heroui/react` + `@heroui/styles`) + Tailwind CSS v4 + `@aetherdesk/tokens` + `@aetherdesk/ui-shared` + `@phosphor-icons/react`。
 - **Mobile (`apps/mobile-rn`)**：HeroUI Native (`heroui-native`) + Uniwind + Tailwind CSS v4 + Expo New Architecture (Fabric / JSI) + `@aetherdesk/tokens` + `@aetherdesk/ui-shared` + `phosphor-react-native`。
-- **共享语义层**：`@aetherdesk/tokens`（颜色、字号、控件高度、组件级间距、动效弹簧）与 `@aetherdesk/ui-shared`（`tailwind-variants` 配方、A2A 任务状态与工具风险映射）作为全端单一真源，由 `pnpm verify:tokens` 自动校验零漂移。
+- **共享语义层**：`@aetherdesk/tokens`（中性灰双模式色板、字号、控件高度、间距、动效）与 `@aetherdesk/ui-shared`（`tailwind-variants` 配方、A2A 任务状态与工具风险映射）作为全端单一真源，由 `pnpm verify:tokens` 自动校验零漂移。
 
-### 1.2 严禁跨越的原生零拷贝热路径
-跨端 UI 统一**绝不以牺牲底层实时性能为代价**，以下热路径必须 100% 驻留 Rust / 原生层，严禁经过 WebView / JS Bridge 传递视频帧或高频键鼠包：
+### 2.2 严禁跨越的原生零拷贝热路径
+跨端 UI 统一绝不以牺牲底层实时性能为代价，以下热路径必须 100% 驻留 Rust / 原生层：
 - **媒体与传输**：Iroh QUIC P2P / 中继传输、`aether-protocol`、桌面端 `aether-renderer` (`wgpu`)、Android `HardwareVideoDecoder` (`SurfaceView`)、iOS `VideoToolboxRenderer` (`Metal`)。
 - **高刷输入与系统服务**：桌面/移动 HID 键鼠事件直通、Android `AetherHostProjectionService` & `AetherAccessibilityService`。
 - **被控端安全小浮窗（46pt Host Safety Orb）**：进入被控态默认于本机最顶层原生窗口渲染，强制拦截远端输入点击，即使在锁定键鼠防窥态下本机物理鼠标仍可随时改权或一键断开。
 
 ---
 
-## 2. 不可违背的 5 项 UI 细节红线
+## 3. 不可违背的 5 项 UI 细节红线
 
-所有端、所有主题皮肤与全部 5 版交互原型均**强制**遵循以下红线：
-
-1. **100% 统一图标库 — Phosphor Icons Regular v2.1.1**
-   - 统一采用 MIT 开源 **Phosphor Icons Regular**（`256×256` 光学网格、均匀圆润描边），**严禁使用 Emoji、杂乱 Unicode 符号（`⚙` / `🔊` / `⊞` / `📁` / `▭`）或混用 Lucide/手绘折线**。
-   - 载体：Web/Tauri 使用 `@phosphor-icons/react`；Mobile 使用 `phosphor-react-native`；离线原型使用官方 Regular SVG Path。
-   - 四阶光学尺寸：`12px`（XS 微标/胶囊）· `14px`（SM 紧凑按钮/顶栏）· `16–18px`（MD/LG 按钮/卡片标题/表单前缀）· `19px`（悬浮 Dock / 移动底部导航）。
+1. **统一图标库 — Phosphor Icons Regular v2.1.1**
+   - 全端统一使用 Phosphor Icons Regular（`256×256` 光学网格、均匀圆润描边）；严禁 Emoji、杂乱 Unicode 符号或混用其他图标库。
+   - 载体：Web/Tauri 使用 `@phosphor-icons/react`；Mobile 使用 `phosphor-react-native`。
+   - 光学尺寸：`12px`（微标）· `14px`（紧凑按钮/顶栏）· `16–18px`（标准按钮/卡片标题）· `19px`（移动底部导航）。
    - 官方品牌图标全端统一为 **Spatial Portal Prism**（`assets/icon/aether-desk.svg`）。
 
-2. **统一字体栈与等宽遥测纪律**
+2. **统一字体栈与等宽数字纪律**
    - **UI Sans**：`"Inter", "SF Pro Text", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", sans-serif`
-   - **Telemetry / Code Mono**：`"JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace`，所有 RTT、FPS、码率、丢包、会话时长、EndpointId、A2A 任务 ID 强制启用 `font-variant-numeric: tabular-nums`。
+   - **Mono**：`"JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace`
+   - 所有 RTT、FPS、码率、丢包、会话时长、EndpointId、A2A 任务 ID 强制 `font-variant-numeric: tabular-nums`。
 
-3. **字体大小 ↔ 控件高度黄金比例矩阵（4px 栅格）**
-   | 规格 | 高度 | 移动触控高度 | 字号 | 字高比 | 图标 | 水平内边距 | 圆角 | 典型场景 |
-   |---|---:|---:|---:|---:|---:|---:|---:|---|
-   | **XS 微标** | `22px` | `22px` | `11px` | `50%` | `12px` | `8px` | `999px` | RTT、P2P 标签、防窥徽章、A2A 状态胶囊 |
-   | **SM 紧凑** | `28px` | `32px` | `12px` | `43%` | `14px` | `10px` | `7px` | 远控顶栏按钮、多屏标签、工具条分段项 |
-   | **MD 标准** | `34px` | `38px` | `13px` | `38%` | `16px` | `14px` | `9px` | 卡片按钮、输入框、下拉选择器、审批次按钮 |
-   | **LG 强调** | `40px` | `48px` | `14px` | `35%` | `17px` | `16px` | `11px` | Hero 主连接 CTA、移动单手主操作（满足 48dp / 44pt 热区） |
+3. **字体大小 ↔ 控件高度比例（4px 栅格）**
+   | 规格 | 高度 | 移动触控高度 | 字号 | 图标 | 水平内边距 | 圆角 | 典型场景 |
+   |---|---:|---:|---:|---:|---:|---:|---|
+   | **XS 微标** | `22px` | `22px` | `11px` | `12px` | `8px` | `999px` | RTT、在线状态、防窥徽章 |
+   | **SM 紧凑** | `28px` | `32px` | `12px` | `14px` | `10px` | `6px` | 远控控制条按钮、多屏标签、工具条 |
+   | **MD 标准** | `34px` | `38px` | `13px` | `16px` | `14px` | `8px` | 卡片按钮、输入框、下拉选择器 |
+   | **LG 强调** | `40px` | `48px` | `14px` | `17px` | `16px` | `10px` | 主连接 CTA、移动单手主操作 |
 
-4. **组件级差异化间距语法（内紧外松）**
-   - `--gap-inline: 6px`：图标与紧邻文字间距
-   - `--gap-control: 8px`：同组相邻控件间距
-   - `--gap-grid: 12px`（移动端 `10px`）：网格相邻卡片间隙
-   - `--pad-card-sm: 14px`：常规磁贴、设备条卡、列表行内边距
-   - `--pad-card-lg: 18px`：Hero 大卡、控制中心与居中模态弹窗内边距
-   - `--gap-section: 18px`：跨功能区块呼吸留白
+4. **间距语法（内紧外松）**
+   - `--gap-inline: 6px`：图标与紧邻文字
+   - `--gap-control: 8px`：同组相邻控件
+   - `--gap-grid: 12px`（移动 `10px`）：网格卡片间隙（兼容旧键名 `bentoGridGap`）
+   - `--pad-card-sm: 14px`：列表行、普通卡片内边距
+   - `--pad-card-lg: 18px`：主卡片、弹窗内边距
+   - `--gap-section: 18px`：跨区块留白
 
-5. **严格三阶克制字重（彻底禁用 `700`/`800` 发糊粗体）**
-   - **`400 Regular`**：正文描述、副标题、未选中导航、遥测次级标签
-   - **`500 Medium`**：全部按钮文案、屏幕标签、设置项标题、等宽实时数值、胶囊状态字
-   - **`600 SemiBold`**：仅用于页面主标题（`18–20px / lh 1.25 / ls -0.02em`）、设备主名称、主 CTA 与核心 KPI 读数
-
----
-
-## 3. 色彩、双模式与现代 Web CSS 规范
-
-### 3.1 双模式同源体系 + 强制暗色表面锁
-- **Spatial Dark（默认暗色）**：画布 `#0A0E17` · 玻璃面 `rgba(22, 29, 44, 0.74)` · 抬升 `rgba(34, 44, 66, 0.68)` · 主色天青蓝 `#38BDF8 → #3B82F6` · P2P 绿 `#34D399` · 告警琥珀 `#FBBF24` · 危险玫瑰 `#FB7185` · AI 靛紫 `#818CF8`。
-- **Porcelain Light（瓷白日间）**：画布 `#F3F6FB` · 玻璃白卡 `rgba(255, 255, 255, 0.88)` · 抬升 `rgba(235, 241, 250, 0.85)` · 主色铬蓝 `#2563EB` · P2P 绿 `#16A34A` · 告警 `#D97706` · 危险 `#DC2626` · AI 靛紫 `#6366F1`。
-- **强制暗色表面（Always-Dark Subtree）**：**远控视频画布**、**右下角 8 行遥测浮层**（`rgba(10, 14, 22, 0.64)` + `pointer-events: none`）与 **46pt 被控安全小浮窗**在日间与暗色模式下均保持 `color-scheme: only dark` 与独立暗色背景，确保任意远端壁纸上维持 AAA 级可读性。
-
-### 3.2 现代 Web / CSS 工程标准
-- **色域与模式跟随**：`<meta name="color-scheme" content="light dark">` 为默认，CSS `:root` 保持 `color-scheme: light dark` 并通过 `:has(> head > meta[name="color-scheme"][content="dark"|"light"])` 反射用户覆写；设置页提供三态（跟随系统 / 浅色 / 深色），顶栏紧凑切换提供双态（切回系统时移除本地覆盖而非锁定）。
-- **级联层与无障碍**：使用 `@layer reset, tokens, base, variants, components, utilities;` 避免 BEM 权重冲突；Tabs 选中态严格绑定 `aria-selected="true"` 且**绝不**仅靠颜色区分（必须配伪元素底部/侧边 `border` 指示器，兼容强制高对比模式，且不改变字重/宽高避免抖动）。
-- **弹窗与轻关闭**：Web/Desktop 模态窗采用原生 `<dialog closedby="any" aria-labelledby="...">` 配合 `showModal()`，并提供 Safari 边界点击回退；移动端映射为 HeroUI Native `BottomSheet` / `Dialog`。
-- **动效纪律**：Web Motion 与 RN Reanimated 共用 `@aetherdesk/tokens` 弹簧与时长（`150ms` 快速反馈 / `220ms` 空间过渡 / `cubic-bezier(0.2, 0, 0, 1)`），全面响应 `prefers-reduced-motion: reduce`。
+5. **严格三阶字重（禁用 700/800）**
+   - **`400 Regular`**：正文、副标题、未选中导航、辅助说明
+   - **`500 Medium`**：按钮文案、标签、设置项标题、等宽数值、状态胶囊
+   - **`600 SemiBold`**：仅页面主标题（`20px / lh 1.25 / ls -0.02em`）、设备名与主 CTA
 
 ---
 
-## 4. 全端统一信息架构与核心业务契约
+## 4. 色彩、双模式与表面
 
-所有端与所有设计变体必须完整承载以下 **6 大业务域**，且严守权限与数据隔离语义：
+### 4.1 中性灰双模式
+- **深色（默认）**：画布 `#0F0F11` · 表面 `#18181B` · 次级表面 `#202024` · 前景 `#F4F4F5` · 次前景 `#D4D4D8` · 弱化 `#A1A1AA` · 边框 `#2E2E33` · 强调 `#5B7CFA` · 成功 `#4ADE80` · 警告 `#FBBF24` · 危险 `#F87171` · AI `#A78BFA`。
+- **浅色**：画布 `#FAFAFA` · 表面 `#FFFFFF` · 次级表面 `#F4F4F5` · 前景 `#18181B` · 次前景 `#3F3F46` · 弱化 `#71717A` · 边框 `#E4E4E7` · 强调 `#4C6EF5` · 成功 `#16A34A` · 警告 `#B45309` · 危险 `#DC2626` · AI `#7C5CFF`。
+- **模式跟随**：`<meta name="color-scheme" content="light dark">` 为默认；设置页提供「跟随系统 / 浅色 / 深色」三态。
 
-| 业务域 | 核心能力 | PC / Web 交互载体 | Mobile (iOS / Android) 交互载体 |
-|---|---|---|---|
-| **1. 设备总览（Home & Devices）** | 最近常连 Hero 预览、在线探活、快速连接/隧道、本机被控状态与一键防窥 | 非对称 Bento / 分栏 / 拓扑 / 多标签首页 | 大 Hero 卡 + 双列磁贴 / 清单流 + 48px 单手 CTA |
-| **2. 远控画布（Remote Session）** | 硬件零拷贝多屏画面、双态 HUD（36px UU 融合多屏顶栏 ↔ 悬浮灵动玻璃顶岛）、右下角 8 行鼠标穿透遥测卡、控制中心单机覆写、46pt 本机独享安全小浮窗 | 顶栏/灵动岛一键切换 + 居中/侧滑控制中心 + 物理可点击 Safety Orb | 顶部极简药丸 + 触控板/直点切换 + 虚拟修饰键条 + BottomSheet 控制中心 |
-| **3. 隧道工作区（Workspace）** | 无画面 PTY 交互终端、远程双栏文件传输（上传/下载/新建目录）、本地↔远端端口转发 | 分屏工作区或独立会话标签（`@xterm/xterm`） | 紧凑终端 + 端口卡片 + 文件列表抽屉 |
-| **4. AI-Native Agent 枢纽（Agent Hub）** | 本机 A2A 桥接网关（MCP 配置一键复制）、跨网发现对端 Codex / Claude / Antigravity、实时流式任务协作、**零信任 HITL 高危工具审批卡**、`Ctrl+K` 全局命令面板 | 网关总览 + 节点路由矩阵/拓扑 + 右侧或全宽流式协同面板 + 审批弹窗 | 对话/任务流 + 横向在线节点条 + 醒目高危审批底部卡 |
-| **5. 角色分层设置（Settings）** | 严格隔离 **控制端（Viewer）** · **被控端与服务（Host）** · **应用常规（App）** · **诊断与审计（Diagnostics）**；显著区分「本机默认」与「单机覆写 `PerHostViewerOverrides`」 | 四段清晰导航或分组卡片，修改远控参数绝不反向篡改 Host 默认配置 | 原生分组列表 + 分段角色切换 + 单机覆写重置入口 |
-| **6. 弹窗优先流程（Modals & Pairing）** | 添加设备、`aether://connect?...` 二维码分享与扫码配对、授权白名单、重启/关机高危二次确认 | 居中 `<dialog>` 模态弹窗 | HeroUI Native `BottomSheet` + 系统相机扫码 |
+### 4.2 强制暗色表面（仅两处）
+- **远控视频画布**：`#0B0B0D`，与主题无关，保证任意远端壁纸上的可读性。
+- **46pt 被控安全小浮窗**：`#17171A`，与主题无关；样式简化为平面圆形 + 细边框，保留本机独享点击与强制断开能力。
+- 通过 `.surface-always-dark { color-scheme: only dark }` 隔离，不再包含遥测浮层。
 
-### 4.1 角色分层与单机覆写（`PerHostViewerOverrides`）视觉规范
-- 首次连接某被控端时，控制中心显示 `沿用被控端默认` 徽标；一旦控制端修改防窥、画质（`Smooth` / `CodingSharp` / `BandwidthSaver`）、帧率、音频、剪贴板或只读模式，立即点亮 `已启用单机覆写` 胶囊并提供「恢复沿用被控默认」一键回退，且仅落盘控制端设备覆盖记录。
-
----
-
-### 4.2 最终定稿交互准则（PC 最终版 + 移动端最终版）
-
-经过两轮方案推演与评审收敛，以下规则锁定为全端重构的**最终权威交互基线（Final Edition）**：
-
-- **PC 端最终定稿架构（基于 F2 极简静谧骨架全面精修）**：
-  1. **纯净 36px 窗口顶栏（不放页面主菜单）**：左侧品牌标识、中央 `Ctrl+K` 全局搜索框、右侧仅放扫码配对与上下文配置栏开关（仅在工作台/拓扑页显示），杜绝在窗口栏塞导航菜单的违和感。
-  2. **左侧 190px 静谧文字侧栏**：承载 4 大一级模块（`工作台` · `节点拓扑` · `Agent 协作` · `角色偏好`），底部常驻「本机被控」简洁开关与 46pt 安全小浮窗入口。
-  3. **工作台 2 列实时画面预览卡片网格（取消单列拉伸与底部冗余列表）**：每张卡片即一台设备，采用比例协调的 `16 / 9.5` 实时预览画幅（在线设备直出缩略预览，离线显示待机占位）。**单击卡片**选中设备并联动右侧配置面板；**点击卡片主按钮「全屏远控」或双击预览面**才进入全屏远控。
-  4. **上下文绑定的右侧三项设备 Inspector（`覆写` · `遥测` · `Agent`）**：**严格只在 `工作台` 与 `节点拓扑`（存在明确选中远程节点的页面）显示**，支持一键收起/展开；在 `Agent 协作` 与 `角色偏好（设置）` 页面自动彻底隐藏，归还完整全宽阅读与协作视野。
-  5. **升级版跨网路由拓扑图**：采用中心零信任网关 + 贝塞尔曲线链路 + 线上直显传输协议/RTT 标签 + 节点 Agent 与待审角标 + 筛选条（全部/在线/含 Agent），点击节点同步联动右侧三项 Inspector。
-  6. **应用内全屏沉浸式远控 + 顶栏切屏**：进入远控后隐藏侧栏与右侧配置栏，100% 铺满远控画面；仅在远控态顶部融合顶栏呈现屏幕标签切换（`屏 1 / 屏 2`）与极简「← 返回 / 控制 / 收起顶栏 / 退出」，支持一键缩成 99% 纯画幅悬浮微点。
-
-- **移动端最终定稿架构（基于 F1 空间通透骨架全面易懂化精修）**：
-  1. **顶部对称双核切换 + 显性工具入口**：顶部「连接远端 / 本机被控」清晰对称；右上提供直白可读的 **`工具`**（收敛 PTY 终端、端口转发、远程文件、脱敏诊断）与 **`扫码`** 按钮，避免晦涩纯省略号图标。
-  2. **大预览 Hero 卡 + 清晰「预览中」节点列表**：点击列表任意在线设备行立即在上方大预览卡切换预览（当前行高亮「预览中」状态），点击行尾「连接」或上方 48dp 主按钮直接进入沉浸远控；离线设备清晰置灰防误触。
-  3. **可管理的运行中会话舱**：后台保持远控时，首页浮现带「继续远控」直达按钮的活跃会话提示条；底栏「会话舱」Tab（带实时活跃数角标）支持一键切回或彻底结束挂起会话。
-  4. **独立重点板块「Agent」**：独立一级底栏入口，清晰展示待人工确认的高危 HITL 审批卡与跨机协同流，不抢占首页连接主心智。
-  5. **远控态区分「挂起返回」与「彻底断开」**：顶部药丸明确标示「← 挂起返回」（保留后台会话随时切回），底部快捷条带明确文字标签（含当前触控板/直点模式状态与醒目「断开」按钮）。
-  6. **原生分组移动端设置页**：采用 iOS / Android 原生分组卡片 + 通俗中文副标题 + 二级 BottomSheet（含单机覆写、白名单预览与高级工具收敛区），满足 48dp 触控热区。
+### 4.3 禁止的装饰
+- 禁止 `backdrop-filter` 毛玻璃、渐变背景、发光阴影、悬浮玻璃岛、右下角 8 行遥测卡。
+- 动效仅保留 `150ms` 快速反馈与 `220ms` 布局过渡（`cubic-bezier(0.2, 0, 0, 1)`），响应 `prefers-reduced-motion: reduce`。
+- 弹窗使用原生语义 + HeroUI `Modal.Backdrop variant="opaque"`，居中、平面、细边框。
 
 ---
 
-## 5. 最终定稿原型与演进归档（Final / F1–F3 / V1–V5）
+## 5. 组件清单
 
-官方原型工作室（`design/prototypes/index.html`）默认直达 **最终定稿版（Final · PC + 移动端）**，同时保留「历史演进归档（F1–F3 / V1–V5）」供随时回溯对照：
-
-| 端别 | 定稿基础 | 核心最终定稿变更 | 对应源码 |
-|---|---|---|---|
-| **PC 最终版** | F2 静谧工作台骨架 + F3 拓扑联动 + V5 远控顶栏切屏 | 窗口栏去菜单；工作台改为 **2 列 16 / 9.5 实时预览卡片**（无底部列表）；拓扑图升级贝塞尔链路与协议标签；右侧三项 Inspector **仅在工作台与拓扑页显示**，Agent 与设置页全宽舒展 | `design/prototypes/editions/final-edition.js` |
-| **移动端最终版** | F1 空间通透 4-Tab 架构 + 原生分组设置 | 顶栏显性「工具 / 扫码」；活跃会话条区分「继续远控」与会话舱管理；节点列表高亮「预览中」+ 离线防误触；远控区分「挂起返回」与「断开」；原生分组设置全面通俗化 | `design/prototypes/editions/final-edition.js` |
+| 组件 | 规范 |
+|---|---|
+| `panelCard`（旧名 `bentoCard` 保留兼容） | 平面 `bg-ad-surface` + 1px `border-ad-border`；普通 `10px` 圆角 / `14px` 内边距；主卡 `12px` 圆角 / `18px` 内边距；无投影 |
+| `devicePreviewCard` | 设备网格卡；选中仅用 `border-ad-accent`，无外发光 |
+| `controlSurface` | 四档高度与圆角严格对应控件比例表 |
+| `statusPill` | 22px 胶囊；中性底 + 语义色文字/细边框；等宽数字可选 |
+| `hitlApprovalCard` | 10px 圆角；按风险等级使用语义色浅底与边框 |
+| `mobileSettingsGroup` / `mobileSettingsRow` | 原生分组列表；行高 ≥ 50px |
+| `safetyOrbSurface` | 46×46 圆形、平面深色底、细边框，无发光 |
+| 连接进度卡 | 居中平面卡片：设备名 + 3 步进度（核对设备 → 建立加密连接 → 等待远端画面）+ 取消连接 |
+| 远控最小控制条 | 36px 高、平面深色；返回、设备名、屏幕标签、只读状态、控制中心、行内 RTT/FPS、断开连接 |
 
 ---
 
-## 6. 校验与演进治理
+## 6. 三屏布局语法
 
-- **自动同步校验**：运行 `pnpm verify:tokens` 自动校验 `design/design-tokens.json`、`design/tokens.css`、`design/DESIGN.md` 与 `design/opendesign/aetherdesk-fusion-spatial-bento/*` 及 `packages/tokens/*` 的 100% 同步，并拦截 `700`/`800` 违规字重或 Lucide 图标回退。
-- **全端重构门禁**：待 5 版原型定稿后，按选定方案统一重构 `apps/web-desktop` 与 `apps/mobile-rn` 页面，并执行 `pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm build`、`python scripts/verify.py --static-only` 与双端实机/桌面性能核验。
+### 6.1 设备列表（首页 / 连接入口）
+- 36px 平面顶栏（全局搜索 `Ctrl+K`、扫码配对、主题切换、上下文配置开关；macOS 避开原生窗口按钮）+ 190px 左侧导航 + 主内容区。
+- 主内容：标题与「探测在线 / 添加设备」操作行；设备以单列或简网格（≥660px 时 2 列、`16 / 9.5` 预览比例）排列。
+- 设备卡只展示：在线点、设备名、系统、RTT/状态、平面预览占位、主连接按钮、次要操作（配对/删除）。
+- 右侧 252px 设备 Inspector 仅在工作台与拓扑页出现，提供「覆写 / 遥测 / Agent」三页签；在 Agent 与设置页隐藏。
+
+### 6.2 连接中（配对 / 握手 / 进度）
+- 全窗口居中平面卡片，隐藏侧栏与设备列表，减少干扰。
+- 三步进度：`1 核对设备与权限` → `2 建立加密连接` → `3 等待远端画面`；当前步骤高亮，已完成为勾选。
+- 展示设备名与截断 EndpointId；提供「取消连接」并保持可键盘聚焦。
+- 配对申请（被控端）使用居中模态，展示对端完整 ID、权限范围与「拒绝 / 确认配对」。
+
+### 6.3 远控中（画面 + 最小控制条 + 安全断开）
+- 全窗口远控画布铺满；顶部 36px 最小控制条，平面深色，无玻璃、无悬浮岛。
+- 控制条：`返回工作台`、设备名、只读/防窥状态、多屏标签（`屏 1 · 主显示器` 等）、`控制/覆写中`、可选行内 `RTT · FPS`、`断开连接`。
+- 不渲染右下角 8 行遥测卡；不渲染 99% 微点/悬浮顶岛；`show_live_stats_overlay` 仅控制控制条内的行内状态。
+- 等待首帧/重连/只读提示使用居中平面卡片，提供重试与断开。
+- 46pt 安全小浮窗入口保留在右上角（平面圆形），弹窗内提供「解除防窥黑屏」与「本机强制断开远控」。
+
+---
+
+## 7. 角色分层与单机覆写
+
+- 严格隔离 **控制端（Viewer）**、**被控端与服务（Host）**、**应用常规（App）**、**诊断与审计（Diagnostics）**。
+- 首次连接沿用被控端默认；控制端修改防窥、画质、帧率、音频、剪贴板、只读后仅写入 `PerHostViewerOverrides`，不篡改被控端默认配置；控制中心提供「恢复沿用被控默认」。
+
+---
+
+## 8. 校验与治理
+
+- `pnpm verify:tokens`：校验 `design/design-tokens.json`、`design/tokens.css`、`design/DESIGN.md`、归档镜像与 `@aetherdesk/tokens` 同步，拦截 700/800 字重。
+- `node scripts/verify-ux-docs.mjs`：校验文档、Token、布局与 SDK 版本一致。
+- `python3 -I -B scripts/verify_design_system_contracts.py --check`：校验 `contracts/design-system.lock.json`。
+- `python scripts/verify.py --static-only`：离线静态边界检查。
+- 前端门禁：`pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm build`。

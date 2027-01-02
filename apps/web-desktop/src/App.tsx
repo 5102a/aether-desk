@@ -17,6 +17,7 @@ import { PairingInbox, usePairingInbox } from "./components/PairingInbox";
 import { SidebarNav } from "./components/SidebarNav";
 import { TitleBar } from "./components/TitleBar";
 import { AgentHubView } from "./views/AgentHubView";
+import { ConnectingView } from "./views/ConnectingView";
 import { ImmersiveRemoteView } from "./views/ImmersiveRemoteView";
 import { SettingsView } from "./views/SettingsView";
 import { TopologyView } from "./views/TopologyView";
@@ -36,6 +37,7 @@ function AetherShell({ approving }: { approving: boolean }) {
   const setLiveTelemetry = useAetherStore((s) => s.setLiveTelemetry);
   const setViewerError = useAetherStore((s) => s.setViewerError);
   const pcInspectorOpen = useAetherStore((s) => s.pcInspectorOpen);
+  const dialPending = useViewerDial((s) => s.pending);
   const hydrateConfig = useAetherStore((s) => s.hydrateConfig);
   const setHostStatus = useAetherStore((s) => s.setHostStatus);
   const hostStatus = useAetherStore((s) => s.hostStatus);
@@ -264,6 +266,10 @@ function AetherShell({ approving }: { approving: boolean }) {
     );
   }
 
+  if (dialPending) {
+    return <ConnectingView bridge={bridge} />;
+  }
+
   const normalizedRoute =
     activeTab === "topology" || activeTab === "agents" || activeTab === "settings"
       ? activeTab
@@ -273,7 +279,7 @@ function AetherShell({ approving }: { approving: boolean }) {
   const showRightInspector = shouldShowPcDeviceInspector(normalizedRoute) && pcInspectorOpen;
 
   return (
-    <div className="spatial-backdrop text-ad-fg flex h-screen flex-col overflow-hidden">
+    <div className="app-backdrop text-ad-fg flex h-screen flex-col overflow-hidden">
       <TitleBar
         onOpenCommandPalette={() => setCommandOpen(true)}
         onOpenPairModal={() => setPairModalOpen(true)}
