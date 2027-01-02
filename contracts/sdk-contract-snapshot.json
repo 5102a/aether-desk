@@ -762,6 +762,7 @@
       "aether_tunnel_connect",
       "aether_tunnel_disconnect",
       "aether_tunnel_fs_list_json",
+      "aether_tunnel_query_audit_json",
       "aether_tunnel_run_exec",
       "aether_viewer_connect",
       "aether_viewer_disconnect",

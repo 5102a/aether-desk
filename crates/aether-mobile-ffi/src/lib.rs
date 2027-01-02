@@ -35,7 +35,7 @@ use aether_core::protocol::media::{
     BitDepth, ChromaSubsampling, QualityPreset, VideoCodec, VideoDeliveryMode,
 };
 use aether_core::protocol::tunnel::{
-    ExecEvent, ExecRequest, PtyOpenRequest, PtyServerMessage, TunnelCapabilities,
+    AuditLogEntry, ExecEvent, ExecRequest, PtyOpenRequest, PtyServerMessage, TunnelCapabilities,
     TunnelPingRequest, TunnelPingResponse, TunnelStreamKind,
 };
 use aether_core::protocol::wire::{
@@ -323,6 +323,16 @@ pub struct MobileForwardStats {
     pub total_connections: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
+}
+
+/// Plain (non-UniFFI) audit row used by the C ABI audit query wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileAuditEntry {
+    pub timestamp_unix_ms: u64,
+    pub peer_id: String,
+    pub action: String,
+    pub detail: String,
+    pub allowed: bool,
 }
 
 // ============================================================================
@@ -3099,6 +3109,41 @@ pub struct MobileTunnelSession {
 impl Drop for MobileTunnelSession {
     fn drop(&mut self) {
         self.client.close();
+    }
+}
+
+impl MobileTunnelSession {
+    /// Query recent tunnel audit entries without adding a new UniFFI surface.
+    pub fn query_audit_raw(&self, limit: u32) -> Result<Vec<MobileAuditEntry>, MobileError> {
+        let client = self.client.clone();
+        self.rt.block_on(async move {
+            let entries = client
+                .query_audit(limit)
+                .await
+                .map_err(|e| MobileError::Message {
+                    msg: format!("读取审计日志失败：{e}"),
+                })?;
+            Ok(entries
+                .into_iter()
+                .map(
+                    |AuditLogEntry {
+                         timestamp_unix_ms,
+                         peer_id,
+                         action,
+                         detail,
+                         allowed,
+                     }| {
+                        MobileAuditEntry {
+                            timestamp_unix_ms,
+                            peer_id,
+                            action,
+                            detail,
+                            allowed,
+                        }
+                    },
+                )
+                .collect())
+        })
     }
 }
 
