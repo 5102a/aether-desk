@@ -195,7 +195,7 @@ covered by the same integration tests; exact current line numbers are in the fix
 | `crates/aether-core/src/agent_hub/harness_discovery.rs` | Discovery + isolated version probe with temp HOME cleanup, candidate fallback, `ProbeFailed` on non-zero/timeout, `from_process_env` isolation boundary | std-only, no new deps; probe child `env_clear` + temp HOME/XDG/AppData; real HOME read-only; only `--version` probes |
 | `crates/aether-core/src/agent_hub/access.rs` | Three-tier policy + `ALL_AGENTS` + approval scope/selection checks + fail-closed remote default | pure in-memory policy helpers |
 | `crates/aether-core/src/agent_hub/interop.rs` | Real capability matrix with `CapabilitySupport` levels; local CLI dialogue detection false; HTTP bridge proxy boundary + method allowlist; classification/normalization helpers | pure classification/normalization helpers |
-| `crates/aether-core/src/agent_hub/dispatch.rs` | Fingerprint-bound idempotency, conflict receipts, in-flight RAII cleanup, 1024-entry receipt cache eviction, ASCII-only derived ids | local-only dispatch execution; remote peers reported `Offline` without network |
+| `crates/aether-core/src/agent_hub/dispatch.rs` | Fingerprint-bound idempotency, conflict receipts, in-flight RAII cleanup, 1024-entry receipt cache eviction, ASCII-only derived ids; M4 adds paired-host remote dispatch over the E2EE QUIC tunnel | loopback dispatch tests in this slice only; remote transport covered by `docs/adr-hub-channel-runtime.md` |
 | `crates/aether-core/src/tunnel.rs` | Existing HITL tunnel test grants explicit remote `Approve` on `["echo"]` to exercise HITL ownership flow under the new fail-closed default | test-only change; no production tunnel logic changed |
 | `crates/aether-core/tests/hub01_05_harness_onboarding.rs` | Integration tests expanded to 12 tests covering HUB-01..05 and F1–F9 | loopback dynamic ports, temp dirs + `Drop` cleanup, fake CLI scripts, mock upstream only; no real HOME/logins |
 | `docs/MAINLINE_HUB01_05_HARNESS_ONBOARDING.md` | This evidence doc | no governance paths touched |
@@ -208,8 +208,10 @@ covered by the same integration tests; exact current line numbers are in the fix
 - The HTTP bridge test uses a minimal loopback mock upstream, not a real remote A2A service, TLS,
   or authentication middleware. The proxy allowlist is a Hub-side boundary only; upstream services
   remain responsible for their own authorization and method handling.
-- The offline dispatch path executes local Host instances only; remote peer targets are reported
-  `Offline` without attempting a live transport. Broadcast is local-scope + explicit Offline receipts.
+- This HUB-01..05 slice's dispatch tests execute local Host instances only; remote peer targets are
+  reported `Offline` without attempting a live transport. Broadcast is local-scope + explicit Offline
+  receipts. M4 runtime channel dispatch to paired saved hosts over the E2EE QUIC tunnel is documented
+  in `docs/adr-hub-channel-runtime.md` (`POST /hub/v1/dispatch`, per-receiver receipts, HITL binding).
 - Access grants and selections are in-memory runtime state (not persisted to app config); restarting
   the Host returns to the defaults documented above (local `Approve`, remote `ReadOnly`; all enabled
   selected). Existing in-flight tasks/streams are not killed by revocation; enforcement applies at
@@ -222,3 +224,5 @@ covered by the same integration tests; exact current line numbers are in the fix
   adapters declare `dialogue_only_detection=false` and return their ordinary task result shape.
 - Real `aether-host`/`aether-viewer` binaries, GUI surfaces, physical devices, relay, and external
   networks were not launched or tested. No real account state was read or modified.
+- M4 froze `sessions.rs` / `tasks.rs` as non-mainline offline libraries and removed the
+  `AgentHubService::hub_sessions` runtime exposure; see `docs/adr-hub-channel-runtime.md`.

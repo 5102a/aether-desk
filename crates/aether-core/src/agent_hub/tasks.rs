@@ -1,3 +1,9 @@
+//! **FROZEN / NON-MAINLINE** — KR1.10 TASK-01..05 orchestration semantics. Not wired into
+//! `aether-host`, `aether-viewer`, GUI, CLI, FFI, or tunnel handlers, and must not be exposed on
+//! runtime entry points. Task boards, dispatch policy, model selection and concurrency limits
+//! belong to the Orca orchestration layer; kept only as an offline reference library for existing
+//! tests and may be deleted in a follow-up.
+//!
 //! Offline protocol / core-layer capabilities for network-wide hub tasks
 //! (AD-MAINLINE-20261220 KR1.10 TASK-01..05).
 //!

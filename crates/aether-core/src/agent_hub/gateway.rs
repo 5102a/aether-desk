@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use aether_protocol::agent::AgentStreamFrame;
 use aether_protocol::approval::{
-    AgentRpcRequestV2, ApprovalTicket, CallerKind, HitlErrorCode, AGENT_RPC_V2_VERSION,
+    AgentRpcRequestV2, ApprovalDecisionPayload, ApprovalTicket, CallerKind, HitlErrorCode,
+    AGENT_RPC_V2_VERSION,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
@@ -24,8 +25,10 @@ use crate::agent_hub::a2a::{
     AgentCapabilities, AgentCard, AgentProvider, AgentSkill, JsonRpcRequest, JsonRpcResponse,
     A2A_PROTOCOL_VERSION,
 };
+use crate::agent_hub::dispatch::DispatchRequest;
 use crate::agent_hub::{AgentHubDescriptor, AgentHubService};
 use crate::app_config::{short_id, LocalAgentConfig};
+use crate::audit::constant_time_eq_hex;
 use crate::version::APP_VERSION;
 use crate::CoreError;
 
@@ -356,16 +359,15 @@ async fn handle_http_conn(
         return Ok(());
     };
 
-    // Block cross-origin browser requests (localhost CSRF/DNS-rebinding defense).
-    if let Some(origin) = req.headers.get("origin") {
-        if !origin.starts_with("http://127.0.0.1") && !origin.starts_with("http://localhost") {
-            return write_json(
-                &mut stream,
-                "403 Forbidden",
-                &json!({ "error": "cross-origin browser requests are forbidden" }),
-            )
-            .await;
-        }
+    // Reject every browser-origin request (loopback CSRF/DNS-rebinding defense). Local agents,
+    // CLI and SDK clients authenticate with the bearer token and never send an `Origin` header.
+    if req.headers.contains_key("origin") {
+        return write_json(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "error": "browser Origin requests are forbidden on the loopback gateway" }),
+        )
+        .await;
     }
 
     // Unauthenticated health probe & hub well-known discovery card.
@@ -397,7 +399,7 @@ async fn handle_http_conn(
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
         })
-        .is_some_and(|tok| tok.trim() == desc.auth_token);
+        .is_some_and(|tok| constant_time_eq_hex(tok.trim(), &desc.auth_token));
     if !auth_ok {
         return write_json(
             &mut stream,
@@ -434,6 +436,42 @@ async fn handle_http_conn(
         ("GET", "/hub/v1/tasks") => {
             let tasks = svc.list_task_summaries();
             let val = serde_json::to_value(tasks).unwrap_or(Value::Null);
+            write_json(&mut stream, "200 OK", &val).await
+        }
+        ("POST", "/hub/v1/dispatch") => {
+            let Ok(mut request) = serde_json::from_slice::<DispatchRequest>(&req.body) else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "invalid DispatchRequest JSON" }),
+                )
+                .await;
+            };
+            // The bearer-authenticated loopback gateway is the local-owner trust boundary. Never
+            // honor a caller-supplied peer identity for the idempotency key or access checks.
+            request.caller_peer = "local".to_string();
+            let receipt = svc.dispatch_targets(request).await;
+            let val = serde_json::to_value(receipt).unwrap_or(Value::Null);
+            write_json(&mut stream, "200 OK", &val).await
+        }
+        ("GET", "/hub/v1/approvals/pending") => {
+            let pending = svc.approval_gate().pending_fifo();
+            let val = serde_json::to_value(pending).unwrap_or(Value::Null);
+            write_json(&mut stream, "200 OK", &val).await
+        }
+        ("POST", "/hub/v1/approvals/decision") => {
+            let Ok(decision) = serde_json::from_slice::<ApprovalDecisionPayload>(&req.body) else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "invalid ApprovalDecisionPayload JSON" }),
+                )
+                .await;
+            };
+            // Local-owner physical confirmation: the bearer-authenticated loopback gateway is
+            // the host-local trust boundary, never a remote peer identity.
+            let status = svc.on_approval_decision(decision);
+            let val = serde_json::to_value(status).unwrap_or(Value::Null);
             write_json(&mut stream, "200 OK", &val).await
         }
         ("POST", "/hub/v1/agents/register") => {

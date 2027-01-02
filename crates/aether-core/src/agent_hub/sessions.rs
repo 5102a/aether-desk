@@ -1,3 +1,9 @@
+//! **FROZEN / NON-MAINLINE** — KR1.9 SESSION-01..05 orchestration semantics. Not wired into
+//! `aether-host`, `aether-viewer`, GUI, CLI, FFI, or tunnel handlers, and must not be exposed on
+//! runtime entry points. Session lifecycle and multi-session orchestration belong to the Orca
+//! orchestration layer; kept only as an offline reference library for existing tests and may be
+//! deleted in a follow-up.
+//!
 //! KR1.9 SESSION-01..05: resident primary entry (default instance/session) and parallel
 //! multi-session state machine for the Agent Hub (offline protocol/core layer).
 //!
