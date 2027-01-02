@@ -50,8 +50,11 @@ FAIL=0
 declare -a RESULTS=()
 record() {
   local name="$1" status="$2" detail="$3"
-  detail="${detail//\"/\'}"
-  RESULTS+=("{\"op\":\"$name\",\"status\":\"$status\",\"detail\":\"$detail\"}")
+  # JSON-escape arbitrary logged text (quotes, backslashes, newlines, control chars).
+  local jname jdetail
+  jname="$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$name")"
+  jdetail="$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$detail")"
+  RESULTS+=("{\"op\":$jname,\"status\":\"$status\",\"detail\":$jdetail}")
   if [ "$status" = "pass" ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); fi
   echo "[$status] $name: $detail"
 }
@@ -111,14 +114,18 @@ else
   record pull fail "exit=$RCQ err=$(tail -1 "$T/pull.err")"
 fi
 
-# 3) forward -L: local port -> remote echo server on host loopback
-STUB_PORT=39471
-python3 - "$STUB_PORT" >"$T/echo.log" 2>&1 <<'PYECHO' &
+# 3) forward -L: local port -> remote echo server on host loopback.
+# Echo stub binds an ephemeral port (127.0.0.1:0) and publishes it to a file so
+# repeated/concurrent runs do not collide on a fixed port.
+python3 - "$T/echo.port" >"$T/echo.log" 2>&1 <<'PYECHO' &
 import socket, sys, threading
-port = int(sys.argv[1])
+port_file = sys.argv[1]
 srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", port))
+srv.bind(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+with open(port_file, "w") as fh:
+    fh.write(str(port))
 srv.listen(8)
 def handle(c):
     try:
@@ -134,7 +141,13 @@ while True:
     threading.Thread(target=handle, args=(c,), daemon=True).start()
 PYECHO
 ECHO_PID=$!
-sleep 0.5
+for _ in $(seq 1 50); do [ -s "$T/echo.port" ] && break; sleep 0.1; done
+STUB_PORT="$(cat "$T/echo.port" 2>/dev/null || true)"
+if [ -z "$STUB_PORT" ]; then
+  record forward fail "echo stub did not publish a port"
+  STUB_PORT=0
+fi
+sleep 0.2
 
 LPORT="$(python3 - <<'PYFREE'
 import socket

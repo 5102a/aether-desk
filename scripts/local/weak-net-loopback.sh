@@ -66,11 +66,24 @@ case "$cmd" in
     cat <<EOF
 # One-time, manually authorized pf attachment for the loopback weak-net pipe.
 # This script does not edit /etc/pf.conf or reload the main ruleset.
+#
+# WARNING: a bare rule matching all of lo0 ("on lo0 all") delays/drops EVERY
+# loopback packet on this Mac, including local databases/dev servers/other
+# services on 127.0.0.1. Do NOT use the unrestricted form unless you accept that
+# blast radius. Scope the rule to the exact UDP ports used by your test:
+#
 # Add to /etc/pf.conf (after the existing com.apple anchors):
 #   dummynet-anchor "$ANCHOR_NAME"
 #   load anchor "$ANCHOR_NAME" from "/etc/pf.anchors/$ANCHOR_NAME"
-# And create /etc/pf.anchors/$ANCHOR_NAME containing:
-dummynet out quick on lo0 all pipe $PIPE_ID
+#
+# Create /etc/pf.anchors/$ANCHOR_NAME containing port-scoped rules, replacing
+# <RELAY_PORT> / <HOST_PORT> with the two ports under test:
+dummynet out quick on lo0 proto udp to 127.0.0.1 port <RELAY_PORT> pipe $PIPE_ID
+dummynet out quick on lo0 proto udp to 127.0.0.1 port <HOST_PORT> pipe $PIPE_ID
+#
+# Unrestricted fallback (shapes ALL loopback traffic; only with explicit consent):
+# dummynet out quick on lo0 all pipe $PIPE_ID
+#
 # Then: sudo pfctl -f /etc/pf.conf && $0 dnctl-apply --loss 0.05 --delay-ms 30
 # Revert: $0 dnctl-revert  (and remove the two pf.conf lines when done)
 EOF

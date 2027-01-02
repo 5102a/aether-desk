@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Local-only relay smoke for AetherDesk: runs an iroh-relay 1.6.0 dev server on
-# 127.0.0.1:3340 (plain HTTP, same crate version as deploy/relay), starts a real
-# aether-host pointed at it, and runs `aether-viewer probe --test-reconnect`.
+# a dynamically chosen free 127.0.0.1 port (plain HTTP, same crate version as
+# deploy/relay), starts a real aether-host pointed at it, and runs
+# `aether-viewer probe --test-reconnect`.
 # Verifies: RelayFallback connection, DirectP2p upgrade, frame decode, reconnect.
 #
 # No TCC permission is required for the relay/protocol path, but real screen
@@ -11,7 +12,9 @@
 #   scripts/local/local-relay-probe.sh [--relay-bin PATH] [--host BIN] [--viewer BIN]
 #       [--out FILE] [--duration 2] [--no-reconnect]
 # If --relay-bin is omitted, builds iroh-relay 1.6.0 offline from the local
-# cargo registry cache into a temp dir (requires iroh-relay-1.6.0 source cached).
+# cargo registry cache into a reusable temp build cache (first run ~90s, later
+# runs reuse the binary). The relay binds an ephemeral port per run; set
+# AETHER_LOCAL_RELAY_URL to use an already running relay instead.
 # Exit: 0 when probe passes, 1 otherwise, 2 environment/usage error.
 
 set -uo pipefail
@@ -23,7 +26,7 @@ RELAY_BIN="${AETHER_RELAY_BIN:-}"
 OUT_FILE=""
 DURATION=2
 RECONNECT=1
-RELAY_URL="${AETHER_LOCAL_RELAY_URL:-http://127.0.0.1:3340/}"
+RELAY_URL="${AETHER_LOCAL_RELAY_URL:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -42,12 +45,10 @@ done
 
 T="$(mktemp -d "${TMPDIR:-/tmp}/aetherdesk-local-relay-XXXXXX")"
 RELAY_PID=""; HOST_PID=""
-OWN_RELAY_BUILD=0
 cleanup() {
   if [ -n "$HOST_PID" ]; then kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null; fi
   if [ -n "$RELAY_PID" ]; then kill "$RELAY_PID" 2>/dev/null; sleep 0.2; kill -9 "$RELAY_PID" 2>/dev/null; fi
   rm -rf "$T"
-  [ "$OWN_RELAY_BUILD" = "1" ] && rm -rf "${RELAY_BUILD_DIR:-}"
 }
 trap cleanup EXIT
 
@@ -57,28 +58,36 @@ if [ -z "$RELAY_BIN" ]; then
     echo "iroh-relay-1.6.0 source not cached; pass --relay-bin PATH" >&2
     exit 2
   fi
-  RELAY_BUILD_DIR="$T/relay-build"
-  mkdir -p "$RELAY_BUILD_DIR"
-  cp -R "$SRC" "$RELAY_BUILD_DIR/src"
-  if ! (cd "$RELAY_BUILD_DIR/src" && CARGO_TARGET_DIR="$RELAY_BUILD_DIR/target" \
-      cargo build --release --offline --features server --bin iroh-relay >"$T/relay-build.log" 2>&1); then
-    echo "failed to build iroh-relay offline (see $T/relay-build.log)" >&2
-    tail -5 "$T/relay-build.log" >&2
-    exit 2
+  RELAY_BUILD_DIR="${TMPDIR:-/tmp}/aetherdesk-iroh-relay-1.6.0-build"
+  if [ ! -x "$RELAY_BUILD_DIR/target/release/iroh-relay" ]; then
+    mkdir -p "$RELAY_BUILD_DIR"
+    rm -rf "$RELAY_BUILD_DIR/src"
+    cp -R "$SRC" "$RELAY_BUILD_DIR/src"
+    if ! (cd "$RELAY_BUILD_DIR/src" && CARGO_TARGET_DIR="$RELAY_BUILD_DIR/target" \
+        cargo build --release --offline --features server --bin iroh-relay >"$T/relay-build.log" 2>&1); then
+      echo "failed to build iroh-relay offline (see $T/relay-build.log)" >&2
+      tail -5 "$T/relay-build.log" >&2
+      exit 2
+    fi
   fi
-  OWN_RELAY_BUILD=1
   RELAY_BIN="$RELAY_BUILD_DIR/target/release/iroh-relay"
 fi
 [ -x "$RELAY_BIN" ] || { echo "relay binary missing: $RELAY_BIN" >&2; exit 2; }
 
-if ! curl -s -o /dev/null --max-time 1 "${RELAY_URL}ping"; then
-  "$RELAY_BIN" --dev >"$T/relay.log" 2>&1 &
+if [ -z "$RELAY_URL" ]; then
+  RELAY_PORT="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+  RELAY_URL="http://127.0.0.1:${RELAY_PORT}/"
+  printf 'enable_relay = true\nenable_quic_addr_discovery = false\nhttp_bind_addr = "127.0.0.1:%s"\n' "$RELAY_PORT" > "$T/relay.toml"
+  "$RELAY_BIN" --dev --config-path "$T/relay.toml" >"$T/relay.log" 2>&1 &
   RELAY_PID=$!
   for _ in $(seq 1 60); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "${RELAY_URL}ping" || true)" = "200" ] && break
     kill -0 "$RELAY_PID" 2>/dev/null || break
     sleep 0.2
   done
+elif ! curl -s -o /dev/null --max-time 1 "${RELAY_URL}ping"; then
+  echo "AETHER_LOCAL_RELAY_URL is not reachable: $RELAY_URL" >&2
+  exit 2
 fi
 PING_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "${RELAY_URL}ping" || true)"
 RELAY_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "${RELAY_URL}relay" || true)"
@@ -110,7 +119,6 @@ timeout 40 "$VIEWER_BIN" "${PROBE_ARGS[@]}" "$HID" >"$T/probe.out" 2>"$T/probe.e
 PRC=$?
 sleep 0.5
 kill "$HOST_PID" 2>/dev/null; HOST_PID=""
-wait 2>/dev/null
 
 SANITIZE='s/[0-9a-f]{32,}/<redacted-id>/g; s/([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+/<redacted-addr>/g'
 if [ -n "$OUT_FILE" ]; then
