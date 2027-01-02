@@ -96,10 +96,20 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                         aether-viewer peer    remove <ID_OR_LABEL> | list [--json]\n\
                         aether-viewer host    add|remove|list ...\n\
                         aether-viewer config  show|set ...\n\
+                        aether-viewer ls      <TARGET> [REMOTE_PATH] [--json]\n\
+                        aether-viewer mkdir   <TARGET> <REMOTE_PATH>\n\
+                        aether-viewer rm      <TARGET> <REMOTE_PATH> [-r]\n\
+                        aether-viewer mv      <TARGET> <FROM_PATH> <TO_PATH>\n\
+                        aether-viewer ping    <TARGET> [-c COUNT] [--json]\n\
+                        aether-viewer online  <TARGET> [--json]\n\
+                        aether-viewer socks5  <TARGET> [--bind 127.0.0.1:1080]\n\
+                        aether-viewer ssh-proxy <TARGET> [--host 127.0.0.1] [--port 22]\n\
                         aether-viewer privacy <TARGET> on|off ...\n\
                         aether-viewer power   <TARGET> lock|sleep|restart|shutdown\n\
                         aether-viewer wol     <SAVED_HOST_LABEL_OR_MAC>\n\
-                        aether-viewer nearby [--json]\n  aether-viewer pair-uri|pair-import ...\n\n\
+                        aether-viewer audit   [TARGET] [--limit N] [--json]\n\
+                        aether-viewer nearby [--json]\n\
+                        aether-viewer pair-uri [--json] | pair-import <aether://pair?...>\n\n\
                       P2P A2A Agent Hub & MCP Bridge:\n\
                         aether-viewer agent   status|list|discover|register|unregister|peer-discovery|send|tasks|get|authorize|cancel\n\
                         aether-viewer mcp-hub"

@@ -819,6 +819,52 @@ pub unsafe extern "C" fn aether_tunnel_fs_list_json(
     })
 }
 
+/// Query recent remote audit entries over the connected tunnel, returning a JSON array or `NULL` on error.
+///
+/// # Safety
+/// `tunnel` must be `NULL` or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn aether_tunnel_query_audit_json(
+    tunnel: *const AetherTunnelHandle,
+    limit: u32,
+    err_out: *mut *mut c_char,
+) -> *mut c_char {
+    clear_err(err_out);
+    if tunnel.is_null() {
+        write_err(err_out, "tunnel handle is null");
+        return ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller passes a valid handle.
+        let handle = unsafe { &*tunnel };
+        match handle.inner.query_audit_raw(limit) {
+            Ok(entries) => {
+                let body: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "timestamp_unix_ms": e.timestamp_unix_ms,
+                            "peer_id": e.peer_id,
+                            "action": e.action,
+                            "detail": e.detail,
+                            "allowed": e.allowed,
+                        })
+                    })
+                    .collect();
+                string_to_cptr(serde_json::Value::Array(body).to_string())
+            }
+            Err(e) => {
+                write_err(err_out, e.to_string());
+                ptr::null_mut()
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_err(err_out, "panic inside aether_tunnel_query_audit_json");
+        ptr::null_mut()
+    })
+}
+
 /// # Safety
 /// `tunnel` must be `NULL` or a live handle returned by [`aether_tunnel_connect`] and not freed yet.
 #[no_mangle]
@@ -1063,6 +1109,13 @@ mod tests {
             serde_json::from_str(&cstr_to_string(fs_ptr)).expect("fs json");
         unsafe { aether_string_free(fs_ptr) };
         assert!(!fs_json["resolved_path"].as_str().unwrap_or("").is_empty());
+        let audit_ptr = unsafe { aether_tunnel_query_audit_json(tunnel, 10, &mut tun_err) };
+        assert!(tun_err.is_null());
+        assert!(!audit_ptr.is_null());
+        let audit_json: serde_json::Value =
+            serde_json::from_str(&cstr_to_string(audit_ptr)).expect("audit json");
+        unsafe { aether_string_free(audit_ptr) };
+        assert!(audit_json.is_array(), "audit response: {audit_json}");
         unsafe { aether_tunnel_disconnect(tunnel) };
 
         // 3. Live Viewer Connect + Video Frame Delivery + Input Calls over QUIC loopback

@@ -18,6 +18,7 @@
     "verify:tokens": "node packages/tokens/scripts/verify-tokens.mjs",
     "verify:sdk-compat": "python -I -B scripts/verify_sdk_compat.py --check",
     "verify:downstream": "python -I -B scripts/verify_downstream_contracts.py --check",
+    "verify:capabilities": "python -I -B scripts/verify_capabilities.py --check",
     "verify:frontend": "pnpm verify:tokens && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
     "perf:validate": "node scripts/perf/run-benchmark.mjs --profile smoke --validate-only",
     "perf:smoke": "node scripts/perf/run-benchmark.mjs --profile smoke",
