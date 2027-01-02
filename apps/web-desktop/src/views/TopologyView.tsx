@@ -233,8 +233,8 @@ export function TopologyView({ bridge }: TopologyViewProps) {
               style={{ left: `${pos.nx}%`, top: `${pos.ny}%` }}
               className={`absolute z-20 h-auto w-[178px] -translate-x-1/2 -translate-y-1/2 flex-col items-stretch gap-[4px] rounded-[13px] border p-[10px] text-left font-normal whitespace-normal ${
                 isSel
-                  ? "border-ad-accent bg-ad-surface-elevated shadow-[0_0_0_3px_var(--ad-accent-soft),var(--elev-raised)]"
-                  : "border-ad-border bg-ad-surface-elevated hover:border-ad-accent/50 shadow-[var(--elev-raised)]"
+                  ? "border-ad-accent bg-ad-surface-elevated"
+                  : "border-ad-border bg-ad-surface-elevated hover:border-ad-accent/50"
               }`}
             >
               <div className="flex items-center justify-between gap-[6px]">

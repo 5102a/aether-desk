@@ -2,7 +2,9 @@ export const DESIGN_SYSTEM_META = {
   schemaVersion: "2.0.0",
   id: "aetherdesk-unified-design-system",
   legacyAlias: "aetherdesk-fusion-spatial-bento",
-  name: "AetherDesk Unified Design System v2.0 · Multi-Platform & AI-Native",
+  name: "AetherDesk Minimal UI v3.0 · Simple, Direct, Clean",
+  status: "active",
+  supersedes: "AetherDesk Fusion · Spatial Bento Glass (v2.0, archived)",
   brandMark: {
     name: "Spatial Portal Prism",
     svgPath: "assets/icon/aether-desk.svg",
@@ -29,18 +31,18 @@ export const ICON_SIZES = {
   md: 16,
   lg: 17,
   cardTitle: 18,
-  dock: 19,
+  nav: 19,
 } as const;
 
-/** Font size <-> control height golden proportion matrix (4px grid). */
+/** Font size <-> control height proportion matrix (4px grid). */
 export const CONTROL_SCALE = {
   xs: { height: 22, mobileHeight: 22, fontSize: 11, icon: 12, padX: 8, radius: 999 },
-  sm: { height: 28, mobileHeight: 32, fontSize: 12, icon: 14, padX: 10, radius: 7 },
-  md: { height: 34, mobileHeight: 38, fontSize: 13, icon: 16, padX: 14, radius: 9 },
-  lg: { height: 40, mobileHeight: 48, fontSize: 14, icon: 17, padX: 16, radius: 11 },
+  sm: { height: 28, mobileHeight: 32, fontSize: 12, icon: 14, padX: 10, radius: 6 },
+  md: { height: 34, mobileHeight: 38, fontSize: 13, icon: 16, padX: 14, radius: 8 },
+  lg: { height: 40, mobileHeight: 48, fontSize: 14, icon: 17, padX: 16, radius: 10 },
 } as const;
 
-/** Component-scoped spacing grammar (inner-tight, outer-loose). */
+/** Component-scoped spacing grammar (inner-tight, outer-loose). Legacy keys kept for contract compatibility. */
 export const SPACING = {
   inlineIconText: 6,
   siblingControls: 8,
@@ -51,13 +53,14 @@ export const SPACING = {
   sectionGap: 18,
 } as const;
 
-/** Approved Final Edition cross-platform layout geometry tokens. */
+/** Approved Minimal UI layout geometry tokens. */
 export const LAYOUT_TOKENS = {
   titlebarHeightPx: 36,
   pcSidebarWidthPx: 190,
   pcInspectorWidthPx: 252,
   pcWorkbenchColumns: 2,
   previewAspectRatio: "16 / 9.5",
+  remoteControlBarHeightPx: 36,
   safetyOrbSizePt: 46,
   mobileSettingRowMinHeightPx: 50,
   mobilePrimaryCtaHeightPx: 48,
@@ -73,67 +76,49 @@ export const MOTION_TOKENS = {
   springGentle: { damping: 24, stiffness: 220, mass: 1.0 },
 } as const;
 
-export const SPATIAL_DARK_PALETTE = {
-  bg: "#0A0E17",
-  surface: "rgba(22, 29, 44, 0.74)",
-  surfaceWarm: "rgba(34, 44, 66, 0.68)",
-  fg: "#F4F7FC",
-  fg2: "#C7D2E3",
-  muted: "#8494AD",
-  meta: "#5D6D86",
-  border: "rgba(255, 255, 255, 0.11)",
-  borderSoft: "rgba(255, 255, 255, 0.06)",
-  accent: "#3B82F6",
-  accentCyan: "#38BDF8",
-  aiAccent: "#818CF8",
-  success: "#34D399",
+export const MINIMAL_DARK_PALETTE = {
+  bg: "#0F0F11",
+  surface: "#18181B",
+  surfaceWarm: "#202024",
+  fg: "#F4F4F5",
+  fg2: "#D4D4D8",
+  muted: "#A1A1AA",
+  meta: "#71717A",
+  border: "#2E2E33",
+  borderSoft: "#232327",
+  accent: "#5B7CFA",
+  accentCyan: "#8EA2FF",
+  aiAccent: "#A78BFA",
+  success: "#4ADE80",
   warn: "#FBBF24",
-  danger: "#FB7185",
-  remoteCanvasBg: "#08101E",
-  telemetryBg: "rgba(10, 14, 22, 0.64)",
-  safetyOrbBg: "rgba(12, 18, 32, 0.90)",
+  danger: "#F87171",
+  remoteCanvasBg: "#0B0B0D",
+  safetyOrbBg: "#17171A",
 } as const;
 
-export const PORCELAIN_LIGHT_PALETTE = {
-  bg: "#F3F6FB",
-  surface: "rgba(255, 255, 255, 0.88)",
-  surfaceWarm: "rgba(235, 241, 250, 0.85)",
-  fg: "#0F172A",
-  fg2: "#334155",
-  muted: "#64748B",
-  meta: "#94A3B8",
-  border: "rgba(15, 23, 42, 0.09)",
-  borderSoft: "rgba(15, 23, 42, 0.05)",
-  accent: "#2563EB",
-  accentCyan: "#0EA5E9",
-  aiAccent: "#6366F1",
+export const MINIMAL_LIGHT_PALETTE = {
+  bg: "#FAFAFA",
+  surface: "#FFFFFF",
+  surfaceWarm: "#F4F4F5",
+  fg: "#18181B",
+  fg2: "#3F3F46",
+  muted: "#71717A",
+  meta: "#A1A1AA",
+  border: "#E4E4E7",
+  borderSoft: "#F0F0F2",
+  accent: "#4C6EF5",
+  accentCyan: "#5B7CFA",
+  aiAccent: "#7C5CFF",
   success: "#16A34A",
-  warn: "#D97706",
+  warn: "#B45309",
   danger: "#DC2626",
-  remoteCanvasBg: "#08101E",
-  telemetryBg: "rgba(10, 14, 22, 0.64)",
-  safetyOrbBg: "rgba(12, 18, 32, 0.90)",
+  remoteCanvasBg: "#0B0B0D",
+  safetyOrbBg: "#17171A",
 } as const;
-
-export const FINALIST_EDITIONS = [
-  "f1-spatial-workbench",
-  "f2-porcelain-precision",
-  "f3-mesh-command",
-] as const;
-
-export const PROTOTYPE_EDITIONS = [
-  "v1-spatial-bento",
-  "v2-command-deck",
-  "v3-ai-mesh",
-  "v4-porcelain-minimal",
-  "v5-spatial-tabs",
-] as const;
 
 export const ROLE_DOMAINS = ["viewer", "host", "app", "diagnostics"] as const;
 
 export type ThemeMode = "system" | "dark" | "light";
 export type ResolvedTheme = "dark" | "light";
 export type ControlSize = keyof typeof CONTROL_SCALE;
-export type FinalistEditionId = (typeof FINALIST_EDITIONS)[number];
-export type PrototypeEditionId = (typeof PROTOTYPE_EDITIONS)[number];
 export type RoleDomain = (typeof ROLE_DOMAINS)[number];

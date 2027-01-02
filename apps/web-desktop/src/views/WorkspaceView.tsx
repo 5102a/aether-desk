@@ -17,7 +17,7 @@ export function WorkspaceView() {
       </div>
 
       <div className="grid grid-cols-1 gap-[12px] md:grid-cols-3">
-        <Card className="glass-panel border-ad-border gap-[6px] rounded-[14px] border p-[14px]">
+        <Card className="border-ad-border gap-[6px] rounded-[10px] border p-[14px]">
           <div className="text-ad-fg flex items-center gap-[8px]">
             <TerminalWindow size={17} weight="regular" className="text-ad-accent" />
             <span className="text-[14px] font-semibold">远程 PTY 终端</span>
@@ -26,7 +26,7 @@ export function WorkspaceView() {
             Web/Tauri 接入 xterm.js WebGL 渲染，底层复用 aether-desk-runtime::tunnel_backend。
           </p>
         </Card>
-        <Card className="glass-panel border-ad-border gap-[6px] rounded-[14px] border p-[14px]">
+        <Card className="border-ad-border gap-[6px] rounded-[10px] border p-[14px]">
           <div className="text-ad-fg flex items-center gap-[8px]">
             <FolderOpen size={17} weight="regular" className="text-ad-success" />
             <span className="text-[14px] font-semibold">SHA-256 校验文件传输</span>
@@ -35,7 +35,7 @@ export function WorkspaceView() {
             支持拖拽直传远端桌面、双向断点浏览与目录管理。
           </p>
         </Card>
-        <Card className="glass-panel border-ad-border gap-[6px] rounded-[14px] border p-[14px]">
+        <Card className="border-ad-border gap-[6px] rounded-[10px] border p-[14px]">
           <div className="text-ad-fg flex items-center gap-[8px]">
             <GitBranch size={17} weight="regular" className="text-ad-warn" />
             <span className="text-[14px] font-semibold">正反向端口转发 / SOCKS5</span>
@@ -46,7 +46,7 @@ export function WorkspaceView() {
         </Card>
       </div>
 
-      <Card className="glass-panel border-ad-border gap-[10px] rounded-[16px] border p-[18px]">
+      <Card className="border-ad-border gap-[10px] rounded-[12px] border p-[18px]">
         <div className="flex items-center justify-between">
           <span className="text-ad-fg text-[13px] font-semibold">可接入节点</span>
           <Chip size="sm" variant="soft" color="default" className="tabular-telemetry">

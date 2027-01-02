@@ -1,9 +1,16 @@
 {
   "schemaVersion": "od-design-system-project/v1",
   "id": "aetherdesk-fusion-spatial-bento",
-  "name": "AetherDesk Unified Design System v2.0 · Multi-Platform & AI-Native",
+  "name": "AetherDesk Minimal UI v3.0 (archived v2.0 mirror)",
   "category": "Remote Desktop, Gateway & AI Agent Orchestration",
-  "description": "AetherDesk 全端统一设计系统 v2.0：HeroUI v3 (Web/Tauri) + HeroUI Native (iOS/Android) 同源 Token、Phosphor Icons Regular v2.1.1、三阶克制字重 (400/500/600)、4px 黄金控件比例、AI-Native Agent Hub 零信任审批，以及 V1–V5 五版不同风格与交互逻辑 PC+移动端原型体系。",
+  "deprecated": true,
+  "status": "archived",
+  "deprecation": {
+    "supersededBy": "design/DESIGN.md",
+    "supersededAt": "2027-01-02",
+    "note": "Spatial Bento Glass 方案已删除，本包仅作为文件契约镜像保留，不作为验收依据。"
+  },
+  "description": "已归档的 AetherDesk Spatial Bento Glass v2.0 OpenDesign 包镜像。当前规范真源为仓库根目录 design/DESIGN.md、design/tokens.css 与 design/design-tokens.json（AetherDesk Minimal UI v3.0）。",
   "source": {
     "type": "local",
     "path": "design/opendesign/aetherdesk-fusion-spatial-bento",
@@ -21,7 +28,7 @@
       {
         "path": "../../prototypes/index.html",
         "role": "overview",
-        "title": "AetherDesk v2.0 统一设计规范 & 五版 PC+移动端可交互原型工作室"
+        "title": "AetherDesk 历史原型归档（v2.0）"
       }
     ]
   }

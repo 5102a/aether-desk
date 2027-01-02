@@ -3,7 +3,14 @@
   "meta": {
     "id": "aetherdesk-unified-design-system",
     "legacyAlias": "aetherdesk-fusion-spatial-bento",
-    "name": "AetherDesk Unified Design System v2.0 · Multi-Platform & AI-Native",
+    "name": "AetherDesk Minimal UI v3.0 · Simple, Direct, Clean",
+    "status": "active",
+    "supersedes": "AetherDesk Fusion · Spatial Bento Glass (v2.0, archived)",
+    "openDesignPackage": {
+      "path": "design/opendesign/aetherdesk-fusion-spatial-bento",
+      "deprecated": true,
+      "note": "Archived v2.0 mirror retained only for file-contract compatibility; not an acceptance source."
+    },
     "brandMark": {
       "name": "Spatial Portal Prism",
       "svgPath": "assets/icon/aether-desk.svg"
@@ -13,13 +20,7 @@
       "version": "2.1.1",
       "weight": "regular",
       "viewBox": "0 0 256 256",
-      "sizesPx": [
-        12,
-        14,
-        16,
-        18,
-        19
-      ],
+      "sizesPx": [12, 14, 16, 18, 19],
       "forbidden": [
         "emoji",
         "lucide",
@@ -62,7 +63,7 @@
         "fontSize": 12,
         "icon": 14,
         "padX": 10,
-        "radius": 7
+        "radius": 6
       },
       "md": {
         "height": 34,
@@ -70,7 +71,7 @@
         "fontSize": 13,
         "icon": 16,
         "padX": 14,
-        "radius": 9
+        "radius": 8
       },
       "lg": {
         "height": 40,
@@ -78,7 +79,7 @@
         "fontSize": 14,
         "icon": 17,
         "padX": 16,
-        "radius": 11
+        "radius": 10
       }
     },
     "spacing": {
@@ -88,12 +89,16 @@
       "bentoGridGapMobile": 10,
       "cardPadSm": 14,
       "cardPadLg": 18,
-      "sectionGap": 18
+      "sectionGap": 18,
+      "legacyKeys": {
+        "bentoGridGap": "gridGap",
+        "bentoGridGapMobile": "gridGapMobile"
+      }
     },
     "radii": {
-      "sm": 8,
-      "md": 14,
-      "lg": 18,
+      "sm": 6,
+      "md": 10,
+      "lg": 12,
       "pill": 9999
     },
     "motion": {
@@ -101,50 +106,57 @@
       "baseMs": 220,
       "easing": [0.2, 0, 0, 1],
       "springSnappy": { "damping": 26, "stiffness": 320, "mass": 0.9 },
-      "springGentle": { "damping": 24, "stiffness": 220, "mass": 1.0 }
+      "springGentle": { "damping": 24, "stiffness": 220, "mass": 1.0 },
+      "reducedMotion": "disable-all-transitions"
     },
     "colors": {
       "dark": {
-        "bg": "#0A0E17",
-        "surface": "rgba(22, 29, 44, 0.74)",
-        "surfaceWarm": "rgba(34, 44, 66, 0.68)",
-        "fg": "#F4F7FC",
-        "fg2": "#C7D2E3",
-        "muted": "#8494AD",
-        "meta": "#5D6D86",
-        "border": "rgba(255, 255, 255, 0.11)",
-        "borderSoft": "rgba(255, 255, 255, 0.06)",
-        "accent": "#3B82F6",
-        "accentCyan": "#38BDF8",
-        "aiAccent": "#818CF8",
-        "success": "#34D399",
+        "bg": "#0F0F11",
+        "surface": "#18181B",
+        "surfaceWarm": "#202024",
+        "fg": "#F4F4F5",
+        "fg2": "#D4D4D8",
+        "muted": "#A1A1AA",
+        "meta": "#71717A",
+        "border": "#2E2E33",
+        "borderSoft": "#232327",
+        "accent": "#5B7CFA",
+        "accentCyan": "#8EA2FF",
+        "aiAccent": "#A78BFA",
+        "success": "#4ADE80",
         "warn": "#FBBF24",
-        "danger": "#FB7185"
+        "danger": "#F87171"
       },
       "light": {
-        "bg": "#F3F6FB",
-        "surface": "rgba(255, 255, 255, 0.88)",
-        "surfaceWarm": "rgba(235, 241, 250, 0.85)",
-        "fg": "#0F172A",
-        "fg2": "#334155",
-        "muted": "#64748B",
-        "meta": "#94A3B8",
-        "border": "rgba(15, 23, 42, 0.09)",
-        "borderSoft": "rgba(15, 23, 42, 0.05)",
-        "accent": "#2563EB",
-        "accentCyan": "#0EA5E9",
-        "aiAccent": "#6366F1",
+        "bg": "#FAFAFA",
+        "surface": "#FFFFFF",
+        "surfaceWarm": "#F4F4F5",
+        "fg": "#18181B",
+        "fg2": "#3F3F46",
+        "muted": "#71717A",
+        "meta": "#A1A1AA",
+        "border": "#E4E4E7",
+        "borderSoft": "#F0F0F2",
+        "accent": "#4C6EF5",
+        "accentCyan": "#5B7CFA",
+        "aiAccent": "#7C5CFF",
         "success": "#16A34A",
-        "warn": "#D97706",
+        "warn": "#B45309",
         "danger": "#DC2626"
       },
       "alwaysDarkSurfaces": {
-        "remoteCanvasBg": "#08101E",
-        "telemetryBg": "rgba(10, 14, 22, 0.64)",
-        "safetyOrbBg": "rgba(12, 18, 32, 0.90)",
+        "remoteCanvasBg": "#0B0B0D",
+        "safetyOrbBg": "#17171A",
         "safetyOrbSizePt": 46
       }
     },
+    "deprecatedTokens": [
+      "ad-accent-grad",
+      "ad-telemetry-bg",
+      "glass-panel",
+      "spatial-backdrop",
+      "telemetryOverlay"
+    ],
     "roleDomains": [
       "viewer",
       "host",
@@ -160,17 +172,22 @@
       "android"
     ],
     "finalApprovedEdition": {
-      "id": "final-aetherdesk-v2",
-      "name": "AetherDesk Final Edition (PC F2-Grid + Mobile F1-Refined)",
+      "id": "minimal-clean-v3",
+      "name": "AetherDesk Minimal UI (Simple · Direct · Clean)",
+      "principles": [
+        "single-focus-connect-see-control-disconnect",
+        "flat-neutral-surfaces-no-glass-no-gradient",
+        "one-minimal-remote-control-bar",
+        "no-floating-island-no-telemetry-card"
+      ],
       "pc": {
-        "base": "f2-porcelain-precision",
-        "workbenchLayout": "two-column-live-preview-cards",
-        "contextScopedInspectorTabs": ["overrides", "telemetry", "agent"],
-        "inspectorVisibleRoutes": ["workbench", "topology"],
-        "remoteMode": "full-window-immersive-topbar-screen-tabs"
+        "chrome": "36px-flat-titlebar-and-190px-quiet-sidebar",
+        "workbenchLayout": "two-column-simple-device-grid",
+        "contextInspector": "252px-optional-three-tab-inspector",
+        "connectingLayout": "centered-three-step-progress-card",
+        "remoteMode": "full-window-canvas-plus-minimal-control-bar"
       },
       "mobile": {
-        "base": "f1-spatial-workbench",
         "primarySplit": "symmetric-connect-and-host",
         "bottomTabs": ["connect", "agents", "sessions", "settings"],
         "settingsPattern": "native-grouped-sections-and-bottom-sheets",
@@ -180,21 +197,24 @@
     "finalistEditions": [
       {
         "id": "f1-spatial-workbench",
-        "name": "Spatial Workbench",
+        "name": "Archived · Spatial Workbench",
+        "deprecated": true,
         "defaultTheme": "dark",
         "pcInteraction": "floating-dock-preview-inspector-immersive-remote",
         "mobileInteraction": "symmetric-seg-preview-session-pill-native-settings"
       },
       {
         "id": "f2-porcelain-precision",
-        "name": "Porcelain Precision Studio",
+        "name": "Archived · Porcelain Precision Studio",
+        "deprecated": true,
         "defaultTheme": "light",
         "pcInteraction": "quiet-sidebar-collapsible-inspector-immersive-remote",
         "mobileInteraction": "calm-three-tab-symmetric-grouped-native-settings"
       },
       {
         "id": "f3-mesh-command",
-        "name": "Mesh Topology Command",
+        "name": "Archived · Mesh Topology Command",
+        "deprecated": true,
         "defaultTheme": "dark",
         "pcInteraction": "topology-first-preview-inspector-immersive-remote",
         "mobileInteraction": "dual-hero-cards-preview-carousel-session-stack"
@@ -203,35 +223,40 @@
     "prototypeEditions": [
       {
         "id": "v1-spatial-bento",
-        "name": "Spatial Bento Glass",
+        "name": "Archived · Spatial Bento Glass",
+        "deprecated": true,
         "defaultTheme": "dark",
         "pcInteraction": "floating-dock-bento",
         "mobileInteraction": "bento-capsule-bottom-sheet"
       },
       {
         "id": "v2-command-deck",
-        "name": "Mission Command Deck",
+        "name": "Archived · Mission Command Deck",
+        "deprecated": true,
         "defaultTheme": "dark",
         "pcInteraction": "command-first-tri-pane",
         "mobileInteraction": "compact-feed-command-fab"
       },
       {
         "id": "v3-ai-mesh",
-        "name": "AI-Native Mesh Canvas",
+        "name": "Archived · AI-Native Mesh Canvas",
+        "deprecated": true,
         "defaultTheme": "dark",
         "pcInteraction": "topology-canvas-copilot",
         "mobileInteraction": "chat-approval-feed-stories"
       },
       {
         "id": "v4-porcelain-minimal",
-        "name": "Porcelain Studio Minimal",
+        "name": "Archived · Porcelain Studio Minimal",
+        "deprecated": true,
         "defaultTheme": "light",
         "pcInteraction": "quiet-sidebar-progressive-disclosure",
         "mobileInteraction": "native-grouped-three-tab"
       },
       {
         "id": "v5-spatial-tabs",
-        "name": "Multi-Session Spatial Tabs",
+        "name": "Archived · Multi-Session Spatial Tabs",
+        "deprecated": true,
         "defaultTheme": "dark",
         "pcInteraction": "chrome-merged-session-tabs-split",
         "mobileInteraction": "card-stack-bottom-pill-switcher"

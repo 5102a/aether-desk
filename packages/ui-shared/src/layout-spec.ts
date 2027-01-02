@@ -1,5 +1,5 @@
 /**
- * Executable Layout & Interaction Specification for AetherDesk Final Edition.
+ * Executable Layout & Interaction Specification for AetherDesk Minimal UI v3.0.
  * Single source of truth consumed by apps/web-desktop (PC + Web) and apps/mobile-rn (iOS + Android).
  */
 
