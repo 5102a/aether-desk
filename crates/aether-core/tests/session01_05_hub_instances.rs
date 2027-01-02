@@ -1770,3 +1770,24 @@ fn session05_snapshot_save_failure_cleans_temp_and_restore_reinjects_audit_logge
     assert!(audit_text.contains("message.send"));
     assert!(audit_text.contains("routed_to_default=true"));
 }
+
+#[test]
+fn offline_session_registry_keeps_its_own_audit_logger() {
+    let tmp = TempDir::new("offline-registry");
+    let audit_path = tmp.path().join("audit").join("audit.jsonl");
+    let mut reg = HubSessionRegistry::new();
+    reg.set_audit_logger(AuditLogger::new(audit_path.clone()));
+    reg.pair_endpoint("local", "host-1", "Host").unwrap();
+    let receipt = reg
+        .send_message("local", "host-1", None, "hello hub")
+        .unwrap();
+    assert_eq!(receipt.session_id, default_session_id("host-1"));
+    assert_eq!(receipt.history_len, 1);
+    assert!(reg
+        .audit_entries()
+        .iter()
+        .any(|e| e.action == "message.send"));
+    let audit_text = fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_text.contains("message.send"));
+    assert!(audit_text.contains("routed_to_default=true"));
+}
