@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use aether_protocol::approval::{
-    AgentRpcRequestV2, ApprovalTicket, CallerKind, AGENT_RPC_V2_VERSION,
+    AgentRpcRequestV2, AgentRpcResponseV2, ApprovalTicket, CallerKind, AGENT_RPC_V2_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -517,27 +517,6 @@ impl AgentHubService {
             return make(RecipientStatus::Denied, false, None, None, denial.message());
         }
 
-        // Peer reachability: this offline slice dispatches to local Host instances only; remote
-        // peers without a live transport are reported `Offline` without blocking others.
-        let is_local_peer = target.peer_id.trim().is_empty()
-            || target.peer_id.eq_ignore_ascii_case("local")
-            || target
-                .peer_id
-                .trim()
-                .eq_ignore_ascii_case(&self.endpoint_id);
-        if !is_local_peer {
-            return make(
-                RecipientStatus::Offline,
-                false,
-                None,
-                None,
-                format!(
-                    "remote peer '{}' is not connected in the offline dispatch path",
-                    target.peer_id
-                ),
-            );
-        }
-
         // Authorized scope check (agent allowlist).
         if !grant.allows_agent(&target.agent_id) {
             let denial = AccessDenial::AgentOutOfScope {
@@ -545,6 +524,78 @@ impl AgentHubService {
                 tier: grant.tier,
             };
             return make(RecipientStatus::Denied, false, None, None, denial.message());
+        }
+
+        let is_local_peer = target.peer_id.trim().is_empty()
+            || target.peer_id.eq_ignore_ascii_case("local")
+            || target
+                .peer_id
+                .trim()
+                .eq_ignore_ascii_case(&self.endpoint_id);
+        if !is_local_peer {
+            // Cross-device dispatch only to paired saved hosts over the existing E2EE QUIC tunnel.
+            // The remote Host independently enforces its PeerAcl, HUB-05 access grant, selection,
+            // expose-to-peers flag and HITL approval; this layer only maps its reply to a receipt.
+            let Some(saved) = self.resolve_saved_host(&target.peer_id) else {
+                return make(
+                    RecipientStatus::Offline,
+                    false,
+                    None,
+                    None,
+                    format!(
+                        "remote peer '{}' is not paired in saved hosts",
+                        target.peer_id
+                    ),
+                );
+            };
+            if !saved.agent_discovery_enabled {
+                return make(
+                    RecipientStatus::Denied,
+                    false,
+                    None,
+                    None,
+                    format!(
+                        "Agent Hub dispatch is disabled for saved peer '{}'",
+                        saved.label
+                    ),
+                );
+            }
+            let call = match self.build_dispatch_agent_request(req, target) {
+                Ok(call) => call,
+                Err(e) => {
+                    return make(RecipientStatus::Failed, false, None, None, e);
+                }
+            };
+            let task_id = self.dispatch_task_id(req, target);
+            let resp = match self
+                .call_remote_agent_rpc_v2_with_request_id(
+                    &saved.id,
+                    &call.agent_id,
+                    call.jsonrpc_body,
+                    call.caller_agent,
+                    Some(call.trace_id),
+                    call.hop_count,
+                    call.approval_ticket,
+                    true,
+                    Some(call.request_id),
+                )
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    return make(
+                        RecipientStatus::Offline,
+                        false,
+                        Some(task_id),
+                        None,
+                        format!(
+                            "remote peer '{}' is unreachable over E2EE tunnel: {e}",
+                            saved.label
+                        ),
+                    );
+                }
+            };
+            return receipt_from_rpc_response(target, task_id, &resp);
         }
 
         // Resolve registered agent configuration.
@@ -630,63 +681,86 @@ impl AgentHubService {
         }
 
         let resp = self.on_agent_rpc_v2(call).await;
-        if resp.ok {
-            let result = serde_json::from_str::<Value>(&resp.jsonrpc_body)
-                .ok()
-                .and_then(|v| v.get("result").cloned())
-                .unwrap_or(Value::Null);
-            let dialogue_only = result
-                .get("metadata")
-                .and_then(|m| m.get("dialogueOnly"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let state = parse_task_state_value(&result);
-            let returned_task_id = result
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or(task_id);
-            if dialogue_only {
-                return make(
-                    RecipientStatus::Failed,
-                    false,
-                    Some(returned_task_id),
-                    state,
-                    "upstream returned a dialogue-only reply; task not taken over".to_string(),
-                );
-            }
-            let status = match state {
-                Some(TaskState::Failed) | Some(TaskState::Canceled) => RecipientStatus::Failed,
-                _ => RecipientStatus::Delivered,
-            };
-            let detail = match state {
-                Some(st) => format!("agent task finished with state '{}'", st.as_str()),
-                None => "agent task accepted".to_string(),
-            };
-            return make(status, true, Some(returned_task_id), state, detail);
-        }
-
-        let code = resp.error_code;
-        let detail = resp
-            .error
-            .unwrap_or_else(|| "agent RPC returned an error".to_string());
-        let status = match code {
-            Some(c) if c == HitlErrorCode::ApprovalRequired.code() => RecipientStatus::Denied,
-            Some(c) if c == HitlErrorCode::ApprovalDenied.code() => RecipientStatus::Denied,
-            Some(-32003) => RecipientStatus::Denied,
-            Some(-32601) => RecipientStatus::Unsupported,
-            Some(-32002) => RecipientStatus::Offline,
-            _ => RecipientStatus::Failed,
-        };
-        let detail = if status == RecipientStatus::Denied
-            && code == Some(HitlErrorCode::ApprovalRequired.code())
-        {
-            format!("HITL approval required (no valid pre-approved ticket): {detail}")
-        } else {
-            detail
-        };
-        make(status, false, Some(task_id), None, detail)
+        receipt_from_rpc_response(target, task_id, &resp)
     }
+}
+
+fn receipt_from_rpc_response(
+    target: &DispatchTarget,
+    task_id: String,
+    resp: &AgentRpcResponseV2,
+) -> RecipientReceipt {
+    let make = |status: RecipientStatus,
+                executed: bool,
+                task_id: Option<String>,
+                task_state: Option<TaskState>,
+                detail: String| RecipientReceipt {
+        instance_id: target.instance_id.clone(),
+        peer_id: target.peer_id.clone(),
+        agent_id: target.agent_id.clone(),
+        status,
+        executed,
+        task_id,
+        task_state,
+        detail,
+    };
+    if resp.ok {
+        let result = serde_json::from_str::<Value>(&resp.jsonrpc_body)
+            .ok()
+            .and_then(|v| v.get("result").cloned())
+            .unwrap_or(Value::Null);
+        let dialogue_only = result
+            .get("metadata")
+            .and_then(|m| m.get("dialogueOnly"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let state = parse_task_state_value(&result);
+        let returned_task_id = result
+            .get("id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or(task_id);
+        if dialogue_only {
+            return make(
+                RecipientStatus::Failed,
+                false,
+                Some(returned_task_id),
+                state,
+                "upstream returned a dialogue-only reply; task not taken over".to_string(),
+            );
+        }
+        let status = match state {
+            Some(TaskState::Failed) | Some(TaskState::Canceled) => RecipientStatus::Failed,
+            _ => RecipientStatus::Delivered,
+        };
+        let detail = match state {
+            Some(st) => format!("agent task finished with state '{}'", st.as_str()),
+            None => "agent task accepted".to_string(),
+        };
+        return make(status, true, Some(returned_task_id), state, detail);
+    }
+
+    let code = resp.error_code;
+    let detail = resp
+        .error
+        .clone()
+        .unwrap_or_else(|| "agent RPC returned an error".to_string());
+    let status = match code {
+        Some(c) if c == HitlErrorCode::ApprovalRequired.code() => RecipientStatus::Denied,
+        Some(c) if c == HitlErrorCode::ApprovalDenied.code() => RecipientStatus::Denied,
+        Some(-32003) => RecipientStatus::Denied,
+        Some(-32601) => RecipientStatus::Unsupported,
+        Some(-32002) => RecipientStatus::Offline,
+        _ => RecipientStatus::Failed,
+    };
+    let detail = if status == RecipientStatus::Denied
+        && code == Some(HitlErrorCode::ApprovalRequired.code())
+    {
+        format!("HITL approval required (no valid pre-approved ticket): {detail}")
+    } else {
+        detail
+    };
+    make(status, false, Some(task_id), None, detail)
 }
 
 fn parse_task_state_value(result: &Value) -> Option<TaskState> {

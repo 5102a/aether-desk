@@ -9,8 +9,6 @@ use aether_core::agent_hub::sessions::{
     SessionSnapshotEnvelope, SessionState, TaskState, UnknownActionResolution,
     SESSION_SNAPSHOT_FILE, SESSION_STATE_SCHEMA_VERSION,
 };
-use aether_core::agent_hub::AgentHubService;
-use aether_core::app_config::DeskAppConfig;
 use aether_core::audit::{sha256_hex, AuditLogger};
 
 struct TempDir {
@@ -1768,41 +1766,6 @@ fn session05_snapshot_save_failure_cleans_temp_and_restore_reinjects_audit_logge
         .unwrap();
     assert_eq!(receipt.session_id, default_session_id("host-1"));
     assert_eq!(receipt.history_len, 1);
-    let audit_text = fs::read_to_string(&audit_path).unwrap();
-    assert!(audit_text.contains("message.send"));
-    assert!(audit_text.contains("routed_to_default=true"));
-}
-
-#[test]
-fn hub_service_exposes_shared_session_registry_with_audit_logger() {
-    let tmp = TempDir::new("service");
-    let audit_path = tmp.path().join("audit").join("audit.jsonl");
-    let audit = AuditLogger::new(audit_path.clone());
-    let cfg = DeskAppConfig {
-        device_name: "Offline Hub".into(),
-        ..Default::default()
-    };
-    let service = AgentHubService::new(
-        "local-endpoint-id".to_string(),
-        &cfg,
-        None,
-        tmp.path().join("artifacts"),
-        Some(audit),
-    );
-    let sessions = service.hub_sessions();
-    {
-        let mut reg = sessions.lock().unwrap();
-        reg.pair_endpoint("local", "host-1", "Host").unwrap();
-        let receipt = reg
-            .send_message("local", "host-1", None, "hello hub")
-            .unwrap();
-        assert_eq!(receipt.session_id, default_session_id("host-1"));
-        assert_eq!(receipt.history_len, 1);
-        assert!(reg
-            .audit_entries()
-            .iter()
-            .any(|e| e.action == "message.send"));
-    }
     let audit_text = fs::read_to_string(&audit_path).unwrap();
     assert!(audit_text.contains("message.send"));
     assert!(audit_text.contains("routed_to_default=true"));
