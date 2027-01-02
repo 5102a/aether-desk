@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md) · [Full documentation on GitHub](https://github.com/5102a/aether-desk#readme)
 
-AetherDesk lets you work on another computer through a remote desktop, a terminal or a file transfer. The Rust engine prefers a direct connection. You can also use a private relay when the two devices cannot reach each other directly.
+AetherDesk is built for **multi-device remote control**: low-latency, high-performance remote connections to desktops, terminals and files. The Rust engine prefers a direct peer-to-peer path and falls back to a private relay when two devices cannot connect directly. Its Agent capability is strictly a **standardized cross-device Agent channel** (discovery, catalog, delivery, receipts and approval tickets), not orchestration, exposed through CLI, MCP, Skill, SDK and GUI/Desktop; see [ADR-0001](docs/adr-0001-agent-channel-boundary.md) for the responsibility boundary.
 
 Start with the [platform table](#choose-a-build) or [try the command line](#build-and-check-locally) without connecting to another device. Only use AetherDesk on systems you are authorized to control.
 

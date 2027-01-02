@@ -4,6 +4,8 @@
 
 矩阵与 Harness 的目标不是生成“看起来通过”的演示数据，而是把每项用户任务放到明确平台、网络与真机/真实进程条件下，统一记录 `pass` / `fail` / `blocked` / `unavailable`、失败阶段、重试次数、耗时、commit SHA、OS/设备/网络和日志/制品路径。未在真机或真实进程上执行的组合必须保持 blocked/unavailable，并给出可复核原因。
 
+> **口径同步（2027-01-02）**：本矩阵只覆盖多端远控 E2E（14 项主任务、205 个组合），与 [ADR-0001](adr-0001-agent-channel-boundary.md) 一致，AetherDesk Agent 能力仅做标准化跨设备 Agent 通道（发现、目录、送达、回执、审批票据）。`docs/AD-MAINLINE-20261220.md` 的 38 项登记验收中，SESSION-01..05 与 TASK-01..05 共 10 项已降级并移出主线（仅保留跨设备只读查找 + 审批转发），主线剩 28 项（DESK 5 + UX 5 + SDK 4 + NET 5 + POWER 4 + HUB 5）；本矩阵不新增、不重排任何组合，既有 205 组合与历史证据保持不变。
+
 本轮 M4 在基线矩阵与静态源码审计之外，补充了**项目内可解的真实运行时验证**：Windows 本机真实 host→viewer loopback 冒烟通过 5/5 帧；Web/Vitest 5 个文件、19 项测试通过；Android 0.8.4 Debug APK 与 SDK Release AAR 构建成功并完成版本、16 KB 对齐与 Maven 摘要校验。Android 真机更新安装因签名冲突失败，PICO 真机/Spatial Workbench/runner、其余桌面与 iOS 真机条件仍为阻塞项；上述局部结果不计作 205 个矩阵组合的逐项 E2E 通过。
 
 与 AD-02、M2 的接口边界：路径分层（L0–L3）与 PC/移动/Spatial 交互约束来自 AD-02 的 `docs/USER_PATHS.md` 与 `design/INTERACTION_DESIGN_SYSTEM.md`，契约门禁/SDK/Design System 约束来自 M2 的 `docs/CONTRACT_GATES.md`。三份文档均已合并进 `main`；`scripts/e2e/external-references.json` 使用已合并提交 SHA、期望路径、SHA-256 与必需字段登记，由 `check-external-refs.mjs` 校验合并提交为 HEAD 祖先、提交/HEAD blob/工作树内容与必需字段一致。缺失、漂移、非祖先提交或非法清单仍 fail-closed。本文不重复复制其正文。
