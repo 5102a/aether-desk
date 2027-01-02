@@ -58,6 +58,8 @@ cargo run --locked -p aether-viewer -- --help
 python3 scripts/build_desktop.py
 ```
 
+在 macOS 上，`bash scripts/macos-update-app.sh` 会构建 release 二进制并原地更新 `/Applications/AetherDesk.app`（`--no-launch` 不自动打开应用）。本地构建默认使用 ad-hoc 签名，内容未变化时跳过更新与签名，因此不会访问登录钥匙串；重建改变了二进制后，macOS 可能再次询问一次屏幕录制与辅助功能权限。若希望多次构建保持稳定的 TCC 身份，可先运行一次 `--create-cert`，再设置 `AETHER_MAC_SIGN_ID="AetherDesk Local Signing"`。
+
 运行 `python scripts/verify.py` 完成工作区检查。定位失败时也可以分步执行。
 
 ```sh
