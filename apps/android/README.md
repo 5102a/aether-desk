@@ -16,6 +16,13 @@
 
 需要 Android SDK Build Tools 35.0.0。脚本通过签名验证后才会调用 ADB。验证成功仅表示签名有效，不能确认发行者身份。未配置签名时，`-Release` 仅生成供检查的未签名构建。
 
+本机工具链要求（与 Gradle/CI 保持一致）：
+
+- **JDK 17**（Temurin 17 或等价发行版），通过 `JAVA_HOME` 切换，不修改系统默认 JDK。
+- **Gradle 8.10.2**（AGP 8.7.2 对应版本）。
+- **Android SDK**：platform `android-35`、build-tools `35.0.0`、NDK `27.2.12479018`（r27c），设置 `ANDROID_HOME` / `ANDROID_NDK_HOME`。
+- **Rust 1.100.1**：`rustup target add aarch64-linux-android`，以及 `cargo-ndk`（`cargo install cargo-ndk --locked`）。
+
 ```powershell
 # 编译 Rust arm64-v8a JNI 动态库 + 生成 Kotlin 绑定 + 打包 Debug APK
 .\scripts\android-build-apk.ps1
@@ -23,6 +30,36 @@
 # 打包并自动安装启动到已连接的 ADB 真机（支持 USB 或 Wi-Fi 无线调试）
 .\scripts\android-build-apk.ps1 -Install
 ```
+
+macOS/Linux 本机构建（仅构建 arm64-v8a，使用 Debug APK）：
+
+```bash
+export JAVA_HOME="$HOME/.local/share/aether-toolchains/jdk-17.0.21.1+2/Contents/Home"
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+# 16 KB 页对齐标志只作用于 Android 目标；全局 RUSTFLAGS 会把 ELF 的 -z 链接参数带到 macOS 宿主构建脚本。
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384'
+cargo ndk -t arm64-v8a build --profile release-unstripped -p aether-mobile-ffi
+mkdir -p apps/android/aether-client-sdk/src/main/jniLibs/arm64-v8a
+cp target/aarch64-linux-android/release-unstripped/libaether_mobile_ffi.so \
+  apps/android/aether-client-sdk/src/main/jniLibs/arm64-v8a/libaether_mobile_ffi.so
+cargo run -p aether-uniffi-bindgen --bin uniffi-bindgen -- generate \
+  --library target/aarch64-linux-android/release-unstripped/libaether_mobile_ffi.so \
+  --language kotlin --out-dir apps/android/aether-client-sdk/src/main/java --no-format
+printf 'sdk.dir=%s\n' "$ANDROID_HOME" > apps/android/local.properties
+cd apps/android && gradle :aether-client-sdk:testDebugUnitTest :aether-client-sdk:assembleDebug :app:assembleDebug --no-daemon
+```
+
+模拟器验证（仅本机 AVD，不连接真机）：
+
+```bash
+$ANDROID_HOME/platform-tools/adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
+$ANDROID_HOME/platform-tools/adb shell am start -n com.aetherdesk/.MainActivity
+$ANDROID_HOME/platform-tools/adb exec-out screencap -p > /tmp/aether-android.png
+$ANDROID_HOME/platform-tools/adb logcat -d -s AetherDesk:I AndroidRuntime:E
+```
+
+> 本机实测命令与结果见 `docs/LOCAL-TEST-PLAN-ios-android.md`。签名调试 APK 仅用于本机安装，不用于发布。
 
 ## 中继令牌与备份
 

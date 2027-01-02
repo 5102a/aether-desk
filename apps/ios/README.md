@@ -6,6 +6,18 @@
 
 ## 在 macOS 上构建 XCFramework 并打开 Xcode 工程
 
+本机工具链要求（与 CI 保持一致）：
+
+- **Rust**：`rust-toolchain.toml` 固定的 `1.100.1`，通过 `rustup` 安装，并添加 `aarch64-apple-ios`（真机）与 `aarch64-apple-ios-sim`（Apple Silicon 模拟器）目标：
+  ```bash
+  rustup toolchain install 1.100.1
+  rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+  ```
+- **Xcode**：需包含 iOS 模拟器 runtime（部署目标 `16.0`，见 `project.yml`）。
+- **XcodeGen**：生成 `AetherDesk.xcodeproj`。
+- 若 PATH 中同时存在 Homebrew Rust 与 rustup，运行 Cargo 前显式指定 rustup 工具链，避免漏掉 iOS 目标：
+  `export RUSTC="$(rustup which rustc)"`。
+
 ```bash
 # 1. 编译 iOS 真机 + 模拟器 Rust 静态库、刷新 UniFFI Swift 绑定并打包 XCFramework
 ./scripts/ios-build-xcframework.sh
@@ -13,9 +25,17 @@
 # 2. 若本机未自动执行 XcodeGen，手动生成 AetherDesk.xcodeproj
 cd apps/ios && xcodegen generate
 open AetherDesk.xcodeproj
+
+# 3. 仅构建并安装到本机 iOS 模拟器（不触达真机或签名）
+xcodebuild -project AetherDesk.xcodeproj -scheme AetherDesk \
+  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
+  -configuration Debug -derivedDataPath /tmp/aether-ios-dd build
+xcrun simctl boot "iPhone 18 Pro"
+xcrun simctl install "iPhone 18 Pro" /tmp/aether-ios-dd/Build/Products/Debug-iphonesimulator/AetherDesk.app
+xcrun simctl launch "iPhone 18 Pro" com.aetherdesk.ios
 ```
 
-> 提示：已预生成 UniFFI Swift 绑定与 C 桥接头至 `apps/ios/Generated/`，并内置 `Phosphor.ttf` 图标字体与 `project.yml` XcodeGen 工程描述文件。
+> 提示：已预生成 UniFFI Swift 绑定与 C 桥接头至 `apps/ios/Generated/`，并内置 `Phosphor.ttf` 图标字体与 `project.yml` XcodeGen 工程描述文件。本机实测命令与结果见 `docs/LOCAL-TEST-PLAN-ios-android.md`。
 
 ## 中继令牌与备份
 
