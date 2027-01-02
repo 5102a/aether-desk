@@ -55,7 +55,7 @@
                    │                              │ (Mobile via UniFFI 0.33)
                    ▼                              ▼
 ┌────────────────────────────────────┐   ┌───────────────────────────────────┐
-│   crates/aether-core (会话编排层)   │◄──┤ crates/aether-mobile-ffi (SDK桥接) │
+│   crates/aether-core (会话核心层)   │◄──┤ crates/aether-mobile-ffi (SDK桥接) │
 │  Config / 能力协商 / Session FSM   │   └───────────────────────────────────┘
 └──────┬───────────────────┬─────────┘
        │                   ├──────────────────────────┐
@@ -134,7 +134,7 @@
 - **QUIC ALPN**：
   - `ALPN_AETHER_V2 = b"aether-desk/2"`（当前默认桌面会话：支持版本范围协商、`feature_bits` 能力位掩码、可跳过未知控制信封 `[0xAE, 0x01]` 与 TLV 握手扩展）
   - `ALPN_AETHER_V1 = b"aether-desk/1"`（兼容旧版 v1 桌面会话；新 Viewer 遇旧 Host 时自动回退至 `HelloV2` + `protocol_version = 1`，见 `crates/aether-core/src/session.rs`）
-  - `ALPN_AETHER_TUNNEL_V1 = b"aether-tunnel/1"`（无头非 GUI 隧道多路复用：端口转发、exec、PTY、文件传输、A2A Agent Hub）
+  - `ALPN_AETHER_TUNNEL_V1 = b"aether-tunnel/1"`（无头非 GUI 隧道多路复用：端口转发、exec、PTY、文件传输、标准化跨设备 Agent 通道）
 - **协议版本常量**：
   - `PROTOCOL_VERSION_MIN = 1`
   - `PROTOCOL_VERSION_MAX = 2`
@@ -184,6 +184,19 @@
   4. Host 按版本区间与硬件能力交集协商最优组合，返回 `ControlMessage::WelcomeV2`（含 `negotiated_protocol_version`、`negotiated_features`、`host_app_version`、显示器列表、协商后的 `codec` + `chroma` + `bit_depth` + `still_rgb_refinement_enabled`）；版本或权限不兼容时返回 `ControlMessage::RejectV2`（或 v1 下的 `ControlMessage::Reject`）。
      - `WelcomeV2.extensions` 可携带类型为 `1` 的单字节桌面权限快照。位 0 到位 3 依次表示允许键鼠控制、音频、剪贴板和隐私屏。未提供、重复或长度异常时，Viewer 按旧版本处理。该提示只用于呈现授权范围和抑制无效操作，Host 始终按当前 ACL 和本机策略执行鉴权。v1 线格式保持不变。
   5. 若使用早期两步 `Hello` 握手，Viewer 继续发送 `ControlMessage::UpdatePreference(SessionPreference)` 启动推流与实时遥测循环（`HelloV2`/`HelloV3` 为 1-RTT 握手，已内嵌初始偏好）。
+
+### 4.4 跨设备 Agent 通道（`aether-tunnel/1` 上的 A2A）
+
+AetherDesk 的 Agent 能力只做**标准化跨设备 Agent 通道**，不做编排。定位与职责边界以 [ADR-0001](adr-0001-agent-channel-boundary.md) 为唯一真源。
+
+- **协议**：A2A JSON-RPC 2.0 + SSE，承载于 `aether-tunnel/1`；CLI、MCP、Skill、SDK 与 GUI/Desktop 共享同一通道语义。
+- **能力边界**：
+  - 发现与目录：发现设备上的 Harness，维护已授权入网的 Agent 目录与能力声明；
+  - 跨设备送达与回执：按权限送达消息，返回执行端确认的送达/处理回执，重复回执不重复执行；
+  - 审批票据：票据严格绑定原请求，批准只对原请求生效，拒绝、过期或目标变更均不执行；
+  - 跨设备只读查找：对获授权的任务/会话记录提供只读查询，不改变执行端状态。
+- **明确不做**：编排、会话生命周期、任务看板、模型选择、并发上限与排队；这些由本机编排层（如 Orca）负责。`crates/aether-core/src/agent_hub/sessions.rs`、`tasks.rs` 的编排面冻结，不接运行时，后续可删。
+- **调试**：只在本机（含模拟器、虚拟机）验证，不做跨设备调试；M1 本机验收另有清单。
 
 ---
 
